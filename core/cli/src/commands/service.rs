@@ -600,6 +600,16 @@ pub fn linger_wanted(choice: Option<bool>, display: bool, over_ssh: bool) -> boo
     choice.unwrap_or(!display || over_ssh)
 }
 
+/// [`linger_wanted`] for the session of this process: its display and
+/// its SSH connection. `vapor doctor` asks with no choice, so it names
+/// lingering on the hosts where an install turns it on.
+#[cfg(target_os = "linux")]
+pub fn linger_wanted_here(choice: Option<bool>) -> bool {
+    let display = vapor_platform::NativeIdleNotifier::for_current_host().has_gui_session();
+    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    linger_wanted(choice, display, over_ssh)
+}
+
 /// What became of lingering during an install.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -616,9 +626,7 @@ pub enum LingerOutcome {
 /// caller tells the user what is left to do.
 #[cfg(target_os = "linux")]
 pub fn apply_linger(choice: Option<bool>) -> LingerOutcome {
-    let display = vapor_platform::NativeIdleNotifier::for_current_host().has_gui_session();
-    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
-    if !linger_wanted(choice, display, over_ssh) {
+    if !linger_wanted_here(choice) {
         return LingerOutcome::Off;
     }
     if vapor_platform::linger_enabled() == Some(true) {

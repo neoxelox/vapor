@@ -139,8 +139,9 @@ impl EffectiveBudgetConfig {
             "bandwidth",
         );
 
-        let ramp_up = Duration::from_secs(boost.ramp_up_seconds.max(1));
-        let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds.max(1));
+        let shortest = constants::idle_boost::MIN_RAMP_SECONDS;
+        let ramp_up = Duration::from_secs(boost.ramp_up_seconds.max(shortest));
+        let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds.max(shortest));
         if ramp_down > ramp_up {
             logging::warning(
                 "idleBoost.rampDownSeconds exceeds rampUpSeconds; clamping so activity resumption stays non-invasive",

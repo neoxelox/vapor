@@ -18,6 +18,20 @@ Tasks: `docs/tasks/cli.md`.
 directory, `Contents/MacOS/vapord` in the app), so one binary is the
 daemon however it was started. A CLI with no `vapord` next to it runs
 the daemon in its own process.
+`profiles set <id>` takes the flags of `profiles add` (`--provider`,
+`--local`, `--cloud`, `--mode`) and one flag for each field of the
+`resourceLimits` and `idleBoost` groups of a profile. The flag is the
+dotted key in kebab-case: `--resource-limits-cpu-percent`,
+`--resource-limits-memory-percent`,
+`--resource-limits-bandwidth-percent`,
+`--resource-limits-concurrent-transfers`, `--idle-boost-enabled`,
+`--idle-boost-min-idle-seconds`, `--idle-boost-cpu-percent`,
+`--idle-boost-memory-percent`, `--idle-boost-bandwidth-percent`,
+`--idle-boost-headroom-cpu-percent`, `--idle-boost-ramp-up-seconds`,
+and `--idle-boost-ramp-down-seconds`. The value `null` takes a field
+away, so the profile follows the top-level value. All flags of one
+call go into one write. The ranges are in
+`docs/product/configuration.md`.
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The
 shapes are locked by assertion tests in each command module. `vapor

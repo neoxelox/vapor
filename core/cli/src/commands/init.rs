@@ -276,7 +276,7 @@ pub fn run(
             // asked for. Nothing is written, and the next run starts
             // at the sign-in again.
             FirstProfile::Stopped(steps) => return Ok(InitReport::of(steps, Vec::new())),
-            FirstProfile::Written(steps, row) => (steps, vec![row]),
+            FirstProfile::Written(steps, row) => (steps, vec![*row]),
         }
     } else {
         if request.names_a_profile() {
@@ -298,7 +298,7 @@ pub fn run(
 
 enum FirstProfile {
     Stopped(Vec<InitStep>),
-    Written(Vec<InitStep>, ProfileRow),
+    Written(Vec<InitStep>, Box<ProfileRow>),
 }
 
 /// The steps of an install with no profile, in the order of the
@@ -407,7 +407,7 @@ fn first_profile(
     };
     Ok(FirstProfile::Written(
         vec![profile, sign_in],
-        outcome.profile,
+        Box::new(outcome.profile),
     ))
 }
 
@@ -1280,6 +1280,8 @@ mod tests {
                 cloud_root: Some("/Vapor".to_string()),
                 sync_mode: "two-way".to_string(),
                 enabled: true,
+                resource_limits: None,
+                idle_boost: None,
                 problem: None,
             }],
             daemon: Some(DaemonLine {

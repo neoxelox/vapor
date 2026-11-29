@@ -85,7 +85,7 @@ decides the order; this is the order by what a user loses.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
-  CT-12, CT-13, `cli.md` L1-12, `macos.md` O-5, M3-20, M3-21.
+  CT-12, CT-13, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-56 (the cloud side of the `filesystem` provider), E-57 (status
   does not name a folder that is left out), E-58.
@@ -113,6 +113,12 @@ decides the order; this is the order by what a user loses.
 - Left by the Drive check for a replaced version (2026-11-29):
   `core.md` E-77 (one writer gets a conflict copy when the daemon is
   killed between an upload and its record), and what stays of P-12.
+- Left by the limit flags of `vapor profiles set` (2026-11-29):
+  `cli.md` L1-14 (no `--json` command gives the limits in effect
+  after the merge with the top-level values), L1-15 (`vapor config
+  set` takes a limit outside its range), L1-16 (the command does not
+  say when a limit changes nothing), `core.md` E-89 (two provider
+  tests fail when Tier 1 runs as root in the Linux container).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
@@ -206,9 +212,8 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 
 Status: pending.
 
-- `cli.md` L5-1 … L5-4: headless / server ergonomics
-  (`--user-activity`, Docker recipe, deployment recipes, the lingering
-  check in `vapor doctor`).
+- `cli.md` L5-1 … L5-3: headless / server ergonomics
+  (`--user-activity`, Docker recipe, deployment recipes).
 - `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
   with the app onboarding (`macos.md` O-1).
 

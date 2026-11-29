@@ -115,7 +115,7 @@ In flight and coming next:
 | `vapor profiles enable <id>` | `--json` | Starts a profile that was disabled, where it stopped. No restart. |
 | `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. |
 | `vapor profiles rename <id> <name>` | `--json` | Sets the name that `vapor status` and the app show. The id stays. |
-| `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--json` | Changes the folders, the cloud, or the direction of one profile. What you leave out stays. A running daemon starts that profile again within seconds, with no restart. |
+| `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, one flag for each limit (`--resource-limits-cpu-percent <percent>`, `--idle-boost-enabled <on\|off>`, and the rest under [Configuration](#configuration)), `--json` | Changes the folders, the cloud, the direction, or the limits of one profile. What you leave out stays. A running daemon starts that profile again within seconds for new folders, another cloud, or another direction, and applies new limits while the profile runs. No restart. |
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay. Needs the daemon stopped. |
 | `vapor ignored` | `--profile <id>`, `--json` | Lists what the ignore rules keep out of sync, with the rule that hides each path. |
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
@@ -139,7 +139,7 @@ In flight and coming next:
 | `vapor timeline` | `--json` | Shows recent activity. |
 | `vapor diagnostics` | `--json` | Lists queued and in-flight work, with the reason each item waits. |
 | `vapor logs` | `--tail <lines>` | Prints the daemon log. |
-| `vapor doctor` | `--json` | Checks that this device can run Vapor and says what to fix. |
+| `vapor doctor` | `--json` | Checks that this device can run Vapor and says what to fix. On a Linux server it says when Vapor would stop at your logout. |
 | `vapor report` | `--output <dir>`, `--keep-paths`, `--json` | Writes a support report: settings, logs, and the daemon's live state, with file and folder names replaced by codes. `--keep-paths` keeps the names, for a report that stays with you. |
 | `vapor run` | | Runs the daemon in this terminal, for a server or for debugging. It is the same `vapord` that the service starts. |
 | `vapor version` | | Prints the version and the git commit. |
@@ -182,6 +182,13 @@ The Applies column says when a change takes effect: **live** within a few second
 | `trash.useSystem` | `false` | live | Try the system trash (the Finder's Trash) first. |
 
 Each `profiles` entry has an `id` and optionally `name`, `enabled`, `provider`, `localRoot`, `cloudRoot`, `syncMode`, `resourceLimits`, and `idleBoost`; unset fields inherit the top-level value, and a profile's limits can only be stricter than the top-level ones. `vapor profiles add` writes an entry for you; on a terminal it suggests `~/Vapor` and `/Vapor` for the two folders. A profile that is added starts without a restart.
+
+`vapor profiles set <id>` sets a limit for one profile. The flag is the key from the table in kebab-case, so `resourceLimits.cpuPercent` is `--resource-limits-cpu-percent` and `idleBoost.enabled` is `--idle-boost-enabled`, which takes `on` or `off`. The value `null` takes a limit away, and the profile follows the top-level value again. A value outside its range is refused. The ranges are in `docs/product/configuration.md`.
+
+```sh
+vapor profiles set work --resource-limits-cpu-percent 5 --idle-boost-enabled off
+vapor profiles set work --resource-limits-cpu-percent null
+```
 
 ### Environment variables
 

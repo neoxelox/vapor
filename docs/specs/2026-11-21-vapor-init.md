@@ -157,8 +157,9 @@ A plan for the build. The code decides the details.
   until the acknowledgement is in the state database of the
   profile.
 - A refusal to turn lingering on leaves the service step done, with
-  the command for an administrator in its detail. `vapor doctor` does
-  not check lingering yet (`docs/tasks/cli.md` L5-4).
+  the command for an administrator in its detail. `vapor doctor` names
+  lingering that is off since 2026-11-29 (the former task L5-4 of
+  `docs/tasks/cli.md`).
 - A host with no service manager, such as a container, runs
   `vapor init --auto-launch off` and then `vapor run`. That answer
   registers no job, the supervisor included: D14 holds where the

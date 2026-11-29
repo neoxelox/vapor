@@ -2,27 +2,31 @@
 //!
 //! Every row names what it probed and what it found, so the output reads
 //! the same in a sandbox (`VAPOR_DIR` under `.vapor/e2e`) and on a real
-//! host. Rows that read host-global state carry a `host_` prefix so a
-//! sandboxed run is never mistaken for sandbox state. Linux and Windows
-//! checks land alongside their platform support. The current set:
+//! host. Linux and Windows checks land alongside their platform support.
+//! The current set:
 //!
-//! - `vapor_dir` exists, is writable, and (Unix) has private permissions.
-//! - `ipc_socket_path` fits the Unix socket-address budget, with an
+//! - `vapor-dir` exists, is writable, and (Unix) has private permissions.
+//! - `ipc-socket` fits the Unix socket-address budget, with an
 //!   explanation when it was relocated under the OS temp directory.
-//! - `vapord_binary` is discoverable next to the CLI, inside the app
+//! - `vapord-binary` is discoverable next to the CLI, inside the app
 //!   bundle, or on `PATH` (one resolver shared with `vapor service`).
-//! - `secret_store` reports whether provider tokens persist on this OS.
+//! - `secret-store` reports whether provider tokens persist on this OS.
 //! - `gdrive-oauth-client` names the Google Drive OAuth client a sign-in
 //!   would use: built in, from the environment, or none.
-//! - `throttle_inputs` reports where the daemon's throttle signals come
+//! - `throttle-inputs` reports where the daemon's throttle signals come
 //!   from on this host.
-//! - `host_launch_agent_plist` (macOS) is present at the documented path.
 //! - `profiles` says when no sync profile exists yet and which command
 //!   sets one up, or what in `vapor.json` stops one from running.
 //! - `profile:<id>`, one for each profile: its local root can be listed
 //!   and written, its cloud root can be listed (filesystem provider),
 //!   and it is signed in (a provider with an account). A refused macOS
 //!   privacy permission is named with where to allow it.
+//! - `launch-agent` (macOS): the LaunchAgent plist is present at the
+//!   documented path.
+//! - `systemd-unit` (Linux): the user unit of the daemon is present.
+//! - `linger` (Linux): where the unit is installed and no desktop keeps
+//!   a session open, whether the daemon keeps running after the last
+//!   logout. The row is left out everywhere else.
 //!
 //! The report renders as text rows or, with `--json`, as
 //! `{"checks": [...], "worstStatus": "..."}`.
@@ -134,7 +138,14 @@ pub fn run() -> DoctorReport {
         checks.push(check_macos_launch_agent_plist());
     }
     if cfg!(target_os = "linux") {
-        checks.push(check_linux_systemd_unit());
+        let unit = check_linux_systemd_unit();
+        let installed = unit.status == DoctorCheckStatus::Ok;
+        checks.push(unit);
+        checks.extend(check_linger(
+            installed,
+            host_has_no_desktop(),
+            &lingering_of_this_user,
+        ));
     }
     DoctorReport { checks }
 }
@@ -258,8 +269,6 @@ fn check_daemon_binary(found: Option<daemon_binary::DaemonBinary>) -> DoctorChec
     }
 }
 
-/// Whether `vapor auth login` tokens outlive the process on this OS.
-/// Constructing the store touches nothing, so this never prompts.
 /// The profile set, then one row for each profile that can run.
 fn check_profiles(
     load: &vapor_shared::config::VaporConfigLoadResult,
@@ -391,6 +400,8 @@ fn folder_can_be_written(folder: &Path) -> Result<(), String> {
     written
 }
 
+/// Whether `vapor auth login` tokens outlive the process on this OS.
+/// Constructing the store touches nothing, so this never prompts.
 fn check_secret_store() -> DoctorCheck {
     let name = constants::doctor::CHECK_SECRET_STORE.to_string();
     match vapor_platform::open_store(vapor_platform::SecretAccess::Interactive) {
@@ -571,6 +582,64 @@ fn check_linux_systemd_unit() -> DoctorCheck {
             ),
         }
     }
+}
+
+/// Whether the daemon keeps running after the last logout. systemd
+/// ends the services of a user who has no session left, unless
+/// lingering is on for that user. A desktop keeps a session open, and
+/// with no unit installed there is no service to keep, so both get no
+/// row. `enabled` is asked only where the row shows.
+fn check_linger(
+    service_installed: bool,
+    no_desktop: bool,
+    enabled: &dyn Fn() -> Option<bool>,
+) -> Option<DoctorCheck> {
+    if !service_installed || !no_desktop {
+        return None;
+    }
+    let (status, detail) = match enabled() {
+        Some(true) => (
+            DoctorCheckStatus::Ok,
+            "on: the daemon keeps running after you log out",
+        ),
+        Some(false) => (
+            DoctorCheckStatus::Warning,
+            "off, and no desktop keeps a session open on this host: the daemon stops when you \
+             log out. Turn it on: loginctl enable-linger $USER (with sudo if the system refuses)",
+        ),
+        None => (
+            DoctorCheckStatus::Warning,
+            "loginctl gave no answer, so Vapor cannot tell whether the daemon keeps running \
+             after you log out. Look with: loginctl show-user $USER --property=Linger",
+        ),
+    };
+    Some(DoctorCheck {
+        name: constants::doctor::CHECK_LINGER.to_string(),
+        status,
+        detail: detail.to_string(),
+    })
+}
+
+/// The test an install uses to turn lingering on with no question.
+#[cfg(target_os = "linux")]
+fn host_has_no_desktop() -> bool {
+    super::service::linger_wanted_here(None)
+}
+
+#[cfg(target_os = "linux")]
+fn lingering_of_this_user() -> Option<bool> {
+    vapor_platform::linger_enabled()
+}
+
+/// Only systemd has lingering: no other platform has the row.
+#[cfg(not(target_os = "linux"))]
+fn host_has_no_desktop() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lingering_of_this_user() -> Option<bool> {
+    None
 }
 
 fn is_writable(path: &Path) -> bool {
@@ -790,6 +859,69 @@ mod tests {
             missing
                 .detail
                 .contains(constants::env::VAPOR_GDRIVE_CLIENT_ID)
+        );
+    }
+
+    #[test]
+    fn lingering_is_named_only_where_the_daemon_would_stop_at_the_last_logout() {
+        let never_asked = || -> Option<bool> { panic!("no row, so loginctl is not asked") };
+        assert_eq!(
+            check_linger(true, false, &never_asked),
+            None,
+            "a desktop keeps a session open"
+        );
+        assert_eq!(
+            check_linger(false, true, &never_asked),
+            None,
+            "no service is installed, so there is nothing to keep running"
+        );
+
+        let on = check_linger(true, true, &|| Some(true)).expect("a row");
+        assert_eq!(on.name, "linger");
+        assert_eq!(on.status, DoctorCheckStatus::Ok);
+
+        let off = check_linger(true, true, &|| Some(false)).expect("a row");
+        assert_eq!(off.status, DoctorCheckStatus::Warning);
+        assert!(
+            off.detail.contains("stops when you log out")
+                && off.detail.contains("loginctl enable-linger $USER"),
+            "the row says what happens and what to do: {}",
+            off.detail
+        );
+
+        let unknown = check_linger(true, true, &|| None).expect("a row");
+        assert_eq!(unknown.status, DoctorCheckStatus::Warning);
+        assert!(
+            unknown.detail.contains("loginctl show-user"),
+            "{}",
+            unknown.detail
+        );
+    }
+
+    #[test]
+    fn the_lingering_row_has_the_shape_of_every_row() {
+        let report = DoctorReport {
+            checks: check_linger(true, true, &|| Some(false))
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(
+            serde_json::to_value(report.render_json()).expect("serialize"),
+            serde_json::json!({
+                "checks": [{
+                    "name": "linger",
+                    "status": "warning",
+                    "detail": "off, and no desktop keeps a session open on this host: the \
+                               daemon stops when you log out. Turn it on: loginctl enable-linger \
+                               $USER (with sudo if the system refuses)",
+                }],
+                "worstStatus": "warning",
+            })
+        );
+        assert!(
+            report
+                .render_text()
+                .starts_with("[WARN] linger: off, and no desktop")
         );
     }
 

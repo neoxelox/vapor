@@ -205,7 +205,9 @@ its own, and says which profiles it did not change. `set` changes
 the folders, the provider, or the mode of one profile, with the flags
 of `add` (`vapor profiles set work --mode pull-only`), and refuses what
 `add` refuses. A running daemon stops that profile and starts it
-again with the new values within a few seconds. `remove`
+again with the new values within a few seconds. `set` also changes
+the limits of one profile, which need no start of the profile (below).
+`remove`
 needs the daemon stopped, forgets the profile's sync state and
 sign-in, keeps its trash, and leaves the files on both sides. Each
 entry runs as an isolated pipeline with its own state database, trash,
@@ -237,7 +239,44 @@ per field and only toward caution: a profile's `resourceLimits` value
 can only lower the top-level one; in `idleBoost`, `enabled: false` wins
 daemon-wide, the three `*Percent` ceilings, `headroomCpuPercent`, and
 `rampDownSeconds` can only shrink, and `minIdleSeconds` and
-`rampUpSeconds` can only grow.
+`rampUpSeconds` can only grow. The daemon has one budget: the merge of
+the top-level groups and of the groups of every enabled profile. A
+disabled profile takes no part.
+
+`vapor profiles set <id>` sets each field of the two groups for one
+profile. The flag of a field is its dotted key in kebab-case, and all
+flags of one call go into one write, with the folders, the provider,
+and the mode when you give them:
+
+| Flag | Field | Value |
+| --- | --- | --- |
+| `--resource-limits-cpu-percent` | `resourceLimits.cpuPercent` | `1` to `100` |
+| `--resource-limits-memory-percent` | `resourceLimits.memoryPercent` | `1` to `100` |
+| `--resource-limits-bandwidth-percent` | `resourceLimits.bandwidthPercent` | `1` to `100` |
+| `--resource-limits-concurrent-transfers` | `resourceLimits.concurrentTransfers` | `1` to `16` |
+| `--idle-boost-enabled` | `idleBoost.enabled` | `on` or `off` |
+| `--idle-boost-min-idle-seconds` | `idleBoost.minIdleSeconds` | seconds, `0` or more |
+| `--idle-boost-cpu-percent` | `idleBoost.cpuPercent` | `1` to `100` |
+| `--idle-boost-memory-percent` | `idleBoost.memoryPercent` | `1` to `100` |
+| `--idle-boost-bandwidth-percent` | `idleBoost.bandwidthPercent` | `1` to `100` |
+| `--idle-boost-headroom-cpu-percent` | `idleBoost.headroomCpuPercent` | `1` to `100` |
+| `--idle-boost-ramp-up-seconds` | `idleBoost.rampUpSeconds` | seconds, `1` or more |
+| `--idle-boost-ramp-down-seconds` | `idleBoost.rampDownSeconds` | seconds, `1` or more |
+
+```sh
+vapor profiles set work --resource-limits-cpu-percent 5 --idle-boost-enabled off
+vapor profiles set work --resource-limits-cpu-percent null
+```
+
+The value `null` takes a field away, as it does for `vapor config
+set`: the field leaves the entry, and the profile follows the
+top-level value, which the command calls the global value. A value
+outside its range is refused with the range,
+and nothing is written. A running daemon applies new limits within a
+few seconds while the profile runs: it starts no profile again for
+them. `vapor profiles list` shows the limits that a profile sets, and
+with `--json` each profile has `resourceLimits` and `idleBoost` with
+the fields that it sets, and neither key when it sets none.
 
 ### `resourceLimits`
 

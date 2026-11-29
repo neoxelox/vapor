@@ -13,14 +13,24 @@ use tempfile::TempDir;
 /// directory and as its home directory, so neither a `~` path nor the
 /// login keychain of whoever runs the tests is in reach.
 fn vapor(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vapor"))
+    command(home, args).output().expect("vapor binary runs")
+}
+
+/// The command that [`vapor`] runs, for a test that sets more of its
+/// environment.
+fn command(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    command
         .args(args)
         .env("VAPOR_DIR", home)
         .env("VAPOR_ENV", "dev")
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .output()
-        .expect("vapor binary runs")
+        // Where the systemd units of a user are looked for before the
+        // home directory: with it set, `vapor doctor` would read the
+        // units of whoever runs the tests.
+        .env_remove("XDG_CONFIG_HOME");
+    command
 }
 
 fn stdout(output: &Output) -> String {
@@ -129,6 +139,16 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["profiles", "enable", "nope"], 1),
         (&["profiles", "rename", "nope", "Name"], 1),
         (&["profiles", "set", "nope", "--mode", "two-way"], 1),
+        (
+            &[
+                "profiles",
+                "set",
+                "nope",
+                "--resource-limits-cpu-percent",
+                "5",
+            ],
+            1,
+        ),
         (&["decisions", "show", "99"], 1),
         (&["decisions", "resolve", "99", "--choose", "skip"], 1),
         (&["trash", "restore", "99"], 1),
@@ -145,6 +165,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["status", "--nope"], 2),
         (&["profiles", "rename", "only-an-id"], 2),
         (&["profiles", "set", "default", "two-way"], 2),
+        (&["profiles", "set", "default", "--idle-boost-enabled"], 2),
         (&["config", "set", "provider"], 2),
     ];
     for (args, expected) in cases {
@@ -263,6 +284,98 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     let nothing = vapor(home.path(), &["profiles", "set", "default"]);
     assert_eq!(nothing.status.code(), Some(1));
     assert!(stderr(&nothing).contains("nothing to change"));
+
+    // The limits of one profile: the values on stdout, and a value
+    // outside its range on stderr with exit code 1 and nothing written.
+    let limited = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "5",
+            "--idle-boost-enabled",
+            "off",
+            "--json",
+        ],
+    );
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    assert_eq!(json(&limited)["changed"], true);
+    assert_eq!(
+        json(&limited)["profile"]["resourceLimits"],
+        serde_json::json!({ "cpuPercent": 5 })
+    );
+    assert_eq!(
+        json(&limited)["profile"]["idleBoost"],
+        serde_json::json!({ "enabled": false })
+    );
+    let too_much = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "500",
+            "--json",
+        ],
+    );
+    assert_eq!(too_much.status.code(), Some(1));
+    assert!(stdout(&too_much).is_empty(), "{}", stdout(&too_much));
+    assert!(
+        stderr(&too_much).contains("from 1 to 100"),
+        "{}",
+        stderr(&too_much)
+    );
+    // A negative number is refused the same way: the command names the
+    // range, where the option parser would name an unknown option.
+    let negative = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--idle-boost-min-idle-seconds",
+            "-1",
+        ],
+    );
+    assert_eq!(negative.status.code(), Some(1), "{}", stderr(&negative));
+    assert!(
+        stderr(&negative).contains("0 or more"),
+        "{}",
+        stderr(&negative)
+    );
+    let listed = vapor(home.path(), &["profiles", "list", "--json"]);
+    assert_eq!(
+        json(&listed)["profiles"][0]["resourceLimits"],
+        serde_json::json!({ "cpuPercent": 5 }),
+        "a refused value changes nothing"
+    );
+    let followed = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "null",
+            "--idle-boost-enabled",
+            "null",
+        ],
+    );
+    assert!(followed.status.success(), "{}", stderr(&followed));
+    assert!(
+        stdout(&followed).contains("follows the global values"),
+        "{}",
+        stdout(&followed)
+    );
+    let listed = vapor(home.path(), &["profiles", "list", "--json"]);
+    assert!(
+        json(&listed)["profiles"][0].get("resourceLimits").is_none(),
+        "{}",
+        stdout(&listed)
+    );
     let unknown = vapor(home.path(), &["profiles", "enable", "nope", "--json"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(stdout(&unknown).is_empty(), "{}", stdout(&unknown));
@@ -495,6 +608,12 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         assert!(check["status"].is_string(), "{check}");
     }
     assert!(report["worstStatus"].is_string(), "{report}");
+    // No service is installed in the throwaway home, so no platform
+    // has a row about lingering.
+    assert!(
+        checks.iter().all(|check| check["name"] != "linger"),
+        "{report}"
+    );
     // The exit code follows the worst check, never the JSON rendering.
     let expected = if report["worstStatus"] == "failure" {
         Some(1)
@@ -502,6 +621,70 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         Some(0)
     };
     assert_eq!(output.status.code(), expected, "{report}");
+}
+
+/// The row about lingering through the real binary, on the one
+/// platform that has it. The unit file is what `vapor service install`
+/// writes. An empty one will do: the row asks only whether it is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_names_lingering_where_the_unit_is_installed_and_no_desktop_keeps_a_session() {
+    let home = TempDir::new().expect("home");
+    let unit = home.path().join(".config/systemd/user").join(format!(
+        "{}.service",
+        vapor_shared::constants::service::DAEMON_LABEL
+    ));
+    std::fs::create_dir_all(unit.parent().expect("a parent")).expect("unit directory");
+    std::fs::write(&unit, b"").expect("unit");
+    let linger = |doctor: &mut Command| -> Option<serde_json::Value> {
+        let report = json(&doctor.output().expect("vapor binary runs"));
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == "linger")
+            .cloned()
+    };
+    let doctor = || command(home.path(), &["doctor", "--json"]);
+
+    // A server: no display. What the row says is the answer of this
+    // host (on, off, or no answer from `loginctl`), and none of the
+    // three is a failure.
+    let row = linger(
+        doctor()
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_CONNECTION"),
+    )
+    .expect("a row on a host with no desktop");
+    assert!(
+        matches!(row["status"].as_str(), Some("ok" | "warning")),
+        "{row}"
+    );
+    assert!(
+        row["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "{row}"
+    );
+
+    // A desktop keeps a session open: no row.
+    let row = linger(
+        doctor()
+            .env("DISPLAY", ":0")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_CONNECTION"),
+    );
+    assert!(row.is_none(), "{row:?}");
+
+    // A display that an SSH session forwards ends with the connection.
+    let row = linger(
+        doctor()
+            .env("DISPLAY", "localhost:10.0")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+    );
+    assert!(row.is_some(), "a forwarded display is no desktop");
 }
 
 #[test]

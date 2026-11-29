@@ -101,6 +101,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: live_config_reload,
         },
+        Scenario {
+            id: "S113",
+            name: "profile-limits-apply-live",
+            proves: "vapor profiles set changes the limits of one profile in vapor.json, and the daemon that runs takes them with no restart and without starting the profile again: a lower CPU ceiling and a boost turned off show in status, a value outside its range changes nothing, and null gives the profile the global values back",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: profile_limits_apply_live,
+        },
     ]
 }
 
@@ -856,5 +864,147 @@ fn live_config_reload(ctx: &mut Ctx) -> Result<(), Failure> {
         },
     )?;
     ctx.allow_warning("Configuration keys changed that take effect on the next daemon start");
+    Ok(())
+}
+
+fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    // The CPU ceiling in force, and whether the configuration turned
+    // the boost off, from one status answer. No answer is `None`: it
+    // proves neither that a limit holds nor that it is gone.
+    let limits_in_force = || {
+        cli.status()
+            .and_then(|status| status.resources)
+            .map(|resources| {
+                (
+                    resources.cpu.limit_percent,
+                    resources
+                        .idle_boost
+                        .reason
+                        .contains("disabled by configuration"),
+                )
+            })
+    };
+    // How many times the daemon started or ended a profile so far.
+    let profile_events = || -> Result<usize, Failure> {
+        let timeline = cli.json(&["timeline", "--json"])?;
+        Ok(timeline["entries"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry["kind"] == constants::timeline::KIND_PROFILE)
+                    .count()
+            })
+            .unwrap_or(0))
+    };
+
+    let global = constants::resource_limits::DEFAULT_CPU_PERCENT;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the daemon to start with the global CPU ceiling and with the boost not turned off",
+        || limits_in_force() == Some((global, false)),
+    )?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("before.txt"), "before the limits\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("before.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let events_before = profile_events()?;
+
+    // Two limits of the profile in one call. The daemon that runs
+    // takes both, and the profile runs on.
+    let set = cli.json(&[
+        "profiles",
+        "set",
+        "default",
+        "--resource-limits-cpu-percent",
+        "7",
+        "--idle-boost-enabled",
+        "off",
+        "--json",
+    ])?;
+    ensure!(
+        set["changed"] == true
+            && set["profile"]["resourceLimits"]["cpuPercent"] == 7
+            && set["profile"]["idleBoost"]["enabled"] == false,
+        "set reports the limits of the profile as they are written now: {set}"
+    );
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to take the CPU ceiling of the profile and to turn the boost off",
+        || limits_in_force() == Some((7, true)),
+    )?;
+    let Some(status) = cli.status() else {
+        return Err(Failure::new("no status after profiles set"));
+    };
+    ensure!(
+        status.restart_required.is_none(),
+        "status asks for a restart after a limit changed: {:?}",
+        status.restart_required
+    );
+    ensure!(
+        profile_events()? == events_before,
+        "the daemon started the profile again for a limit"
+    );
+    let listed = cli.json(&["profiles", "list", "--json"])?;
+    ensure!(
+        listed["profiles"][0]["resourceLimits"]["cpuPercent"] == 7,
+        "profiles list does not show the limit of the profile: {listed}"
+    );
+
+    // A value outside its range: refused with the range, and nothing
+    // changes in the file or in the daemon.
+    let refused = cli.run(&[
+        "profiles",
+        "set",
+        "default",
+        "--resource-limits-cpu-percent",
+        "500",
+    ])?;
+    ensure!(
+        refused.code == Some(1) && refused.stderr.contains("from 1 to 100"),
+        "a ceiling of 500 percent was not refused with its range: {}",
+        refused.combined()
+    );
+    let listed = cli.json(&["profiles", "list", "--json"])?;
+    ensure!(
+        listed["profiles"][0]["resourceLimits"]["cpuPercent"] == 7,
+        "a refused value changed the profile: {listed}"
+    );
+
+    // Sync goes on under the new limits.
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the limits\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+
+    // `null` takes both values away: the profile follows the global
+    // ones again, and the daemon with it.
+    let said = cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--resource-limits-cpu-percent",
+        "null",
+        "--idle-boost-enabled",
+        "null",
+    ])?;
+    ensure!(
+        said.contains("follows the global values"),
+        "set did not say that the profile follows the global values: {said}"
+    );
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to go back to the global CPU ceiling and boost",
+        || limits_in_force() == Some((global, false)),
+    )?;
+    ensure!(
+        profile_events()? == events_before,
+        "the daemon started the profile again when a limit was taken away"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

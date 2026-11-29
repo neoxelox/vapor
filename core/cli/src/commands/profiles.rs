@@ -9,7 +9,7 @@
 //! it knows, roots that do not overlap.
 //!
 //! Every write goes through the configuration lock. A running daemon
-//! takes a profile that was added, enabled, disabled, or renamed
+//! takes a profile that was added, enabled, disabled, renamed, or set
 //! within a few seconds, with no restart. `remove` deletes the sync
 //! state of a profile, so the daemon has to be stopped for it.
 
@@ -21,7 +21,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use vapor_daemon::profiles::{ProfileSet, ResolvedProfile, is_valid_profile_id};
-use vapor_shared::config::VaporConfig;
+use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
 use vapor_shared::{SyncMode, constants};
 
 #[derive(Debug)]
@@ -85,9 +85,39 @@ pub struct ProfileRow {
     pub cloud_root: Option<String>,
     pub sync_mode: String,
     pub enabled: bool,
+    /// The fields of `resourceLimits` that the profile sets for itself,
+    /// as its entry holds them. Left out when it sets none: the profile
+    /// then follows the top-level group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_limits: Option<Map<String, Value>>,
+    /// The same for `idleBoost`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_boost: Option<Map<String, Value>>,
     /// Why the profile cannot run as it is written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+impl ProfileRow {
+    /// The limits the profile sets for itself, as `key value` pairs in
+    /// the order of the options, or `None` when it sets none.
+    fn own_limits_text(&self) -> Option<String> {
+        let pairs: Vec<String> = LimitField::ALL
+            .iter()
+            .filter_map(|field| {
+                let (group, key) = field.place();
+                let fields = if group == constants::profile::KEY_RESOURCE_LIMITS {
+                    self.resource_limits.as_ref()
+                } else {
+                    self.idle_boost.as_ref()
+                };
+                fields?
+                    .get(key)
+                    .map(|value| format!("{} {value}", field.dotted_key()))
+            })
+            .collect();
+        (!pairs.is_empty()).then(|| pairs.join(", "))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -127,6 +157,9 @@ impl ProfilesListReport {
                 profile.sync_mode,
                 if profile.enabled { "" } else { ", disabled" },
             ));
+            if let Some(limits) = profile.own_limits_text() {
+                out.push_str(&format!("    its own limits: {limits}\n"));
+            }
             if let Some(problem) = &profile.problem {
                 out.push_str(&format!("    cannot run: {problem}\n"));
             }
@@ -138,7 +171,10 @@ impl ProfilesListReport {
     }
 }
 
-fn row(profile: &ResolvedProfile, sync_mode: &str) -> ProfileRow {
+/// The row of `profile`, with what its entry in `config` sets for
+/// itself.
+fn row(profile: &ResolvedProfile, config: &VaporConfig) -> ProfileRow {
+    let (limits, boost) = own_limits(config, &profile.id);
     ProfileRow {
         id: profile.id.clone(),
         name: profile.name.clone(),
@@ -149,20 +185,59 @@ fn row(profile: &ResolvedProfile, sync_mode: &str) -> ProfileRow {
             .as_ref()
             .map(|path| path.display().to_string()),
         cloud_root: Some(profile.scope.cloud_root.clone()).filter(|root| !root.is_empty()),
-        sync_mode: sync_mode.to_string(),
+        sync_mode: written_sync_mode(config, &profile.id),
         enabled: profile.enabled,
+        resource_limits: set_fields(&limits),
+        idle_boost: set_fields(&boost),
         problem: profile.invalid.clone(),
     }
 }
 
-/// The sync mode a profile is written with, as the file spells it.
-fn written_sync_mode(config: &VaporConfig, profile_id: &str) -> String {
+/// The entry of a profile in the `profiles` list. The implicit
+/// `default` profile has none.
+fn written_entry<'a>(config: &'a VaporConfig, profile_id: &str) -> Option<&'a ProfileConfig> {
     config
         .profiles
         .iter()
         .find(|profile| profile.id.trim() == profile_id)
+}
+
+/// The sync mode a profile is written with, as the file spells it.
+fn written_sync_mode(config: &VaporConfig, profile_id: &str) -> String {
+    written_entry(config, profile_id)
         .and_then(|profile| profile.sync_mode.clone())
         .unwrap_or_else(|| config.sync_mode.clone())
+}
+
+/// The two groups as the entry of a profile sets them. A group that is
+/// not there and a group with no field are the same: the profile
+/// follows the top-level values.
+fn own_limits(
+    config: &VaporConfig,
+    profile_id: &str,
+) -> (ResourceLimitsOverride, IdleBoostOverride) {
+    let entry = written_entry(config, profile_id);
+    (
+        entry
+            .and_then(|profile| profile.resource_limits.clone())
+            .unwrap_or_default(),
+        entry
+            .and_then(|profile| profile.idle_boost.clone())
+            .unwrap_or_default(),
+    )
+}
+
+/// The fields of a group that hold a value, under their keys in
+/// `vapor.json`. `None` when no field does.
+fn set_fields<T: Serialize>(group: &T) -> Option<Map<String, Value>> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(group) else {
+        return None;
+    };
+    let set: Map<String, Value> = fields
+        .into_iter()
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    (!set.is_empty()).then_some(set)
 }
 
 /// `vapor profiles list`.
@@ -172,7 +247,7 @@ pub fn list(config_path: &Path) -> ProfilesListReport {
     ProfilesListReport {
         profiles: profiles
             .iter()
-            .map(|profile| row(profile, &written_sync_mode(&load.config, &profile.id)))
+            .map(|profile| row(profile, &load.config))
             .collect(),
         problems,
     }
@@ -799,6 +874,8 @@ pub fn add(
             cloud_root: Some(planned.cloud_resolved.clone()),
             sync_mode: planned.mode.as_config_value().to_string(),
             enabled: true,
+            resource_limits: None,
+            idle_boost: None,
             problem: None,
         },
         sign_in,
@@ -815,15 +892,179 @@ pub enum Change {
     Set(Settings),
 }
 
-/// What `vapor profiles set` changes: the same values that `vapor
-/// profiles add` takes, under the same names. A value that is not
-/// given stays as it is.
+/// What `vapor profiles set` changes: the values that `vapor profiles
+/// add` takes, under the same names, and the limits of the profile. A
+/// value that is not given stays as it is.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Settings {
     pub provider: Option<String>,
     pub local: Option<String>,
     pub cloud: Option<String>,
     pub mode: Option<String>,
+    /// The limits to set or to take away, each with its value as it
+    /// was typed.
+    pub limits: Vec<(LimitField, String)>,
+}
+
+/// One field of the `resourceLimits` or the `idleBoost` group in the
+/// entry of a profile. `vapor profiles set` has one option for each,
+/// named as its dotted key in kebab-case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitField {
+    CpuPercent,
+    MemoryPercent,
+    BandwidthPercent,
+    ConcurrentTransfers,
+    BoostEnabled,
+    BoostMinIdleSeconds,
+    BoostCpuPercent,
+    BoostMemoryPercent,
+    BoostBandwidthPercent,
+    BoostHeadroomCpuPercent,
+    BoostRampUpSeconds,
+    BoostRampDownSeconds,
+}
+
+/// What a limit takes as its value.
+enum LimitValue {
+    /// A whole number between the two, both included.
+    Between(u64, u64),
+    /// A whole number of seconds, this many or more.
+    SecondsFrom(u64),
+    /// `on` or `off`.
+    Switch,
+}
+
+/// The value that takes a limit away from a profile, so that the
+/// profile follows the global value. `vapor config set` takes the same
+/// word for one field of a group.
+const FOLLOW_GLOBAL: &str = "null";
+
+impl LimitField {
+    /// Every field, in the order of `vapor profiles set --help`.
+    pub const ALL: [Self; 12] = [
+        Self::CpuPercent,
+        Self::MemoryPercent,
+        Self::BandwidthPercent,
+        Self::ConcurrentTransfers,
+        Self::BoostEnabled,
+        Self::BoostMinIdleSeconds,
+        Self::BoostCpuPercent,
+        Self::BoostMemoryPercent,
+        Self::BoostBandwidthPercent,
+        Self::BoostHeadroomCpuPercent,
+        Self::BoostRampUpSeconds,
+        Self::BoostRampDownSeconds,
+    ];
+
+    /// The group in the entry of a profile, and the key in the group.
+    fn place(self) -> (&'static str, &'static str) {
+        use constants::{idle_boost as boost, resource_limits as limits};
+        let (limits_group, boost_group) = (
+            constants::profile::KEY_RESOURCE_LIMITS,
+            constants::profile::KEY_IDLE_BOOST,
+        );
+        match self {
+            Self::CpuPercent => (limits_group, limits::KEY_CPU_PERCENT),
+            Self::MemoryPercent => (limits_group, limits::KEY_MEMORY_PERCENT),
+            Self::BandwidthPercent => (limits_group, limits::KEY_BANDWIDTH_PERCENT),
+            Self::ConcurrentTransfers => (limits_group, limits::KEY_CONCURRENT_TRANSFERS),
+            Self::BoostEnabled => (boost_group, boost::KEY_ENABLED),
+            Self::BoostMinIdleSeconds => (boost_group, boost::KEY_MIN_IDLE_SECONDS),
+            Self::BoostCpuPercent => (boost_group, boost::KEY_CPU_PERCENT),
+            Self::BoostMemoryPercent => (boost_group, boost::KEY_MEMORY_PERCENT),
+            Self::BoostBandwidthPercent => (boost_group, boost::KEY_BANDWIDTH_PERCENT),
+            Self::BoostHeadroomCpuPercent => (boost_group, boost::KEY_HEADROOM_CPU_PERCENT),
+            Self::BoostRampUpSeconds => (boost_group, boost::KEY_RAMP_UP_SECONDS),
+            Self::BoostRampDownSeconds => (boost_group, boost::KEY_RAMP_DOWN_SECONDS),
+        }
+    }
+
+    fn takes(self) -> LimitValue {
+        use constants::resource_limits as limits;
+        match self {
+            Self::CpuPercent
+            | Self::MemoryPercent
+            | Self::BandwidthPercent
+            | Self::BoostCpuPercent
+            | Self::BoostMemoryPercent
+            | Self::BoostBandwidthPercent
+            | Self::BoostHeadroomCpuPercent => LimitValue::Between(
+                u64::from(limits::MIN_PERCENT),
+                u64::from(limits::MAX_PERCENT),
+            ),
+            Self::ConcurrentTransfers => LimitValue::Between(
+                limits::MIN_CONCURRENT_TRANSFERS as u64,
+                limits::MAX_CONCURRENT_TRANSFERS as u64,
+            ),
+            Self::BoostEnabled => LimitValue::Switch,
+            Self::BoostMinIdleSeconds => LimitValue::SecondsFrom(0),
+            Self::BoostRampUpSeconds | Self::BoostRampDownSeconds => {
+                LimitValue::SecondsFrom(constants::idle_boost::MIN_RAMP_SECONDS)
+            }
+        }
+    }
+
+    /// The key as `vapor config` names it: `resourceLimits.cpuPercent`.
+    pub fn dotted_key(self) -> String {
+        let (group, key) = self.place();
+        format!("{group}.{key}")
+    }
+
+    /// The option of `vapor profiles set`: the dotted key in
+    /// kebab-case, `--resource-limits-cpu-percent`.
+    pub fn flag(self) -> String {
+        let mut flag = String::from("--");
+        for character in self.dotted_key().chars() {
+            if character == '.' {
+                flag.push('-');
+            } else if character.is_ascii_uppercase() {
+                flag.push('-');
+                flag.push(character.to_ascii_lowercase());
+            } else {
+                flag.push(character);
+            }
+        }
+        flag
+    }
+
+    /// The value to write for what was typed, or `None` when it takes
+    /// the field away. A value outside the range is refused here: the
+    /// daemon would clamp it, and the file would then say one thing and
+    /// the daemon do another.
+    fn parse(self, raw: &str) -> Result<Option<Value>, ProfilesError> {
+        let raw = raw.trim();
+        if raw == FOLLOW_GLOBAL {
+            return Ok(None);
+        }
+        let number = raw.parse::<u64>().ok();
+        let (value, takes) = match self.takes() {
+            LimitValue::Between(least, most) => (
+                number
+                    .filter(|number| (least..=most).contains(number))
+                    .map(Value::from),
+                format!("a whole number from {least} to {most}"),
+            ),
+            LimitValue::SecondsFrom(least) => (
+                number.filter(|number| *number >= least).map(Value::from),
+                format!("a whole number of seconds, {least} or more"),
+            ),
+            LimitValue::Switch => (
+                match raw {
+                    "on" => Some(Value::Bool(true)),
+                    "off" => Some(Value::Bool(false)),
+                    _ => None,
+                },
+                "`on` or `off`".to_string(),
+            ),
+        };
+        value.map(Some).ok_or_else(|| {
+            ProfilesError::Invalid(format!(
+                "{} takes {takes}, or `{FOLLOW_GLOBAL}` to follow the global value; got '{raw}'",
+                self.flag()
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -836,6 +1077,26 @@ pub struct ChangeOutcome {
     pub changed: bool,
     #[serde(skip)]
     change: Change,
+    /// What a `set` changed: the folders, the provider, or the mode,
+    /// for which the daemon starts the profile again, and the limits,
+    /// which it takes while the profile runs.
+    #[serde(skip)]
+    scope_changed: bool,
+    #[serde(skip)]
+    limits_changed: bool,
+}
+
+/// What `set` says about when a daemon that runs takes new limits. The
+/// limits are written under `profiles`, and the class of that key in
+/// `constants::config` decides.
+fn limits_apply(live: bool) -> &'static str {
+    if live {
+        "A running daemon applies them within a few seconds, with no restart. For each \
+         limit the daemon takes the most cautious value among the global one and those of \
+         the enabled profiles.\n"
+    } else {
+        "Restart the daemon to apply them: vapor service restart\n"
+    }
 }
 
 impl ChangeOutcome {
@@ -870,33 +1131,58 @@ impl ChangeOutcome {
             }
             (Change::Set(_), false) => format!("Profile {id} has these values already.\n"),
             (Change::Set(_), true) => {
-                let mut text = format!(
-                    "Changed profile {id}: {} syncs {} with {}, {}.\n",
-                    profile.provider,
-                    profile.local_root.as_deref().unwrap_or("no local folder"),
-                    profile.cloud_root.as_deref().unwrap_or("no cloud folder"),
-                    profile.sync_mode,
-                );
-                if let Some(problem) = &profile.problem {
-                    text.push_str(&format!("It cannot run as it is written: {problem}\n"));
-                } else if profile.enabled {
-                    text.push_str(
-                        "A running daemon starts the profile again with these values within a \
-                         few seconds. The other profiles go on.\n",
-                    );
-                } else {
+                let mut text = String::new();
+                if self.scope_changed {
                     text.push_str(&format!(
-                        "The profile is disabled; start it with: vapor profiles enable {id}\n"
+                        "Changed profile {id}: {} syncs {} with {}, {}.\n",
+                        profile.provider,
+                        profile.local_root.as_deref().unwrap_or("no local folder"),
+                        profile.cloud_root.as_deref().unwrap_or("no cloud folder"),
+                        profile.sync_mode,
                     ));
+                    if let Some(problem) = &profile.problem {
+                        text.push_str(&format!("It cannot run as it is written: {problem}\n"));
+                    } else if profile.enabled {
+                        text.push_str(
+                            "A running daemon starts the profile again with these values within \
+                             a few seconds. The other profiles go on.\n",
+                        );
+                    } else {
+                        text.push_str(&format!(
+                            "The profile is disabled; start it with: vapor profiles enable {id}\n"
+                        ));
+                    }
+                    // A one-way profile asks again for each new pair of
+                    // folders, also when the mode itself did not change.
+                    if let Some(warning) = super::config::one_way_warning(
+                        constants::config::KEY_SYNC_MODE,
+                        &profile.sync_mode,
+                    ) {
+                        text.push_str(&warning);
+                        text.push('\n');
+                    }
                 }
-                // A one-way profile asks again for each new pair of
-                // folders, also when the mode itself did not change.
-                if let Some(warning) = super::config::one_way_warning(
-                    constants::config::KEY_SYNC_MODE,
-                    &profile.sync_mode,
-                ) {
-                    text.push_str(&warning);
-                    text.push('\n');
+                if self.limits_changed {
+                    text.push_str(&match profile.own_limits_text() {
+                        Some(limits) => format!("Profile {id} sets these limits: {limits}.\n"),
+                        None => format!(
+                            "Profile {id} sets no limit of its own now. It follows the global \
+                             values.\n"
+                        ),
+                    });
+                    if profile.enabled {
+                        text.push_str(limits_apply(
+                            constants::config::LIVE_RELOAD_KEYS
+                                .contains(&constants::config::KEY_PROFILES),
+                        ));
+                    } else {
+                        // The daemon merges the limits of enabled
+                        // profiles only.
+                        text.push_str(&format!(
+                            "The profile is disabled, so its limits do not count; start it \
+                             with: vapor profiles enable {id}\n"
+                        ));
+                    }
                 }
                 text
             }
@@ -906,9 +1192,10 @@ impl ChangeOutcome {
 
 /// `vapor profiles enable|disable|rename|set`: one edit of one profile
 /// in `vapor.json`. A running daemon takes it within a few seconds,
-/// and the other profiles go on meanwhile. For what `set` changes (the
-/// folders, the provider, the mode) the daemon ends the runtime of the
-/// profile and composes it again.
+/// and the other profiles go on meanwhile. For the folders, the
+/// provider, and the mode that `set` changes, the daemon ends the
+/// runtime of the profile and composes it again. The limits that `set`
+/// changes go into the budget of the daemon, and the profile runs on.
 ///
 /// The id of a profile never changes: it names the sync state and the
 /// sign-in of the profile. `rename` sets the name that the surfaces
@@ -951,9 +1238,11 @@ pub fn change(
         };
         let outcome =
             |profile: &ResolvedProfile, config: &VaporConfig, changed: bool| ChangeOutcome {
-                profile: row(profile, &written_sync_mode(config, &profile.id)),
+                profile: row(profile, config),
                 changed,
                 change: change.clone(),
+                scope_changed: false,
+                limits_changed: false,
             };
         if let Some(settings) = &settings
             && let Some(provider) = &settings.provider
@@ -1028,6 +1317,28 @@ pub fn change(
                     };
                     entry.insert(keys::KEY_CLOUD_ROOT.to_string(), json!(cloud));
                 }
+                for (field, value) in &settings.limits {
+                    let (group, key) = field.place();
+                    let fields = entry.get_mut(group).and_then(Value::as_object_mut);
+                    match (value, fields) {
+                        (Some(value), Some(fields)) => {
+                            fields.insert(key.to_string(), value.clone());
+                        }
+                        (Some(value), None) => {
+                            entry.insert(group.to_string(), json!({ key: value }));
+                        }
+                        (None, Some(fields)) => {
+                            fields.remove(key);
+                            // A group with no value says nothing. A
+                            // field that a hand wrote as `null` is a
+                            // field with no value.
+                            if fields.values().all(Value::is_null) {
+                                entry.remove(group);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
             }
         }
         document.insert(
@@ -1066,19 +1377,27 @@ pub fn change(
                     "profile '{profile_id}' is not in the edited file"
                 ))
             })?;
+        let mut scope_changed = false;
+        let mut limits_changed = false;
         if matches!(change, Change::Set(_)) {
             check_as_add_does(changed, &after)?;
             // What reads the same to the daemon is no change: another
             // spelling of a path composes no profile again.
-            if changed.provider_kind.trim() == current.provider_kind.trim()
-                && changed.scope == current.scope
-                && changed.invalid == current.invalid
-            {
+            scope_changed = changed.provider_kind.trim() != current.provider_kind.trim()
+                || changed.scope != current.scope
+                || changed.invalid != current.invalid;
+            limits_changed =
+                own_limits(&after_config, profile_id) != own_limits(&load.config, profile_id);
+            if !scope_changed && !limits_changed {
                 return Ok(outcome(current, &load.config, false));
             }
         }
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
-        Ok(outcome(changed, &after_config, true))
+        Ok(ChangeOutcome {
+            scope_changed,
+            limits_changed,
+            ..outcome(changed, &after_config, true)
+        })
     })
 }
 
@@ -1129,9 +1448,20 @@ fn check_as_add_does(
     }
 }
 
-/// The values of a `set` as they are written: a provider and a mode
-/// that Vapor knows, and folders that are not blank.
-fn checked_settings(settings: &Settings) -> Result<Settings, ProfilesError> {
+/// The values of a `set` as they are written.
+struct CheckedSettings {
+    provider: Option<String>,
+    local: Option<String>,
+    cloud: Option<String>,
+    mode: Option<String>,
+    /// For each limit the value to write, or `None` to take the field
+    /// out of the entry.
+    limits: Vec<(LimitField, Option<Value>)>,
+}
+
+/// Checks the values of a `set`: a provider and a mode that Vapor
+/// knows, folders that are not blank, and limits inside their ranges.
+fn checked_settings(settings: &Settings) -> Result<CheckedSettings, ProfilesError> {
     let given = |value: &Option<String>, what: &str| -> Result<Option<String>, ProfilesError> {
         match value.as_deref().map(str::trim) {
             Some("") => Err(ProfilesError::Invalid(format!("{what} is empty"))),
@@ -1139,7 +1469,7 @@ fn checked_settings(settings: &Settings) -> Result<Settings, ProfilesError> {
             None => Ok(None),
         }
     };
-    let checked = Settings {
+    let checked = CheckedSettings {
         provider: given(&settings.provider, "the provider")?
             .map(|provider| known_provider(&provider))
             .transpose()?,
@@ -1152,10 +1482,22 @@ fn checked_settings(settings: &Settings) -> Result<Settings, ProfilesError> {
                     .map_err(ProfilesError::Invalid)
             })
             .transpose()?,
+        limits: settings
+            .limits
+            .iter()
+            .map(|(field, raw)| Ok((*field, field.parse(raw)?)))
+            .collect::<Result<_, ProfilesError>>()?,
     };
-    if checked == Settings::default() {
+    let nothing = checked.provider.is_none()
+        && checked.local.is_none()
+        && checked.cloud.is_none()
+        && checked.mode.is_none()
+        && checked.limits.is_empty();
+    if nothing {
         return Err(ProfilesError::Invalid(
-            "nothing to change: give --provider, --local, --cloud, or --mode".to_string(),
+            "nothing to change: give --provider, --local, --cloud, --mode, or a limit \
+             (vapor profiles set --help lists them)"
+                .to_string(),
         ));
     }
     Ok(checked)
@@ -1237,6 +1579,8 @@ fn leftover_profile(storage: &ProfileStorage, profile_id: &str) -> Option<Profil
         cloud_root: None,
         sync_mode: String::new(),
         enabled: false,
+        resource_limits: None,
+        idle_boost: None,
         problem: Some(LEFT_THE_CONFIGURATION.to_string()),
     })
 }
@@ -2458,6 +2802,319 @@ mod tests {
         assert!(!text.contains("within a few seconds"), "{text}");
     }
 
+    fn limits(pairs: &[(LimitField, &str)]) -> Settings {
+        Settings {
+            limits: pairs
+                .iter()
+                .map(|(field, value)| (*field, value.to_string()))
+                .collect(),
+            ..Settings::default()
+        }
+    }
+
+    /// The budget that the daemon resolves from the file as it is now.
+    fn budget(path: &Path) -> vapor_daemon::resource_budget::EffectiveBudgetConfig {
+        vapor_daemon::resource_budget::EffectiveBudgetConfig::resolve(
+            &vapor_shared::config::load_from(path).config,
+        )
+    }
+
+    #[test]
+    fn set_changes_the_limits_of_one_profile_and_takes_them_away_again() {
+        use LimitField::*;
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let work = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&temp, "work")
+        };
+        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        let home_entry = document(&path)["profiles"][0].clone();
+        let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
+        let work_entry = || document(&path)["profiles"][1].clone();
+
+        // Limits of both groups and the mode, in one call and one write.
+        let outcome = set(Settings {
+            mode: Some("push-only".to_string()),
+            ..limits(&[
+                (CpuPercent, "5"),
+                (ConcurrentTransfers, "2"),
+                (BoostEnabled, "off"),
+                (BoostMinIdleSeconds, "600"),
+            ])
+        })
+        .expect("set");
+        assert!(outcome.changed);
+        assert_eq!(work_entry()["syncMode"], "push-only");
+        assert_eq!(
+            work_entry()["resourceLimits"],
+            json!({ "cpuPercent": 5, "concurrentTransfers": 2 })
+        );
+        assert_eq!(
+            work_entry()["idleBoost"],
+            json!({ "enabled": false, "minIdleSeconds": 600 })
+        );
+        assert_eq!(
+            document(&path)["profiles"][0],
+            home_entry,
+            "the other profile is not touched"
+        );
+        assert_eq!(
+            serde_json::to_value(&outcome.profile).expect("json")["resourceLimits"],
+            json!({ "cpuPercent": 5, "concurrentTransfers": 2 }),
+            "the row shows what the profile sets itself"
+        );
+        // The daemon reads the fields that the command wrote.
+        let resolved = budget(&path);
+        assert_eq!(resolved.cpu_percent, 5);
+        assert_eq!(resolved.concurrent_transfers, Some(2));
+        assert!(!resolved.boost_enabled);
+        assert_eq!(resolved.min_idle, std::time::Duration::from_secs(600));
+        let text = outcome.render_text();
+        assert!(
+            text.contains("starts the profile again") && text.contains("vapor decisions list"),
+            "the new mode starts the profile again, and a mirror asks first: {text}"
+        );
+        assert!(
+            text.contains(
+                "Profile work sets these limits: resourceLimits.cpuPercent 5, \
+                 resourceLimits.concurrentTransfers 2, idleBoost.enabled false, \
+                 idleBoost.minIdleSeconds 600."
+            ) && text.contains("with no restart"),
+            "{text}"
+        );
+        assert!(
+            list(&path).render_text().contains(
+                "    its own limits: resourceLimits.cpuPercent 5, resourceLimits.concurrentTransfers 2"
+            ),
+            "{}",
+            list(&path).render_text()
+        );
+
+        let before = std::fs::read_to_string(&path).expect("read");
+        let same = set(limits(&[(CpuPercent, "5"), (BoostEnabled, "off")])).expect("the same");
+        assert!(!same.changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "limits that the profile has already write nothing"
+        );
+
+        // A limit alone: the profile is the same one to the daemon, so
+        // nothing starts again and a mirror does not ask again.
+        let only = set(limits(&[(MemoryPercent, "8")])).expect("one limit");
+        assert!(only.changed);
+        let text = only.render_text();
+        assert!(
+            !text.contains("starts the profile again") && !text.contains("vapor decisions list"),
+            "{text}"
+        );
+        assert!(text.contains("with no restart"), "{text}");
+
+        // A value outside its range is refused with the range, and a
+        // good value next to it is not written either.
+        let before = std::fs::read_to_string(&path).expect("read");
+        for (pairs, says) in [
+            (
+                vec![(CpuPercent, "0")],
+                "--resource-limits-cpu-percent takes a whole number from 1 to 100, or `null` \
+                 to follow the global value; got '0'",
+            ),
+            (
+                vec![(BoostBandwidthPercent, "101")],
+                "--idle-boost-bandwidth-percent takes a whole number from 1 to 100",
+            ),
+            (
+                vec![(ConcurrentTransfers, "17")],
+                "--resource-limits-concurrent-transfers takes a whole number from 1 to 16",
+            ),
+            (
+                vec![(BoostEnabled, "maybe")],
+                "--idle-boost-enabled takes `on` or `off`",
+            ),
+            (
+                vec![(BoostMinIdleSeconds, "-1")],
+                "--idle-boost-min-idle-seconds takes a whole number of seconds, 0 or more",
+            ),
+            (
+                vec![(BoostRampUpSeconds, "0")],
+                "--idle-boost-ramp-up-seconds takes a whole number of seconds, 1 or more",
+            ),
+            (
+                vec![(BoostRampDownSeconds, "soon")],
+                "--idle-boost-ramp-down-seconds takes a whole number of seconds, 1 or more",
+            ),
+            (vec![(BoostHeadroomCpuPercent, "")], "from 1 to 100"),
+            (
+                vec![(BoostCpuPercent, "40"), (BoostMemoryPercent, "0")],
+                "--idle-boost-memory-percent takes a whole number from 1 to 100",
+            ),
+        ] {
+            let refused = set(limits(&pairs)).expect_err("refused");
+            assert!(
+                matches!(refused, ProfilesError::Invalid(_)) && refused.to_string().contains(says),
+                "{pairs:?}: {refused}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        }
+
+        // `null` takes a value away: the field leaves the entry, and a
+        // group with no field leaves it too.
+        let fewer = set(limits(&[
+            (ConcurrentTransfers, "null"),
+            (BoostEnabled, "null"),
+            (BoostMinIdleSeconds, "null"),
+        ]))
+        .expect("take away");
+        assert!(fewer.changed);
+        assert_eq!(
+            work_entry()["resourceLimits"],
+            json!({ "cpuPercent": 5, "memoryPercent": 8 })
+        );
+        assert!(work_entry().get("idleBoost").is_none(), "{}", work_entry());
+        assert_eq!(fewer.profile.idle_boost, None);
+        assert!(budget(&path).boost_enabled);
+
+        let none = set(limits(&[(CpuPercent, "null"), (MemoryPercent, "null")])).expect("none");
+        assert!(none.changed);
+        assert!(
+            work_entry().get("resourceLimits").is_none(),
+            "{}",
+            work_entry()
+        );
+        assert!(
+            none.render_text()
+                .contains("sets no limit of its own now. It follows the global values."),
+            "{}",
+            none.render_text()
+        );
+        assert_eq!(
+            budget(&path).cpu_percent,
+            constants::resource_limits::DEFAULT_CPU_PERCENT,
+            "the profile follows the global value again"
+        );
+
+        let before = std::fs::read_to_string(&path).expect("read");
+        let nothing = set(limits(&[(CpuPercent, "null")])).expect("not there");
+        assert!(!nothing.changed, "a value that is not there cannot leave");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+
+        // A group that a hand left with a `null` field: when its last
+        // value leaves, the group leaves too. What stays in the file
+        // is what the command and the list report.
+        let mut by_hand = document(&path);
+        by_hand["profiles"][1]["resourceLimits"] =
+            json!({ "cpuPercent": 5, "memoryPercent": null });
+        std::fs::write(&path, by_hand.to_string()).expect("edit by hand");
+        let emptied = set(limits(&[(CpuPercent, "null")])).expect("the last value");
+        assert!(emptied.changed);
+        assert_eq!(emptied.profile.resource_limits, None);
+        assert!(
+            work_entry().get("resourceLimits").is_none(),
+            "{}",
+            work_entry()
+        );
+    }
+
+    #[test]
+    fn a_limit_moves_the_first_profile_of_an_install_into_the_list() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let before = list(&path).profiles[0].clone();
+        let set = |settings: Settings| change(&path, "default", &Change::Set(settings));
+
+        let nothing = set(limits(&[(LimitField::CpuPercent, "null")])).expect("not there");
+        assert!(!nothing.changed);
+        assert!(
+            document(&path).get("profiles").is_none(),
+            "nothing changed, so the profile stays the top-level keys"
+        );
+
+        let outcome = set(limits(&[(LimitField::CpuPercent, "4")])).expect("set");
+        assert!(outcome.changed);
+        assert_eq!(
+            document(&path)["profiles"][0]["resourceLimits"],
+            json!({ "cpuPercent": 4 })
+        );
+        let after = list(&path).profiles[0].clone();
+        assert_eq!(
+            ProfileRow {
+                resource_limits: None,
+                ..after
+            },
+            before,
+            "the profile is the same one, with the same folders"
+        );
+        assert_eq!(budget(&path).cpu_percent, 4);
+
+        // The daemon merges the limits of enabled profiles only, and
+        // the command says so.
+        change(&path, "default", &Change::Disable).expect("disable");
+        let disabled = set(limits(&[(LimitField::CpuPercent, "3")])).expect("set");
+        let text = disabled.render_text();
+        assert!(
+            text.contains("is disabled, so its limits do not count")
+                && text.contains("vapor profiles enable default"),
+            "{text}"
+        );
+        assert_eq!(
+            budget(&path).cpu_percent,
+            constants::resource_limits::DEFAULT_CPU_PERCENT
+        );
+    }
+
+    #[test]
+    fn each_limit_has_the_option_that_its_key_names_in_kebab_case() {
+        let flags: Vec<String> = LimitField::ALL.iter().map(|field| field.flag()).collect();
+        assert_eq!(
+            flags,
+            [
+                "--resource-limits-cpu-percent",
+                "--resource-limits-memory-percent",
+                "--resource-limits-bandwidth-percent",
+                "--resource-limits-concurrent-transfers",
+                "--idle-boost-enabled",
+                "--idle-boost-min-idle-seconds",
+                "--idle-boost-cpu-percent",
+                "--idle-boost-memory-percent",
+                "--idle-boost-bandwidth-percent",
+                "--idle-boost-headroom-cpu-percent",
+                "--idle-boost-ramp-up-seconds",
+                "--idle-boost-ramp-down-seconds",
+            ]
+        );
+        // A field that a group gets later needs its option: the two
+        // groups have no field that no option sets.
+        let placed: Vec<(&str, &str)> = LimitField::ALL.iter().map(|field| field.place()).collect();
+        for (group, keys) in [
+            (
+                constants::profile::KEY_RESOURCE_LIMITS,
+                constants::resource_limits::ALL_KEYS,
+            ),
+            (
+                constants::profile::KEY_IDLE_BOOST,
+                constants::idle_boost::ALL_KEYS,
+            ),
+        ] {
+            for key in keys {
+                assert!(
+                    placed.contains(&(group, *key)),
+                    "no option sets {group}.{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_class_of_the_key_decides_what_set_says_about_a_restart() {
+        assert!(limits_apply(true).contains("with no restart"));
+        assert!(limits_apply(false).contains("vapor service restart"));
+        // Every option of `set` writes under `profiles`.
+        assert!(constants::config::LIVE_RELOAD_KEYS.contains(&constants::config::KEY_PROFILES));
+    }
+
     #[test]
     fn the_first_profile_of_an_install_can_be_disabled_and_renamed_too() {
         let temp = TempDir::new().expect("temp");
@@ -2591,6 +3248,40 @@ mod tests {
                 },
                 "changed": true
             })
+        );
+        // The limits that a profile sets itself, and no key for a
+        // group with none.
+        let with_limits = json!({
+            "id": "default",
+            "name": "Shape",
+            "provider": "gdrive",
+            "localRoot": local,
+            "cloudRoot": "/Shape",
+            "syncMode": "push-only",
+            "enabled": true,
+            "resourceLimits": { "cpuPercent": 5, "concurrentTransfers": 2 },
+            "idleBoost": { "enabled": false, "rampUpSeconds": 45 }
+        });
+        assert_eq!(
+            serde_json::to_value(
+                change(
+                    &path,
+                    "default",
+                    &Change::Set(limits(&[
+                        (LimitField::CpuPercent, "5"),
+                        (LimitField::ConcurrentTransfers, "2"),
+                        (LimitField::BoostEnabled, "off"),
+                        (LimitField::BoostRampUpSeconds, "45"),
+                    ]))
+                )
+                .expect("set")
+            )
+            .expect("json"),
+            json!({ "profile": with_limits, "changed": true })
+        );
+        assert_eq!(
+            serde_json::to_value(list(&path)).expect("json"),
+            json!({ "profiles": [with_limits], "problems": [] })
         );
         let mut yes = |_: &ProfileRow| Ok(true);
         assert_eq!(
