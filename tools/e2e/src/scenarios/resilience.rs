@@ -565,7 +565,7 @@ fn cloud_root_vanishes(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 /// The open decision of `kind`, once the daemon has opened it.
-fn wait_open_decision(
+pub(crate) fn wait_open_decision(
     cli: &crate::cli::Cli,
     kind: &str,
     timeout: Duration,

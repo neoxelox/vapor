@@ -292,6 +292,9 @@ pub mod provider {
     /// cloud root, one folder for each day (`2026-11-29`), with the
     /// path that the file had. A cloud API has a trash of its own.
     pub const CLOUD_TRASH_DIRECTORY: &str = "cloud-trash";
+    /// How many folders of its own a deleted file is tried in when its
+    /// place under the day of the cloud trash is taken.
+    pub const CLOUD_TRASH_PLACE_ATTEMPTS: u8 = 8;
     /// The least time between two looks for day folders of the cloud
     /// trash that are past the retention.
     pub const CLOUD_TRASH_PURGE_INTERVAL_SECONDS: u64 = 3_600;

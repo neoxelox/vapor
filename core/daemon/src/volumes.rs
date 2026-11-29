@@ -82,8 +82,11 @@ impl VolumeLook<'_> {
     }
 
     /// Whether `path` is on another volume than the root. A path that
-    /// does not exist is judged by its nearest existing ancestor: the
-    /// volume a file at that path would be written to.
+    /// does not exist is judged by its nearest folder that is left:
+    /// the volume a file at that path would be written to. The root
+    /// itself, and a path with nothing left below the root, is on the
+    /// volume of the root by definition, also when the root is a link
+    /// to a folder on another volume.
     pub fn path_is_outside(&self, path: &Path) -> bool {
         if self.pretended(path) {
             return true;
@@ -91,7 +94,42 @@ impl VolumeLook<'_> {
         let Some(root) = &self.root_volume else {
             return false;
         };
-        fs_ops::volume_of(path).is_ok_and(|volume| volume != *root)
+        for ancestor in path.ancestors() {
+            if ancestor == self.boundary.root || !ancestor.starts_with(&self.boundary.root) {
+                return false;
+            }
+            if let Ok(metadata) = std::fs::symlink_metadata(ancestor) {
+                return fs_ops::volume_of_metadata(&metadata).is_some_and(|volume| volume != *root);
+            }
+        }
+        false
+    }
+
+    /// Whether the folder at `directory` holds an entry on another
+    /// volume, at any depth. Looks at folders only: a disk is mounted
+    /// at a folder. A folder that cannot be read holds none that this
+    /// look can find.
+    pub fn folder_holds_another_volume(&self, directory: &Path) -> bool {
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if self.entry_is_outside(&path, &metadata) {
+                    return true;
+                }
+                pending.push(path);
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -130,6 +168,42 @@ mod tests {
             !look.path_is_outside(&folder.join("gone/too.txt")),
             "a path that is gone is judged by the folder that is left"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_a_link_to_a_folder_holds_its_own_paths() {
+        // The runtime holds the root by its real path, but a root can
+        // become a link while the daemon runs. The root is then the
+        // folder that the link names, and nothing in it is outside.
+        let temp = tempfile::TempDir::new().expect("temp");
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).expect("real");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let boundary = VolumeBoundary::new(&link);
+        let look = boundary.look();
+        assert!(!look.path_is_outside(&link));
+        assert!(!look.path_is_outside(&link.join("missing.txt")));
+        assert!(!look.path_is_outside(&link.join("gone/too.txt")));
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_disk_at_any_depth_is_found() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let deep = temp.path().join("parent/between/disk");
+        std::fs::create_dir_all(&deep).expect("folders");
+        std::fs::create_dir_all(temp.path().join("plain/sub")).expect("folders");
+        let mut boundary = VolumeBoundary::new(temp.path());
+        assert!(
+            !boundary
+                .look()
+                .folder_holds_another_volume(&temp.path().join("parent"))
+        );
+        boundary.pretend_outside(&deep);
+        let look = boundary.look();
+        assert!(look.folder_holds_another_volume(&temp.path().join("parent")));
+        assert!(!look.folder_holds_another_volume(&temp.path().join("plain")));
     }
 
     #[test]

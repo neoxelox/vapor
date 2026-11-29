@@ -269,9 +269,11 @@ good.
 The same settings cover a cloud folder that is a folder on a disk (the
 `filesystem` provider). A file that a deletion removes from it moves
 to `.vapor/cloud-trash/<day>/<its path>` inside the cloud folder, where
-`<day>` is the UTC day of the deletion (`2026-11-29`). Vapor never
-syncs that folder, and removes a day that is older than
-`retentionDays`. To get a file back, move it out of the trash into the
+`<day>` is the UTC day of the deletion (`2026-11-29`). A file whose
+place under the day is taken (the same file, deleted two times in one
+day) keeps its path under a folder of its own in that day, named `~`
+and a number. Vapor never syncs that folder, and removes a day that is
+older than `retentionDays`. To get a file back, move it out of the trash into the
 cloud folder: it syncs as a new file. With `enabled: false` a deletion
 there is for good. Google Drive has its own trash and keeps a deleted
 file there.

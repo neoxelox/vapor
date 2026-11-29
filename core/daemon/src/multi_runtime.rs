@@ -132,6 +132,9 @@ enum Retirement {
     /// The configuration gives the profile other folders, another
     /// provider, or another mode. It is composed again from them.
     Changed,
+    /// The profile is held for the cloud folder of a neighbour. A
+    /// stand-in keeps its place.
+    Held,
 }
 
 /// Whether `wanted` is the profile that `running` was composed from. A
@@ -219,9 +222,10 @@ pub struct MultiProfileRuntime {
     /// runtime waits for its provider calls in flight, and the tick
     /// thread must not wait with it.
     retiring: Vec<(String, std::thread::JoinHandle<()>)>,
-    /// Profiles that the configuration names while a runtime with
-    /// their id still ends. Two runtimes on one state database would
-    /// both lease its queue, so each is composed when that end is over.
+    /// Profiles that the configuration names while a runtime still
+    /// ends. Two runtimes on one state database would both lease its
+    /// queue, and two on one folder would both write into it, so each
+    /// is composed when every such end is over.
     awaiting_retirement: Vec<ResolvedProfile>,
     /// The ids of the profiles in the order of the configuration, which
     /// is the order status lists them in.
@@ -734,12 +738,24 @@ impl MultiProfileRuntime {
             }
         }
         self.slots = kept;
+        // The order of the file is the order of status, and of two
+        // profiles that cannot run next to each other the later one is
+        // held: a new order alone is a change.
+        let order = &self.profile_order;
+        changed |= !self
+            .slots
+            .is_sorted_by_key(|slot| order.iter().position(|id| *id == slot.profile.id));
+        // A runtime that still ends can have a call in flight that
+        // writes into one of its folders, and it holds its state
+        // database. Nothing is composed next to it: a new profile can
+        // name the same folders under another id.
+        self.retiring.retain(|(_, handle)| !handle.is_finished());
         let mut composed = false;
         for profile in wanted {
             if self.slots.iter().any(|slot| slot.profile.id == profile.id) {
                 continue;
             }
-            if self.retiring.iter().any(|(id, _)| *id == profile.id) {
+            if !self.retiring.is_empty() {
                 self.awaiting_retirement.push(profile);
                 continue;
             }
@@ -762,7 +778,8 @@ impl MultiProfileRuntime {
     /// The later profile of such a pair is held here, with the reason
     /// in its status, until the profile set changes.
     fn hold_profiles_whose_cloud_roots_hold_each_other(&mut self, now: SystemTime) {
-        let chains: Vec<Vec<String>> = self
+        let mut held = false;
+        let mut chains: Vec<Vec<String>> = self
             .slots
             .iter()
             .map(|slot| {
@@ -782,11 +799,19 @@ impl MultiProfileRuntime {
                     return false;
                 };
                 let (one, other) = (&self.slots[earlier].profile, &self.slots[later].profile);
-                one.provider_kind == other.provider_kind
-                    && one.scope.local_root.is_some()
-                    && one.scope.local_root == other.scope.local_root
+                // The ids first: they are in memory, and the look at
+                // the two local folders is not.
+                one.provider_kind.trim() == other.provider_kind.trim()
                     && (chains[later].contains(root_of_earlier)
                         || chains[earlier].contains(root_of_later))
+                    && one
+                        .scope
+                        .local_root
+                        .as_deref()
+                        .zip(other.scope.local_root.as_deref())
+                        .is_some_and(|(one, other)| {
+                            crate::sync_directories::local_roots_are_one(one, other)
+                        })
             });
             let Some(earlier) = clash else {
                 continue;
@@ -805,19 +830,26 @@ impl MultiProfileRuntime {
                     .unwrap_or_default(),
                 self.slots[later].profile.id,
             );
-            let slot = &mut self.slots[later];
+            let profile = self.slots[later].profile.clone();
             logging::warning(
                 "Holding a profile whose cloud folder holds, or is inside, the cloud folder of another profile on the same local folder",
                 &[
-                    ("profile_id", slot.profile.id.clone()),
+                    ("profile_id", profile.id.clone()),
                     ("reason", reason.clone()),
                 ],
             );
-            let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
-            slot.runtime.set_error_state(reason.clone());
-            slot.failed = Some(reason);
-            slot.failed_at_composition = true;
-            slot.refused_as_neighbour = true;
+            // The runtime ends as one that leaves does, off this
+            // thread, and a stand-in with the reason takes its place.
+            let mut stand_in = suspended_placeholder(&mut self.composer, profile, reason);
+            stand_in.refused_as_neighbour = true;
+            let running = std::mem::replace(&mut self.slots[later], stand_in);
+            self.retire_slot(running, now, Retirement::Held);
+            // A profile that is held is no neighbour of a third one.
+            chains[later].clear();
+            held = true;
+        }
+        if held {
+            self.after_reshape();
         }
     }
 
@@ -883,6 +915,10 @@ impl MultiProfileRuntime {
                 "The folders, the provider, or the mode of a profile changed; ending its runtime to compose it again",
                 "profile restarted: its folders, its provider, or its mode changed",
             ),
+            Retirement::Held => (
+                "A profile is held for the cloud folder of another profile; ending its runtime",
+                "profile held: its cloud folder overlaps the one of another profile on the same local folder",
+            ),
         };
         logging::info(log, &[("profile_id", profile_id.clone())]);
         self.timeline.push(
@@ -930,22 +966,13 @@ impl MultiProfileRuntime {
         }
     }
 
-    /// Composes each profile that waited for the end of the runtime
-    /// that held its id.
+    /// Composes the profiles that waited for the runtimes that ended.
     fn compose_after_retirements(&mut self, now: SystemTime) {
-        if self.retiring.is_empty() {
-            return;
-        }
         self.retiring.retain(|(_, handle)| !handle.is_finished());
-        let retiring = &self.retiring;
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.awaiting_retirement)
-            .into_iter()
-            .partition(|profile| !retiring.iter().any(|(id, _)| *id == profile.id));
-        self.awaiting_retirement = waiting;
-        if ready.is_empty() {
+        if !self.retiring.is_empty() || self.awaiting_retirement.is_empty() {
             return;
         }
-        for profile in ready {
+        for profile in std::mem::take(&mut self.awaiting_retirement) {
             self.compose_late(profile, now);
         }
         self.after_reshape();
@@ -1381,7 +1408,10 @@ impl MultiProfileRuntime {
             if reported_all_suspended && self.all_suspended().is_none() {
                 reported_all_suspended = false;
             }
-            let wait = if report.any_pending_work {
+            // A profile that waits for the end of a runtime is composed
+            // by a tick, and the thread that ends the runtime wakes the
+            // loop a moment before it is over.
+            let wait = if report.any_pending_work || !self.awaiting_retirement.is_empty() {
                 self.tick_interval
             } else {
                 self.idle_tick_interval
@@ -1472,7 +1502,9 @@ impl MultiProfileRuntime {
                         self.paused_profiles = self
                             .slots
                             .iter()
-                            .map(|slot| slot.profile.id.clone())
+                            .map(|slot| &slot.profile)
+                            .chain(&self.awaiting_retirement)
+                            .map(|profile| profile.id.clone())
                             .collect();
                     }
                     self.paused_profiles.remove(profile);
@@ -1512,7 +1544,14 @@ impl MultiProfileRuntime {
         let Some(worst) = worst else {
             // No profile: the daemon is up and syncs nothing. Either
             // nothing is set up yet, or the file has something to fix.
-            let (run_state, run_reason) = if !self.config_problems.is_empty() {
+            let (run_state, run_reason) = if let Some(first) = self.awaiting_retirement.first() {
+                // The one profile ended to take its new settings, and
+                // it is composed again in a moment.
+                (
+                    RunState::Starting,
+                    format!("profile `{}` starts again with its new settings", first.id),
+                )
+            } else if !self.config_problems.is_empty() {
                 (RunState::Error, self.config_problems.join("; "))
             } else if let Some(first) = self.disabled_profiles.first() {
                 // Set up, and switched off: `vapor init` has nothing
@@ -3173,6 +3212,185 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
         assert!(held(&multi).is_empty());
+    }
+
+    #[test]
+    fn a_profile_that_is_held_is_a_stand_in_and_holds_no_third_profile() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let config_path = temp.path().join("vapor.json");
+        let root = |name: &str| temp.path().join(name);
+        // The local folder of the third profile is the same folder
+        // under another spelling of its path.
+        std::fs::create_dir_all(root("shared/sub")).expect("local folder");
+        let config = serde_json::json!({ "profiles": [
+            { "id": "one", "localRoot": root("shared"), "cloudRoot": root("one-cloud") },
+            { "id": "two", "localRoot": root("shared"), "cloudRoot": root("two-cloud") },
+            { "id": "three", "localRoot": root("shared/sub/.."), "cloudRoot": root("three-cloud") },
+        ] })
+        .to_string();
+        std::fs::write(&config_path, config).expect("seed config");
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        multi.tick_all(clock.now_system());
+        assert_eq!(multi.failed_profile_count(), 0);
+
+        // The second profile has the whole account as its cloud
+        // folder, so the folder of the first one is inside it. The
+        // folders of the first and the third are apart.
+        for (id, chain) in [
+            ("one", vec!["drive", "a"]),
+            ("two", vec!["drive"]),
+            ("three", vec!["drive", "b"]),
+        ] {
+            multi
+                .runtime_for(id)
+                .expect("the profile runs")
+                .replace_provider_for_testing(Box::new(ChainedProvider(
+                    chain.into_iter().map(str::to_string).collect(),
+                )));
+        }
+        multi.tick_all(clock.now_system());
+
+        let held: Vec<&ProfileSlot> = multi
+            .slots
+            .iter()
+            .filter(|slot| slot.failed.is_some())
+            .collect();
+        assert_eq!(
+            held.iter()
+                .map(|slot| slot.profile.id.as_str())
+                .collect::<Vec<_>>(),
+            ["two"],
+            "the third profile is next to the first one only"
+        );
+        assert!(
+            held[0].refused_as_neighbour && held[0].runtime.sync_scope().local_root.is_none(),
+            "the runtime ended, and a stand-in has its place"
+        );
+        let ended: Vec<String> = multi
+            .timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.message.starts_with("profile held"))
+            .map(|entry| entry.profile_id)
+            .collect();
+        assert_eq!(ended, ["two"]);
+
+        // The third profile on the folder of the first one: the path
+        // of its local folder is spelled another way, and it is the
+        // same folder.
+        multi
+            .runtime_for("three")
+            .expect("the profile runs")
+            .replace_provider_for_testing(Box::new(ChainedProvider(
+                ["drive", "a", "deeper"].map(str::to_string).to_vec(),
+            )));
+        multi.tick_all(clock.now_system());
+        assert_eq!(multi.failed_profile_count(), 2);
+    }
+
+    #[test]
+    fn a_profile_is_composed_only_when_no_runtime_still_ends() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let config_path = temp.path().join("vapor.json");
+        let root = |name: &str| temp.path().join(name);
+        let profiles = |entries: &[(&str, &str)]| {
+            let profiles: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|(id, cloud)| {
+                    serde_json::json!({
+                        "id": id,
+                        "localRoot": root(&format!("{id}-local")),
+                        "cloudRoot": root(cloud),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "profiles": profiles }).to_string()
+        };
+        let ids = |multi: &MultiProfileRuntime| -> Vec<String> {
+            multi
+                .slots
+                .iter()
+                .map(|slot| slot.profile.id.clone())
+                .collect()
+        };
+        let mut seconds = 0;
+        let mut change = |multi: &mut MultiProfileRuntime, contents: &str| {
+            seconds += 5;
+            rewrite_config(&config_path, contents, seconds);
+            clock.advance(Duration::from_secs(2));
+            clock.advance_system(Duration::from_secs(2));
+            multi.tick_all(clock.now_system());
+        };
+        // A runtime that still ends: its thread waits for a call in
+        // flight.
+        let still_ends = |multi: &mut MultiProfileRuntime| {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ = wait.recv();
+            });
+            multi.retiring.push(("gone".to_string(), handle));
+            release
+        };
+        let ended = |multi: &mut MultiProfileRuntime, release: std::sync::mpsc::Sender<()>| {
+            drop(release);
+            while !multi
+                .retiring
+                .iter()
+                .all(|(_, handle)| handle.is_finished())
+            {
+                std::thread::yield_now();
+            }
+            multi.tick_all(clock.now_system());
+        };
+
+        std::fs::write(&config_path, profiles(&[("home", "home-cloud")])).expect("seed config");
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        multi.tick_all(clock.now_system());
+        assert_eq!(ids(&multi), ["home"]);
+
+        // A new profile, under another id than the runtime that ends.
+        let release = still_ends(&mut multi);
+        let both = profiles(&[("work", "work-cloud"), ("home", "home-cloud")]);
+        change(&mut multi, &both);
+        assert_eq!(ids(&multi), ["home"], "nothing is composed yet");
+        ended(&mut multi, release);
+        assert_eq!(ids(&multi), ["work", "home"], "in the order of the file");
+
+        // The same two profiles in another order: no runtime ends.
+        change(
+            &mut multi,
+            &profiles(&[("home", "home-cloud"), ("work", "work-cloud")]),
+        );
+        assert_eq!(ids(&multi), ["home", "work"]);
+        assert_eq!(multi.failed_profile_count(), 0);
+        let restarts = multi
+            .timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.message.starts_with("profile restarted"))
+            .count();
+        assert_eq!(restarts, 0);
+
+        // The one profile of the daemon gets another cloud folder while
+        // a runtime still ends: status says that it starts again, and
+        // not that nothing is set up.
+        change(&mut multi, &profiles(&[("home", "home-cloud")]));
+        let release = still_ends(&mut multi);
+        change(&mut multi, &profiles(&[("home", "another-cloud")]));
+        assert!(ids(&multi).is_empty());
+        let status = multi.aggregate_status(clock.now_system());
+        assert_eq!(status.run_state, RunState::Starting.wire_name());
+        assert!(
+            status.run_reason.contains("profile `home` starts again"),
+            "{}",
+            status.run_reason
+        );
+        ended(&mut multi, release);
+        assert_eq!(ids(&multi), ["home"]);
     }
 
     /// A daemon composed from the configuration at `config_path`, the

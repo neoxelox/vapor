@@ -1864,6 +1864,28 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// Whether a synced file lies under the folder `directory` whose
+    /// row is evidence for what this device did to it: a row with the
+    /// mark of [`Self::mark_sync_index_hidden`] is none. A folder whose
+    /// rows are all marked was out of sight (under an ignore rule, or
+    /// under a disk mounted over it), so its absence is no removal.
+    pub fn sync_index_has_unhidden_rows_under(
+        &self,
+        directory: &Path,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM sync_index
+                 WHERE path_text >= ? AND path_text < ? AND hidden_since_ms IS NULL LIMIT 1",
+                params![lower, upper],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// The row of every synced file under the folder `directory`.
     pub fn sync_index_rows_under(
         &self,

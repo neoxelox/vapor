@@ -937,15 +937,24 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         "--local",
         &moved.to_string_lossy(),
     ])?;
+    // The profile is composed again and parks: it says that its folder
+    // is missing, and it asks. A profile that only starts again is not
+    // that.
     ctx.wait_until(CONVERGE_TIMEOUT, "the profile to hold", || {
         cli.status().is_some_and(|status| {
-            status
-                .profiles
-                .iter()
-                .any(|profile| profile.id == "default" && profile.run.state != "running")
+            status.profiles.iter().any(|profile| {
+                profile.id == "default"
+                    && profile.run.state == "error"
+                    && profile.run.reason.contains("is missing")
+            })
         })
     })?;
-    std::thread::sleep(Duration::from_secs(3));
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-missing", CONVERGE_TIMEOUT)?;
+    ensure!(
+        question["evidence"]["side"] == "local",
+        "the question is about another folder: {question}"
+    );
     ensure!(!moved.exists(), "a folder that was not adopted was made");
     ensure!(
         home.cloud.join("here.txt").is_file(),

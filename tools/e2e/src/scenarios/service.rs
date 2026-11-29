@@ -72,18 +72,26 @@ fn set_supervisor_aside() {
     let _ = fs::remove_file(&plist);
 }
 
-/// Kills every `vapord` whose executable is this repository's build,
-/// matched by path (never by a regex over the repo path).
+/// Kills every `vapord` of this repository's build that launchd
+/// started, matched by path (never by a regex over the repo path). The
+/// parent tells them apart: `vapor run` is a `vapord` of the same build
+/// too, and the daemon of another scenario is the child of the harness.
 fn kill_stragglers(vapord_bin: &std::path::Path) {
     let Ok(output) = Command::new("pgrep").args(["-x", "vapord"]).output() else {
         return;
     };
     for pid in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-        let Ok(exe) = Command::new("ps").args(["-p", pid, "-o", "comm="]).output() else {
+        let Ok(process) = Command::new("ps")
+            .args(["-p", pid, "-o", "ppid=,comm="])
+            .output()
+        else {
             continue;
         };
-        let exe = String::from_utf8_lossy(&exe.stdout).trim().to_string();
-        if exe == vapord_bin.to_string_lossy() {
+        let process = String::from_utf8_lossy(&process.stdout);
+        let Some((parent, exe)) = process.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        if parent == "1" && exe.trim() == vapord_bin.to_string_lossy() {
             let _ = Command::new("kill").arg(pid).status();
         }
     }

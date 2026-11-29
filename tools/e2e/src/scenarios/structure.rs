@@ -733,11 +733,30 @@ fn cloud_folder_on_a_disk_keeps_deleted_files(ctx: &mut Ctx) -> Result<(), Failu
     fs::remove_file(&local)?;
     ctx.wait_absent(&cloud, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    // Under a folder for the day (`2026-11-29`, in UTC), at the path
+    // that the file had: the user finds it by the day and the name.
     let trash = home.cloud.join(".vapor/cloud-trash");
-    let kept = || crate::scenario::tree_contains_content(&trash, b"deleted on this device\n");
+    let kept = || {
+        fs::read_dir(&trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|day| {
+                let name = day.file_name().to_string_lossy().into_owned();
+                name.len() == 10
+                    && name.bytes().enumerate().all(|(index, byte)| match index {
+                        4 | 7 => byte == b'-',
+                        _ => byte.is_ascii_digit(),
+                    })
+            })
+            .any(|day| {
+                fs::read(day.path().join("docs/doomed.txt"))
+                    .is_ok_and(|bytes| bytes == b"deleted on this device\n")
+            })
+    };
     ensure!(
         kept(),
-        "the deleted file is not in the trash of the cloud folder"
+        "the deleted file is not in the trash of the cloud folder, under its day and its path"
     );
 
     // The trash is Vapor's own: it is no content of the cloud folder.

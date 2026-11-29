@@ -18,8 +18,9 @@ the tasks that lose data or stop a profile first, then the tasks that
 a user or the app meets each day. Each place where the work had more
 than one reasonable answer is under Open points, with the choice that
 was built. Until the owner answers, the built choice stands. The tasks
-that need a design were not built. Their questions are under Design
-round 1, and none of them is a decision.
+that need a design were not built in the first build. Their questions
+are under Design round 1. The owner answered them on 2026-11-29, and
+the answers are the decisions D1 to D7.
 
 ## Facts
 
@@ -163,7 +164,7 @@ decisions are under the table.
 | # | Question | Recommendation |
 |---|---|---|
 | Q1 | A disk mounted inside a sync folder does not sync (open point 1). Keep that? | Yes. It is one rule with no state, and no order of events loses a file. A disk that must sync gets a profile of its own, with the disk as the local root. |
-| Q2 | Does a change of the folders, the provider, or the mode of one profile apply with no restart of the daemon (`cli.md` L1-10)? | Yes. The daemon ends the runtime of that profile and composes it again, as it does for `disable` and `enable`. A path that an editor saved half-typed names a folder that the profile did not adopt, so the profile holds with a question and nothing is created or deleted. |
+| Q2 | Does a change of the folders, the provider, or the mode of one profile apply with no restart of the daemon? | Yes. The daemon ends the runtime of that profile and composes it again, as it does for `disable` and `enable`. A path that an editor saved half-typed names a folder that the profile did not adopt, so the profile holds with a question and nothing is created or deleted. |
 | Q3 | Does the start of a profile hold all other work behind its scan (`core.md` E-45)? | Only after a stop that was not clean. The daemon writes a mark at a clean stop, and a start that finds the mark holds nothing. |
 | Q4 | Two Google Drive profiles that share a local folder, with one cloud folder inside the other (`core.md` E-12): refuse the pair? | Yes, at the start of the second profile. The provider gives the ids of the folders above a cloud root, and a root whose chain holds the other root is refused, as the `filesystem` provider refuses such a pair by path. |
 | Q5 | A trash for the cloud side of the `filesystem` provider (`core.md` P-19): build it now? | Yes. Since the mass-delete guard is gone, a removal that syncs to such a cloud folder has no undo. A hidden trash folder in the cloud root, kept for `trash.retentionDays`. |
@@ -271,6 +272,46 @@ recommendation was yes, and the owner took it.
 |---|---|
 | D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. |
 
+## The review of the pull request
+
+Three reviewers read pull request #30 on 2026-11-29, on another model
+family than the one that wrote the change: the engine, the profile set
+with the providers, and the CLI with the tools and the documents. Each
+finding was checked against the code before it was acted on. A fixed
+finding has a test that fails without the fix, unless the row says
+otherwise.
+
+| Area | Finding | Verdict |
+|---|---|---|
+| Engine | A folder under a mount point whose index rows were all out of sight read as a folder that this device removed. Its cloud files would be deleted. | Fixed (`a_folder_that_was_out_of_sight_under_a_disk_is_no_folder_removed_here`). |
+| Engine | The removal of a folder that the cloud deleted entered a disk mounted inside it. `two-way` removed the files that the index vouched for (a folder that the user moved to a disk). A mirror sent the folder to the trash with the files of the disk. | Fixed. `two-way` does not enter the disk and keeps the folder; a mirror waits for the disk to leave (`a_folder_that_the_cloud_removed_keeps_the_disk_that_is_mounted_in_it`, `a_mirror_of_the_cloud_removes_no_folder_while_a_disk_is_mounted_in_it`). The look of the mirror is on the tick thread: task E-61. |
+| Engine | The walk hid the cloud entry of the name of a mount point under every spelling, also on a volume that keeps `Disk` and `disk` apart. | Fixed (`a_disk_hides_the_cloud_entry_of_its_own_name_and_no_other`; the branch for such a volume runs in the Linux job). |
+| Engine | A rename that the cloud made, and a spelling carried to the cloud, did not ask the boundary: a folder could be made on the disk. | Fixed (`a_place_on_another_volume_takes_part_in_no_rename`). The spelling path has the same check and no test of its own. |
+| Engine | A runtime that stopped in order before its own rebuilding scan ended still left the mark of a clean stop. | Fixed. The mark needs that nothing is in memory only (the test of D3 has the case). |
+| Engine | The planner step after a cloud probe did not check the boundary again. | Fixed. No test of its own. |
+| Engine | A local root that is a symbolic link to a folder put each of its paths outside. | Fixed (`a_root_that_is_a_link_to_a_folder_holds_its_own_paths`). |
+| Engine | The three waits for a sync root did not get longer. | Fixed with the delay that the other waits have. No test of its own. |
+| Engine | A walk that starts inside a mount point listed the cloud folder. | Fixed (`a_walk_that_starts_on_another_volume_lists_nothing`). |
+| Engine | The renames that a profile owed the cloud were dropped when a one-way profile started, before the user confirmed the mode. | Fixed. They go when the mirror runs (the test of that drop has the case). |
+| Profiles | A profile under a new id was composed while the runtime of a profile that left still ended, on the same folders. | Fixed. Nothing is composed while a runtime ends (`a_profile_is_composed_only_when_no_runtime_still_ends`). |
+| Profiles | The check for nested cloud folders compared the local folders as they are written. | Fixed. It uses the comparison that the configuration uses. |
+| Profiles | A profile that was just held still held a third profile. A held profile kept its runtime, and a later change ended it on the tick thread. | Fixed. The runtime ends off the tick thread at the hold, and a stand-in has its place (`a_profile_that_is_held_is_a_stand_in_and_holds_no_third_profile`). |
+| Profiles | Status said that nothing is set up while the one profile waited to be composed again. A resume of one profile forgot a profile that waited. | Fixed. Status says that the profile starts again (same test as the first row). The resume has no test of its own. |
+| Profiles | A new order of the profiles in the file did not reach the daemon. | Fixed (same test). |
+| Providers | The feed of a cloud folder on a disk walked a folder that appeared in the trash of that folder, and reported its files as new. | Fixed (`a_folder_that_appeared_in_the_trash_of_the_root_reports_nothing`). |
+| Providers | A deletion failed without end when its place in the trash was taken: a file where the path needs a folder, a name of 255 bytes, the same name three times. A copy across volumes could replace a file. | Fixed. A taken place gives the file a folder of its own in the day, a copy never replaces, and an error of the trash never reads as a file that is gone (`the_trash_of_the_cloud_root_takes_a_file_whatever_it_already_holds`, `a_trash_that_cannot_be_made_keeps_the_file_in_the_cloud_root`). |
+| Providers | The purge of that trash runs only with the changes poll. | Not fixed: task P-24. |
+| Providers | `vapor run` on Windows leaves its `vapord` when it is ended. | Not fixed: task C6-14. Windows is no shipping surface. |
+| Providers | The tests of the trash named the day, and a run can cross midnight. | Fixed. They read the trash and name no day. |
+| CLI | `vapor profiles set --local` took a path that is a file. `--provider` alone kept the cloud folder of the other provider. A profile that was disabled, or that could not run before, skipped the checks of `add`. | Fixed (`set_checks_the_profile_as_add_does_whatever_it_was_before`). A change of the provider needs `--cloud`. |
+| CLI | `set` compared the entry as text, so another spelling of a path was a change. The one-way warning came only with `--mode`. | Fixed (same test). |
+| CLI | The top-level `provider` and `syncMode` stay in the file after the first profile moved into the list. | Not changed. They are the default of an entry that sets none, and `vapor config get` names the profiles with their own value. Task `cli.md` L1-13 keeps the question. |
+| Tools | S89 took every state but `running` as a hold, and slept. S90 did not check the day and the path. | Fixed. S89 waits for the state, the reason, and the question. S90 reads the file at its place under a day. |
+| Tools | The test of `vapor run` wrote its two programs itself, in the temporary directory of the host. Another test thread could keep such a file open, and then the program does not start. | Fixed. Another process writes them, next to the test binaries. |
+| Tools | Found by CI, not by a reviewer: the launchd scenario (`--full`, CI only) ended every `vapord` of the build when it cleaned up. `vapor run` is such a `vapord` now, so two other scenarios lost their daemons. | Fixed. It ends only a `vapord` that launchd started. |
+| Documents | The `profiles` row of the root README, three places of `data-flow.md`, `status-and-goals.md`, task M4-5, `provider-onboarding.md`, the `vapor-debug` skill, the Goal of this spec, and the row of this spec in the index still said what was true before D2, D4, D5, D7, or schema 11. | Fixed. |
+| Documents | Task id L1-11 was in use before, and P-23 was listed two times in the roadmap. | Fixed. The task is L1-12. |
+
 ## Not done
 
 What is still open is in the task files. The larger items: the
@@ -281,4 +322,5 @@ E-52, E-55, P-15, P-16, P-20, P-21), two devices that send one new
 file at the same moment (P-22), what is left of the small-file speed
 (E-31), latency in the perf gate (PT-3), and the test and tool tasks
 (CT-3, CT-4, CT-9 to CT-13, T-16, TR-8, PT-1, PT-2, D-1). This round
-added E-56 to E-60, P-23, PL-11, and L1-11.
+added E-56 to E-62, P-23, P-24, PL-11, C6-14, and `cli.md` L1-12 and
+L1-13.

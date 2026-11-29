@@ -85,15 +85,23 @@ decides the order; this is the order by what a user loses.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
-  P-23, CT-12, CT-13, `cli.md` L1-11, `macos.md` O-5, MT-7, M3-20,
-  M3-21.
+  CT-12, CT-13, `cli.md` L1-12, `macos.md` O-5, MT-7, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-56 (the cloud side of the `filesystem` provider), E-57 (status
   does not name a folder that is left out), E-58.
 - Left by the profile change with no restart (2026-11-29): `core.md`
   E-59 (the index and the queue keep the paths of the old local
   folder), E-60 (a new cloud folder path asks before it is made),
-  P-23 (the trash of a cloud folder on a disk holds its room).
+  P-23 (the trash of a cloud folder on a disk holds its room), E-62
+  (a profile is composed one time before two nested cloud folders are
+  known).
+- Left by the review of that pull request (2026-11-29): `core.md`
+  E-61 (the look for a disk inside a folder that a mirror removes
+  walks its folders on the tick thread), P-24 (the purge
+  of the trash of a cloud folder runs only with the changes poll),
+  C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
+  `provider` and `syncMode` after the first profile moved into the
+  list).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 

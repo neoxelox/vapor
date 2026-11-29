@@ -868,6 +868,7 @@ impl DaemonRuntime {
                     local_root: self.sync_scope.local_root.as_deref(),
                     path_filter: self.path_filter.as_deref(),
                     sync_mode: self.sync_scope.sync_mode,
+                    volumes: self.volumes.as_ref(),
                 },
                 &self.clock,
                 now,
@@ -1767,26 +1768,6 @@ impl DaemonRuntime {
         if stopped_cleanly {
             state_db.delete_state(constants::state::CLEAN_STOP_KEY)?;
         }
-        // A name that this device still owed the cloud as one move, from
-        // a run in another mode. This mode sends nothing to the cloud,
-        // so the move is never made, and the scan leaves the names of
-        // such a record out for as long as the record is there.
-        if !sync_scope.sync_mode.allows_local_to_remote() {
-            let dropped = state_db.clear_name_carries()?;
-            if dropped > 0 {
-                logging::info(
-                    "Dropped the renames that were owed to the cloud: this mode sends nothing to it",
-                    &[
-                        ("renames", dropped.to_string()),
-                        (
-                            "sync_mode",
-                            sync_scope.sync_mode.as_config_value().to_string(),
-                        ),
-                    ],
-                );
-            }
-        }
-
         let device_id = vapor_shared::device_id::for_process();
         let mut local_replacement: Option<Option<String>> = None;
         if let Some(local_root) = sync_scope.local_root.as_deref() {
@@ -2050,6 +2031,7 @@ impl DaemonRuntime {
             runtime.mark_sign_in_required(&message, now);
         }
         runtime.hold_until_one_way_is_acknowledged(now)?;
+        runtime.drop_renames_that_a_mirror_owed()?;
         runtime.recall_uploads_that_wait_for_room()?;
         if !cloud_root_ready && !first_cloud_probe_pending {
             runtime.last_cloud_root_attempt_inst = Some(runtime.clock.now());
@@ -3064,6 +3046,33 @@ impl DaemonRuntime {
         Ok(())
     }
 
+    /// A name that this device still owed the cloud as one move, from a
+    /// run in another mode. A mirror of the cloud sends nothing to it,
+    /// so the move is never made, and the scan leaves the names of such
+    /// a record out for as long as the record is there. The records go
+    /// when the mirror runs, and not before: a profile that still waits
+    /// for the confirmation of its mode can go back to the mode before,
+    /// and then the move is still owed.
+    fn drop_renames_that_a_mirror_owed(&mut self) -> Result<(), DaemonRuntimeError> {
+        if self.sync_scope.sync_mode.allows_local_to_remote() || self.one_way_hold.is_some() {
+            return Ok(());
+        }
+        let dropped = self.state_db.clear_name_carries()?;
+        if dropped > 0 {
+            logging::info(
+                "Dropped the renames that were owed to the cloud: this mode sends nothing to it",
+                &[
+                    ("renames", dropped.to_string()),
+                    (
+                        "sync_mode",
+                        self.sync_scope.sync_mode.as_config_value().to_string(),
+                    ),
+                ],
+            );
+        }
+        Ok(())
+    }
+
     /// Lets a held one-way profile run when the confirmation arrived
     /// from another surface: `vapor profiles add` on a terminal asks the
     /// question itself and records the answer in the state database,
@@ -3088,6 +3097,7 @@ impl DaemonRuntime {
             self.withdraw_decision(open.id, now)?;
         }
         self.one_way_hold = None;
+        self.drop_renames_that_a_mirror_owed()?;
         self.restore_run_state_after_root_recovery("one-way mode confirmed");
         logging::info(
             "One-way mode was confirmed on another surface; the profile runs as a strict mirror",
@@ -3120,6 +3130,8 @@ impl DaemonRuntime {
         one_way::acknowledge(&mut self.state_db, mode, &local_root, &cloud_root, now)
             .map_err(|error| error.to_string())?;
         self.one_way_hold = None;
+        self.drop_renames_that_a_mirror_owed()
+            .map_err(|error| format!("{error:?}"))?;
         self.restore_run_state_after_root_recovery("one-way mode confirmed");
         logging::info(
             "One-way mode confirmed by the user; the profile runs as a strict mirror",
@@ -4171,10 +4183,39 @@ impl DaemonRuntime {
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
         crate::follow_ups::save(&mut self.state_db, self.app.provider(), now)?;
-        // Nothing of this run is in memory only now.
-        self.state_db
-            .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;
+        if self.nothing_is_in_memory_only() {
+            self.state_db
+                .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;
+        }
         Ok(flushed)
+    }
+
+    /// Whether the durable queue and a scan that already ended account
+    /// for everything this run knows, so that the next start has
+    /// nothing to rebuild before other work may go on. Not while a scan
+    /// that holds the rest is still owed (the one of this start, or the
+    /// one after a root came back): the next start then owes it too.
+    /// Not while events wait for the ignore rules, which the last flush
+    /// leaves in memory, and not while a scan that was put off, a
+    /// folder that waits for its rules, or a scan after a root check
+    /// exists only here.
+    fn nothing_is_in_memory_only(&self) -> bool {
+        let rules_are_read_again = self
+            .path_filter
+            .as_ref()
+            .is_some_and(|filter| filter.rebuild_pending());
+        let recorder_is_empty = self.recorder.as_ref().is_none_or(|recorder| {
+            recorder.with_state(|maps| {
+                maps.pending_event_count() == 0 && maps.deferred_reconcile_count() == 0
+            })
+        });
+        !self.startup_reconstruction_barrier
+            && !rules_are_read_again
+            && recorder_is_empty
+            && self.scheduler.pending_count() == 0
+            && self.folders_waiting_for_rules.is_empty()
+            && self.walks_waiting_for_rules.is_empty()
+            && !self.reconcile_after_root_check
     }
 
     /// Pushes a timeline event for every decision the executor opened
@@ -9145,10 +9186,22 @@ mod tests {
         /// A runtime on the shared DB as the daemon starts one, with
         /// the scan of the start queued and no tick made.
         fn start(&self) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
+            self.start_in_mode(vapor_shared::SyncMode::TwoWay)
+        }
+
+        /// [`Self::start`] in `sync_mode`. Nobody confirmed a one-way
+        /// mode, so such a profile holds.
+        fn start_in_mode(
+            &self,
+            sync_mode: vapor_shared::SyncMode,
+        ) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
             use crate::clock::Clock as _;
             let clock = Arc::new(crate::clock::ManualClock::at_now());
             let mut runtime = DaemonRuntime::build(
-                self.scope(),
+                SyncScope {
+                    sync_mode,
+                    ..self.scope()
+                },
                 EventPathFilterOptions::default(),
                 DurableStateDb::open(&self.database_path).expect("open state db"),
                 Box::new(vapor_providers::FilesystemProvider::new()),
@@ -12546,6 +12599,126 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_the_cloud_removed_keeps_the_disk_that_is_mounted_in_it() {
+        let mut fixture = BidirectionalFixture::new();
+        let parent = fixture.watch_root.join("parent");
+        let disk = parent.join("deep/disk");
+        std::fs::create_dir_all(&disk).expect("folders");
+        let plain = parent.join("plain.txt");
+        let moved = disk.join("moved.txt");
+        for file in [&plain, &moved] {
+            std::fs::write(file, b"synced").expect("seed");
+            fixture.record_local_event(file, FsEventKind::Created, fixture.now_ms);
+        }
+        fixture.converge(24);
+        assert!(fixture.cloud_root.join("parent/plain.txt").is_file());
+        assert!(
+            fixture
+                .cloud_root
+                .join("parent/deep/disk/moved.txt")
+                .is_file()
+        );
+
+        // The user moved the folder to a disk and mounted the disk in
+        // its place: the file is as the index last saw it, and it is a
+        // file of the disk now. The disk has a file of its own too.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&disk);
+        let of_the_disk = disk.join("of-the-disk.txt");
+        std::fs::write(&of_the_disk, b"disk").expect("a file of the disk");
+
+        // The folder is removed in the cloud.
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        fixture.converge(24);
+
+        assert!(!plain.exists(), "the synced file goes with the folder");
+        assert_eq!(
+            std::fs::read(&moved).expect("the file that moved to the disk"),
+            b"synced",
+            "the disk is not entered"
+        );
+        assert!(of_the_disk.is_file());
+        assert!(
+            !fixture.cloud_root.join("parent/deep/disk").exists(),
+            "nothing of the disk is sent"
+        );
+    }
+
+    #[test]
+    fn a_mirror_of_the_cloud_removes_no_folder_while_a_disk_is_mounted_in_it() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        let cloud_file = fixture.cloud_root.join("parent/plain.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"plain").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(cloud_file.clone(), timestamp_ms(fixture.now_ms));
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+        let parent = fixture.watch_root.join("parent");
+        let plain = parent.join("plain.txt");
+        assert!(plain.is_file(), "mirrored before the disk came");
+
+        let disk = parent.join("deep/disk");
+        std::fs::create_dir_all(&disk).expect("the mount point");
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&disk);
+        let of_the_disk = disk.join("of-the-disk.txt");
+        std::fs::write(&of_the_disk, b"disk").expect("a file of the disk");
+
+        // The folder is removed in the cloud. A mirror removes a folder
+        // as a whole, so it waits for as long as the disk is there.
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+        assert!(of_the_disk.is_file(), "the disk is not removed");
+        assert!(plain.is_file(), "the folder waits as a whole");
+        let waiting = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("read the queue")
+            .into_iter()
+            .find(|intent| intent.path == parent)
+            .expect("the removal waits in the queue");
+        assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+        assert!(waiting.wait_count > 0);
+
+        // The disk leaves: the folder goes.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+        std::fs::remove_file(&of_the_disk).expect("gone with the disk");
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!parent.exists(), "the mirror removes the folder");
+    }
+
+    #[test]
     fn only_a_start_after_a_stop_that_was_not_in_order_holds_work_behind_its_scan() {
         use crate::clock::Clock as _;
         let fixture = OfflineFixture::new();
@@ -12618,6 +12791,24 @@ mod tests {
             &mut third,
             &clock,
             "after-a-crash.txt"
+        ));
+
+        // A crash, then a start that is stopped in order before its
+        // scan ended: what the crash lost is still not found, so that
+        // stop leaves no mark and the next start holds the rest too.
+        drop(third);
+        let (mut fourth, clock) = fixture.start();
+        tick(&mut fourth, &clock);
+        fourth
+            .flush_for_shutdown(clock.now_system())
+            .expect("the last flush");
+        drop(fourth);
+        queue_upload("after-a-short-run.txt");
+        let (mut fifth, clock) = fixture.start();
+        assert!(!sent_before_the_scan_ended(
+            &mut fifth,
+            &clock,
+            "after-a-short-run.txt"
         ));
     }
 
@@ -12704,8 +12895,27 @@ mod tests {
                 .expect("the move that is owed");
         }
 
-        // The profile is a mirror of the cloud now: the cloud's name
-        // stands, and nothing keeps the scan from the three names.
+        // The profile is a mirror of the cloud now, and the user did
+        // not confirm that yet. The move is still owed: a profile that
+        // goes back to two-way carries it.
+        let carries =
+            |runtime: &DaemonRuntime| runtime.state_db().name_carries().expect("carries").len();
+        {
+            use crate::clock::Clock as _;
+            let (mut unconfirmed, clock) = fixture.start_in_mode(vapor_shared::SyncMode::PullOnly);
+            for _ in 0..8 {
+                clock.advance(Duration::from_millis(250));
+                clock.advance_system(Duration::from_millis(250));
+                unconfirmed
+                    .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                    .expect("tick");
+            }
+            assert_eq!(carries(&unconfirmed), 1, "kept until the mirror runs");
+            assert!(fixture.watch_root.join("Pics/a.txt").is_file());
+        }
+
+        // The user confirms: the cloud's name stands, and nothing keeps
+        // the scan from the three names.
         let runtime = fixture.run_in_mode(vapor_shared::SyncMode::PullOnly);
         assert!(
             runtime

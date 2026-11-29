@@ -189,12 +189,33 @@ a task costs a user.
       adopted, and the scan that follows merges with no deletion). A
       path that names a folder that exists still asks.
 - [ ] E-58 A folder that a disk is mounted at, and that gets another
-      name in the cloud, was not checked. The engine renames the entry
-      on the device in one step where the provider has an id, and the
-      rename of a mount point fails (`EBUSY`). The file-by-file path
-      that follows ends each intent with no action, because the path
-      is on another volume. Expected: nothing moves and nothing is
-      lost. Read from the code; no run showed it.
+      name in the cloud, was not checked in a run. The engine makes no
+      rename on the device when the old or the new path is on another
+      volume, and works file by file: each intent for the old path
+      ends with no action, and the files of the new path come down
+      next to the mount point. Expected: nothing on the disk moves and
+      nothing is lost. A unit test covers the rename; no run with a
+      real disk showed the whole case.
+- [ ] E-61 The look for a disk inside a folder that a `pull-only`
+      mirror removes runs on the tick thread. A mirror removes a
+      folder as a whole, so the planner first walks the folders under
+      it (one `readdir` for each folder and one `stat` for each
+      subfolder, no file content) and waits when one is on another
+      volume. For a folder with a very large tree that is a long tick.
+      The list of the mounts of the host answers the same question in
+      one call (`getfsstat` on macOS, `/proc/self/mountinfo` on
+      Linux), behind a `core/platform` trait. Found by the review of
+      the pull request, 2026-11-29.
+- [ ] E-62 Two Google Drive profiles on one local folder with nested
+      cloud folders run for a moment before the later one is held.
+      The pair is known only when each provider found the ids of the
+      folders on the way to its root, so a profile is composed, can
+      transfer in the ticks before that, and is then held. Each change
+      of `vapor.json` composes a held profile again, with the same
+      moment. To close it: keep the ids that a profile found in its
+      state database, and judge the pair from them before the profile
+      is composed. Open point 9 of the spec
+      `docs/specs/2026-11-26-core-runtime-round-three.md`.
 
 ## Providers
 
@@ -302,6 +323,15 @@ a task costs a user.
       finds the volume full would close it. `vapor trash` does not
       list or restore what is in the trash of the cloud folder; the
       user moves a file out by hand.
+- [ ] P-24 The purge of the trash of a cloud folder on a disk runs
+      only as a part of the changes poll of the `filesystem` provider.
+      A profile that does not poll (paused, held behind a question,
+      disabled) keeps the days that are past the retention until it
+      polls again, and the purge shares the worker of the poll, so a
+      trash with many files makes one poll late. The local trash is
+      purged by the daemon for the profiles that do not run; the cloud
+      trash has no such caller. Found by the review of the pull
+      request, 2026-11-29.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -512,6 +542,14 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       there, but an empty folder that appears in that instant can be
       replaced. A rename that fails removes nothing at the name. macOS
       and Linux rename in one call.
+- [ ] C6-14 `vapor run` on Windows starts `vapord` as a child and
+      waits for it (`vapor_platform::process::become_program`), because
+      Windows has no call that replaces a process. A `vapor run` that
+      is ended from outside leaves its `vapord` running, and a signal
+      for the one does not reach the other. A job object that ends the
+      child with the parent closes it. macOS and Linux replace the
+      process, so one process is the daemon. Found by the review of
+      the pull request, 2026-11-29.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and

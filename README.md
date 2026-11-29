@@ -164,7 +164,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `timelineLimit` | `1000` | live | How many entries `vapor timeline` keeps, at most `10000`. |
 | `language` | `"en"` | app | The app's language. |
 | `deviceId` | the host name plus four random characters | restart | This device's name in conflict copies. Written once on the first run. |
-| `profiles` | none: one profile named `default` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, or renamed applies at once; other folders, another provider, or another mode for one that runs wait for a restart. See below. |
+| `profiles` | none: one profile named `default` | live | Several sync pairs at once, each with its own state. A profile that is added, enabled, disabled, or renamed applies at once. Other folders, another provider, or another mode start that profile again within seconds; the others go on. See below. |
 | `resourceLimits.cpuPercent` | `15` | live | CPU ceiling, as a share of the whole device. |
 | `resourceLimits.memoryPercent` | `10` | live | Memory ceiling, as a share of physical memory. |
 | `resourceLimits.bandwidthPercent` | `25` | live | Network ceiling, as a share of what the link carries, which Vapor measures. |

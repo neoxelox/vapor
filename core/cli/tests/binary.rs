@@ -554,19 +554,29 @@ fn a_closed_stdout_pipe_ends_the_process_quietly() {
 #[cfg(unix)]
 #[test]
 fn run_becomes_the_vapord_next_to_the_cli() {
-    use std::os::unix::fs::PermissionsExt;
-
     let home = TempDir::new().expect("home");
-    let install = TempDir::new().expect("install");
+    // Next to the test binaries: a temporary directory of the host can
+    // be on a volume that runs no program.
+    let install = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("install");
     let cli = install.path().join("vapor");
-    std::fs::copy(env!("CARGO_BIN_EXE_vapor"), &cli).expect("copy the CLI");
     let daemon = install.path().join("vapord");
-    std::fs::write(
-        &daemon,
-        "#!/bin/sh\necho \"stand-in for vapord in $VAPOR_DIR\"\nexit 7\n",
-    )
-    .expect("stand-in");
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    // Another process writes the two programs. A file that this process
+    // has open for writing can reach the child of another test thread,
+    // and a program that anything has open for writing does not start.
+    let made = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"cp "$1" "$2" && chmod 755 "$2" &&
+               printf '%s\n' '#!/bin/sh' 'echo "stand-in for vapord in $VAPOR_DIR"' 'exit 7' > "$3" &&
+               chmod 755 "$3""#,
+        )
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_vapor"))
+        .arg(&cli)
+        .arg(&daemon)
+        .status()
+        .expect("make the install");
+    assert!(made.success(), "the CLI and the stand-in are in place");
 
     let output = Command::new(&cli)
         .arg("run")
