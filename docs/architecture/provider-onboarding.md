@@ -213,6 +213,9 @@ things do not map. Each one is skipped and reported, never forced:
   path, and its removal or its rename is not the removal of the file
   that syncs: the changes feed asks Drive which file a path names
   before it reports a change of a file that the path is not bound to.
+  When that request fails, the path keeps its file and the folder is
+  walked. The same holds for a file in the second of two folders with
+  one name: it is not the file at the path that its names spell.
   The second file gets no local name of its own: such a name would
   exist on one device only.
 - The same new file, or the same new folder, from two devices at the

@@ -456,6 +456,8 @@ pub(super) struct NewObjectReport {
     twins: Arc<Mutex<TwinState>>,
     place: Place,
     text: String,
+    /// Whether the request had an outcome that was reported.
+    settled: bool,
 }
 
 impl NewObjectReport {
@@ -484,6 +486,7 @@ impl NewObjectReport {
             twins: twins.clone(),
             place,
             text,
+            settled: false,
         }
     }
 
@@ -534,7 +537,12 @@ impl NewObjectReport {
 
     /// The request has an outcome that can have made the object: its
     /// answer came, or did not come. The check is owed from now on.
-    pub(super) fn landed(self, id: Option<&str>) {
+    pub(super) fn landed(mut self, id: Option<&str>) {
+        self.settled = true;
+        self.owe_the_check(id);
+    }
+
+    fn owe_the_check(&self, id: Option<&str>) {
         let mut state = self
             .twins
             .lock()
@@ -550,11 +558,24 @@ impl NewObjectReport {
 
     /// Drive refused the request: no object was made, and no check is
     /// owed.
-    pub(super) fn refused(self) {
+    pub(super) fn refused(mut self) {
+        self.settled = true;
         self.twins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .end(&self.place, &self.text);
+    }
+}
+
+impl Drop for NewObjectReport {
+    /// A request that never came to an outcome (a panic in it) can
+    /// have made the object all the same: the check is owed. Without
+    /// this the record would wait for an outcome for the rest of the
+    /// run.
+    fn drop(&mut self) {
+        if !self.settled {
+            self.owe_the_check(None);
+        }
     }
 }
 
@@ -1248,9 +1269,22 @@ impl GoogleDriveProvider {
             Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let first = first.filter(|first| !first.trashed && first.name == place.1);
+        // The other object must still have the name: not in the
+        // trash, under that name, and in the folder of the own object
+        // or, for a child of a merged folder, in the folder that the
+        // own folder was merged into. What it holds by now is not
+        // asked: the own object was compared before it went.
+        let mut first = first.filter(|first| !first.trashed && first.name == place.1);
+        if let Some(other) = &first
+            && !other.parents.iter().any(|parent| parent == &place.0)
+            && !self.is_the_other_folder_of_one_name(&place.0, other.parents.first())?
+        {
+            first = None;
+        }
         let stays_out = match (&first, record) {
-            (Some(first), TwinRecord::NewFile(_)) => stands_for(record, first, gone),
+            (Some(first), TwinRecord::NewFile(_)) => {
+                first.mime_type != FOLDER_MIME && !is_google_native_non_folder(&first.mime_type)
+            }
             // A folder went only when a listing showed it empty.
             (Some(first), TwinRecord::NewFolder(_)) => {
                 first.mime_type == FOLDER_MIME
@@ -1270,12 +1304,53 @@ impl GoogleDriveProvider {
         Ok(())
     }
 
+    /// Whether the folder `other_id` has the name that the folder
+    /// `own_id` has, in the same folder, and is not in the trash: the
+    /// two are one name made twice, and a child of the own folder has
+    /// its other object there.
+    fn is_the_other_folder_of_one_name(
+        &self,
+        own_id: &str,
+        other_id: Option<&String>,
+    ) -> Result<bool, ProviderError> {
+        let Some(other_id) = other_id else {
+            return Ok(false);
+        };
+        let read = |id: &str| -> Result<Option<GdFile>, ProviderError> {
+            match self.api_json(
+                "GET",
+                format!("{API_BASE}/files/{id}?fields=id,name,mimeType,parents,trashed"),
+                None,
+            ) {
+                Ok(folder) => Ok(Some(folder)),
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let (Some(own), Some(other)) = (read(own_id)?, read(other_id)?) else {
+            return Ok(false);
+        };
+        Ok(!other.trashed
+            && other.mime_type == FOLDER_MIME
+            && own.mime_type == FOLDER_MIME
+            && own.name == other.name
+            && !own.parents.is_empty()
+            && own.parents.first() == other.parents.first())
+    }
+
     /// Reads the folder `folder_id` again after objects went to the
     /// trash whose other objects are in it. An object comes back when
-    /// its other one is not there any more, is in the trash, or holds
-    /// other bytes by now: the name would stand for nothing, or for
-    /// content that was not compared. The answer holds the objects
-    /// that stay in the trash.
+    /// its other one does not have the name any more: it is gone, in
+    /// the trash, under another name, or in another folder. The name
+    /// would stand for nothing, and that would read as a deletion.
+    ///
+    /// An other object that has the name and holds other bytes by now
+    /// changes nothing. The own object was compared: it held the same
+    /// bytes as the other one, and those are the bytes that the newer
+    /// write replaced. With one object that version is gone in the
+    /// same way, and here the trash of Drive keeps it.
+    ///
+    /// The answer holds the objects that stay in the trash.
     ///
     /// A read or a way back that fails leaves the record of the check
     /// as it is, and the next poll finishes the removal
@@ -1295,9 +1370,7 @@ impl GoogleDriveProvider {
         for one in left {
             let still_there = matches!(
                 read.get(&one.place.1),
-                Some(Named::Read(named)) if named.iter().any(|object| {
-                    object.id == one.first.id && object.md5_checksum == one.first.md5_checksum
-                })
+                Some(Named::Read(named)) if named.iter().any(|object| object.id == one.first.id)
             );
             if still_there {
                 stay.push(one);
@@ -1438,7 +1511,12 @@ impl GoogleDriveProvider {
             let Some(children) = self.list_children(&own_id)? else {
                 // More than a page: the folder was filled by more than
                 // the first moments of an upload.
-                self.the_later_folder_stays(place, &text, "it holds more than one listing shows");
+                self.the_later_folder_stays(
+                    place,
+                    &text,
+                    &own_id,
+                    "it holds more than one listing shows",
+                )?;
                 return Ok(Step::Ended);
             };
             if children.is_empty() {
@@ -1558,8 +1636,9 @@ impl GoogleDriveProvider {
                 self.the_later_folder_stays(
                     place,
                     &text,
+                    &own_id,
                     "it holds what cannot go into the folder that Google Drive made first",
-                );
+                )?;
                 return Ok(Step::Ended);
             }
         }
@@ -1659,7 +1738,7 @@ impl GoogleDriveProvider {
                 .is_some_and(|children| children.is_empty());
         if !empty {
             self.put_back(own_id)?;
-            self.the_later_folder_stays(place, text, "something came into it");
+            self.the_later_folder_stays(place, text, own_id, "something came into it")?;
             return Ok(Step::Ended);
         }
         let path = self.path_in(&place.0, &place.1);
@@ -1675,7 +1754,32 @@ impl GoogleDriveProvider {
     /// Ends the merge of a folder that cannot go: the folder stays,
     /// and the user is asked about the name like about any two objects
     /// of one name.
-    fn the_later_folder_stays(&self, place: &Place, text: &str, reason: &str) {
+    ///
+    /// The token of the folder goes first. Two folders that both carry
+    /// a token are a pair that a device still takes apart, and a
+    /// listing does not ask about such a pair for a while
+    /// ([`is_a_young_pair`]). This pair stays, so the walk that is
+    /// asked for here must find it and ask.
+    fn the_later_folder_stays(
+        &self,
+        place: &Place,
+        text: &str,
+        own_id: &str,
+        reason: &str,
+    ) -> Result<(), ProviderError> {
+        let no_token: Result<GdFile, ProviderError> = self.api_json(
+            "PATCH",
+            format!("{API_BASE}/files/{own_id}?fields=id"),
+            Some(serde_json::json!({
+                "appProperties": { MADE_PROPERTY: serde_json::Value::Null },
+            })),
+        );
+        match no_token {
+            Ok(_) => {}
+            // Gone: nothing is left to ask about.
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let path = self.path_in(&place.0, &place.1);
         logging::info(
             "Two devices made one new folder in Google Drive at the same moment; the later folder stays as it is",
@@ -1688,5 +1792,6 @@ impl GoogleDriveProvider {
         // The folder itself stays, so no question about it goes.
         self.ask_for_a_walk(path, &GdFile::default());
         self.twin_state().end(place, text);
+        Ok(())
     }
 }

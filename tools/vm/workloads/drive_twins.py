@@ -9,6 +9,7 @@ create).
   drive_twins.py seed [--files N] [--folders M] [--large MIB]
   drive_twins.py recreate
   <command that prints the sign-in> | drive_twins.py watch <cloud folder> [--timeout S]
+  <command that prints the sign-in> | drive_twins.py before <cloud folder>
   <command that prints the sign-in> | drive_twins.py measure [rounds]
 
 The run with two devices, one command after the other:
@@ -23,6 +24,13 @@ The run with two devices, one command after the other:
    names hold more than one object, until none does for three reads in
    a row. Then it prints what both devices say: their open questions,
    and whether the two local folders hold the same files.
+
+`before` makes two objects of one name with other content, as a pair
+that was in Drive before the rule for a name changed: both devices
+sync the first one, then a second one appears that is older by its
+time and has the higher id. The name stood for the lower id before,
+and stands for the older object now. Both devices must take the
+content of the older object, and both objects must stay in Drive.
 
 `measure` asks Drive what the check goes by, one line of JSON for each
 figure: which time a new object gets (`created`: for one request, for a
@@ -46,7 +54,7 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vt  # noqa: E402  (refuses to start outside a guest)
 import drive_probe as probe  # noqa: E402
-from drive_tests import A, B, tree, w, wait_equal  # noqa: E402
+from drive_tests import A, B, r, tree, w, wait_equal  # noqa: E402
 
 API, UPLOAD, FOLDER = probe.API, probe.UPLOAD, probe.FOLDER
 FIELDS = "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime"
@@ -192,6 +200,63 @@ def watch(path, timeout):
     sys.exit(0 if not twice and local_a == local_b and not any(questions.values()) else 1)
 
 
+def create_dated(parent, name, content, created):
+    """A create that sets the time of the object itself, as another
+    program can."""
+    headers, body = probe.multipart({"name": name, "parents": [parent], "createdTime": created}, content)
+    status, _, raw = probe.call("POST", f"{UPLOAD}/files?uploadType=multipart&fields={FIELDS}", headers, body)
+    if status >= 300:
+        raise RuntimeError(f"create answered {status}: {raw[:300]!r}")
+    return json.loads(raw)
+
+
+def on_both_devices(name, content, timeout):
+    started = time.time()
+    while time.time() - started < timeout:
+        if r(os.path.join(A, name)) == content and r(os.path.join(B, name)) == content:
+            return round(time.time() - started)
+        time.sleep(1)
+    return None
+
+
+def before(path):
+    root = probe.find(path)
+    name = f"before-{int(time.time())}.txt"
+    newer_bytes, older_bytes = b"the newer bytes\n", b"the older bytes\n"
+    newer, _, _ = create_timed(root["id"], name, newer_bytes)
+    took = on_both_devices(name, newer_bytes, 600)
+    if took is None:
+        sys.exit("drive_twins: the first object did not reach both devices")
+    # The second object: a day older by its time, and with the higher
+    # id. Drive gives the ids, so a create with a lower id goes to the
+    # trash and is made again.
+    created = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 86400))
+    older, tries = None, 0
+    while older is None:
+        tries += 1
+        made = create_dated(root["id"], name, older_bytes, created)
+        if made["id"] > newer["id"]:
+            older = made
+        else:
+            probe.js("PATCH", f"{API}/files/{made['id']}?fields=id,trashed", {"trashed": True})
+            if tries >= 12:
+                sys.exit("drive_twins: no create got an id above the first object's")
+    flipped = on_both_devices(name, older_bytes, 900)
+    in_drive = named(root["id"], name)
+    verdict = {
+        "first_object_on_both_devices_after_s": took,
+        "time_of_the_second_object_as_set": older.get("createdTime", "").startswith(created[:19]),
+        "second_object_has_the_higher_id": older["id"] > newer["id"],
+        "creates_until_the_higher_id": tries,
+        "both_devices_took_the_older_content_after_s": flipped,
+        "objects_under_the_name_in_drive": len(in_drive),
+        "one_of_them_is_the_first_object": any(f["id"] == newer["id"] for f in in_drive),
+        "open_questions": {profile: [(d.get("kind"), d.get("path")) for d in decisions(profile) or []] for profile in PROFILES},
+    }
+    print("verdict:", json.dumps(verdict, ensure_ascii=False), flush=True)
+    sys.exit(0 if flipped is not None and len(in_drive) == 2 else 1)
+
+
 # ---------------------------------------------------------------------
 # What Drive does
 # ---------------------------------------------------------------------
@@ -245,8 +310,10 @@ def m_created(root, rounds):
     if status >= 300:
         raise RuntimeError(f"the slow create answered {status}: {raw[:300]!r}")
     created = stamp_ms(json.loads(raw)["createdTime"])
-    probe.out("created.slow_body", body_s=20, created_minus_first_byte_ms=created - int(first * 1000),
-              created_minus_last_byte_ms=created - int(last * 1000), answer_minus_created_ms=int(answered * 1000) - created,
+    first_ms, last_ms = int(first * 1000), int(last * 1000)
+    probe.out("created.slow_body", body_s=20, created_minus_first_byte_ms=created - first_ms,
+              created_minus_last_byte_ms=created - last_ms, answer_minus_created_ms=int(answered * 1000) - created,
+              the_time_is_of="the end of the request" if abs(created - last_ms) < abs(created - first_ms) else "the start of the request",
               note="the first two are against the clock of this guest")
 
 
@@ -341,6 +408,8 @@ def main():
     wa = sub.add_parser("watch")
     wa.add_argument("path")
     wa.add_argument("--timeout", type=int, default=1800)
+    be = sub.add_parser("before")
+    be.add_argument("path")
     me = sub.add_parser("measure")
     me.add_argument("rounds", type=int, nargs="?", default=10)
     a = ap.parse_args()
@@ -348,10 +417,12 @@ def main():
         seed(a.files, a.folders, a.large)
     if a.command == "recreate":
         recreate()
-    # The two that talk to Drive read the sign-in on stdin.
+    # The ones that talk to Drive read the sign-in on stdin.
     probe.refresh(json.loads(sys.stdin.read()))
     if a.command == "watch":
         watch(a.path, a.timeout)
+    if a.command == "before":
+        before(a.path)
     measure(a.rounds)
 
 

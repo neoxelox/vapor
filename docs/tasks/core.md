@@ -621,6 +621,12 @@ a task costs a user.
         comes after the removal.
       - An object that a move makes under a name (`move_object`), and
         the copy of a replaced version, leave no record.
+      - A create whose answer did not come, when Google Drive makes
+        its object only after the next try made a second one. The
+        record of the next try takes the place of the first record,
+        and the object of the first try is the later one with nobody
+        who takes it out. Both are of this device and hold the same
+        bytes. Found by the review of the pull request.
       - A deletion of the first object in the seconds before the
         device of the later one made its check. The later object then
         has the name alone, so it stays, and the file comes back on
@@ -989,6 +995,17 @@ runners. What remains before Linux ships a surface:
       (or the Drive provider on that transport) would hold every later
       backend to the same contract. Found by the review of the pull
       request, 2026-11-26.
+- [ ] CT-15 A daemon test cannot build a Google Drive provider on the
+      scripted transport. `ScriptedHttpTransport` is compiled for the
+      tests of the providers crate only
+      (`core/providers/src/http.rs`), so no test of another crate can
+      script Drive. What the engine does with an answer of the Drive
+      provider is tested on other providers and on fakes: for one,
+      that the object under a path is another one now. To close it:
+      show the scripted transport to the tests of other crates, behind
+      a feature that no shipping build turns on, and add daemon tests
+      that run the Drive provider on it. Found while the check after a
+      Google Drive create was built, 2026-11-29.
 - [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
       user unit of Linux. The Tier VM program `vapor-service-contract`
       (`tools/vm`) builds on Linux and drives the native installer

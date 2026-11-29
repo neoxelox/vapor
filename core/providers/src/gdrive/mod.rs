@@ -96,6 +96,21 @@ struct ResolvedChangePath {
     /// two files in one folder have one name; the path names one of
     /// them, and a change of the other one is not a change of the path.
     names_the_path: bool,
+    /// The request that says which object the path names failed. The
+    /// path keeps the object it had, and the folder is walked: a
+    /// listing says what the feed entry could not.
+    binding_unknown: bool,
+}
+
+/// What a file that the changes feed reported is to its path.
+enum Binding {
+    /// The path names it.
+    ThePath,
+    /// The path names another object: the file is the second one of
+    /// its name, or it is in a second folder of one name.
+    Another,
+    /// A request failed, and nothing says which of the two it is.
+    Unknown,
 }
 
 /// Google-native objects (Docs, Sheets, Slides, shortcuts, …) other than
@@ -2210,31 +2225,83 @@ impl GoogleDriveProvider {
     /// of the other file must not rebind the path, must not read as a
     /// change of the path, and its removal later must not read as the
     /// removal of the file the path names.
-    fn bind_changed_file(&self, path: &str, file: &GdFile) -> bool {
+    fn bind_changed_file(&self, path: &str, file: &GdFile) -> Binding {
         if self.path_is_bound_to(path, &file.id) {
-            return true;
+            return Binding::ThePath;
         }
+        let Some(parent_id) = file.parents.first() else {
+            self.cache_mapping(path, &file.id);
+            return Binding::ThePath;
+        };
+        // Two folders can have one name too, and the path of a file
+        // is built from the names above it. A file in the folder that
+        // lost the name has the text of a path and is not the object
+        // at it.
+        match self.is_the_folder_above(path, parent_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.forget_file(&file.id);
+                return Binding::Another;
+            }
+            Err(_) => return Binding::Unknown,
+        }
+        let bound = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(path);
         // The path is bound to another object, or to none: one lookup
-        // says which object the name stands for. A lookup that fails
-        // binds the changed file, as a folder with one file of that
-        // name would.
-        let kept = file
-            .parents
-            .first()
-            .and_then(|parent| self.find_child(parent, &file.name).ok().flatten())
-            .filter(|kept| kept.id != file.id);
-        match kept {
-            Some(kept) => {
+        // says which object the name stands for.
+        match self.find_child(parent_id, &file.name) {
+            Ok(Some(kept)) if kept.id != file.id => {
                 self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
                 if !twins::is_a_young_pair(&kept, file, SystemTime::now()) {
                     self.report_duplicate(path, &kept, file);
                 }
-                false
+                Binding::Another
             }
-            None => {
+            Ok(_) => {
                 self.cache_mapping(path, &file.id);
-                true
+                Binding::ThePath
+            }
+            // The lookup failed, and the path has an object: it keeps
+            // it. The changed file can be the second one of its name,
+            // and a path bound to that one would bring its content
+            // down over the file of the first, and take a removal of
+            // it for the removal of the path.
+            Err(_) if bound => Binding::Unknown,
+            // A path with no object yet takes the changed file, as a
+            // folder with one file of that name would.
+            Err(_) => {
+                self.cache_mapping(path, &file.id);
+                Binding::ThePath
+            }
+        }
+    }
+
+    /// Whether `folder_id` is the folder that the path above `path`
+    /// names. The maps answer when they hold that folder. When they
+    /// hold another id for it, they are out of date or the folder is
+    /// the second one of its name, and a request says which.
+    fn is_the_folder_above(&self, path: &str, folder_id: &str) -> Result<bool, ProviderError> {
+        let Some((folder_path, _)) = path.rsplit_once('/') else {
+            return Ok(true);
+        };
+        let known = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(folder_path)
+            .cloned();
+        match known {
+            None => Ok(true),
+            Some(known) if known == folder_id => Ok(true),
+            Some(_) => {
+                let Ok(folder) = RemotePath::new(folder_path) else {
+                    return Ok(true);
+                };
+                Ok(self.resolve_folder_id(&folder)?.as_deref() == Some(folder_id))
             }
         }
     }
@@ -2734,7 +2801,7 @@ impl GoogleDriveProvider {
         if let Some(old) = &old_path {
             self.evict_path(old);
         }
-        let names_the_path = self.bind_changed_file(&new_path, file);
+        let binding = self.bind_changed_file(&new_path, file);
         // It resolved in scope, so no verdict on it stands. A folder
         // that came into the sync root brought everything under it
         // along: a file under it that was judged outside is inside now,
@@ -2753,7 +2820,8 @@ impl GoogleDriveProvider {
         ChangedPath::InScope(ResolvedChangePath {
             new_path,
             old_path,
-            names_the_path,
+            names_the_path: matches!(binding, Binding::ThePath),
+            binding_unknown: matches!(binding, Binding::Unknown),
         })
     }
 
@@ -3752,6 +3820,18 @@ impl Provider for GoogleDriveProvider {
             let moved_from = resolved
                 .old_path
                 .and_then(|old_path| RemotePath::new(old_path).ok());
+            // The walk of the folder settles what a failed request
+            // left open.
+            if resolved.binding_unknown
+                && let Ok(path) = RemotePath::new(resolved.new_path.clone())
+            {
+                changes.push(bare_change(
+                    path,
+                    RemoteChangeKind::FolderMoved,
+                    now,
+                    &file.id,
+                ));
+            }
             let new_place = if resolved.names_the_path {
                 RemotePath::new(resolved.new_path).ok()
             } else {
@@ -3808,11 +3888,6 @@ impl Provider for GoogleDriveProvider {
                 id: None,
             });
         }
-        // A path whose object is another one now, because the later
-        // one of two under its name left. A listing tells the engine
-        // the id of the object that is there.
-        changes.extend(self.take_twin_walks(now));
-
         // Drive must return a cursor to advance on: `nextPageToken` for more
         // pages, else `newStartPageToken` for the next baseline. A parsable
         // response missing both is not progress: reusing the old cursor
@@ -3823,6 +3898,11 @@ impl Provider for GoogleDriveProvider {
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
             ));
         };
+        // A path whose object is another one now, because the later
+        // one of two under its name left. A listing tells the engine
+        // the id of the object that is there. Taken last, when the
+        // page is sure to go out.
+        changes.extend(self.take_twin_walks(now));
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,
@@ -4616,12 +4696,9 @@ impl Drop for GdriveUploadSession {
     /// (a panic in the request) leaves a record with the daemon and
     /// nothing in the line. The commit can have landed, so the record
     /// becomes a check of this run. Every other way out of a step has
-    /// closed the record by now. The same holds for the record of a
-    /// new file.
+    /// closed the record by now. The record of a new file sees to
+    /// itself in the same way when it goes with no outcome.
     fn drop(&mut self) {
-        if let Some(made) = self.made.take() {
-            made.landed(None);
-        }
         if let Some(begun) = self.begun.take() {
             self.replaced
                 .lock()
