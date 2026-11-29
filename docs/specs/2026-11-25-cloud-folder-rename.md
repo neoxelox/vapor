@@ -303,9 +303,11 @@ file is kept and not sent.
   loses the id, and a rename of that folder made while the daemon is
   stopped is applied file by file, by the ids of its files
   (`docs/tasks/core.md` P-21).
-- A folder that is renamed on this device still goes to the cloud file
-  by file. The decisions are about a rename in the cloud; the other
-  direction is a task (`docs/tasks/core.md` E-49).
+- A folder that is renamed on this device still went to the cloud
+  file by file when this was built. The decisions are about a rename
+  in the cloud. The other direction was built on 2026-11-29, with the
+  evidence rule of "Priority" above: `docs/architecture/data-flow.md`
+  §A name or a place that this device changed.
 - On a host that is neither macOS nor Linux, the rename that refuses a
   taken name is not one call for a folder (`docs/tasks/core.md`
   C6-13).

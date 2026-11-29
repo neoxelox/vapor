@@ -53,14 +53,6 @@ found and did not build:
       folder of the old path before the folder that holds the entry in
       the cloud: the old name is on neither side there, so its index
       rows are forgotten before the id could pair the two names.
-- [ ] E-49 Carry a folder that is renamed on this device to the cloud
-      as one move. It goes file by file today: each file is one
-      `Provider::move_object`, the provider makes a new folder, and the
-      old one is removed. Another device then gets one rename for each
-      file, and not one for the folder. The index holds the id of each
-      synced folder since 2026-11-25, and `name_carries` moves a folder
-      with one call, so the upload gate can carry the folder when the
-      first file under the new name is found to be a moved one.
 - [ ] E-50 A leftover folder stays when its volume takes a copy for
       the trash. A folder that the cloud no longer has, and that holds
       only files an OS wrote by itself (`.DS_Store` and the like), is
@@ -97,7 +89,73 @@ found and did not build:
       only a file that this device changed: content that the cloud
       changed stays there until the next scan of everything reverts
       it. A comparison that sends only when the cloud object differs
-      would close it with no transfer for an unchanged file.
+      would close it with no transfer for an unchanged file. The same
+      cause costs a transfer for every file that a `push-only` device
+      renames: the planner of a mirror asks the cloud nothing, so the
+      upload gate does not know that the new name is free and makes no
+      move. The file is sent again and the old name is removed (a test
+      on 2026-11-29: one upload and one deletion for one renamed file,
+      where `two-way` makes one move). A folder that is renamed is one
+      move in `push-only` too, since 2026-11-29.
+
+### Left open by the folder rename as one move (2026-11-29)
+
+A folder that this device renames or moves is one move of the cloud
+folder now (`docs/architecture/data-flow.md` §A name or a place that
+this device changed). What that change found and did not build:
+
+- [ ] E-63 Pair a folder that moved into another folder before a new
+      file of it is sent. A folder that got a new name next to its old
+      one is paired by the deletion of the old name, before anything
+      under the new name is looked at. A folder that moved into
+      another folder is paired by the first synced file of it that
+      reaches the upload gate. A file that is new, or that changed,
+      has no index row to pair the folder with. When such a file is
+      sent first, it makes the folder in the cloud, the move of the
+      folder is refused, and the files go one by one, each as a move.
+      Nothing is lost. An upload into a folder that is new to the
+      index could wait while the deletion of a folder is queued whose
+      index rows describe that folder.
+- [ ] E-64 A folder goes file by file when one of the first sixteen
+      files of its index rows changed or left before the rename. The
+      evidence that a folder under a new name is the folder of the
+      index is the one of the rename in the cloud: the first sixteen
+      rows, each at the same place with the same size and time. A
+      folder of sixteen files or fewer with one edited file is so
+      never one move. An evidence that takes most of the rows, and
+      not each one, changes what counts as the same folder, so it
+      needs a decision of the owner first.
+- [ ] E-65 After a kill between the move in the cloud and its record,
+      each file of the folder is compared by its hash. The restart
+      finds no folder under the old name, gives the move up, and a
+      scan compares each file under the new name: one hash on this
+      device for each file, and no transfer. Where the provider has
+      ids, the id of the folder under the new name says that it is
+      the folder of the index, and the rows could follow at once.
+- [ ] E-66 A deletion waits 9 seconds for the other half of a rename,
+      and no longer. Where the files of a renamed folder still go one
+      by one (E-63, E-64, a move that the cloud refused), the
+      deletion of each old name waits three times 3 seconds while an
+      upload of the same size is queued. When no file of the new name
+      reached the upload gate by then (the first files are large, the
+      device is throttled), the cloud files are removed and sent
+      again. The trash of the cloud keeps them. A deletion could wait
+      for as long as an upload that could be its new name is in work.
+      Read from the code; a Tier 1 run with a clock that jumps showed
+      it for a folder of 20 files.
+- [ ] E-67 The deletion of a folder whose cloud folder is gone already
+      leaves the index rows under it. The planner forgets the row of
+      the path of the deletion, and a folder has its rows under the
+      path. They stay until a scan removes the rows of names that
+      neither side holds. In that time a file that comes back under
+      such a path with the content of its row reads as a file that
+      the cloud deleted, and goes to the trash of this device. Read
+      from the code; no run showed it.
+- [ ] E-68 A pair of folders whose move the cloud refused is not tried
+      again until the daemon starts again. The pair is kept in memory
+      so that a refusal costs one request and not one for each file.
+      A second rename of the same folder to the same name in one run
+      of the daemon goes file by file.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 

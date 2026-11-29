@@ -30,6 +30,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_rename_is_a_move,
         },
         Scenario {
+            id: "S91",
+            name: "local-folder-rename-is-one-move",
+            proves: "a synced folder with nested folders, empty folders, and more than sixteen files that is renamed on this device is one move of the cloud folder: the folder and a folder in it are the same ones under the new name (same inode), no file is moved or sent one by one, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_folder_rename_is_one_move,
+        },
+        Scenario {
+            id: "S92",
+            name: "local-folder-rename-while-stopped-is-one-move",
+            proves: "a synced folder that is renamed on this device while Vapor does not run, with one file changed and one file added in it, is one move of the cloud folder at the next start (same inode); the changed file and the new file are sent, and no other file is",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_folder_rename_while_stopped_is_one_move,
+        },
+        Scenario {
             id: "S73",
             name: "cloud-folder-rename-leaves-no-empty-folder",
             proves: "a synced folder that is renamed in the cloud while Vapor does not run: the next start moves its files on this device and removes the old folder, which the move left empty",
@@ -449,6 +465,169 @@ fn local_rename_is_a_move(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon log must record the move"
     );
     Ok(())
+}
+
+/// Fills `folder` with what a renamed folder has to carry: folders in
+/// folders, folders that hold nothing, files that share one content,
+/// and more files than the engine reads to tell that a folder under a
+/// new name is the one the index holds. Returns the number of files.
+fn write_library(folder: &std::path::Path) -> Result<i64, Failure> {
+    let mut files = Vec::new();
+    for number in 0..12 {
+        files.push((
+            format!("photos/p{number:02}.txt"),
+            format!("photo {number}\n"),
+        ));
+    }
+    for number in 0..6 {
+        files.push((
+            format!("photos/raw/r{number}.txt"),
+            format!("raw {number}\n"),
+        ));
+    }
+    for number in 0..4 {
+        files.push((format!("notes/n{number}.txt"), format!("note {number}\n")));
+    }
+    files.push(("readme.txt".to_string(), "the library\n".to_string()));
+    for empty in [
+        "notes/empty.txt",
+        "photos/empty.txt",
+        "photos/raw/empty.txt",
+    ] {
+        files.push((empty.to_string(), String::new()));
+    }
+    for copy in ["license.txt", "notes/license.txt"] {
+        files.push((copy.to_string(), "one text in two files\n".to_string()));
+    }
+    for (name, body) in &files {
+        write_file(&folder.join(name), body)?;
+    }
+    fs::create_dir_all(folder.join("empty"))?;
+    fs::create_dir_all(folder.join("photos/raw/empty-too"))?;
+    Ok(files.len() as i64)
+}
+
+/// The daemon moved one folder in the cloud and did nothing else for
+/// the rename: its log has one move of a folder, no move and no
+/// removal of a single file, and neither trash holds anything.
+fn ensure_the_rename_was_one_move(ctx: &Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    let lines = |text: &str| log.matches(text).count();
+    ensure!(
+        lines("Moved the cloud object to the name that this device has for it") == 1,
+        "the daemon log must record one move of the folder"
+    );
+    ensure!(
+        lines("Moved the cloud object instead of re-uploading a renamed file") == 0,
+        "no file of the folder must be moved one by one"
+    );
+    ensure!(
+        lines("Removed from the cloud") == 0,
+        "the rename must remove nothing from the cloud"
+    );
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a rename must not put anything in the trash: {trash}"
+    );
+    ensure!(
+        fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
+            .map(|mut days| days.next().is_none())
+            .unwrap_or(true),
+        "a rename must not put anything in the trash of the cloud folder"
+    );
+    Ok(())
+}
+
+fn local_folder_rename_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    let files = write_library(&home.local.join("library"))?;
+    ctx.converge_from(&mark, files, Duration::from_secs(90))?;
+    ctx.wait_exists(
+        &home.cloud.join("library/photos/raw/r5.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(Duration::from_secs(90))?;
+    let folder = inode_of(&home.cloud.join("library"))?;
+    let nested = inode_of(&home.cloud.join("library/photos/raw"))?;
+    let file = inode_of(&home.cloud.join("library/photos/p07.txt"))?;
+
+    fs::rename(home.local.join("library"), home.local.join("archive"))?;
+    ctx.wait_exists(
+        &home.cloud.join("archive/photos/raw/r5.txt"),
+        Duration::from_secs(90),
+    )?;
+    ctx.wait_absent(&home.cloud.join("library"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(90))?;
+
+    ensure!(
+        inode_of(&home.cloud.join("archive"))? == folder,
+        "the cloud folder must be the same one under its new name, not a new folder"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("archive/photos/raw"))? == nested,
+        "a folder in the renamed folder must be the same one, not a new folder"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("archive/photos/p07.txt"))? == file,
+        "a file of the renamed folder must be the same object, not a new upload"
+    );
+    ensure_the_rename_was_one_move(ctx)
+}
+
+fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let mark = ctx.mark();
+    for number in 0..18 {
+        write_file(
+            &home.local.join(format!("reports/a{number:02}.txt")),
+            format!("report {number}\n"),
+        )?;
+    }
+    write_file(&home.local.join("reports/zz-last.txt"), "the last report\n")?;
+    ctx.converge_from(&mark, 19, Duration::from_secs(90))?;
+    ctx.wait_exists(&home.cloud.join("reports/zz-last.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(Duration::from_secs(90))?;
+    let folder = inode_of(&home.cloud.join("reports"))?;
+    let file = inode_of(&home.cloud.join("reports/a05.txt"))?;
+
+    // While Vapor does not run: one file of the folder changes, one is
+    // new, and the folder gets another name. No event says so. The
+    // scan of the next start finds a folder that is gone and one that
+    // is new.
+    ctx.stop_daemon(first)?;
+    let edit = "the last report, with a page more\n";
+    write_file(&home.local.join("reports/zz-last.txt"), edit)?;
+    write_file(
+        &home.local.join("reports/zz-new.txt"),
+        "a report made while Vapor did not run\n",
+    )?;
+    fs::rename(home.local.join("reports"), home.local.join("reports-2026"))?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(
+        &home.cloud.join("reports-2026/zz-new.txt"),
+        Duration::from_secs(90),
+    )?;
+    ctx.wait_absent(&home.cloud.join("reports"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(90))?;
+
+    ensure!(
+        inode_of(&home.cloud.join("reports-2026"))? == folder,
+        "the cloud folder must be the same one under its new name, not a new folder"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("reports-2026/a05.txt"))? == file,
+        "a file that did not change must be the same object, not a new upload"
+    );
+    ensure!(
+        read_string(&home.cloud.join("reports-2026/zz-last.txt"))? == edit,
+        "the file that changed before the rename must reach the cloud with its new content"
+    );
+    ensure_the_rename_was_one_move(ctx)
 }
 
 fn cloud_folder_rename_leaves_no_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {

@@ -15,7 +15,7 @@
 11. Provider selection is injected at runtime startup per profile, so daemon orchestration uses the provider trait boundary instead of hardcoding any cloud type in core engine state. `provider = "filesystem"` (default) selects the real filesystem provider; `provider = "gdrive"` selects `GoogleDriveProvider`. New backends onboard through the checklist in `provider-onboarding.md`.
 12. Non-reconcile work flows through a staged executor that leases durable intents into bounded planner, hash, transfer (upload/download), and apply-delete stages under workgate/throttle caps instead of finishing one leased intent at a time. Every blocking provider call (remote stats and hash probes during planning, `begin_upload`/`begin_download`, transfer-session steps, remote deletes) runs on a small provider-job worker pool, never on the tick thread. Hashing a local file runs on the same workers, and so does every other read of a local file's content: the probe of a cloud deletion reads the local files whose size is the indexed size and whose modification time is not, and a download job reads the local file its payload displaces when the size of that file could match. The tick thread uses such a hash only for a file that still has the size and the modification time the worker saw; a file with no usable hash (larger than one hash step, changed since, unreadable) counts as changed, which keeps it. The reads of a deletion's probe stop when the throttle puts hashing on hold, and a deletion whose check stopped part of the way is tried again; it is not decided on the files nobody read. A file that a transfer writes is durable before it gets its name: its bytes are flushed to the drive first (`vapor_platform::fs_ops::make_durable`). On macOS the costly part of that flush is for the whole drive, so the files that are written at the same moment share one flush; each still waits for a flush that started after its own bytes reached the drive. The same holds for a discard: when the volume of a file refuses a trash folder, a worker copies the file to the trash of the runtime directory and removes the original, and the tick thread only renames. The tick loop dispatches jobs and harvests their outcomes, so provider RTT and a large file stall neither fs-event draining nor debounce nor IPC status, and the upload/download concurrency caps buy real parallel transfers. The calls outside the executor follow the same rule with one thread per call: the changes poll, each directory listing of the reconcile walk, the walk's comparison of a file a crash left set aside with the file at its name, and the cloud-root retry start on one tick and are harvested on a later one (the walk resumes at the directory whose listing landed). An expired changes cursor is dropped, the whole-scope reconcile that repairs the gap is queued, and the next poll is the baseline. No reconcile walk starts while the feed waits for a cursor (the first poll after a start, the baseline after an expiry or after a root that came back), so each listing of a walk is newer than the cursor and a change is in the walk or in the feed. The wait ends with the answer of that poll, whatever it is, and it does not apply to a provider with no feed. When the answer is a failure (the device is offline at the start), a walk may start with no cursor; the baseline that answers later queues one more whole-scope reconcile, which finds a change made between that walk and the baseline. A daemon profile's first cloud-root check runs on a worker at its first tick, and the run state is `starting` until it answers, so IPC answers at once. Transfers remain chunked `TransferSession`s, and each provider owns its chunk size: workers re-check the throttle gates and draw a byte grant from the bandwidth token bucket between steps, so a `Suspended` throttle hands the session back at its checkpoint instead of aborting it, and an empty bucket holds the session until the bucket's wait is over. A step that moves more than its grant (a provider's chunk has a least size, 256 KiB for a Google Drive resumable upload) leaves the bucket in debt for the difference, and the next grant waits until the refill has paid it. Cheap stage transitions chain within one tick (lease → plan, permit-acquire → first hash chunk, hash-complete → transfer dispatch), so a small file no longer pays a fixed tick of latency per pipeline stage; durable leasing orders by priority class (`state-schema-migrations.md` §Current schema) so reconcile backlog never starves fresh edits.
 13. A file present on one side only is not always a file to transfer. When the sync index has a row for it and the surviving copy is exactly what was last synced (the rsync quick check on that side, or the provider's hash), the other side deleted it while no daemon was watching, and the walk propagates that deletion: a `Delete` for a file gone from this device, an `ApplyRemoteDelete` (into the trash) for a file gone from the cloud. A surviving copy that changed since the last sync is kept and transferred instead, and a pair the index cannot vouch for is transferred. The same evidence rule holds for a deletion that the watcher reports: with no index row for the path, the planner keeps the cloud object and downloads it again, because Vapor never deletes a cloud object that it did not compare, and a file that is back when the deletion is planned drops the deletion. A modification time never decides that a deletion wins; the sync index is the only evidence. Both deletion kinds still pass the executor's own guard. A cloud file with no index row (another device added it to a folder that was deleted here) stays. Only an answer that names the path itself (the side of a `type-mismatch` to remove) stands in for the row. A whole-scope walk after a `reattach` or `recreate` answer runs with `reconcile.merge_without_deletions` set and transfers every one-sided file. The walk also removes the index rows of names that neither side holds any more (a file that left both sides while no daemon watched, the old spelling of a name that both sides respelled), unless the row was written after the cloud listing was asked for. Left in place, such a row would later vouch for a deletion that never happened: the file put back on this device would read as deleted in the cloud and go to the trash.
-14. A rename is recognised from the sync index, not from the watcher, which reports it as a delete and a create (a `Rename` intent for the destination on macOS). At the upload gate, a new path whose hash and size match an index row whose local file is gone becomes one `Provider::move_object` of that cloud object, and the index row moves with it; the stale delete of the old path then converges as a no-op. In the download planner, a new cloud object with the size and remote mtime of an index row whose local file is present and untouched is confirmed by hash (the backend's, or one probe) and applied as a local rename with no transfer, but only when the cloud has no object under the old name any more: a copy that kept its time (`cp -p`, a Finder duplicate) has the same size, time, and content, and it is downloaded as a second file. So that the create half is seen first, the deletion of a synced file waits one settle window while the create may still come, at most `MOVE_SETTLE_MAX_DEFERRALS` times: on its first planning while changes of the same side are not in the queue yet (local events inside their quiet window, or a feed that has more to hand over), and on every planning while a transfer that could be the new name is queued. The two halves of a rename are seen at the same moment, so when neither holds, nothing can turn the deletion into a move, and it proceeds at once. An upload whose bytes the cloud already holds completes without transferring. A change in only the spelling of a name, on a volume that folds case, is a rename too and reaches the other side as a move (§Directory and symlink semantics). On a provider that has an id for each object, a rename made in the cloud is not found this way at all: the provider reports it as one move, and the device renames the same file or folder (§A name or a place that the cloud changed). The move at the upload gate has one more case there. When the cloud has no object at the old name and the index holds an id for it, the object may have another name in the cloud that the feed has not said yet. The upload then waits one settle window, at most `MOVE_SETTLE_MAX_DEFERRALS` times, and the feed is polled at once: an upload at that moment would put the name of this device in the cloud as a second object.
+14. A rename is recognised from the sync index, not from the watcher, which reports it as a delete and a create (a `Rename` intent for the destination on macOS). At the upload gate, a new path whose hash and size match an index row whose local file is gone becomes one `Provider::move_object` of that cloud object, and the index row moves with it; the stale delete of the old path then converges as a no-op. A folder that got another name or place on this device does not go this way, file by file: it is one move of the cloud folder (§A name or a place that this device changed). In the download planner, a new cloud object with the size and remote mtime of an index row whose local file is present and untouched is confirmed by hash (the backend's, or one probe) and applied as a local rename with no transfer, but only when the cloud has no object under the old name any more: a copy that kept its time (`cp -p`, a Finder duplicate) has the same size, time, and content, and it is downloaded as a second file. So that the create half is seen first, the deletion of a synced file waits one settle window while the create may still come, at most `MOVE_SETTLE_MAX_DEFERRALS` times: on its first planning while changes of the same side are not in the queue yet (local events inside their quiet window, or a feed that has more to hand over), and on every planning while a transfer that could be the new name is queued. The two halves of a rename are seen at the same moment, so when neither holds, nothing can turn the deletion into a move, and it proceeds at once. An upload whose bytes the cloud already holds completes without transferring. A change in only the spelling of a name, on a volume that folds case, is a rename too and reaches the other side as a move (§Directory and symlink semantics). On a provider that has an id for each object, a rename made in the cloud is not found this way at all: the provider reports it as one move, and the device renames the same file or folder (§A name or a place that the cloud changed). The move at the upload gate has one more case there. When the cloud has no object at the old name and the index holds an id for it, the object may have another name in the cloud that the feed has not said yet. The upload then waits one settle window, at most `MOVE_SETTLE_MAX_DEFERRALS` times, and the feed is polled at once: an upload at that moment would put the name of this device in the cloud as a second object.
 15. The reconcile walk compares each file pair with the rsync quick check on **both** sides: a pair is converged when the sizes match, the local size and mtime are what the sync index recorded at the last transfer, and the remote size and mtime are what the index recorded from the provider at that transfer. A pair the index has no row for, or that fails either check, is verified once through the upload planner in two-way mode, which knows the last synced hash: identical content converges silently and records the row; a local copy still equal to the last synced hash means the change is remote-only and becomes a download; a remote copy still equal to it means the change is local-only and becomes a guarded overwrite; both moved is a keep-both conflict. The op-id tag on the remote is never taken as proof on its own that the remote is unchanged, because an in-place write keeps the tag on a filesystem; the remote quick check has to agree. The provider reports the remote mtime with every completed transfer (`TransferOutcome::remote_modified_at`).
 
 On macOS the throttle inputs are read from the host every second: system and daemon CPU load, power source, thermal state, Low Power Mode, resident and physical memory, and keyboard/pointer presence. On Linux they come from `/proc` and `/sys`: CPU load and memory, whether a battery is discharging, the hottest thermal zone against its trip points, and whether a graphical session exists at all (a headless host counts as idle). Disk pressure has no source on either OS yet and keeps its neutral default, as does Low Power Mode on Linux. The speed of the network interface is read on macOS only; it is the first estimate of the link capacity (§User resource budgets). Windows is not a shipping surface; its sampler returns static defaults and the daemon logs a warning at startup saying so. The daemon's startup log names the inputs the host feeds it.
@@ -202,7 +202,7 @@ mechanics and the "why":
 | Item | How Vapor treats it |
 | ---- | ------------------- |
 | Regular files | Fully synced, byte-for-byte, in both directions (following the configured sync direction). |
-| Folders | Containers, not synced objects: each side creates them automatically as the files inside them sync, and deleting a folder propagates. An empty folder does not appear on the other side. A folder that is renamed on this device goes to the cloud file by file, as moves of the cloud objects. A folder that is renamed in the cloud is one rename on this device where the provider has an id for it (Google Drive), and is worked file by file where it has none (`filesystem`). |
+| Folders | Containers, not synced objects: each side creates them automatically as the files inside them sync, and deleting a folder propagates. An empty folder does not appear on the other side. A folder that is renamed or moved on this device is one move of the cloud folder, on a provider that can move an object. A folder that is renamed in the cloud is one rename on this device where the provider has an id for it (Google Drive), and is worked file by file where it has none (`filesystem`). |
 | Ignored files | Anything matching the ignore rules never syncs in either direction: it can't be pulled down from the cloud, and it never causes a conflict. |
 | Conflicting edits | When both sides change the same file, both versions are kept: the other device's version stays next to the local one as a `~conflict-` copy until resolved. Nothing is ever silently overwritten. |
 | Symlinks | Never followed and never synced: a link could pull content from outside the sync root into scope, and cloud providers can't represent them faithfully. |
@@ -218,12 +218,14 @@ downloads create local parent directories, and the executor no-ops a
 directory upload intent outright ("directories materialize through their
 children"). The reconcile walk descends into directories but never emits
 an intent for the directory itself. Consequences: an **empty folder does
-not sync** in either direction, and a **folder rename/move on this
-device goes to the cloud child by child** rather than as one rename
-(data-safe, just not cheap): each file as a move of its cloud object
-where the backend can move one, else as a delete and an upload. A
-folder that the cloud renamed is one rename on this device where the
-provider has ids (§A name or a place that the cloud changed).
+not sync** in either direction. A folder that gets another name or
+place is still one step on the other side, because the engine pairs
+the two names from the sync index: one move of the cloud folder for a
+rename on this device (§A name or a place that this device changed),
+and one rename on this device for a rename in the cloud where the
+provider has ids (§A name or a place that the cloud changed). A folder
+that is not paired goes file by file: each file as a move of its cloud
+object where the backend can move one, else as a delete and an upload.
 Directory *deletions* do propagate
 (both directions, including strict-mirror removals). A folder that a
 cloud-side move or removal leaves empty on this device in `two-way` is
@@ -244,8 +246,8 @@ keeping every synced object content-shaped is what keeps the conflict,
 echo-suppression, and transfer machinery simple: folders cannot
 "conflict", and parent materialization is idempotent by construction.
 
-Two mechanics make the folder rename work with a file-only engine. A
-directory that *appears* locally (created, or renamed in from
+Two mechanics carry a folder that appears or disappears through a
+file-only engine. A directory that *appears* locally (created, or renamed in from
 elsewhere) arrives from the watcher as one event with no events for its
 children, so the runtime walks it and reports one `Created` event per
 file underneath, pruning ignored names the way the watcher bridge would;
@@ -286,7 +288,11 @@ for the rest, the same deferral a storm gets. A local directory that
 a directory recursively (that would destroy children the engine never
 compared against the index), so the delete planner lists the remote
 subtree and expands the intent into one guarded `Delete` per entry,
-deepest first, with the directory itself re-enqueued last. Each child
+deepest first, with the directory itself re-enqueued last. The entries
+keep the place in the queue that the deletion of the folder had: when
+a scan found the folder gone, they are planned with the uploads of
+that scan and not before them, so a file under a new name is looked at
+while the cloud object of its old name is still there. Each child
 delete keeps the usual rule (refused, and the newer remote content
 downloaded, when the remote changed since the last sync). A directory
 delete that still finds children waits while any of them has queued
@@ -530,6 +536,95 @@ index, and a file where the other side has a folder asks. A cloud
 rename of a folder that this device removed brings the folder back
 under its new name, because the index row of the old path is no
 evidence for a deletion at the new one.
+
+## A name or a place that this device changed
+
+A folder that gets another name, or moves into another folder, on this
+device becomes one move of the cloud folder: one `Provider::move_object`
+for the folder with everything in it. No file is sent, and none is
+removed and made again, so the folder keeps its id in the cloud and
+another device gets one rename (§A name or a place that the cloud
+changed). It holds on every provider that can move an object, with or
+without ids, in `two-way` and in `push-only`. A `pull-only` profile
+sends nothing. A file that is renamed alone is a move of its cloud
+object, as step 14 of §Local to remote says.
+
+**How the folder is found.** The watcher reports a renamed folder as a
+folder that left and a folder that came, and a scan after a stop of
+the daemon sees the same two. Two intents can pair the names, and both
+ask the sync index:
+
+- The deletion of the old name, when it is planned. It looks at the
+  folders next to the old name for the one that is new to the index
+  and holds what the index rows of the old name describe. It needs no
+  hash and no answer of the cloud, so it comes before any file of the
+  folder is looked at. It finds a folder that was renamed where it
+  was.
+- The first file under the new name that reaches the upload gate. The
+  index is asked for the same content at the same place under another
+  folder, and that folder is the old name when it is gone from this
+  device. It finds a folder that moved into another folder. The place
+  is part of the question, so a tree of many files with one content
+  (empty files) pairs as any other.
+
+The evidence is the one of a name that both sides changed: no index
+row is under the new folder, the old one is gone from this device, and
+the first 16 files of the index rows of the old name are under the new
+folder, each at the same place with the same size and time. A file
+among those 16 that changed or left means no pairing. So does a second
+folder that could be the one. A folder that an ignore rule hides, a
+folder on another volume, and index rows that were out of sight take
+part in none. The files of a pair are read one time: the answer is
+kept until an intent under one of the two folders completes, and the
+next file of the folder costs index reads only.
+
+**The move.** The pairing writes a row in `name_carries` (the index
+rows and the cloud object are under the old name, the folder of this
+device is under the new one) and does nothing else. An intent at or
+under either name then makes the move before it is planned, whichever
+is planned first, and the others wait for it. Three checks come before
+the request. No other intent is in work at or under one of the two
+names: such work was planned on the index rows as they are, and it
+records its outcome by its own path. No upload is on its way to the
+new name: it makes the folder in the cloud, and a move to a name that
+is taken is refused. And the evidence still holds, read one more time.
+
+The index rows move with the outcome of the move and never before it.
+The write that records the move also moves the rows and the ids of the
+folders, withdraws the deletions that wait under the old name and the
+uploads that wait under the new one, and queues one comparison of the
+folder. The comparison finds what the rename did not say: a file that
+changed is sent, a file that is new is sent, and a file that left is
+removed from the cloud on its index row, which followed the folder. A
+folder of many files costs one move and the listings of its folders.
+
+**When the folder does not move.** The cloud refuses the move when the
+new name is taken there, and when no folder is under the old name any
+more. The executor then removes the `name_carries` row, leaves the
+index rows where they are, and asks for a comparison of the folders
+that hold the two names. Each file goes on as a move of its own into
+the folder that has the name, and nothing is replaced. The same holds
+when an upload was on its way to the new name, and when the evidence
+no longer held. A pair that was given up is not tried again until the
+daemon starts again.
+
+**A stop of the daemon.** The `name_carries` row is durable. A daemon
+that stops before the move is made makes it after the next start. A
+daemon that stops after the cloud made the move, and before the write
+that records it, finds no folder under the old name at the next start.
+It gives the move up, and the comparison finds each file under the new
+name on both sides with no index row: it verifies each one time and
+transfers nothing. The rows of the old name describe a name that
+neither side holds, and are removed as such. They are never read as
+deletions of the files under the new name.
+
+**When the cloud changed the same folder.** A folder that the cloud
+removed is not under its old name, so the move is refused, and the
+files of this device go to the cloud under the new name: a rename is
+no deletion. A folder that the cloud gave another name is not under
+its old name either. The index rows stay, so the rule of §A name or a
+place that the cloud changed pairs the two names when the feed or a
+scan reports the rename of the cloud.
 
 ## Conflict handling
 
