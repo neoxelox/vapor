@@ -130,6 +130,10 @@ a default, not a ban.
 |---|---|
 | D16 | The Drive provider keeps the full `drive` scope, which the product needs. The Google client stays in Testing for now, with the owner as a tester, and no verification is asked from Google yet: the owner is the only user for a long time. A sign-in then ends after 7 days, and the owner accepts that for now. The verification path is decided again before other people use Vapor, so `core.md` P-5 stays open as a gate of general availability. One user is no reason for a lower bar of security, speed, or robustness (owner, 2026-11-29). |
 
+| D17 | In `pull-only`, the question about a cloud folder that is missing does not offer `recreate`. It offers to wait for the folder, and the user can change the path or the mode. An empty cloud folder would be the source of truth there, and the mirror would then move every file of the device folder to the trash (owner, 2026-11-29). D17 follows D9. |
+
+| D18 | The daemon takes an external secret command on macOS too: `VAPOR_SECRETS_COMMAND` names a program that keeps the secrets, as it does on Linux today. With no such variable, macOS keeps the login keychain. The daemon logs at each start which store it uses, and `vapor doctor` shows it, so a store that somebody set is never hidden. The e2e runner uses the command to give each sandbox a store of its own in memory: a keychain on the host cannot be made silent, because a write to a locked keychain asks the user (owner, 2026-11-29). D18 widens the rule of `AGENTS.md` §6 for macOS. |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

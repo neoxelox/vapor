@@ -4486,6 +4486,29 @@ impl DaemonRuntime {
             {
                 continue;
             }
+            // An answer about a sync root, earlier in this list, can
+            // have closed this one: it drops every question about a
+            // path of the folder before.
+            if self
+                .state_db
+                .decision(decision.id)?
+                .is_none_or(|current| current.applied_at.is_some())
+            {
+                continue;
+            }
+            // An answer about one path acts on that path. While the
+            // profile is on another local folder, the path is no part
+            // of it, and the answer waits: for the first folder set
+            // back, or for the answer about the root, which closes it.
+            if decision.scope == crate::state_db::DecisionScope::Path
+                && let (Some(path), Some(root)) = (
+                    decision.path.as_deref(),
+                    self.sync_scope.local_root.as_deref(),
+                )
+                && !path.starts_with(root)
+            {
+                continue;
+            }
             let choice = decision.choice.clone().unwrap_or_default();
             let summary = match (decision.kind.as_str(), choice.as_str()) {
                 (crate::type_mismatch::DECISION_KIND, choice) => {
@@ -4820,6 +4843,16 @@ impl DaemonRuntime {
         };
         let recreate = decision.kind == crate::root_identity::MISSING_DECISION_KIND;
         let device_id = self.device_id.clone();
+        // What started before the hold belongs to the folders that the
+        // profile had: a transfer that ends now would write an index
+        // row for a file of the folder before, a deletion that waits
+        // for its turn would go on from a row that the answer drops,
+        // and a scan in progress holds listings of the folder before.
+        // None of it goes on. The intents return to the queue, and the
+        // scan of the answer starts from nothing.
+        self.abort_and_release(now);
+        self.reconcile_walker = None;
+        self.whole_scope_rescan_wanted = false;
         let queue_went_too = match side {
             RootSide::Local => {
                 let root = self
@@ -4845,14 +4878,16 @@ impl DaemonRuntime {
             }
             RootSide::Cloud => {
                 // Rare and user-triggered: the one provider call the
-                // tick thread makes outside startup.
+                // tick thread makes outside startup. The root is
+                // ensured for `reattach` too: the provider works on the
+                // folder that it last ensured, and until it ensures the
+                // folder of the answer it has none (a profile that was
+                // composed on a replaced root) or the folder before.
                 let cloud_root = self.sync_scope.cloud_root.clone();
-                if recreate {
-                    self.app
-                        .provider()
-                        .ensure_cloud_root(cloud_root.as_str())
-                        .map_err(|error| error.message)?;
-                }
+                self.app
+                    .provider()
+                    .ensure_cloud_root(cloud_root.as_str())
+                    .map_err(|error| error.message)?;
                 let identity = self
                     .app
                     .provider()
@@ -4871,21 +4906,27 @@ impl DaemonRuntime {
                         crate::root_identity::merge_after_an_answer(state_db, now)
                     })
                     .map_err(|error| error.to_string())?;
-                self.cloud_root_ready = true;
                 false
             }
         };
+        // The steps that can still fail come before the hold lifts: an
+        // answer that is tried again must find the profile held, with
+        // nothing leased in between.
+        self.state_db
+            .recover_leased(now)
+            .map_err(|error| error.to_string())?;
         self.forget_the_outage()
             .map_err(|error| error.to_string())?;
-        self.root_hold = None;
         // The answer settles the root: a second question about it, left
         // by a start that came between the answer and this tick, has
         // nothing to ask.
         self.withdraw_root_questions(side, now)
             .map_err(|error| format!("{error:?}"))?;
-        self.local_root_changed |= side == RootSide::Local;
         self.enqueue_startup_reconstruction_reconcile(now)
             .map_err(|error| format!("{error:?}"))?;
+        self.root_hold = None;
+        self.cloud_root_ready |= side == RootSide::Cloud;
+        self.local_root_changed |= side == RootSide::Local;
         self.restore_run_state_after_root_recovery("sync root reattached");
         Ok(format!(
             "{} the {} root; merging without deletions, from an empty sync index{}",
@@ -7583,6 +7624,125 @@ mod tests {
             std::fs::read(&in_the_cloud).expect("still in the cloud"),
             b"synced before"
         );
+    }
+
+    #[test]
+    fn an_answer_about_a_root_leaves_nothing_in_flight_and_loses_no_intent() {
+        // A transfer that started before the hold belongs to the folders
+        // that the profile had. When the user answers, it must not go
+        // on: its end would write an index row for a file of the folder
+        // before. Its intent goes back to the queue.
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // A link that carries about 31 bytes each second: an upload
+        // starts and then holds at its checkpoint for as long as the
+        // test needs it in flight.
+        fixture.runtime.pin_link_capacity_kbps(1);
+        fixture.tick(6_000);
+        let slow = fixture.watch_root.join("slow.bin");
+        std::fs::write(&slow, vec![7_u8; 64 * 1024]).expect("a file");
+        fixture.record_local_event(&slow, FsEventKind::Created, fixture.now_ms);
+        let in_flight = |fixture: &BidirectionalFixture| {
+            !fixture
+                .runtime
+                .staged_executor
+                .active_intent_ids()
+                .is_empty()
+        };
+        let mut started = false;
+        for _ in 0..10 {
+            fixture.tick(1_500);
+            if in_flight(&fixture) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "the upload is in flight");
+        assert!(!fixture.cloud_root.join("slow.bin").exists());
+
+        // Another folder at the path of the cloud root, and the answer.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        std::fs::create_dir_all(&fixture.cloud_root).expect("empty folder");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-replaced decision is open");
+        assert!(
+            in_flight(&fixture),
+            "the upload is still held when the user answers"
+        );
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "reattach", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        // The tick that applies the answer ends what was in flight. The
+        // intent is in the queue again, and the same tick may start it
+        // anew: against the folder of the answer.
+        let report = fixture.tick(250);
+        assert_eq!(report.completed_intents, 0, "{report:?}");
+        assert!(
+            !fixture
+                .runtime
+                .state_db()
+                .queued_kinds_at(&slow)
+                .expect("queue")
+                .is_empty(),
+            "the intent of the transfer is not lost"
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            0,
+            "no row was written for the transfer that started before the answer"
+        );
+        // The transfer starts again, into the folder of the answer: its
+        // staging file is there. The one that was in flight wrote into
+        // the folder before.
+        let staging_in_the_new_folder = |fixture: &BidirectionalFixture| {
+            std::fs::read_dir(&fixture.cloud_root)
+                .expect("list")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(constants::provider::TEMP_FILE_PREFIX)
+                })
+        };
+        let mut started_again = staging_in_the_new_folder(&fixture);
+        for _ in 0..6 {
+            if started_again {
+                break;
+            }
+            fixture.tick(1_500);
+            started_again = staging_in_the_new_folder(&fixture);
+        }
+        assert!(
+            started_again,
+            "the transfer that was in flight went on, and none started for the new folder"
+        );
+
+        // A link that carries more: the file reaches the new folder.
+        fixture.runtime.pin_link_capacity_kbps(100_000);
+        fixture.converge(60);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("slow.bin")).expect("uploaded"),
+            vec![7_u8; 64 * 1024]
+        );
+        assert!(slow.is_file());
     }
 
     #[test]

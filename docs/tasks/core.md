@@ -353,9 +353,11 @@ a task costs a user.
       names no folder. It takes two answers, and the trash keeps the
       files for the retention time. Two ways to fix it: offer no
       `recreate` in `pull-only`, or keep it with a true text that
-      warns of an action that removes the files of the device. The
-      choice is the owner's. Older than 2026-11-29; seen with the
-      test account.
+      warns of an action that removes the files of the device.
+      Decided: owner, 2026-11-29: no `recreate` in `pull-only`. The
+      question offers to wait, and the user can change the path or
+      the mode (`docs/specs/2026-11-29-core-cli-round-four.md`). Not
+      built yet. Older than 2026-11-29; seen with the test account.
 
 ## Providers
 

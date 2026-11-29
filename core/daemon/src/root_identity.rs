@@ -124,9 +124,12 @@ pub fn settle_local_path(
         return Ok(false);
     };
     let recorded = recorded_place(state_db, RootSide::Local)?;
-    let moved = recorded.as_deref().is_some_and(|recorded| {
-        recorded != text && !crate::sync_directories::local_roots_are_one(Path::new(recorded), root)
-    });
+    // The text decides, and not whether the two name one folder: the
+    // rows are keyed by the text of the path. The same folder under
+    // another spelling (a root whose capitals changed on a volume that
+    // folds case, a link where the folder was) leaves every row under
+    // a path that nothing reads.
+    let moved = recorded.as_deref().is_some_and(|recorded| recorded != text);
     state_db.in_one_write(|state_db| {
         if moved {
             let (rows, intents) = state_db.forget_the_local_folder(now)?;
@@ -805,6 +808,14 @@ mod tests {
         assert!(settle_local_path(&mut state_db, &second, at(4)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 0);
+        // Another spelling of the path is another path for the rows,
+        // also where the volume takes both for one folder.
+        let respelled = second.with_file_name("SECOND");
+        seed_index_and_queue(&mut state_db, &second.join("a.txt"));
+        assert!(settle_local_path(&mut state_db, &respelled, at(5)).expect("settle"));
+        assert_eq!(state_db.sync_index_count().expect("count"), 0);
+        assert_eq!(state_db.queue_depth().expect("depth"), 0);
+        assert!(settle_local_path(&mut state_db, &second, at(5)).expect("settle"));
         let open: Vec<i64> = state_db
             .decisions(false)
             .expect("decisions")

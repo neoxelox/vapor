@@ -5213,6 +5213,112 @@ mod tests {
     }
 
     #[test]
+    fn reattach_of_a_cloud_folder_that_exists_syncs_with_that_folder_at_once() {
+        use crate::clock::Clock as _;
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("cloud-c")).expect("a folder that exists");
+        std::fs::write(profile.path("cloud-c/theirs.txt"), b"theirs").expect("its file");
+        profile.set_folders("home", "cloud-c");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (cloud)")));
+        // A check of the roots just ran, so the next one is 15 seconds
+        // away. A provider that only took the folder of the answer at
+        // that check would sync nothing with it until then.
+        profile.clock.advance(Duration::from_secs(16));
+        profile.clock.advance_system(Duration::from_secs(16));
+        profile.multi.tick_all(profile.clock.now_system());
+
+        profile.answer("root-replaced", "reattach");
+        for _ in 0..10 {
+            profile.clock.advance(Duration::from_secs(1));
+            profile.clock.advance_system(Duration::from_secs(1));
+            profile.multi.tick_all(profile.clock.now_system());
+        }
+        assert!(
+            profile.path("cloud-c/first.txt").is_file()
+                && profile.path("home/theirs.txt").is_file(),
+            "the two sides merge in the ticks after the answer"
+        );
+        assert!(profile.runs());
+        assert_eq!(profile.database().failed_depth().expect("failed"), 0);
+        assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[test]
+    fn an_answer_about_a_path_of_the_folder_before_is_never_applied_there() {
+        use crate::clock::Clock as _;
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        std::fs::write(profile.path("home/later.txt"), b"later").expect("a second file");
+        // A question about one path of the first folder, as the engine
+        // asks it: the answer `prefer-cloud` moves the local side to
+        // the trash.
+        let ask_about = |profile: &ChangingProfile, name: &str| {
+            let path = profile.indexed("home", name);
+            profile
+                .database()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&path),
+                    "?",
+                    &crate::type_mismatch::options(false, true),
+                    &serde_json::json!({ "local": "file", "cloud": "directory" }),
+                    profile.clock.now_system(),
+                )
+                .expect("decision")
+        };
+        let prefer_cloud = |profile: &ChangingProfile, id: i64| {
+            profile
+                .database()
+                .resolve_decision(
+                    id,
+                    crate::type_mismatch::OPTION_PREFER_CLOUD,
+                    profile.clock.now_system(),
+                )
+                .expect("resolve");
+        };
+        // One question is older than the question about the root, and
+        // one is newer: the answers are applied newest first.
+        let older = ask_about(&profile, "first.txt");
+        profile.set_folders("moved", "cloud-a");
+        assert!(profile.tick_until(|profile| {
+            profile
+                .open_questions()
+                .contains(&"root-replaced (local)".to_string())
+        }));
+        let newer = ask_about(&profile, "later.txt");
+
+        // Answered while the profile is on the other folder: the paths
+        // are no part of it, and nothing happens to them.
+        prefer_cloud(&profile, older);
+        prefer_cloud(&profile, newer);
+        for _ in 0..5 {
+            profile.tick();
+        }
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("home/later.txt").is_file());
+
+        // The answer about the root closes both, and neither is applied
+        // in the tick that drops them.
+        profile.answer("root-replaced", "reattach");
+        assert!(profile.tick_until(|profile| profile.runs()));
+        for _ in 0..5 {
+            profile.tick();
+        }
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("home/later.txt").is_file());
+        let database = profile.database();
+        assert!(
+            database
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty()
+        );
+        assert!(profile.open_questions().is_empty());
+        profile.holds_nothing_of("home");
+    }
+
+    #[test]
     fn a_cloud_root_of_an_older_build_is_not_read_as_a_folder_that_the_user_set() {
         let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
         // What an older build left: the identities, and no place.

@@ -201,6 +201,10 @@ pub struct DurableStateDb {
     /// A batch is open ([`Self::begin_batch`]): every write since then
     /// is part of one transaction, which [`Self::commit_batch`] ends.
     batch_open: bool,
+    /// A part of the open batch failed and could not be taken back
+    /// alone ([`Self::in_one_write`]): the commit of the batch refuses,
+    /// so nothing of it lands.
+    batch_poisoned: bool,
 }
 
 /// One write of several statements that lands whole or not at all: a
@@ -353,6 +357,7 @@ impl DurableStateDb {
             connection,
             one_spelling: Default::default(),
             batch_open: false,
+            batch_poisoned: false,
         })
     }
 
@@ -367,6 +372,7 @@ impl DurableStateDb {
             connection,
             one_spelling: Default::default(),
             batch_open: false,
+            batch_poisoned: false,
         })
     }
 
@@ -395,6 +401,14 @@ impl DurableStateDb {
     pub fn commit_batch(&mut self) -> Result<(), StateDbError> {
         if self.batch_open {
             self.batch_open = false;
+            if std::mem::take(&mut self.batch_poisoned) {
+                let _ = self.connection.execute_batch("ROLLBACK");
+                self.one_spelling.get_mut().clear();
+                return Err(StateDbError::InvalidStateValue(
+                    "a part of the batch could not be taken back, so none of it was saved"
+                        .to_string(),
+                ));
+            }
             if let Err(error) = self.connection.execute_batch("COMMIT") {
                 if !self.connection.is_autocommit() {
                     let _ = self.connection.execute_batch("ROLLBACK");
@@ -423,26 +437,38 @@ impl DurableStateDb {
         // The writes inside take the open transaction for a batch, so
         // none of them starts one of its own.
         self.batch_open = true;
-        let outcome = writes(self);
+        // A panic in the writes must not leave half of them behind: the
+        // tick that catches it commits its batch.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writes(self)));
         self.batch_open = in_batch;
-        let end = match (outcome.is_ok(), in_batch) {
+        let landed = matches!(outcome, Ok(Ok(_)));
+        let end = match (landed, in_batch) {
             (true, true) => "RELEASE one_write",
             (true, false) => "COMMIT",
             (false, true) => "ROLLBACK TO one_write; RELEASE one_write",
             (false, false) => "ROLLBACK",
         };
         let ended = self.connection.execute_batch(end);
-        if outcome.is_err() || ended.is_err() {
+        if !landed || ended.is_err() {
             // The memo holds answers that the lost writes gave.
             self.one_spelling.get_mut().clear();
         }
-        if let Err(error) = ended {
-            if !in_batch && !self.connection.is_autocommit() {
+        if ended.is_err() {
+            if in_batch {
+                // The writes could not be taken back alone, so the
+                // batch must not land with them: its commit fails.
+                self.batch_poisoned = true;
+            } else if !self.connection.is_autocommit() {
                 let _ = self.connection.execute_batch("ROLLBACK");
             }
-            return outcome.and(Err(error.into()));
         }
-        outcome
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(outcome) => match ended {
+                Ok(()) => outcome,
+                Err(error) => outcome.and(Err(error.into())),
+            },
+        }
     }
 
     /// Makes the commit of the batch that is open fail, as a full drive
@@ -2986,11 +3012,19 @@ impl DurableStateDb {
     /// run: every path of a profile is inside its local root. Returns
     /// how many went.
     pub fn discard_queued_outside(&mut self, root: &Path) -> Result<usize, StateDbError> {
-        let (lower, upper) = rows_under_bounds(root)?;
+        let root = path_to_text(root)?;
+        // A root that is a whole volume ends in a separator already
+        // (`/`, `C:\`), and one more would name no path under it.
+        let mut under = root.clone();
+        if !under.ends_with(std::path::MAIN_SEPARATOR) {
+            under.push(std::path::MAIN_SEPARATOR);
+        }
+        let mut after = under.clone();
+        after.push(char::MAX);
         let changed = self.connection.execute(
             "DELETE FROM queue_intents
-             WHERE path_text != ?1 AND NOT (path_text >= ?2 AND path_text < ?3)",
-            params![path_to_text(root)?, lower, upper],
+             WHERE path_text != ?1 AND NOT (path_text > ?2 AND path_text < ?3)",
+            params![root, under, after],
         )?;
         Ok(changed)
     }
@@ -3945,10 +3979,76 @@ mod tests {
                 state_db.forget_the_local_folder(at).map(|_| ())
             })
             .expect("write");
+        // A panic in the middle takes its writes back too: the tick
+        // that catches it commits the batch.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state_db.in_one_write(|state_db| -> Result<(), StateDbError> {
+                state_db.set_state("four", "1", at)?;
+                panic!("in the middle of the writes");
+            })
+        }));
+        assert!(panicked.is_err());
         state_db.commit_batch().expect("commit");
         assert!(state_db.state("of-the-tick").expect("read").is_some());
         assert!(state_db.state("two").expect("read").is_none());
         assert!(state_db.state("three").expect("read").is_some());
+        assert!(state_db.state("four").expect("read").is_none());
+        // The database takes a batch and a write of its own again.
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("five", "1", at).expect("write");
+        state_db.commit_batch().expect("commit");
+        assert!(state_db.state("five").expect("read").is_some());
+    }
+
+    #[test]
+    fn the_intents_outside_a_local_root_go_and_the_ones_inside_stay() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let separator = std::path::MAIN_SEPARATOR_STR;
+        let queue = |state_db: &mut DurableStateDb, path: &Path| {
+            state_db
+                .enqueue_intent(path, PendingIntentKind::Upload, at)
+                .expect("intent");
+        };
+        let queued = |state_db: &DurableStateDb, path: &Path| {
+            !state_db.queued_kinds_at(path).expect("queue").is_empty()
+        };
+
+        // A folder: itself and what is under it stay. A folder next to
+        // it whose name starts the same way is another folder.
+        let root = PathBuf::from(format!("{separator}home{separator}Docs"));
+        let inside = [
+            root.clone(),
+            root.join("a.txt"),
+            root.join("sub").join("b.txt"),
+            root.join("año").join("ß.txt"),
+        ];
+        let outside = [
+            PathBuf::from(format!("{separator}home{separator}Docs2{separator}c.txt")),
+            PathBuf::from(format!("{separator}home{separator}Docs-old")),
+            PathBuf::from(format!("{separator}home{separator}Other{separator}d.txt")),
+        ];
+        for path in inside.iter().chain(&outside) {
+            queue(&mut state_db, path);
+        }
+        assert_eq!(state_db.discard_queued_outside(&root).expect("discard"), 3);
+        for path in &inside {
+            assert!(queued(&state_db, path), "{} went", path.display());
+        }
+        for path in &outside {
+            assert!(!queued(&state_db, path), "{} stayed", path.display());
+        }
+
+        // A root that is a whole volume ends in a separator: every path
+        // of the volume is under it, and nothing goes.
+        let volume = PathBuf::from(separator);
+        assert_eq!(
+            state_db.discard_queued_outside(&volume).expect("discard"),
+            0
+        );
+        for path in &inside {
+            assert!(queued(&state_db, path), "{} went", path.display());
+        }
     }
 
     #[test]

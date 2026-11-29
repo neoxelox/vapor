@@ -943,6 +943,22 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   deleted on one side while the profile held comes back. Everything
   that an answer writes to the state database is one write, so no
   start finds a new identity next to the index of the folder before.
+- **Nothing that started before an answer goes on after it.** A
+  transfer that was in flight when the root changed belongs to the
+  folders that the profile had: its end would write an index row for a
+  file of the folder before. A scan in progress holds listings of that
+  folder. The tick that applies an answer ends both. The intents of
+  the transfers return to the queue and start again against the
+  folders of the answer, and the scan of the answer starts from
+  nothing. A provider call that is already on its way cannot be called
+  back. For the cloud side the answer also has the provider take the
+  folder that is at the path now, in the same tick: until then a
+  provider works on the folder that it took last.
+- **An answer about one path waits while the profile is on another
+  local folder.** Such an answer acts on that path (a file that goes
+  to the trash, a deletion in the cloud), and the path is no part of
+  the profile then. It is applied when the first folder is set back,
+  and closed unapplied when the user answers for the new folder.
 - **A local folder at another path takes the queue with it.** The
   sync index and the queue hold full paths. When the local root of a
   profile is at another path than the adopted one, every row and
@@ -958,7 +974,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   removed then, because it names paths outside the folder that the
   profile has. When the user moved the adopted folder itself to the
   new path, marker and all, no question opens, and the index and the
-  queue go when the profile finds its folder there. An answer about
+  queue go when the profile finds its folder there. The text of the
+  resolved path decides, because the rows are keyed by it: the same
+  folder under another spelling (a root whose capitals changed on a
+  volume that folds case) is another path for every row. An answer about
   another folder at the same path keeps the queue, minus the
   deletions: its paths are still paths of the profile.
 - **The outage is forgotten.** A root going away looks like deletions

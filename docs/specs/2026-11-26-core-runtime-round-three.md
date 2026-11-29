@@ -356,8 +356,9 @@ Verification of this build:
   commit (`de1be01`) and pass on this build. With slow uploads the
   base daemon queued the wrong deletions and planned them only after
   the uploads, so S98 uses a cloud volume with no room, which parks
-  the uploads. On the final tree 90 scenarios pass and 2 are skipped
-  on the contributor Mac.
+  the uploads. On the final tree, after the rebase on two changes of
+  other lanes, 92 scenarios pass and 2 are skipped on the contributor
+  Mac.
 - The soak, with the seed and the flags of the builds before
   (`--seed 4217 --duration 15m --faults all --throttle walk`): 12
   phases, 794 operations, 19 faults, no violation.
@@ -375,6 +376,25 @@ Verification of this build:
   the account.
 - Not run: Tier VM as a suite. No file of the app or of the installer
   changed.
+
+### The review of this change
+
+One reviewer on another model family read the answers and the drop of
+the index on 2026-11-29, in pull request #32. It gave eight findings,
+and each one was checked against the code before it was acted on. Two
+more areas (the check of the cloud root, and the scenarios, tests, and
+documents) were read after that; the pull request holds their result.
+
+| Finding | Verdict |
+|---|---|
+| `reattach` for the cloud root did not make the provider take the folder of the answer. The provider worked on the folder that it took last: on Google Drive the folder before, for up to 15 seconds. The scan of the answer then wrote index rows for that folder, and a later scan moved those files of the device to the trash. A profile that was composed on a replaced root had no folder at all in that time. | Fixed. The answer has the provider take the folder (`reattach_of_a_cloud_folder_that_exists_syncs_with_that_folder_at_once`). The fault is older than this change. |
+| Work that was in flight before the hold went on after the answer: a transfer could write an index row for a file of the folder before, and a deletion that waited for its turn went on from a row that the answer dropped. | Fixed. The answer ends what is in flight, and the intents return to the queue (`an_answer_about_a_root_leaves_nothing_in_flight_and_loses_no_intent`). A provider call that is on its way cannot be called back. |
+| A local root that ends in a separator (`/`, a drive root on Windows) lost every queued intent at each start. | Fixed (`the_intents_outside_a_local_root_go_and_the_ones_inside_stay`). |
+| An answer about one path of the folder before was applied after the answer about the root had closed it, because the answers of a tick are read one time. An answer given while the profile was on another folder acted on a path outside it. | Fixed. An answer about a path waits while the path is outside the local folder, and each answer is read again before it is applied (`an_answer_about_a_path_of_the_folder_before_is_never_applied_there`). |
+| The same folder under another spelling of its path (a root whose capitals changed, a link where the folder was) kept index rows that nothing reads, and lost its queue. | Fixed. The text of the resolved path decides that the folder is at another path (the unit test of the drop has the case). |
+| A panic inside the one write of an answer left its writes for the tick to commit. A part that could not be taken back alone stayed in the batch. | Fixed. A panic takes the writes back, and a batch with such a part does not commit (`writes_made_as_one_write_land_together_or_not_at_all`). The second case has no test of its own. |
+| The hold lifted before the last steps of the answer that can fail. | Fixed by their order. No test of its own. |
+| A scan that was in progress when the hold began went on after the answer, with listings of the folder before. | Fixed. The answer drops it, and its own scan starts from nothing. No test of its own. |
 
 ## The review of the pull request
 
