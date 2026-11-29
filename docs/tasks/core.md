@@ -216,6 +216,25 @@ a task costs a user.
       state database, and judge the pair from them before the profile
       is composed. Open point 9 of the spec
       `docs/specs/2026-11-26-core-runtime-round-three.md`.
+- [ ] E-77 One writer gets a conflict copy after a kill of the
+      daemon. A daemon that is killed after an upload landed, and
+      before it stored the outcome, finds its own write in the cloud
+      at the next start: the object carries an op-id of this device
+      and this profile that the index row does not hold. When the user
+      saved the file again by then (while no daemon ran, or in the
+      seconds after the start), both sides differ from the index row,
+      and the engine keeps both: the newest save becomes a copy named
+      after this device, and the name gets the save before it. Nothing
+      is lost, and nobody else wrote. A run with the Google Drive test
+      account (one device that saves, 369 saves, 15 kills of the
+      daemon) left 15 such copies, and for 12 of 21 files the name
+      held the save before the last one. The check of the provider for
+      a replaced version made no copy in that run. To close it, the
+      engine has to know that the cloud content is what its own upload
+      sent, and then send the newer save over it as a guarded
+      overwrite. The tag alone does not say it: a program that keeps
+      the tag can have written the object since (P-12). Found by the
+      run with the account, 2026-11-29.
 
 ## Providers
 
@@ -346,8 +365,16 @@ a task costs a user.
       tag: the cloud object carries an op-id of this device and this
       profile that the index row does not hold. The engine tells the
       provider (`note_unrecorded_write`), whatever the local file
-      holds, and the provider owes the check from there. What is still
-      open:
+      holds, and the provider owes the check from there. Closed on
+      2026-11-29: a list with no version of the upload, a base that is
+      listed after the upload, a check that runs late, the place of a
+      late copy, the time of a slow commit (the upload reports its
+      check before the commit), the order of the checks of one file
+      across a stop, and a tag that came from a move. The limits of
+      the Drive API and what a database that is set aside drops are in
+      `data-flow.md` (§The check after a Google Drive overwrite) and
+      `provider-onboarding.md` (§What the Drive version list says).
+      What is still open:
       - The object was written again before this device started. When
         another device that runs Vapor wrote it, its tag replaced the
         tag of this device: nothing marks the lost write, and no check
@@ -356,40 +383,7 @@ a task costs a user.
         this device, and finds a replaced version only in the 50
         seconds before that content. In both cases a version that the
         lost write replaced unseen is only in the version history of
-        the file in Google Drive. A move of this device tags the
-        object too: when the step whose outcome was lost was a move,
-        and the content came from another writer, the check takes that
-        content for a write of this device and can keep a copy of a
-        version that nobody lost.
-      - The check finds a write of the same moment by its time. A
-        writer can set the time of its version (Drive for desktop sets
-        the time the file has on its disk): a write that lands inside
-        the round trip of an upload's commit with a time of another
-        day is not found. A replaced version that its writer dated
-        later than the upload's own (a clock that is ahead) is listed
-        after it, and the check then finds no base and ends. The check
-        also ends when the list does not hold the upload's own version
-        yet; the runs with the account never saw the list lag a write,
-        and nothing else says that it cannot. `files.version` grows by
-        2 or 3 for one overwrite and by 5 to 7 for two, so it does not
-        tell a second writer.
-      - A check that runs late reads the wrong holder of the name. The
-        check takes the content that holds the name when it runs for
-        the write that won. After a stop of the daemon and one more
-        save of the file, that content is a later one: the version
-        that won is then kept as a copy (one copy too many), and the
-        version of this device is not kept when the write that won
-        came from a program other than Vapor.
-      - A copy that is made late goes to the folder and under the name
-        that the file had at the upload. A file or a folder that moved
-        since (up to 30 days) leaves the copy at the old place, which
-        can be outside the synced folder now. A file that is in the
-        trash is not told apart either.
-      - Nobody measured the commit of a write with no recorded
-        outcome, so 10 seconds stand for it. A replaced version whose
-        time is more than 50 seconds before the time of the write, or
-        more than 11 seconds after it, is not found. A commit takes
-        that long for a last chunk on a slow link.
+        the file in Google Drive.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the
@@ -398,11 +392,6 @@ a task costs a user.
         so the other device's edit is only in the version history
         until that device polls: a device that goes to sleep right
         after its upload keeps the copy waiting.
-      - A state database that is set aside (another schema version,
-        damage) takes the stored records with it, and their checks
-        are not made. It takes the index rows too, so the engine has
-        no base for a write with no recorded outcome and makes no
-        call.
       - A profile that is composed again in a running daemon (a
         change of its settings, a retry after a failure) gets a new
         provider, and that provider takes the stored records. A poll
@@ -410,13 +399,21 @@ a task costs a user.
         both copy the same version in that moment, Drive holds two
         files of one name: one syncs, and the other is reported as a
         duplicate. Reasoned from the code; no run showed it.
-      - After a stop the provider knows what the uploads of the
-        checks it gets back wrote, and nothing of the other uploads.
-        Three saves of one file by this device inside one moment,
-        with the checks of the last two ended and the first still
-        waiting at the stop: the check of the first then reads the
-        middle save as a write of another device and keeps it as a
-        copy. No data is lost.
+      - A slow commit that left no record. The daemon stores the
+        record that an upload reports before its commit at the end of
+        the tick. A tick whose writes the database did not take, or a
+        tick that ends later than the commit lands in a daemon that
+        is then killed, leaves none, and 10 seconds stand for the
+        commit. A version that a slower commit replaced unseen is
+        then only in the version history of the file in Google Drive.
+        Reasoned from the code; no run showed it.
+      - A file that moves between two tries of one copy, across a
+        stop. The daemon made the copy next to the file and stopped
+        before it stored the end of the record, and the file got
+        another folder or another name before the next start. The
+        check then looks for the copy where the file is now, finds
+        none, and makes a second one there. No data is lost. Found
+        while the place of a late copy was built, 2026-11-29.
 - [ ] P-5 Decide the Google verification path. The `drive` scope is
       restricted: Google requires app verification and a yearly
       security assessment before more than 100 users can sign in, and a

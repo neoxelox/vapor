@@ -7,6 +7,12 @@ for each fact: what the provider takes for true, and what Drive did.
   <command that prints the sign-in> | drive_probe.py
   <command that prints the sign-in> | drive_probe.py race [rounds]
   <command that prints the sign-in> | drive_probe.py extra
+  <command that prints the sign-in> | drive_probe.py measure order
+  <command that prints the sign-in> | drive_probe.py measure lag [rounds]
+  <command that prints the sign-in> | drive_probe.py measure commit [rounds]
+  <command that prints the sign-in> | drive_probe.py measure slow [seconds]
+  <command that prints the sign-in> | drive_probe.py measure marker
+  <command that prints the sign-in> | drive_probe.py measure place
   <command that prints the sign-in> | drive_probe.py cloud touch <path>
   <command that prints the sign-in> | drive_probe.py cloud rename <path> <name>
   <command that prints the sign-in> | drive_probe.py cloud move <path> <folder>
@@ -21,7 +27,16 @@ for each fact: what the provider takes for true, and what Drive did.
 about each round. `extra` prints things no code depends on: the time
 of a version whose upload session opened long before its bytes went,
 the entries the changes feed has for a folder, and whether the older
-API version has a conditional write of content. `cloud` changes one
+API version has a conditional write of content. `measure` prints
+figures and facts that the check for a replaced version goes by, one
+line of JSON for each: the order of the list of a file's versions and
+what a version says of the time Drive committed it (`order`), how soon
+a version is in that list after the answer of its commit (`lag`), how
+long a commit takes from the last look at the file to its answer
+(`commit`), the same with a body that takes `seconds` to send, as on a
+slow link (`slow`), a second property that a move writes next to the
+tag (`marker`), and what a read says of a file that moved or whose
+folder is in the trash (`place`). `cloud` changes one
 file of a synced folder as another program does, to see what Vapor
 makes of it: a new time with no new bytes, a new name, another folder,
 new bytes with a time of the writer's choice, new bytes at the moment
@@ -38,6 +53,7 @@ the account at the end. Only for the dedicated test account.
 """
 import calendar
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -545,6 +561,350 @@ def f_copy(root):
          f"status {status}; name {back.get('name')!r}; checksum equal: {back.get('md5Checksum') == md5(data)}")
 
 
+MEASURE_FIELDS = FILE_FIELDS + ",headRevisionId,version"
+
+
+def out(kind, **facts):
+    """One measured fact, as a line of JSON."""
+    print(json.dumps({"measure": kind, **facts}), flush=True)
+
+
+def http_date_ms(text):
+    return calendar.timegm(time.strptime(text, "%a, %d %b %Y %H:%M:%S GMT")) * 1000 if text else None
+
+
+def overwrite_timed(file_id, content, metadata=None):
+    meta = metadata if metadata is not None else {"appProperties": {"vaporOpId": "probe-" + os.urandom(4).hex()}}
+    headers, body = multipart(meta, content)
+    status, answer_headers, raw = call("PATCH", f"{UPLOAD}/files/{file_id}?uploadType=multipart&fields={MEASURE_FIELDS}", headers, body)
+    if status >= 300:
+        raise RuntimeError(f"overwrite answered {status}: {raw[:300]!r}")
+    return json.loads(raw), answer_headers
+
+
+def all_revisions(file_id, fields="*"):
+    return js("GET", f"{API}/files/{file_id}/revisions?pageSize=1000&fields={fields}").get("revisions", [])
+
+
+def m_order(root):
+    """Which order the list has, and whether anything in a version says
+    when Drive committed it."""
+    doc = create(root, "order.txt", b"v0 base\n")
+    written = [("v0 base", js("GET", f"{API}/files/{doc['id']}?fields=headRevisionId")["headRevisionId"], None)]
+    plan = [
+        ("v1 server time", None),
+        ("v2 server time", None),
+        ("v3 dated 2001", "2001-01-01T00:00:00.000Z"),
+        ("v4 server time", None),
+        ("v5 dated 2031", "2031-01-01T00:00:00.000Z"),
+        ("v6 server time", None),
+        ("v7 dated one hour ago", time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 3600))),
+        ("v8 dated five minutes ahead", time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 300))),
+        ("v9 server time", None),
+    ]
+    for label, when in plan:
+        meta = {"appProperties": {"vaporOpId": "probe-order"}}
+        if when:
+            meta["modifiedTime"] = when
+        answer, _ = overwrite_timed(doc["id"], (label + "\n").encode(), meta)
+        written.append((label, answer.get("headRevisionId"), answer.get("modifiedTime")))
+        time.sleep(1.2)
+    revs = all_revisions(doc["id"])
+    by_id = {rid: label for label, rid, _ in written}
+    listed = [by_id.get(r["id"], "?") for r in revs]
+    commit_order = [label for label, _, _ in written]
+    ids_in_commit_order = [rid for _, rid, _ in written]
+    times = [r.get("modifiedTime") for r in revs]
+    out("order.fields", fields_of_a_version=sorted(set().union(*[set(r) for r in revs])))
+    out("order.listed", listed=listed, times=times)
+    out("order.by_time", sorted_by_time=times == sorted(times), same_as_commit_order=listed == commit_order)
+    out("order.ids", ids_grow_with_the_commit=ids_in_commit_order == sorted(ids_in_commit_order),
+        ids_fall_with_the_commit=ids_in_commit_order == sorted(ids_in_commit_order, reverse=True),
+        id_lengths=sorted({len(i) for i in ids_in_commit_order}),
+        an_answer_names_its_own_version=all(rid in {r["id"] for r in revs} for rid in ids_in_commit_order))
+    out("order.answer_times", answered=[when for _, _, when in written])
+    head = js("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+    out("order.head", head_is=by_id.get(head.get("headRevisionId"), "?"), file_time=head.get("modifiedTime"), version=head.get("version"))
+    # The default list, with no `fields`, and a single version.
+    plain = js("GET", f"{API}/files/{doc['id']}/revisions")
+    out("order.default_list", keys=sorted(plain), fields=sorted(set().union(*[set(r) for r in plain.get("revisions", [])])),
+        listed=[by_id.get(r["id"], "?") for r in plain.get("revisions", [])])
+    one = js("GET", f"{API}/files/{doc['id']}/revisions/{ids_in_commit_order[3]}?fields=*")
+    out("order.one_version", fields=sorted(one), of=by_id.get(one.get("id"), "?"))
+
+
+def m_lag(root, rounds):
+    """Whether the list holds a version when the answer of its commit
+    is back, and how long the list takes to answer."""
+    doc = create(root, "lag.txt", b"base\n")
+    missing, waits, list_ms, commit_ms = 0, [], [], []
+    for n in range(rounds):
+        content = f"round {n} {os.urandom(6).hex()}\n".encode()
+        began = time.time()
+        answer, _ = overwrite_timed(doc["id"], content)
+        answered = time.time()
+        commit_ms.append(round((answered - began) * 1000))
+        own = answer.get("headRevisionId")
+        waited = None
+        for attempt in range(100):
+            asked = time.time()
+            ids = [r["id"] for r in all_revisions(doc["id"], "revisions(id,md5Checksum,modifiedTime)")]
+            if attempt == 0:
+                list_ms.append(round((time.time() - asked) * 1000))
+            if own in ids:
+                waited = round((asked - answered) * 1000) if attempt else 0
+                break
+            time.sleep(0.1)
+        if waited is None:
+            missing += 1
+        else:
+            waits.append(waited)
+    late = [w for w in waits if w > 0]
+    out("lag.one_writer", rounds=rounds, never_listed=missing, listed_at_the_first_ask=len(waits) - len(late), listed_later=len(late), longest_wait_ms=max(waits or [0]),
+        list_ms={"least": min(list_ms), "median": sorted(list_ms)[len(list_ms) // 2], "most": max(list_ms)},
+        commit_ms={"least": min(commit_ms), "median": sorted(commit_ms)[len(commit_ms) // 2], "most": max(commit_ms)})
+
+    # Two writers at one moment, and each asks for the list the moment
+    # its own answer is back.
+    both_seen, own_missing, other_missing, rounds2 = 0, 0, 0, max(8, rounds // 3)
+    for n in range(rounds2):
+        doc = create(root, f"lag-race-{n}.txt", b"base\n")
+        gate, seen = threading.Barrier(2), [None, None]
+        ids = [None, None]
+
+        def writer(i):
+            gate.wait()
+            answer, _ = overwrite_timed(doc["id"], f"writer {i} round {n}\n".encode())
+            listed = all_revisions(doc["id"], "revisions(id,md5Checksum)")
+            sums = [r.get("md5Checksum") for r in listed]
+            seen[i] = (md5(f"writer {i} round {n}\n".encode()) in sums, md5(f"writer {1 - i} round {n}\n".encode()) in sums)
+            ids[i] = answer.get("headRevisionId")
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        own_missing += sum(1 for s in seen if not s[0])
+        other_missing += sum(1 for s in seen if not s[1])
+        both_seen += all(s[0] and s[1] for s in seen)
+    out("lag.two_writers", rounds=rounds2, own_version_missing_at_the_first_ask=own_missing,
+        other_version_missing_at_the_first_ask=other_missing, both_asks_saw_both=both_seen)
+
+
+def m_commit(root, rounds):
+    """The time of a commit as the provider counts it: from the start of
+    the last look at the file to the answer of the write."""
+    for label, size in (("100 bytes", 100), ("1 MiB", 1 << 20), ("5 MiB", 5 << 20)):
+        doc = create(root, f"commit-{size}.bin", b"base\n")
+        spans, looks, writes, after_stamp, date_seen = [], [], [], [], 0
+        for n in range(rounds if size < (5 << 20) else max(4, rounds // 4)):
+            content = os.urandom(size)
+            began = time.time()
+            _, look_headers, _ = call("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+            looked = time.time()
+            date_seen += bool(look_headers.get("Date") or look_headers.get("date"))
+            answer, answer_headers = overwrite_timed(doc["id"], content)
+            done = time.time()
+            spans.append(round((done - began) * 1000))
+            looks.append(round((looked - began) * 1000))
+            writes.append(round((done - looked) * 1000))
+            # The clock of this guest against the stamp of Drive: the
+            # answer's own `Date` has one second of grain.
+            answered_at = http_date_ms(answer_headers.get("Date") or answer_headers.get("date"))
+            after_stamp.append((answered_at or 0) - (stamp_ms(answer) or 0))
+        spread = lambda xs: {"least": min(xs), "median": sorted(xs)[len(xs) // 2], "most": max(xs)}
+        out("commit.multipart", size=label, rounds=len(spans), look_and_write_ms=spread(spans), look_ms=spread(looks), write_ms=spread(writes),
+            answer_date_minus_version_time_ms=spread(after_stamp), look_answers_carry_a_date=date_seen)
+
+    # The last chunk of a resumable overwrite: 8 MiB, then a last chunk
+    # of 256 KiB, and one of 8 MiB.
+    for label, total, first in (("last chunk 256 KiB", (8 << 20) + (256 << 10), 8 << 20), ("last chunk 8 MiB", 16 << 20, 8 << 20)):
+        doc = create(root, f"commit-resumable-{total}.bin", b"base\n")
+        spans, after_stamp = [], []
+        for n in range(3):
+            content = os.urandom(total)
+            status, headers, raw = call("PATCH", f"{UPLOAD}/files/{doc['id']}?uploadType=resumable&fields={MEASURE_FIELDS}",
+                                           {"Content-Type": "application/json", "X-Upload-Content-Length": str(total)},
+                                           json.dumps({"appProperties": {"vaporOpId": "probe-resumable"}}).encode())
+            session = headers.get("Location") or headers.get("location")
+            status, _, _ = call("PUT", session, {"Content-Range": f"bytes 0-{first - 1}/{total}"}, content[:first])
+            began = time.time()
+            call("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+            status, answer_headers, raw = call("PUT", session, {"Content-Range": f"bytes {first}-{total - 1}/{total}"}, content[first:])
+            done = time.time()
+            answer = json.loads(raw) if status < 300 else {}
+            spans.append(round((done - began) * 1000))
+            answered_at = http_date_ms(answer_headers.get("Date") or answer_headers.get("date"))
+            after_stamp.append((answered_at or 0) - (stamp_ms(answer) or 0))
+        out("commit.resumable", case=label, rounds=3, look_and_last_chunk_ms=spans, answer_date_minus_version_time_ms=after_stamp)
+
+
+def slow_request(method, path, headers, body, seconds):
+    """One request whose body goes out in ten pieces over `seconds`.
+    Returns (status, headers, body, first byte, last byte, answer),
+    the three times on the clock of this guest."""
+    conn = http.client.HTTPSConnection("www.googleapis.com", timeout=600)
+    conn.putrequest(method, path)
+    conn.putheader("Authorization", "Bearer " + TOKEN["access"])
+    for key, value in headers.items():
+        conn.putheader(key, value)
+    conn.putheader("Content-Length", str(len(body)))
+    conn.endheaders()
+    piece = len(body) // 10
+    first = time.time()
+    for i in range(10):
+        conn.send(body[i * piece:(i + 1) * piece if i < 9 else len(body)])
+        if i < 9:
+            time.sleep(seconds / 9.0)
+    last = time.time()
+    resp = conn.getresponse()
+    raw = resp.read()
+    answered = time.time()
+    got = (resp.status, dict(resp.getheaders()), raw, first, last, answered)
+    conn.close()
+    return got
+
+
+def m_slow(root, seconds):
+    """A commit on a slow link: where the time goes, and which moment
+    the version carries."""
+    # The offset of this guest's clock against Drive's, from one answer.
+    began = time.time()
+    _, headers, _ = call("GET", f"{API}/about?fields=user(kind)")
+    drive_now = http_date_ms(headers.get("Date") or headers.get("date"))
+    out("slow.clock", guest_minus_drive_ms=round((began + time.time()) / 2 * 1000) - drive_now, grain_ms=1000)
+
+    doc = create(root, "slow-multipart.bin", b"base\n")
+    headers, body = multipart({"appProperties": {"vaporOpId": "probe-slow"}}, os.urandom(512 * 1024))
+    looked = time.time()
+    call("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+    status, _, raw, first, last, answered = slow_request(
+        "PATCH", f"/upload/drive/v3/files/{doc['id']}?uploadType=multipart&fields={MEASURE_FIELDS}", {"Content-Type": headers["Content-Type"]}, body, seconds)
+    answer = json.loads(raw) if status < 300 else {}
+    stamp = stamp_ms(answer) or 0
+    out("slow.multipart", status=status, body_seconds=seconds, look_to_answer_ms=round((answered - looked) * 1000),
+        last_byte_to_answer_ms=round((answered - last) * 1000),
+        version_time_minus_first_byte_ms=stamp - round(first * 1000), version_time_minus_last_byte_ms=stamp - round(last * 1000))
+
+    total, first_len = (8 << 20) + (512 << 10), 8 << 20
+    doc = create(root, "slow-resumable.bin", b"base\n")
+    content = os.urandom(total)
+    status, headers, raw = call("PATCH", f"{UPLOAD}/files/{doc['id']}?uploadType=resumable&fields={MEASURE_FIELDS}",
+                                   {"Content-Type": "application/json", "X-Upload-Content-Length": str(total)},
+                                   json.dumps({"appProperties": {"vaporOpId": "probe-slow"}}).encode())
+    session = headers.get("Location") or headers.get("location")
+    opened = time.time()
+    call("PUT", session, {"Content-Range": f"bytes 0-{first_len - 1}/{total}"}, content[:first_len])
+    looked = time.time()
+    call("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+    parsed = urllib.parse.urlsplit(session)
+    status, _, raw, first, last, answered = slow_request(
+        "PUT", parsed.path + "?" + parsed.query, {"Content-Range": f"bytes {first_len}-{total - 1}/{total}"}, content[first_len:], seconds)
+    answer = json.loads(raw) if status < 300 else {}
+    stamp = stamp_ms(answer) or 0
+    out("slow.last_chunk", status=status, body_seconds=seconds, look_to_answer_ms=round((answered - looked) * 1000),
+        last_byte_to_answer_ms=round((answered - last) * 1000),
+        version_time_minus_session_open_ms=stamp - round(opened * 1000),
+        version_time_minus_first_byte_ms=stamp - round(first * 1000), version_time_minus_last_byte_ms=stamp - round(last * 1000))
+
+    # A write that lands while the slow body is on its way: where the
+    # list puts it, and what the answer of the slow write says.
+    doc = create(root, "slow-race.bin", b"base\n")
+    headers, body = multipart({"appProperties": {"vaporOpId": "probe-slow-race"}}, os.urandom(512 * 1024))
+    other = {}
+
+    def another_writer():
+        time.sleep(seconds / 2.0)
+        other["answer"], _ = overwrite_timed(doc["id"], b"written while the slow body went\n", {})
+        other["at"] = time.time()
+
+    thread = threading.Thread(target=another_writer)
+    looked = time.time()
+    call("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}")
+    thread.start()
+    status, _, raw, first, last, answered = slow_request(
+        "PATCH", f"/upload/drive/v3/files/{doc['id']}?uploadType=multipart&fields={MEASURE_FIELDS}", {"Content-Type": headers["Content-Type"]}, body, seconds)
+    thread.join()
+    answer = json.loads(raw) if status < 300 else {}
+    revs = all_revisions(doc["id"], "revisions(id,md5Checksum,modifiedTime)")
+    who = {answer.get("headRevisionId"): "slow", other["answer"].get("headRevisionId"): "other"}
+    stamps = {who.get(r["id"], "base"): stamp_ms(r) for r in revs}
+    out("slow.race", status=status, listed=[who.get(r["id"], "base") for r in revs],
+        slow_time_minus_other_time_ms=(stamps.get("slow") or 0) - (stamps.get("other") or 0),
+        look_to_answer_ms=round((answered - looked) * 1000),
+        head_is=who.get(js("GET", f"{API}/files/{doc['id']}?fields=headRevisionId").get("headRevisionId"), "?"))
+
+
+def m_marker(root):
+    """A move that writes a second property next to the tag."""
+    doc = create(root, "marker.txt", b"content of another writer\n", {"appProperties": {"vaporOpId": "device-b-op-1"}})
+    before = len(all_revisions(doc["id"], "revisions(id)"))
+    version_before = int(js("GET", f"{API}/files/{doc['id']}?fields=version")["version"])
+    moved = js("PATCH", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS}", {"name": "marker-moved.txt", "appProperties": {"vaporOpId": "device-a-op-move", "vaporMoved": md5(b"device-a-op-move")}})
+    after = len(all_revisions(doc["id"], "revisions(id)"))
+    out("marker.move", properties=moved.get("appProperties"), versions_before=before, versions_after=after,
+        file_version_grew_by=int(moved.get("version", 0)) - version_before, checksum_unchanged=moved.get("md5Checksum") == doc.get("md5Checksum"))
+    answer, _ = overwrite_timed(doc["id"], b"an upload after the move\n", {"appProperties": {"vaporOpId": "device-a-op-upload"}})
+    out("marker.upload_after", properties=answer.get("appProperties"))
+    longest = "d" * 60 + "-p0a1b2c3d-op123456789-a12-t3"
+    status, _, raw = call("PATCH", f"{API}/files/{doc['id']}?fields=appProperties", {"Content-Type": "application/json"},
+                             json.dumps({"appProperties": {"vaporOpId": longest, "vaporMoved": md5(longest.encode())}}).encode())
+    out("marker.long_tag", status=status, tag_bytes=len(longest))
+
+
+def m_place(root):
+    """What one read of a file says after it moved, and when it or its
+    folder is in the trash."""
+    folder = js("POST", f"{API}/files?fields=id,name", {"name": "was-here", "mimeType": FOLDER, "parents": [root]})
+    other = js("POST", f"{API}/files?fields=id,name", {"name": "is-here-now", "mimeType": FOLDER, "parents": [root]})
+    doc = create(folder["id"], "doc.txt", b"base\n")
+    js("PATCH", f"{API}/files/{doc['id']}?addParents={other['id']}&removeParents={folder['id']}&fields=id", {"name": "doc renamed.txt"})
+    read = js("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS},explicitlyTrashed")
+    out("place.moved", name=read.get("name"), in_the_new_folder=read.get("parents") == [other["id"]], trashed=read.get("trashed"))
+    js("PATCH", f"{API}/files/{doc['id']}?fields=id", {"trashed": True})
+    read = js("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS},explicitlyTrashed")
+    revs = all_revisions(doc["id"], "revisions(id)")
+    out("place.file_in_the_trash", trashed=read.get("trashed"), explicitly=read.get("explicitlyTrashed"), still_has_its_parent=read.get("parents") == [other["id"]], versions_readable=len(revs))
+    js("PATCH", f"{API}/files/{doc['id']}?fields=id", {"trashed": False})
+    js("PATCH", f"{API}/files/{other['id']}?fields=id", {"trashed": True})
+    read = js("GET", f"{API}/files/{doc['id']}?fields={MEASURE_FIELDS},explicitlyTrashed")
+    parent = js("GET", f"{API}/files/{other['id']}?fields=id,trashed,explicitlyTrashed,parents")
+    out("place.folder_in_the_trash", file_trashed=read.get("trashed"), file_explicitly=read.get("explicitlyTrashed"),
+        folder_trashed=parent.get("trashed"), folder_explicitly=parent.get("explicitlyTrashed"))
+    headers, body = multipart({"name": "copy-into-trashed-folder.txt", "parents": [other["id"]]}, b"a copy\n")
+    status, _, raw = call("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id,trashed,parents", headers, body)
+    out("place.create_in_a_trashed_folder", status=status, answer=json.loads(raw) if status < 300 else raw[:200].decode(errors="replace"))
+    gone = js("POST", f"{API}/files?fields=id", {"name": "gone", "mimeType": FOLDER, "parents": [root]})
+    call("DELETE", f"{API}/files/{gone['id']}")
+    status, _, raw = call("GET", f"{API}/files/{gone['id']}?fields=id,trashed")
+    out("place.folder_deleted_for_good", read_status=status)
+    headers, body = multipart({"name": "copy-into-deleted-folder.txt", "parents": [gone["id"]]}, b"a copy\n")
+    status, _, raw = call("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id", headers, body)
+    out("place.create_in_a_deleted_folder", status=status)
+
+
+def measure(root, args):
+    """What the check for a replaced version needs to know and no
+    document says: one line of JSON for each fact."""
+    what = args[0] if args else ""
+    count = int(args[1]) if len(args) > 1 else None
+    if what == "order":
+        m_order(root)
+    elif what == "lag":
+        m_lag(root, count or 40)
+    elif what == "commit":
+        m_commit(root, count or 20)
+    elif what == "slow":
+        m_slow(root, count or 30)
+    elif what == "marker":
+        m_marker(root)
+    elif what == "place":
+        m_place(root)
+    else:
+        sys.exit("drive_probe: measure order | lag [n] | commit [n] | slow [secs] | marker | place")
+
+
 def find(path):
     """The file or folder at a path from the top of the Drive."""
     if not [part for part in path.split("/") if part]:
@@ -662,6 +1022,9 @@ def main():
             return
         if sys.argv[1:2] == ["race"]:
             f_race_detail(root["id"], int(sys.argv[2]) if len(sys.argv) > 2 else 8)
+            return
+        if sys.argv[1:2] == ["measure"]:
+            measure(root["id"], sys.argv[2:])
             return
         big_id, first, second = f_resumable(root["id"])
         f_revisions(root["id"])

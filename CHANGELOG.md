@@ -68,6 +68,7 @@ in its pull request and in the documents under `docs/`.
 - In `push-only`, a name that the cloud respells gets this device's spelling back.
 - A file that left both folders while Vapor was not running, and that you put back later, is no longer moved to the trash.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
+- Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
 - Google Drive: two uploads at once into a new folder no longer make that folder twice, and a file whose name differs only in capitals, or a Google Doc of the same name, is no longer taken for the file at a path (built from the API documents, not yet checked against a live account).
