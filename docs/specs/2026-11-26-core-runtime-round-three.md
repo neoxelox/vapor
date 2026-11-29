@@ -427,8 +427,10 @@ One test that this change does not touch failed one time on Linux in
 the checks of the pull request, and passed in a second run: the test of
 a keyring that is locked wrote its stand-in program from the test
 process and ran it at once, and a program that another test thread
-holds open does not start. The stand-in is now written by another
-process.
+holds open does not start. The test of the command shim in the same
+file did the same, and failed one time in the checks of another pull
+request. One helper now has another process write the script of both
+tests.
 
 ## The review of the pull request
 

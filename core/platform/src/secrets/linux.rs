@@ -307,25 +307,34 @@ impl SecretStore for NativeSecretStore {
 mod tests {
     use super::*;
 
+    /// Puts a shell script at `script`, with `text` after its first
+    /// line, and gives its path. Another process writes it. A file that
+    /// this process has open for writing can reach the child of another
+    /// test thread, and a program that anything has open for writing
+    /// does not start.
+    fn shell_script(script: &std::path::Path, text: &str) -> String {
+        let made = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#)
+            .arg("sh")
+            .arg(script)
+            .arg(text)
+            .status()
+            .expect("make the script");
+        assert!(made.success(), "the script is in place");
+        script.display().to_string()
+    }
+
     /// A shell script that keeps secrets as files in a directory: the
     /// smallest program that speaks the shim's verbs.
     fn file_backed_shim(dir: &std::path::Path) -> String {
-        let script = dir.join("shim.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nstore=\"{}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac\n",
+        shell_script(
+            &dir.join("shim.sh"),
+            &format!(
+                "store=\"{}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac",
                 dir.join("secrets").display()
             ),
         )
-        .expect("write shim");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod");
-        }
-        script.display().to_string()
     }
 
     #[test]
@@ -359,23 +368,9 @@ mod tests {
     /// A stand-in for `secret-tool` that runs `body` with the
     /// arguments of the call.
     fn secret_tool_stand_in(dir: &std::path::Path, body: &str) -> NativeSecretStore {
-        let script = dir.join("secret-tool");
-        // Another process writes the script. A file that this process
-        // has open for writing can reach the child of another test
-        // thread, and a program that anything has open for writing does
-        // not start.
-        let made = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#)
-            .arg("sh")
-            .arg(&script)
-            .arg(body)
-            .status()
-            .expect("make the stand-in");
-        assert!(made.success(), "the stand-in is in place");
         NativeSecretStore {
             backend: Backend::SecretTool {
-                program: script.display().to_string(),
+                program: shell_script(&dir.join("secret-tool"), body),
                 namespace: "sh.arn.vapor.test".to_string(),
             },
         }
