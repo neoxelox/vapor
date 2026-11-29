@@ -540,10 +540,11 @@ when the file changed while it was sent. With equal byte counts the
 walk took the older version in the cloud for the file, and no later
 scan found it. A row with no local time now vouches for nothing, and
 the pair is compared by content one time. A row with no time for the
-cloud copy gets the same reading in `two-way` and `pull-only`, so an
-edit in the cloud that kept the byte count comes down. `push-only`
-keeps the old reading: its row would never get that time, and each
-scan would compare the pair again (`core.md` E-91).
+cloud copy gets the same reading, so an edit in the cloud that kept
+the byte count comes down, and a `push-only` mirror sends its version
+again. The transfer records the time, so the pair is compared one
+time. The planner of a deletion still takes such a row as proof
+(`core.md` E-91).
 
 Choices of this build that no decision fixed:
 
@@ -683,7 +684,7 @@ the commit before the remote side of the quick check.
 | Engine | A cloud folder that folds names, a device that does not, and a disk that leaves between the listing and the comparison: the other spelling on this device was asked about with the mounts of that later moment, read as a folder that only this device has, and a `pull-only` mirror put it in the trash. | Fixed. The listing answers for a name that differs in case only (`a_disk_that_left_since_the_listing_does_not_make_another_spelling_local_only`). The test tells the two builds apart only on a volume that keeps cases apart (the Linux job). |
 | Engine | Three wrong "no disk in this folder" answers: a subfolder that cannot be read on a host whose mounts miss volumes, a folder that is itself a subvolume, and a list of mounts that cannot be read when the provider is asked. | Two fixed: a folder that refuses the look counts as holding a volume (`a_subfolder_that_cannot_be_read_can_hold_a_volume`), and the provider says yes when it cannot read the mounts (`a_list_of_mounts_that_cannot_be_read_holds_a_disk_under_every_folder`). One declined: a folder that is a volume of its own is outside by its device, and no intent for it reaches the removal (`VolumeLook::path_is_outside`). |
 | Provider | A disk that is mounted while an upload is in flight: the hidden target read as changed, so the file of this device became a conflict copy; a temp file could land on the disk; a removal under another spelling said "gone" with no second look; the feed reported a file of the disk as changed. | Fixed. The upload looks at the scope after it made its temp file and before its last step, and fails as transient (`an_upload_whose_folder_a_disk_covers_meanwhile_is_no_conflict_and_writes_nothing`, `an_upload_that_begins_as_a_disk_comes_leaves_no_file_on_the_disk`). The removal and the feed look again; no test of their own, each needs a second volume or a gap of microseconds. The staged file that stays behind is task P-26. |
-| Engine | A row with no remote time counted as "not touched", so an edit in the cloud that kept the byte count never came down. | Fixed for `two-way` and `pull-only` in the commit after the one that was reviewed. `push-only` is task E-91. |
+| Engine | A row with no remote time counted as "not touched", so an edit in the cloud that kept the byte count never came down. | Fixed in every mode, in the commits after the one that was reviewed (`a_row_with_no_remote_time_does_not_vouch_for_the_cloud_copy`, `push_only_puts_its_version_back_over_a_row_with_no_remote_time`). The reviewer was right that each mode records the time again: a `push-only` upload has no guard, so it sends the file. The same reading in the planner of a deletion is task E-91. |
 | Provider | A listing of a folder that is reached through a link onto another device says "left out", where the document said that the path is refused for good. | Declined as a code change (choice 24). The document now says what a listing answers. |
 | Tests | The disk image of a scenario was detached by its mount point. A scenario that fails because the daemon moved the folder left the image mounted. | Fixed: detached by its device. |
 | Tests | S97 runs with a provider that gives no ids, so it never reaches the volume check of the paired rename. The tests of a row with no time run no executor. The test of a cloud copy that also differs passes without the fix. No test at the executor or in Tier E2E for a mirror that waits for a disk in the cloud folder. | Accepted as stated, no change of code. The catalog now says what S97 covers; the volume check has `a_place_on_another_volume_takes_part_in_no_rename` and the Google Drive run. The step that records the time is covered where it lives (`a_touch_in_the_cloud_never_turns_a_waiting_local_edit_into_a_conflict`). The test that passes without the fix guards the keep-both case, as asked. The wait of the mirror is tested at the boundary (`a_folder_whose_cloud_folder_holds_a_disk_is_not_removed_as_a_whole`). |

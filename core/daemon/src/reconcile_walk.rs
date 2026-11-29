@@ -1358,12 +1358,7 @@ impl ReconcileWalker {
                     (false, RemoteEntryKind::File) => {
                         let diverged = local.size_bytes != remote.size_bytes
                             || touched_since_last_sync(state_db, &local_path, &local)?
-                            || remote_touched_since_last_sync(
-                                state_db,
-                                &local_path,
-                                &remote,
-                                sync_mode,
-                            )?;
+                            || remote_touched_since_last_sync(state_db, &local_path, &remote)?;
                         if diverged {
                             match sync_mode {
                                 SyncMode::TwoWay
@@ -1730,21 +1725,15 @@ fn only_the_cloud_changed(
 /// cloud that kept the byte count would never come down. The pair is
 /// compared by content one time, and the planner of that download
 /// records the time of the cloud copy, so the next walk passes on the
-/// quick check.
-///
-/// `push-only` keeps the row as it is. Nothing comes down in that
-/// mode, and an upload whose bytes the cloud already holds writes no
-/// remote time: the row would never get one, and each scan would
-/// compare the pair again.
+/// quick check. A `push-only` mirror sends its version one time, and
+/// that upload records the time.
 fn remote_touched_since_last_sync(
     state_db: &DurableStateDb,
     local_path: &Path,
     remote: &RemoteEntry,
-    sync_mode: SyncMode,
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
         None => true,
-        Some(index) if index.remote_modified_at.is_none() => sync_mode != SyncMode::PushOnly,
         Some(index) => !index.matches_remote(remote.size_bytes, remote.modified_at),
     })
 }
@@ -4107,14 +4096,17 @@ mod tests {
     }
 
     #[test]
-    fn push_only_does_not_compare_a_row_with_no_remote_time_at_each_scan() {
-        // Nothing comes down in this mode, and an upload whose bytes
-        // the cloud holds writes no remote time. The row stays as it
-        // is, and a scan does not hash the pair again and again.
+    fn push_only_puts_its_version_back_over_a_row_with_no_remote_time() {
+        // The cloud copy changed and kept its byte count. A mirror of
+        // this device sends its version, and that upload records the
+        // time of the cloud copy.
         let mut fixture = Fixture::new();
-        seed_a_row_with_no_remote_time(&mut fixture);
+        let path = seed_a_row_with_no_remote_time(&mut fixture);
         let stats = fixture.run_walk(SyncMode::PushOnly);
-        assert_eq!(fixture.queued_kinds(), vec![]);
-        assert_eq!(stats.mirror_reverts, 0);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(path, PendingIntentKind::Upload)]
+        );
+        assert_eq!(stats.mirror_reverts, 1);
     }
 }

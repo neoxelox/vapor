@@ -96,8 +96,8 @@ decides the order; this is the order by what a user loses.
   look and the removal), C6-15 (the mounts of a Windows host), P-26
   (the staged file of an upload that a disk covered stays behind).
 - Left by the quick check of a row with no time (2026-11-29):
-  `core.md` E-91 (in `push-only` a row with no remote time still
-  counts as not touched).
+  `core.md` E-91 (the planner of a deletion still takes a row with no
+  remote time as proof that the cloud copy did not change).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are

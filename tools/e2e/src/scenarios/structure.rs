@@ -82,7 +82,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S95",
             name: "disk-mounted-inside-the-cloud-folder",
-            proves: "a disk mounted at a folder of a cloud folder on a disk syncs in no direction: its files do not come down, no file of this device is written onto it, the synced files that it hides are not removed from this device, no scan fails, and when the disk leaves nothing is deleted, an edit made meanwhile goes up, and no conflict copy is made",
+            proves: "a disk mounted at a folder of a cloud folder on a disk syncs in no direction: its files do not come down, no file of this device is written onto it, the synced files that it hides are not removed from this device, no scan fails, and when the disk leaves nothing is deleted, an edit made meanwhile goes up, and no conflict copy is made; a folder that this device removes while a disk is mounted two folders down in its cloud folder loses its files in the cloud, the folders on the way to the disk stay, and the removal ends",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: disk_mounted_inside_the_cloud_folder,
@@ -1050,6 +1050,41 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
             && !home.cloud.join(".vapor/cloud-trash").exists(),
         "a file went to a trash: {trash}"
     );
+
+    // A folder of this device goes while a disk is mounted two folders
+    // down in its cloud folder. The file leaves the cloud, and the
+    // folders on the way to the disk stay. A removal that named those
+    // folders again would have no end, and the queue would not drain.
+    let above_a_disk = home.local.join("parent/sub/synced.txt");
+    let cloud_above_a_disk = home.cloud.join("parent/sub/synced.txt");
+    let mark = ctx.mark();
+    write_file(&above_a_disk, "in a folder above a disk\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&cloud_above_a_disk, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let deep = home.cloud.join("parent/sub/disk");
+    let mut two_folders_down = DiskImage::create_at(
+        &ctx.sandbox.root.join("cloud-deep.dmg"),
+        &deep,
+        "deep",
+        16,
+        ImageFs::Apfs,
+    )?;
+    write_file(&deep.join("of-the-disk.txt"), "disk\n")?;
+    fs::remove_dir_all(home.local.join("parent"))?;
+    ctx.wait_absent(&cloud_above_a_disk, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        deep.join("of-the-disk.txt").is_file(),
+        "a file of the disk two folders down was removed"
+    );
+    ensure!(
+        !home.local.join("parent/sub/disk").exists(),
+        "the disk two folders down came to this device"
+    );
+    two_folders_down.detach();
 
     // The trees are compared with no disk in them.
     at_empty_folder.detach();
