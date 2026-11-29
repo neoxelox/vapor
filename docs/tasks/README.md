@@ -115,9 +115,10 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values), `core.md` E-89 (two
-  provider tests fail when Tier 1 runs as root in the Linux
-  container).
+  after the merge with the top-level values), L1-15 (`vapor config
+  set` takes a limit outside its range), L1-16 (the command does not
+  say when a limit changes nothing), `core.md` E-89 (two provider
+  tests fail when Tier 1 runs as root in the Linux container).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
