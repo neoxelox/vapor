@@ -312,6 +312,23 @@ otherwise.
 | Documents | The `profiles` row of the root README, three places of `data-flow.md`, `status-and-goals.md`, task M4-5, `provider-onboarding.md`, the `vapor-debug` skill, the Goal of this spec, and the row of this spec in the index still said what was true before D2, D4, D5, D7, or schema 11. | Fixed. |
 | Documents | Task id L1-11 was in use before, and P-23 was listed two times in the roadmap. | Fixed. The task is L1-12. |
 
+### The review of the fix commit
+
+The fix commit rewrote the trash placement, the hold of a nested
+profile, and the rule for when a profile is composed, so one reviewer
+on the same model family read that commit alone on 2026-11-29. It gave
+eight findings.
+
+| Area | Finding | Verdict |
+|---|---|---|
+| Engine | The mirror path that removes content of this device only did not know the new wait for a mounted disk, and would panic on it. | Fixed (`a_mirror_waits_to_remove_a_folder_of_this_device_that_holds_a_disk`). |
+| Engine | A folder that this device removed took a cloud file with it whose index row was out of sight: the planner of a deletion read the row and not its mark. The same held for a row that an ignore rule hid. | Fixed. A row that is out of sight is no evidence, the file stays in the cloud and comes back (`a_folder_removed_here_takes_no_cloud_file_that_was_out_of_sight_with_it`). |
+| Engine | A disk mounted next to a folder, with a copy of its files, was taken for that folder under another name when the cloud renamed the folder. The cloud folder would get the name of the disk, and its files would be deleted when the disk left. | Fixed. A folder on another volume is no candidate (`a_disk_that_holds_a_copy_of_the_folder_is_not_the_folder_under_another_name`). |
+| Profiles | Every new profile waited while any runtime ended, also one on other folders, for as long as a provider call hung. | Fixed. A profile waits only for a runtime that shares its id or one of its folders (`a_profile_waits_for_a_runtime_that_ends_on_its_folders_and_for_no_other`). |
+| Providers | The trash gave a file a folder of its own after every error, also one that such a folder cannot help (no permission). Each try left an empty folder, and across volumes a copy. A copy that failed was removed while it was still open. | Fixed. Only a taken place gives a folder of its own, a file that stays keeps no copy, and the copy is closed first (`a_file_that_cannot_leave_its_folder_gets_no_folder_of_its_own_in_the_trash`). |
+| CLI | `set` looked for "no change" before its checks, so a file for a file as the local folder passed. A provider that Vapor does not have, written by hand, was not refused. | Fixed (the test of the `set` checks has both). |
+| Tests | The test with a name of 255 bytes would be past the path limit of Windows. | Not confirmed. The Windows job ran the test on the fix commit and passed. |
+
 ## Not done
 
 What is still open is in the task files. The larger items: the

@@ -339,6 +339,7 @@ impl DeviceRenames<'_> {
             return Ok(None);
         };
         let mut twin = None;
+        let volumes = self.volumes.map(crate::volumes::VolumeBoundary::look);
         for (read, entry) in entries.flatten().enumerate() {
             if read >= TWIN_SEARCH_ENTRIES {
                 return Ok(None);
@@ -349,6 +350,14 @@ impl DeviceRenames<'_> {
                     .file_name()
                     .to_str()
                     .is_none_or(vapor_providers::filesystem::is_internal_file_name)
+            {
+                continue;
+            }
+            // A disk that is mounted next to the entry is no entry of
+            // the root, also when it holds a copy of the same files.
+            if volumes
+                .as_ref()
+                .is_some_and(|volumes| volumes.path_is_outside(&candidate))
             {
                 continue;
             }
@@ -571,6 +580,47 @@ mod tests {
         );
         assert!(root.join("disk/b.jpg").exists() && !root.join("disk/c.jpg").exists());
         assert!(fixture.renamed.is_empty());
+    }
+
+    #[test]
+    fn a_disk_that_holds_a_copy_of_the_folder_is_not_the_folder_under_another_name() {
+        let mut fixture = Fixture::new();
+        let synced = fixture.synced("Photos/a.jpg", b"aaa");
+        let root = fixture.root.clone();
+        // The user copied the folder to a disk, with its times, mounted
+        // the disk next to it, and removed the folder.
+        let on_the_disk = root.join("MyDisk/a.jpg");
+        fs::create_dir(root.join("MyDisk")).expect("the mount point");
+        fs::copy(&synced, &on_the_disk).expect("copy");
+        let modified = fs::metadata(&synced)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        fs::File::options()
+            .write(true)
+            .open(&on_the_disk)
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time of the copy");
+        fs::remove_dir_all(root.join("Photos")).expect("removed here");
+        let mut volumes = crate::volumes::VolumeBoundary::new(&root);
+        volumes.pretend_outside(&root.join("MyDisk"));
+
+        // The cloud gives the folder another name. The disk is no
+        // entry of the root: the name of the disk is owed to nobody.
+        let outcome = DeviceRenames {
+            state_db: &mut fixture.state_db,
+            renamed: &mut fixture.renamed,
+            tags: None,
+            local_root: &root,
+            sync_mode: SyncMode::TwoWay,
+            now: now(),
+            volumes: Some(&volumes),
+        }
+        .settle(&root.join("Photos"), &root.join("Pictures"), true)
+        .expect("settle");
+
+        assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+        assert!(on_the_disk.is_file() && fixture.renamed.is_empty());
     }
 
     #[test]

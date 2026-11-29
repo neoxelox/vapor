@@ -145,6 +145,41 @@ fn same_definition(running: &ResolvedProfile, wanted: &ResolvedProfile) -> bool 
         && running.invalid == wanted.invalid
 }
 
+/// Whether a profile has to wait for the end of the runtime of
+/// `ending`: the two have one id, which is one state database, or a
+/// folder of one is a folder of the other or inside it. A call in
+/// flight of the runtime that ends can still write there. Two cloud
+/// paths of one provider count as one place also when they are in two
+/// accounts: the wait is short, and a wrong guess the other way is not.
+fn shares_a_place(ending: &ResolvedProfile, wanted: &ResolvedProfile) -> bool {
+    use crate::sync_directories::{
+        filesystem_cloud_roots_overlap, local_roots_are_one, local_roots_nest,
+    };
+    if ending.id == wanted.id {
+        return true;
+    }
+    if let (Some(one), Some(other)) = (&ending.scope.local_root, &wanted.scope.local_root)
+        && (local_roots_are_one(one, other) || local_roots_nest(one, other).is_some())
+    {
+        return true;
+    }
+    let provider = ending.provider_kind.trim();
+    if provider != wanted.provider_kind.trim() {
+        return false;
+    }
+    let (one, other) = (&ending.scope.cloud_root, &wanted.scope.cloud_root);
+    if provider == constants::provider::FILESYSTEM {
+        return filesystem_cloud_roots_overlap(one, other).is_some();
+    }
+    let inside = |outer: &str, inner: &str| {
+        let outer = outer.trim_end_matches('/');
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    inside(one, other) || inside(other, one)
+}
+
 /// The wait before the next attempt to compose a suspended profile.
 fn suspended_profile_retry_delay(attempts: usize) -> Duration {
     let waits = constants::engine::SUSPENDED_PROFILE_RETRY_SECONDS;
@@ -221,11 +256,12 @@ pub struct MultiProfileRuntime {
     /// daemon ran, each ending on a thread of its own: the end of a
     /// runtime waits for its provider calls in flight, and the tick
     /// thread must not wait with it.
-    retiring: Vec<(String, std::thread::JoinHandle<()>)>,
-    /// Profiles that the configuration names while a runtime still
-    /// ends. Two runtimes on one state database would both lease its
-    /// queue, and two on one folder would both write into it, so each
-    /// is composed when every such end is over.
+    retiring: Vec<(ResolvedProfile, std::thread::JoinHandle<()>)>,
+    /// Profiles that the configuration names while a runtime that
+    /// shares a place with them still ends. Two runtimes on one state
+    /// database would both lease its queue, and two on one folder would
+    /// both write into it, so each is composed when every such end is
+    /// over. A runtime on other folders holds nobody up.
     awaiting_retirement: Vec<ResolvedProfile>,
     /// The ids of the profiles in the order of the configuration, which
     /// is the order status lists them in.
@@ -747,15 +783,20 @@ impl MultiProfileRuntime {
             .is_sorted_by_key(|slot| order.iter().position(|id| *id == slot.profile.id));
         // A runtime that still ends can have a call in flight that
         // writes into one of its folders, and it holds its state
-        // database. Nothing is composed next to it: a new profile can
-        // name the same folders under another id.
+        // database. No profile is composed on a place of such a
+        // runtime: a new profile can name the same folders under
+        // another id.
         self.retiring.retain(|(_, handle)| !handle.is_finished());
         let mut composed = false;
         for profile in wanted {
             if self.slots.iter().any(|slot| slot.profile.id == profile.id) {
                 continue;
             }
-            if !self.retiring.is_empty() {
+            if self
+                .retiring
+                .iter()
+                .any(|(ending, _)| shares_a_place(ending, &profile))
+            {
                 self.awaiting_retirement.push(profile);
                 continue;
             }
@@ -905,7 +946,8 @@ impl MultiProfileRuntime {
     /// to the durable queue first, as at a shutdown, so the runtime
     /// that is composed for the profile next finds it there.
     fn retire_slot(&mut self, mut slot: ProfileSlot, now: SystemTime, why: Retirement) {
-        let profile_id = slot.profile.id.clone();
+        let profile = slot.profile.clone();
+        let profile_id = profile.id.clone();
         let (log, entry) = match why {
             Retirement::Left => (
                 "A profile left the configuration or was disabled; ending its runtime",
@@ -957,7 +999,7 @@ impl MultiProfileRuntime {
                 waker.notify();
             });
         match ended {
-            Ok(handle) => self.retiring.push((profile_id, handle)),
+            Ok(handle) => self.retiring.push((profile, handle)),
             // The runtime ended on this thread, with the closure.
             Err(error) => logging::warning(
                 "Could not start a thread to end a profile; it ended on the tick thread",
@@ -966,13 +1008,25 @@ impl MultiProfileRuntime {
         }
     }
 
-    /// Composes the profiles that waited for the runtimes that ended.
+    /// Composes each profile that waited for a runtime that ended.
     fn compose_after_retirements(&mut self, now: SystemTime) {
-        self.retiring.retain(|(_, handle)| !handle.is_finished());
-        if !self.retiring.is_empty() || self.awaiting_retirement.is_empty() {
+        if self.awaiting_retirement.is_empty() && self.retiring.is_empty() {
             return;
         }
-        for profile in std::mem::take(&mut self.awaiting_retirement) {
+        self.retiring.retain(|(_, handle)| !handle.is_finished());
+        let retiring = &self.retiring;
+        let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.awaiting_retirement)
+            .into_iter()
+            .partition(|profile| {
+                retiring
+                    .iter()
+                    .any(|(ending, _)| shares_a_place(ending, profile))
+            });
+        self.awaiting_retirement = waiting;
+        if ready.is_empty() {
+            return;
+        }
+        for profile in ready {
             self.compose_late(profile, now);
         }
         self.after_reshape();
@@ -3291,7 +3345,7 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_is_composed_only_when_no_runtime_still_ends() {
+    fn a_profile_waits_for_a_runtime_that_ends_on_its_folders_and_for_no_other() {
         use crate::clock::Clock as _;
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
@@ -3325,14 +3379,19 @@ mod tests {
             clock.advance_system(Duration::from_secs(2));
             multi.tick_all(clock.now_system());
         };
-        // A runtime that still ends: its thread waits for a call in
+        // A runtime that still ends, under an id of its own, on the
+        // local folder of `shares_with`: its thread waits for a call in
         // flight.
-        let still_ends = |multi: &mut MultiProfileRuntime| {
+        let still_ends = |multi: &mut MultiProfileRuntime, shares_with: &str| {
+            let mut ending = multi.slots[0].profile.clone();
+            ending.id = "gone".to_string();
+            ending.scope.local_root = Some(root(&format!("{shares_with}-local")));
+            ending.scope.cloud_root = root("gone-cloud").to_string_lossy().into_owned();
             let (release, wait) = std::sync::mpsc::channel::<()>();
             let handle = std::thread::spawn(move || {
                 let _ = wait.recv();
             });
-            multi.retiring.push(("gone".to_string(), handle));
+            multi.retiring.push((ending, handle));
             release
         };
         let ended = |multi: &mut MultiProfileRuntime, release: std::sync::mpsc::Sender<()>| {
@@ -3352,20 +3411,34 @@ mod tests {
         multi.tick_all(clock.now_system());
         assert_eq!(ids(&multi), ["home"]);
 
-        // A new profile, under another id than the runtime that ends.
-        let release = still_ends(&mut multi);
-        let both = profiles(&[("work", "work-cloud"), ("home", "home-cloud")]);
-        change(&mut multi, &both);
-        assert_eq!(ids(&multi), ["home"], "nothing is composed yet");
+        // Two new profiles. The folder of `work` is the folder of the
+        // runtime that ends, so `work` waits. `other` shares nothing
+        // with it and is composed at once.
+        let release = still_ends(&mut multi, "work");
+        let three = profiles(&[
+            ("work", "work-cloud"),
+            ("other", "other-cloud"),
+            ("home", "home-cloud"),
+        ]);
+        change(&mut multi, &three);
+        assert_eq!(ids(&multi), ["other", "home"]);
         ended(&mut multi, release);
-        assert_eq!(ids(&multi), ["work", "home"], "in the order of the file");
+        assert_eq!(
+            ids(&multi),
+            ["work", "other", "home"],
+            "in the order of the file"
+        );
 
-        // The same two profiles in another order: no runtime ends.
+        // The same profiles in another order: no runtime ends.
         change(
             &mut multi,
-            &profiles(&[("home", "home-cloud"), ("work", "work-cloud")]),
+            &profiles(&[
+                ("home", "home-cloud"),
+                ("other", "other-cloud"),
+                ("work", "work-cloud"),
+            ]),
         );
-        assert_eq!(ids(&multi), ["home", "work"]);
+        assert_eq!(ids(&multi), ["home", "other", "work"]);
         assert_eq!(multi.failed_profile_count(), 0);
         let restarts = multi
             .timeline
@@ -3376,10 +3449,10 @@ mod tests {
         assert_eq!(restarts, 0);
 
         // The one profile of the daemon gets another cloud folder while
-        // a runtime still ends: status says that it starts again, and
-        // not that nothing is set up.
+        // a runtime on its local folder still ends: status says that
+        // it starts again, and not that nothing is set up.
         change(&mut multi, &profiles(&[("home", "home-cloud")]));
-        let release = still_ends(&mut multi);
+        let release = still_ends(&mut multi, "home");
         change(&mut multi, &profiles(&[("home", "another-cloud")]));
         assert!(ids(&multi).is_empty());
         let status = multi.aggregate_status(clock.now_system());

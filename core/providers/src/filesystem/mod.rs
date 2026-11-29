@@ -225,7 +225,17 @@ impl FilesystemProvider {
         let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
         let day = cloud_trash_root(root).join(cloud_trash_day(now));
         match place_in_trash(resolved, &day.join(relative)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+            // Something has the place. Every other error (no
+            // permission, a full volume) would fail in a folder of its
+            // own too, and is the answer.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::DirectoryNotEmpty
+                ) => {}
             placed => return placed,
         }
         let millis = now
@@ -987,7 +997,11 @@ fn place_in_trash(source: &Path, destination: &Path) -> io::Result<()> {
                 // mounted inside the cloud folder): it is copied there.
                 Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                     copy_to_new_file(source, destination)?;
-                    fs::remove_file(source)
+                    // A file that stays in the cloud root keeps no copy
+                    // in the trash: the next try would add another.
+                    fs::remove_file(source).inspect_err(|_| {
+                        let _ = fs::remove_file(destination);
+                    })
                 }
                 moved => moved,
             }
@@ -1020,6 +1034,8 @@ fn copy_to_new_file(source: &Path, destination: &Path) -> io::Result<()> {
         .and_then(|_| from.metadata()?.modified())
         .and_then(|modified| to.set_modified(modified))
         .and_then(|()| to.sync_all());
+    // Closed first: a file that is open is not removed on every host.
+    drop(to);
     if copied.is_err() {
         let _ = fs::remove_file(destination);
     }
@@ -2801,6 +2817,49 @@ mod tests {
         assert!(holds("notes", b"a file"));
         assert!(holds("notes/today.txt", b"in the folder"));
         assert!(holds(&long, b"one") && holds(&long, b"two"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_leave_its_folder_gets_no_folder_of_its_own_in_the_trash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        fs::create_dir_all(cloud.join("locked")).expect("folder");
+        fs::write(cloud.join("locked/a.txt"), b"kept").expect("seed");
+        let path = RemotePath::new("locked/a.txt").expect("path");
+
+        // Nothing leaves a folder that cannot be written. The place in
+        // the trash is free, so a folder of its own would not help,
+        // and each try would leave one.
+        let writable = fs::metadata(cloud.join("locked"))
+            .expect("stat")
+            .permissions();
+        fs::set_permissions(cloud.join("locked"), fs::Permissions::from_mode(0o555))
+            .expect("lock the folder");
+        let refused: Vec<_> = (0..3).map(|_| provider.delete(&path, "op")).collect();
+        fs::set_permissions(cloud.join("locked"), writable).expect("unlock");
+
+        for outcome in refused {
+            let error = outcome.expect_err("the file cannot be moved");
+            assert_ne!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
+        }
+        assert_eq!(
+            fs::read(cloud.join("locked/a.txt")).expect("still there"),
+            b"kept"
+        );
+        let trash = cloud_trash_root(&vapor_shared::paths::canonicalize(&cloud).expect("root"));
+        let own_folders = fs::read_dir(trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|day| fs::read_dir(day.path()).into_iter().flatten().flatten())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('~'))
+            .count();
+        assert_eq!(own_folders, 0);
+        assert_eq!(trashed_files(&cloud), vec![]);
     }
 
     #[test]

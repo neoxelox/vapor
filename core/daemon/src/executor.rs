@@ -2047,6 +2047,14 @@ impl StagedExecutor {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)?;
                 return Ok(None);
             }
+            // The folder holds a disk: the removal waits for it to
+            // leave.
+            PlanOutcome::Defer { delay, reason } => {
+                let delay = stretched_wait(delay, intent.wait_count);
+                state_db.defer_leased(intent.id, now + delay, reason)?;
+                report.retried += 1;
+                return Ok(None);
+            }
             _ => unreachable!("local delete apply has no other outcomes"),
         }
         self.complete(state_db, intent, report)?;
@@ -3619,7 +3627,16 @@ fn continue_plan_delete(
             PlanOutcome::RemoteDelete(plan)
         }
         Ok(Some(remote_entry)) => {
+            // A row that was out of sight (an ignore rule, a disk
+            // mounted over the folder) says nothing about what this
+            // device did to the file in that time. A row that cannot
+            // be read is taken the same way.
+            let out_of_sight = index.is_some()
+                && state_db
+                    .sync_index_was_hidden(&plan.local_path)
+                    .unwrap_or(true);
             let unchanged = match &index {
+                Some(_) if out_of_sight => intent.names_path,
                 Some(index) => {
                     // The op-id tag alone is not proof (an in-place write
                     // keeps it); the size-and-mtime quick check has to
@@ -3664,7 +3681,15 @@ fn continue_plan_delete(
                     &[("error", error.to_string())],
                 );
             }
-            if index.is_some() {
+            if out_of_sight {
+                crate::logging::info(
+                    "Kept a cloud file whose index row was out of sight when the file went away; downloading it again",
+                    &[("path", plan.local_path.display().to_string())],
+                );
+                PlanOutcome::Noop(
+                    "the file went away while it was out of sight; the cloud file is kept",
+                )
+            } else if index.is_some() {
                 crate::logging::warning(
                     "Remote changed since last sync; preserving it over a local deletion",
                     &[("path", plan.local_path.display().to_string())],

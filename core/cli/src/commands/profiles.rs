@@ -1067,6 +1067,7 @@ pub fn change(
                 ))
             })?;
         if matches!(change, Change::Set(_)) {
+            check_as_add_does(changed, &after)?;
             // What reads the same to the daemon is no change: another
             // spelling of a path composes no profile again.
             if changed.provider_kind.trim() == current.provider_kind.trim()
@@ -1075,7 +1076,6 @@ pub fn change(
             {
                 return Ok(outcome(current, &load.config, false));
             }
-            check_as_add_does(changed, &after)?;
         }
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
         Ok(outcome(changed, &after_config, true))
@@ -1085,8 +1085,9 @@ pub fn change(
 /// What `add` refuses in a new profile, for a profile that `set`
 /// changed, whatever the profile was before the change and whether it
 /// is enabled or not: a profile that cannot run, a local folder that is
-/// no folder, two folders of the `filesystem` provider that overlap,
-/// and a folder that cannot stand next to the one of another profile.
+/// no folder, a provider that Vapor does not have, two folders of the
+/// `filesystem` provider that overlap, and a folder that cannot stand
+/// next to the one of another profile.
 fn check_as_add_does(
     changed: &ResolvedProfile,
     profiles: &[ResolvedProfile],
@@ -1101,7 +1102,8 @@ fn check_as_add_does(
             "the local folder of profile {id} is not usable: it has to be a folder path"
         ));
     };
-    let provider = changed.provider_kind.trim();
+    let provider = known_provider(&changed.provider_kind)?;
+    let provider = provider.as_str();
     if provider == constants::provider::FILESYSTEM
         && let Some(reason) = vapor_daemon::sync_directories::filesystem_roots_overlap(
             local,
@@ -2357,6 +2359,37 @@ mod tests {
             },
             "overlaps the one of profile `default`",
         );
+
+        // A file that was written by hand is checked too: a local
+        // folder that is a file stays refused when another file takes
+        // its place, and so does a provider that Vapor does not have.
+        let by_hand = |key: &str, value: &str| {
+            let mut written = document(&path);
+            written["profiles"][1][key] = json!(value);
+            std::fs::write(&path, written.to_string()).expect("edit by hand");
+        };
+        let another_file = temp.path().join("another-file");
+        std::fs::write(&another_file, b"no folder").expect("a file");
+        let good_local = document(&path)["profiles"][1]["localRoot"].clone();
+        by_hand("localRoot", &a_file.display().to_string());
+        let error = set(Settings {
+            local: Some(another_file.display().to_string()),
+            ..Settings::default()
+        })
+        .expect_err("a file for a file");
+        assert!(error.to_string().contains("not usable"), "{error}");
+        by_hand("localRoot", good_local.as_str().expect("a path"));
+        by_hand("provider", "s3");
+        let error = set(Settings {
+            mode: Some("two-way".to_string()),
+            ..Settings::default()
+        })
+        .expect_err("a provider that Vapor does not have");
+        assert!(
+            error.to_string().contains("unknown provider 's3'"),
+            "{error}"
+        );
+        by_hand("provider", "filesystem");
 
         // A one-way profile that gets another cloud folder is asked
         // again by the daemon, and the command says so with no `--mode`.

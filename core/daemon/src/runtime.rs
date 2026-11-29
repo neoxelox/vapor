@@ -12719,6 +12719,129 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_waits_to_remove_a_folder_of_this_device_that_holds_a_disk() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        // A folder that only this device has, with a disk mounted in
+        // it. A restore from the cloud is queued for its path (the
+        // folder was gone when the watcher reported it, and is there
+        // again), and the cloud has nothing for it.
+        let folder = fixture.watch_root.join("scratch");
+        let disk = folder.join("disk");
+        std::fs::create_dir_all(&disk).expect("the mount point");
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&disk);
+        let of_the_disk = disk.join("of-the-disk.txt");
+        std::fs::write(&of_the_disk, b"disk").expect("a file of the disk");
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intent(
+                &folder,
+                PendingIntentKind::Download,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("queue the restore");
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+
+        assert!(of_the_disk.is_file(), "the disk is not removed");
+        let waiting = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("read the queue")
+            .into_iter()
+            .find(|intent| intent.path == folder)
+            .expect("the removal waits in the queue");
+        assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+        assert!(waiting.wait_count > 0);
+
+        // The disk leaves: the mirror removes the folder.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+        std::fs::remove_file(&of_the_disk).expect("gone with the disk");
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_folder_removed_here_takes_no_cloud_file_that_was_out_of_sight_with_it() {
+        let mut fixture = BidirectionalFixture::new();
+        let parent = fixture.watch_root.join("parent");
+        let plain = parent.join("a.txt");
+        let under_the_disk = parent.join("disk/b.txt");
+        std::fs::create_dir_all(parent.join("disk")).expect("folders");
+        for file in [&plain, &under_the_disk] {
+            std::fs::write(file, b"synced").expect("seed");
+            fixture.record_local_event(file, FsEventKind::Created, fixture.now_ms);
+        }
+        fixture.converge(24);
+        let cloud_plain = fixture.cloud_root.join("parent/a.txt");
+        let cloud_under = fixture.cloud_root.join("parent/disk/b.txt");
+        assert!(cloud_plain.is_file() && cloud_under.is_file());
+
+        // A disk is mounted at `parent/disk`, and a scan puts the row
+        // of the file under it out of sight.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&parent.join("disk"));
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_was_hidden(&under_the_disk)
+                .expect("read the row")
+        );
+
+        // The disk leaves with the file, and before any scan the user
+        // removes the folder. Its own file goes from the cloud. The
+        // file that was out of sight was not removed by this device:
+        // it stays in the cloud and comes back.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+        std::fs::remove_dir_all(&parent).expect("removed here");
+        fixture.record_local_event(&parent, FsEventKind::Removed, fixture.now_ms);
+        fixture.converge(40);
+
+        assert!(
+            !cloud_plain.exists(),
+            "the deletion of the synced file syncs"
+        );
+        assert_eq!(
+            std::fs::read(&cloud_under).expect("kept in the cloud"),
+            b"synced"
+        );
+        assert_eq!(
+            std::fs::read(&under_the_disk).expect("back on the device"),
+            b"synced"
+        );
+    }
+
+    #[test]
     fn only_a_start_after_a_stop_that_was_not_in_order_holds_work_behind_its_scan() {
         use crate::clock::Clock as _;
         let fixture = OfflineFixture::new();
