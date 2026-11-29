@@ -76,6 +76,7 @@ in its pull request and in the documents under `docs/`.
 - A command run in a test or development directory can no longer read or remove the sign-in of the real install.
 - A long changelog section no longer fails a release: the release body is cut at GitHub's limit and links the changelog.
 - The many sync, command-line, app, and IPC fixes of the earlier reviews in this cycle. The git history of this file has each one.
+- After an answer about a missing or replaced sync folder, a later scan could move your files to the trash or delete them in the cloud. That is fixed. A new cloud folder path is made and filled with no question (`pull-only` still asks), and a new local folder leaves no errors.
 
 ### Docs
 

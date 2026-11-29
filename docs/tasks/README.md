@@ -90,11 +90,17 @@ decides the order; this is the order by what a user loses.
   E-56 (the cloud side of the `filesystem` provider), E-57 (status
   does not name a folder that is left out), E-58.
 - Left by the profile change with no restart (2026-11-29): `core.md`
-  E-59 (the index and the queue keep the paths of the old local
-  folder), E-60 (a new cloud folder path asks before it is made),
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
   known).
+- Left by the change of a profile's folders (2026-11-29): `core.md`
+  E-69 (an answer about the cloud root calls the provider on the tick
+  thread), E-70 (another spelling of the adopted cloud folder path
+  reads as another place), E-71 (a local root that is a link and gets
+  another target), E-72 (failed intents keep the paths of a folder
+  that the profile left), E-80 (what `recreate` for the cloud root
+  says and does in `pull-only`), P-25 (two devices that make one new
+  Google Drive folder at the same moment).
 - Left by the review of that pull request (2026-11-29): `core.md`
   E-61 (the look for a disk inside a folder that a mirror removes
   walks its folders on the tick thread), P-24 (the purge

@@ -407,6 +407,44 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// Runs `writes` as one write: all of them land, or none. Inside the
+    /// batch that is open it is a part of that batch that can be taken
+    /// back alone. With no batch open it is a transaction of its own.
+    pub fn in_one_write<T>(
+        &mut self,
+        writes: impl FnOnce(&mut Self) -> Result<T, StateDbError>,
+    ) -> Result<T, StateDbError> {
+        let in_batch = self.batch_open;
+        self.connection.execute_batch(if in_batch {
+            "SAVEPOINT one_write"
+        } else {
+            "BEGIN IMMEDIATE"
+        })?;
+        // The writes inside take the open transaction for a batch, so
+        // none of them starts one of its own.
+        self.batch_open = true;
+        let outcome = writes(self);
+        self.batch_open = in_batch;
+        let end = match (outcome.is_ok(), in_batch) {
+            (true, true) => "RELEASE one_write",
+            (true, false) => "COMMIT",
+            (false, true) => "ROLLBACK TO one_write; RELEASE one_write",
+            (false, false) => "ROLLBACK",
+        };
+        let ended = self.connection.execute_batch(end);
+        if outcome.is_err() || ended.is_err() {
+            // The memo holds answers that the lost writes gave.
+            self.one_spelling.get_mut().clear();
+        }
+        if let Err(error) = ended {
+            if !in_batch && !self.connection.is_autocommit() {
+                let _ = self.connection.execute_batch("ROLLBACK");
+            }
+            return outcome.and(Err(error.into()));
+        }
+        outcome
+    }
+
     /// Makes the commit of the batch that is open fail, as a full drive
     /// does: a row that breaks a rule which is checked at the commit.
     #[cfg(test)]
@@ -2204,19 +2242,56 @@ impl DurableStateDb {
         Ok(file.map(|file| (path_from_text(file), false)))
     }
 
-    /// Forgets what the index holds about the objects of one cloud
-    /// root: the id of each synced file and folder, and each move that
-    /// the cloud is owed. A profile that takes another folder as its
-    /// cloud root starts with none of it: an id of the old folder names
-    /// no object of the new one. Returns how many ids it forgot.
-    pub fn forget_what_belongs_to_the_cloud_root(&mut self) -> Result<usize, StateDbError> {
-        let mut forgotten = self.connection.execute(
-            "UPDATE sync_index SET remote_id = NULL WHERE remote_id IS NOT NULL",
-            [],
-        )?;
-        forgotten += self.connection.execute("DELETE FROM sync_folders", [])?;
-        self.connection.execute("DELETE FROM name_carries", [])?;
-        Ok(forgotten)
+    /// Forgets the sync index: every row, the id of each synced file
+    /// and folder, each move that the cloud is owed, and each name that
+    /// stands in for another. A profile that takes another folder as
+    /// one of its roots starts from none of it. A row says what a file
+    /// was in the pair of folders before. Read against another folder,
+    /// it is a file that was deleted there, and an id of the folder
+    /// before names no object of the new one. With no row, nothing is
+    /// deleted on either side. One write. Returns how many rows went.
+    pub fn forget_the_sync_index(&mut self) -> Result<usize, StateDbError> {
+        self.one_spelling.get_mut().clear();
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let rows = transaction.execute("DELETE FROM sync_index", [])?;
+        transaction.execute("DELETE FROM sync_folders", [])?;
+        transaction.execute("DELETE FROM name_carries", [])?;
+        transaction.execute("DELETE FROM name_aliases", [])?;
+        transaction.commit()?;
+        Ok(rows)
+    }
+
+    /// Forgets what the profile holds about the files of its local
+    /// folder: the sync index, every queued intent, and each open
+    /// question about one path. A profile whose local folder is at
+    /// another path starts from none of it. Each of them names a path
+    /// of the folder before: such an intent can never run, and such a
+    /// row has nothing that reads it. With no row, nothing is deleted
+    /// on either side, and the scan that follows compares each file
+    /// one time. One write. Returns the index rows and the intents
+    /// that went.
+    pub fn forget_the_local_folder(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(usize, usize), StateDbError> {
+        let now_ms = system_time_to_millis(now)?;
+        self.in_one_write(|state_db| {
+            let rows = state_db.forget_the_sync_index()?;
+            let intents = state_db
+                .connection
+                .execute("DELETE FROM queue_intents", [])?;
+            // An answer that was given and not applied yet names such
+            // a path too: it counts as applied.
+            state_db.connection.execute(
+                "UPDATE pending_decisions
+                 SET applied_at_ms = ?1,
+                     choice = CASE WHEN resolved_at_ms IS NULL THEN 'withdrawn' ELSE choice END,
+                     resolved_at_ms = COALESCE(resolved_at_ms, ?1)
+                 WHERE scope = ?2 AND applied_at_ms IS NULL",
+                params![now_ms, constants::decision::SCOPE_PATH],
+            )?;
+            Ok((rows, intents))
+        })
     }
 
     /// Every id that the index holds, as (synced path, id, is a
@@ -2899,6 +2974,23 @@ impl DurableStateDb {
         let changed = self.connection.execute(
             "DELETE FROM queue_intents WHERE kind = ? AND state IN (?, ?)",
             params![intent_kind_label(kind), STATE_PENDING, STATE_LEASED],
+        )?;
+        Ok(changed)
+    }
+
+    /// Removes every queued intent whose path is not `root` or under
+    /// it. A profile whose configuration named another local folder for
+    /// a while held behind the question about that folder, with the
+    /// scan of that folder in its queue and what its watcher saw there.
+    /// When the user sets the first folder back, no such intent can
+    /// run: every path of a profile is inside its local root. Returns
+    /// how many went.
+    pub fn discard_queued_outside(&mut self, root: &Path) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(root)?;
+        let changed = self.connection.execute(
+            "DELETE FROM queue_intents
+             WHERE path_text != ?1 AND NOT (path_text >= ?2 AND path_text < ?3)",
+            params![path_to_text(root)?, lower, upper],
         )?;
         Ok(changed)
     }
@@ -3816,6 +3908,47 @@ mod tests {
         assert_eq!(database.queue_depth().expect("queue depth"), 1);
         assert_eq!(first.id, second.id);
         assert_eq!(second.available_at, UNIX_EPOCH);
+    }
+
+    #[test]
+    fn writes_made_as_one_write_land_together_or_not_at_all() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let refuse = || StateDbError::InvalidStateValue("refused".to_string());
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+
+        // On its own: a failure takes the writes before it back.
+        let failed: Result<(), _> = state_db.in_one_write(|state_db| {
+            state_db.set_state("one", "1", at)?;
+            Err(refuse())
+        });
+        assert!(failed.is_err());
+        assert!(state_db.state("one").expect("read").is_none());
+        state_db
+            .in_one_write(|state_db| state_db.set_state("one", "1", at).map(|_| ()))
+            .expect("write");
+        assert!(state_db.state("one").expect("read").is_some());
+
+        // Inside the batch of a tick: the failure takes back its own
+        // writes and leaves the rest of the batch, and what the batch
+        // commits is what a second handle would read.
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("of-the-tick", "1", at).expect("write");
+        let failed: Result<(), _> = state_db.in_one_write(|state_db| {
+            state_db.set_state("two", "1", at)?;
+            state_db.forget_the_sync_index()?;
+            Err(refuse())
+        });
+        assert!(failed.is_err());
+        state_db
+            .in_one_write(|state_db| {
+                state_db.set_state("three", "1", at)?;
+                state_db.forget_the_local_folder(at).map(|_| ())
+            })
+            .expect("write");
+        state_db.commit_batch().expect("commit");
+        assert!(state_db.state("of-the-tick").expect("read").is_some());
+        assert!(state_db.state("two").expect("read").is_none());
+        assert!(state_db.state("three").expect("read").is_some());
     }
 
     #[test]

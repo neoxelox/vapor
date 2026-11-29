@@ -1,0 +1,173 @@
+# The fourth round on the core and the CLI
+
+Status: agreed
+
+## Goal
+
+The owner asked (2026-11-29) to finish every open task of the core
+runtime, the daemon, and the CLI, and then the tasks of the Mac app,
+as one coordinated project. This spec records the choices of the core
+and CLI part that have more than one reasonable answer. The Mac app
+has a spec of its own.
+
+## Facts
+
+Read from the tree at `de1be01` on 2026-11-29.
+
+- A change of `localRoot` applies to a running daemon, and the profile
+  holds behind `reattach` or `recreate`. The sync index and the queue
+  keep the paths of the old folder, and an intent for such a path
+  fails for good (`core/daemon/src/executor.rs`, "is not inside the
+  local sync root"; `docs/tasks/core.md` E-59).
+- A command that moves the first profile into the `profiles` list
+  copies the top-level `provider` and `syncMode` into the entry and
+  leaves them at the top level (`core/cli/src/commands/profiles.rs`,
+  `take_profile_list`; `docs/tasks/cli.md` L1-13).
+- The CLI has no global flag today. The installed service starts
+  `vapord` with no flag, so a flag reaches only a `vapor run` in the
+  foreground. On Linux a host with no display already counts as idle
+  (`core/platform/src/idle/linux.rs`; `cli.md` L5-1).
+- A deletion on the `filesystem` provider moves the file to
+  `.vapor/cloud-trash/<UTC day>/<path>` of the cloud folder, kept for
+  `trash.retentionDays`. `vapor trash` neither lists nor restores it.
+  The trash of a device holds its room in the same way (`core.md`
+  P-23, open point 8 of `2026-11-26-core-runtime-round-three.md`).
+- A copy of a replaced Drive version that is made late goes to the
+  folder and under the name that the file had at the upload. The read
+  of the file already returns the folders that hold it now (`core.md`
+  P-12).
+- The native `ServiceInstaller` registers a real job with launchd. Its
+  round trip runs in Tier E2E `--full` on a CI runner for every pull
+  request, and in Tier VM. The contract body that the in-memory fake
+  runs does not run against the native implementation (`core.md`
+  CT-5). A Tier VM guest has a launchd of its own.
+- `cargo-fuzz` needs the nightly toolchain, and the repository uses
+  the latest stable one (`AGENTS.md` §8.2). `ThrottleWorkgate` and
+  `BoundedFsEventRecorder` hold a `Mutex` each and no atomics now, so
+  `loom` has no interleaving to explore there (`core.md` CT-9, CT-10).
+- The `filesystem` provider reports no ids (D10 of
+  `2026-11-25-cloud-folder-rename.md`). An upload replaces the file,
+  so the inode of a file does not stay. The inode of a folder stays on
+  APFS and ext4, and not on every volume. A volume can give the inode
+  number of a removed folder to a new one (`core.md` P-20).
+
+- The Drive provider asks for one scope, the full `drive` scope
+  (`core/providers/src/gdrive/oauth.rs`). Google classes it as
+  restricted. The narrow scope `drive.file` reaches only files that
+  the app made or that the user picked, so a file that another
+  program adds to the folder would not sync. A client is in one of
+  three states: Testing (100 testers added by hand, each sign-in ends
+  after 7 days), in production and not verified (sign-ins last, one
+  warning screen, 100 users for the life of the Google project), and
+  verified. Verification of a restricted scope asks for a home page
+  and a privacy policy on a verified domain, a demo video, and a
+  reason for the scope, and Google gives 6 weeks as an estimate. It
+  can also ask for a security assessment by an authorized lab each 12
+  months, with a fee that the lab sets; Google's pages disagree on
+  whether an app with no server needs it. A build already takes a
+  client of the user's own from `VAPOR_GDRIVE_CLIENT_ID` and its
+  secret at run time. Sources, read 2026-11-29:
+  `docs/operations/provider-auth-operations.md`;
+  developers.google.com/workspace/drive/api/guides/api-specific-auth;
+  support.google.com/cloud/answer/15549945;
+  support.google.com/cloud/answer/13464321;
+  support.google.com/cloud/answer/13463817;
+  developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification
+  (`core.md` P-5).
+
+Invariants that the round touches: a deletion propagates on the
+evidence of the sync index only, and keep-both in `two-way`
+(`AGENTS.md` §4); with no index row nothing is deleted on either side
+(§5); no test installs a service on a contributor's device (§9.8,
+§10.1).
+
+## Decisions
+
+### Round 1, 2026-11-29
+
+The owner took the recommendation of seven questions and changed the
+sixth.
+
+| # | Decision |
+|---|---|
+| D1 | When the local folder of a profile changes, the profile drops its sync index and its queue at the moment the user answers the question about the new folder (`reattach` or `recreate`). A path that is set back before the answer loses nothing. With no index row nothing is deleted on either side, and the scan that follows compares each file one time (owner, 2026-11-29). This settles open point 11 of `2026-11-26-core-runtime-round-three.md`. |
+| D2 | When the first profile moves into the `profiles` list, the top-level `provider` and `syncMode` leave the file, and the entry is the one place for both. `vapor profiles add` with no `--provider` takes the compiled default, `filesystem`. A top-level value that a user writes by hand stays the default of an entry that sets none (owner, 2026-11-29). |
+| D3 | Who counts as a user at the device on a host with no input signal is a `vapor.json` key, `userActivity`, with the values `auto`, `always`, and `never`. It applies with no restart. There is no global flag, because the installed service starts with none (owner, 2026-11-29). |
+| D4 | When a transfer finds the volume full, Vapor removes the oldest days of its own trash on that volume until the file fits, and logs it. The rule holds for the trash of a cloud folder on a disk and for Vapor's own trash folder on this device. It never touches the trash of macOS. `vapor trash list`, `restore`, and `empty` cover the trash of a cloud folder on a disk (owner, 2026-11-29). This settles open point 8 of `2026-11-26-core-runtime-round-three.md`. |
+| D5 | A copy of a replaced Google Drive version that is made late goes next to the file where the file is now. When the file is in the trash of Google Drive or outside the synced folder, the copy goes to the folder of the upload, and to the cloud root when that folder is gone (owner, 2026-11-29). |
+| D6 | The contract of `ServiceInstaller` runs against the real launchd in a Tier VM guest. No test registers a job with the launchd of a contributor's Mac (owner, 2026-11-29). |
+| D7 | Fuzz targets for the parsers run on the nightly toolchain in the perf gate job only, with the reason in the toolchain document. The `loom` task is closed with no build, because the two types that it names hold a `Mutex` each (owner, 2026-11-29). |
+| D8 | The `filesystem` provider pairs a renamed folder by the inode of the folder and a check of the content, on a volume that keeps inodes. Files, and folders on other volumes, work file by file as before (owner, 2026-11-29). D8 replaces D10 of `2026-11-25-cloud-folder-rename.md` for folders. |
+
+### Round 2, 2026-11-29
+
+Two cases that the build of D8 of
+`2026-11-26-core-runtime-round-three.md` found. The owner took both
+recommendations.
+
+| # | Decision |
+|---|---|
+| D9 | In `pull-only`, a cloud folder path that does not exist is not made. The profile waits and asks `root-missing`, as before: the cloud is the source of truth there, and an empty one would empty the device folder. D9 narrows D8 of `2026-11-26-core-runtime-round-three.md`, which holds for `two-way` and `push-only` (owner, 2026-11-29). |
+| D10 | A cloud folder path that a hand edit of `vapor.json` sets follows the same rule as one that a command sets. An editor that saves a half-typed path so makes a folder for each saved path. Nothing is deleted, and the configuration document says it (owner, 2026-11-29). |
+| D11 | Every answer to a question about a sync root drops the sync index, also where the folder is at the same path as before. The next scan compares each file one time by content, and a deletion that was made on one side during the hold comes back. A row of the index that an answer kept could read as a deletion at a later scan (owner, 2026-11-29). D11 widens D1, which names a local folder at another path. |
+
+### Round 3, 2026-11-29
+
+The owner took the four recommendations, and corrected one fact: a
+guest of Tier VM has no route to the Internet by default, and that is
+a default, not a ban.
+
+| # | Decision |
+|---|---|
+| D12 | A disk that is almost full has one effect on sync: a download waits when the free room of the volume cannot hold it. Everything else goes on at the normal pace. The free room of a volume makes no slower pace (owner, 2026-11-29). |
+| D13 | The workloads of the heavy-user session stay scripts. One command starts a guest, installs the build, runs the chosen workloads, writes one report with a verdict for each case, and deletes the guest (owner, 2026-11-29). |
+| D14 | The coding workload and the workload that moves folders gate a release. The batteries of edge cases run and report, and do not gate (owner, 2026-11-29). |
+| D15 | A guest of Tier VM has no route to the Internet by default. A run that tests what needs the Internet, such as sync with Google Drive, starts its guest with it, as a manual guest or as a run of the harness. The Drive workloads in a guest are a leg of `./scripts/release.sh`, with the dedicated test account and a cloud folder of its own for each run (owner, 2026-11-29). D15 replaces the part of D23 of `2026-11-21-isolated-macos-e2e.md` that gives the Internet to a manual guest only, and the sentence of `AGENTS.md` §9.9 that a run of the suite never has it. |
+
+### Round 4, 2026-11-29
+
+| # | Decision |
+|---|---|
+| D16 | The Drive provider keeps the full `drive` scope, which the product needs. The Google client stays in Testing for now, with the owner as a tester, and no verification is asked from Google yet: the owner is the only user for a long time. A sign-in then ends after 7 days, and the owner accepts that for now. The verification path is decided again before other people use Vapor, so `core.md` P-5 stays open as a gate of general availability. One user is no reason for a lower bar of security, speed, or robustness (owner, 2026-11-29). |
+
+## Design
+
+Each decision is built as one change with its own pull request.
+
+- D1: the answer to the root question clears the index rows and the
+  queued intents of the profile in one write, before the scan that
+  the answer starts. Where no question opens, because the folder at
+  the new path carries the mark of the profile, the same write
+  happens when the profile takes that folder.
+  The build of D1 found that a row of the index that an answer kept
+  read as a deletion at a later scan, while the transfers of the
+  merge still waited: files went to the trash on the device after a
+  cloud `recreate`, and in the cloud after a local `reattach`. So
+  every answer to a root question, for either root, drops the sync
+  index in the write that records the new identity, and so does the
+  first contact with a new cloud folder. Only a local folder at
+  another path drops the queue too, as D1 says.
+- D2: the command that moves the first profile removes the two keys
+  in the same write that makes the list.
+- D3: the key is a constant with its Swift mirror, classified as live
+  reload, read by the idle source of each platform.
+- D4: the purge by need runs on a worker, never on the tick thread,
+  and removes whole days, oldest first.
+- D5: the provider reads where the file is at the time of the copy.
+- D6: the contract body is built as a test program that the Tier VM
+  harness runs inside a guest.
+- D7: the fuzz crate stays outside the workspace build of the other
+  tiers.
+- D8: a pair needs the inode and the content to agree, so a reused
+  inode number pairs nothing.
+
+## Verification
+
+Each change proves its part: Tier 1, a Tier E2E scenario that fails on
+the base commit, a Tier VM scenario for D6, and a run with the Google
+Drive test account where the provider changes.
+
+## Open points
+
+1. The menu of cloud folders in `vapor init` and in the app
+   onboarding (`cli.md` L1-8).

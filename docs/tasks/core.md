@@ -258,28 +258,6 @@ a task costs a user.
       `ignoredPaths`, and a line in `vapor ignored`, would show them.
       It changes the IPC payload, so the app follows in the same
       change.
-- [ ] E-59 What a profile holds for its old local folder stays after
-      the profile gets another one. A change of `localRoot` applies to
-      a running daemon since 2026-11-29, and the profile then holds
-      until the user answers `reattach` or `recreate`. The sync index
-      and the queue still name paths under the old folder. An intent
-      for such a path fails for good at its next try ("not inside the
-      local sync root"), which is an `ERROR` line for each one, and
-      the rows stay in the index with nothing that reads them. A
-      change of the local root has to drop both. Read from the code;
-      no run showed it.
-- [ ] E-60 Make and adopt a cloud folder that the user set for a
-      profile and that does not exist, with no question (decided:
-      owner, 2026-11-29; `docs/specs/2026-11-26-core-runtime-round-three.md`).
-      Today the profile adopted its first cloud folder, so the daemon
-      reads the new path as a root that is missing, holds the profile,
-      and opens a `root-missing` question; `recreate` makes the folder
-      and fills it from the device. Seen with the test account on
-      2026-11-29. To build: the profile records the path that it
-      adopted next to the identity. A path that differs from it and
-      does not exist gets what `recreate` does (the folder is made and
-      adopted, and the scan that follows merges with no deletion). A
-      path that names a folder that exists still asks.
 - [ ] E-58 A folder that a disk is mounted at, and that gets another
       name in the cloud, was not checked in a run. The engine makes no
       rename on the device when the old or the new path is on another
@@ -327,6 +305,57 @@ a task costs a user.
       overwrite. The tag alone does not say it: a program that keeps
       the tag can have written the object since (P-12). Found by the
       run with the account, 2026-11-29.
+- [ ] E-69 An answer about the cloud root calls the provider on the
+      tick thread. `reattach` and `recreate` for the cloud side run
+      `ensure_cloud_root` and `adopt_root` in the tick that applies the
+      answer, which on Google Drive is one request for each folder of
+      the path. A provider that answers late holds that tick. The
+      first contact with a new cloud folder path already makes and
+      adopts the folder on the worker that checks the root. The answer
+      can take the same way: record that the user answered, and let
+      the next check of the root do the provider calls. Older than
+      2026-11-29; read from the code.
+- [ ] E-70 A cloud folder path that is another spelling of the adopted
+      one reads as another place. The engine compares the path as
+      text, because only the provider knows what a path means. On a
+      volume that folds case, `/Volumes/Disk/cloud` and
+      `/volumes/disk/cloud` are one folder of the `filesystem`
+      provider, and so are a link and the folder that it names. When
+      that folder is missing (a disk that is not plugged in) and the
+      user gives the profile the other spelling, the profile takes it
+      for a path that the user set and makes the folder. Nothing is
+      deleted, and the files of the device are copied there. A
+      provider call that says whether two paths name one folder would
+      close it. Read from the code; no run showed it.
+- [ ] E-71 A local root that is a link, and that gets another target
+      while the daemon runs, keeps syncing the folder of the start.
+      The runtime resolves the link one time, when the profile is
+      composed, and checks that folder from then on. The new target is
+      taken at the next start or the next change of the profile, where
+      it asks as a folder that the profile did not adopt. Read from
+      the code; no run showed it.
+- [ ] E-72 The failures that `vapor status` lists keep the paths of a
+      local folder that the profile left. A change of the local folder
+      drops the sync index and the queue. The rows of intents that
+      failed for good stay for 30 days, as the record of what
+      happened, and they name files that are no longer part of the
+      profile.
+- [ ] E-80 In `pull-only`, the `root-missing` question for the cloud
+      root offers `recreate` with words that are not true for that
+      mode: "re-create it empty and let this device fill it: nothing
+      is deleted on either side". A `pull-only` profile sends nothing.
+      After `recreate`, and after the confirmation of the mode for
+      the new pair of folders, the mirror moves every file of the
+      device folder to the trash, because the empty cloud folder is
+      the source of truth. A user meets the question when the cloud
+      folder of a `pull-only` profile goes missing, and since
+      2026-11-29 when such a profile gets a cloud folder path that
+      names no folder. It takes two answers, and the trash keeps the
+      files for the retention time. Two ways to fix it: offer no
+      `recreate` in `pull-only`, or keep it with a true text that
+      warns of an action that removes the files of the device. The
+      choice is the owner's. Older than 2026-11-29; seen with the
+      test account.
 
 ## Providers
 
@@ -420,6 +449,18 @@ a task costs a user.
       same content. No data was lost. A check after a create, like
       the one after an overwrite, could remove the copy of this device
       when the other file has the same content and the lower id.
+- [ ] P-25 Two devices that make the same new Google Drive folder at
+      the same moment make it twice. A first contact looks for the
+      folder and then creates it, and Drive lets two folders in one
+      place have one name. Each device then syncs with its own folder,
+      and neither sees the files of the other. That holds for two
+      fresh profiles on one path since the first contact exists. Since
+      2026-11-29 a cloud folder path that the user sets for a profile,
+      and that names no folder, is a first contact too, so two devices
+      that get the same new path in the same second reach it. A look
+      for a second folder of that name after the create, as P-22 asks
+      for a file, could merge the two. Read from the code; no run
+      showed it.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check

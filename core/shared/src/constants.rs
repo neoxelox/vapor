@@ -109,6 +109,19 @@ pub mod state {
     /// and on a cadence so a replaced root is never mirrored blindly.
     pub const LOCAL_ROOT_IDENTITY_KEY: &str = "root_identity.local";
     pub const CLOUD_ROOT_IDENTITY_KEY: &str = "root_identity.cloud";
+    /// Where each adopted root was: the local root with its links
+    /// resolved, and the provider with the cloud root as the
+    /// configuration gives it. A root at another place is a folder
+    /// that the user set, which is not the adopted root gone missing.
+    /// A profile with an identity and no place was adopted by an older
+    /// build, and reads as "the same place".
+    pub const LOCAL_ROOT_PATH_KEY: &str = "root_identity.local_path";
+    pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
+    /// The cloud place where the profile found no folder and makes
+    /// one. Written before the folder is made, so a daemon that stops
+    /// between the two still takes the folder as its own at the next
+    /// start. It goes when the folder is adopted.
+    pub const CLOUD_ROOT_PENDING_KEY: &str = "root_identity.cloud_pending";
     /// The one-way mode and the pair of roots the user acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// Set by a `reattach` answer: the next whole-scope reconcile merges

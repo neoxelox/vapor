@@ -1,9 +1,9 @@
 # The third round on the core and the CLI before the Mac app
 
 Status: agreed. The first build is of 2026-11-26, and the build of
-the decisions of round 1 is of 2026-11-29. D8 of round 2 is agreed and
-not built yet (`docs/tasks/core.md` E-60). The open points wait for
-the owner.
+the decisions of round 1 is of 2026-11-29. D8 of round 2 was built on
+2026-11-29 in a change of its own (under "What D8 built"). The open
+points that are not marked as settled wait for the owner.
 
 ## Goal
 
@@ -254,10 +254,12 @@ Choices of this build that wait for the owner, as open points 8 to
    known. The later profile can run for one tick before that.
 10. **A new cloud folder path asks before the folder is made.** Built:
     a profile that adopted a cloud folder reads another path that does
-    not exist as a root that is missing, and asks (`core.md` E-60).
+    not exist as a root that is missing, and asks (the former
+    `core.md` E-60). Settled by D8, which is built.
 11. **What a profile keeps of its old local folder.** Built: nothing
-    is dropped when the local folder of a profile changes (`core.md`
-    E-59).
+    is dropped when the local folder of a profile changes (the former
+    `core.md` E-59). Settled by D1 of
+    `2026-11-29-core-cli-round-four.md`, which is built.
 12. **`vapor run` with no `vapord` next to it** runs the daemon in its
     own process. The other way is to refuse.
 
@@ -270,7 +272,109 @@ recommendation was yes, and the owner took it.
 
 | # | Decision |
 |---|---|
-| D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. |
+| D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. D9 of `2026-11-29-core-cli-round-four.md` narrows it for `pull-only`, and the build of both is under "What D8 built" below. |
+
+## What D8 built, 2026-11-29
+
+One change built D8 together with D1, D9, D10, and D11 of
+`2026-11-29-core-cli-round-four.md`, because all of them are about a
+profile whose folders change while the daemon runs. The detail is in
+`data-flow.md` §Root identity and in `docs/product/configuration.md`.
+
+- **A cloud folder path that the user set, with no folder at it.** The
+  profile makes the folder, adopts it, and fills it from the device.
+  No question opens, and nothing is deleted on either side, the cloud
+  folder before included. `vapor profiles set --cloud` and an edit of
+  `vapor.json` follow the same rule. A path that names a folder that
+  exists holds the profile behind `root-replaced`, as before. An
+  adopted root that goes missing at its own place is waited for and
+  never made again, as before.
+- **`pull-only` makes no folder.** The profile waits and asks
+  `root-missing`. In `push-only` the folder is made, and the warning
+  of the mode asks again for the new pair of folders before anything
+  is sent.
+- **How the profile tells the two cases apart.** It records the place
+  of each adopted root next to its identity: the local root with its
+  links resolved, and the provider with the cloud folder path. A state
+  database of a build before this one has an identity and no place.
+  It reads as "still at the same place", so it asks as it did, and the
+  first check that finds the adopted identity writes the place. No
+  schema version changed.
+- **A stop between the folder and its record.** The profile first
+  records that it makes a folder at the new place, and the next check
+  of the root makes it. A daemon that stops in between finds a folder
+  with an identity that it does not hold, takes it as its own from
+  that record, and asks nothing.
+- **A local folder at another path.** The sync index and the queue go
+  in the write that applies the answer, with each open question about
+  one path. A path that is set back before the answer keeps both.
+  When the user moved the adopted folder itself to the new path, no
+  question opens, and both go when the profile takes the folder.
+- **Every answer about a sync root drops the sync index.** The build
+  found a fault that is older than this change. After `recreate` for
+  the cloud root, the uploads of the merge can wait (a cloud with no
+  room). A second scan then read the index row of each file as a
+  deletion made in the cloud, and moved the file of the device to the
+  trash. After `reattach` of another local folder the mirror image
+  happened: a second scan deleted the files in the cloud while their
+  downloads waited. The flag that makes a scan merge covers one scan.
+  The index now goes with the answer, on either side, and with the
+  first contact with a new cloud folder.
+
+Choices of this build that no decision covers:
+
+13. **The provider is part of the place of a cloud root.** A change
+    of the provider with the same path text is another place, so a
+    folder that is missing there is made.
+14. **A cloud folder path is compared as text.** A slash at the end
+    is the same path. Another spelling of a folder that only the
+    provider can tell is one folder reads as another place (`core.md`
+    E-70).
+15. **A root that was adopted with no identity** is known by its
+    place alone. A folder at another place then asks, where before it
+    read as the adopted root.
+16. **An adoption that the state database does not take** leaves the
+    profile not ready, and the next check records it. Before, a first
+    adoption that was not recorded let the profile run.
+17. **The failures that `vapor status` lists stay** when the queue
+    goes (`core.md` E-72).
+18. **Queued intents for paths outside the local folder go** when a
+    profile settles on its adopted root. A profile that held behind
+    the question about another local folder queued the scan of that
+    folder and what its watcher saw there. Set back to its own
+    folder, it can run none of them.
+
+Verification of this build:
+
+- Tier 1 is green. Each part has a test that fails without it: the
+  folder at a new place, the record that closes the stop, the drop at
+  the answer and at a moved folder, the condition for `pull-only`,
+  and the two scans that read a file as deleted.
+- Tier E2E: S93 (a new cloud folder path), S94 (a changed local
+  folder), and S98 (a scan after `recreate` while the uploads wait
+  for room) are new. All three fail with the binaries of the base
+  commit (`de1be01`) and pass on this build. With slow uploads the
+  base daemon queued the wrong deletions and planned them only after
+  the uploads, so S98 uses a cloud volume with no room, which parks
+  the uploads. On the final tree 90 scenarios pass and 2 are skipped
+  on the contributor Mac.
+- The soak, with the seed and the flags of the builds before
+  (`--seed 4217 --duration 15m --faults all --throttle walk`): 12
+  phases, 794 operations, 19 faults, no violation.
+- Google Drive with the test account, in a manual guest with the
+  Internet and the installed build. `vapor profiles set --cloud` with
+  a path that names no folder: the Drive folder was made, adopted, and
+  filled, no question opened, the trash stayed empty, and the folder
+  before kept its files. A path that names a Drive folder that exists
+  held the profile behind `root-replaced`, and nothing went into that
+  folder. The path set back withdrew the question. `reattach` of the
+  existing folder dropped the index and merged, and two more scans
+  put nothing in the trash. A `pull-only` profile with a path that
+  names no folder made none and asked `root-missing`. The daemon log
+  held no `ERROR` line. The folder of the session is in the trash of
+  the account.
+- Not run: Tier VM as a suite. No file of the app or of the installer
+  changed.
 
 ## The review of the pull request
 

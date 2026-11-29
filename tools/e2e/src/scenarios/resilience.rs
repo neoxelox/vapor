@@ -9,6 +9,7 @@ use std::time::Duration;
 use vapor_shared::constants;
 
 use crate::daemon::DaemonKind;
+use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
 use crate::oracle::sha256_of;
@@ -114,6 +115,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_root_deleted_recreate,
+        },
+        Scenario {
+            id: "S98",
+            name: "scan-after-a-new-cloud-root",
+            proves: "after recreate for the cloud root, a scan that runs while the uploads still wait for room in the cloud moves no file of this device to the trash: the sync index of the folder before is no evidence of a deletion in the new one",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: scan_after_a_new_cloud_root,
         },
         Scenario {
             id: "S35",
@@ -802,6 +811,115 @@ fn cloud_root_deleted_recreate(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::io::Write;
+
+    let mut home = ctx.primary.clone();
+    // The cloud folder sits on a small volume of its own, so the test
+    // can take its room away: an upload that finds no room waits for
+    // 15 minutes, and that is how the files of a new cloud folder stay
+    // in the queue while scans run.
+    let image = DiskImage::create(&ctx.sandbox.root, "cloud-volume", 64, ImageFs::Apfs)?;
+    home.cloud = image.mount_point.join("cloud");
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    let cli = ctx.cli();
+    let names: Vec<String> = (0..3).map(|index| format!("kept-{index}.bin")).collect();
+    let mark = ctx.mark();
+    for (seed, name) in names.iter().enumerate() {
+        write_file(
+            &home.local.join(name),
+            vec![0x40u8 + seed as u8; 2 * 1024 * 1024],
+        )?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, Duration::from_secs(120))?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_dir_all(&home.cloud)?;
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    // A paused daemon applies the answer and starts no transfer. The
+    // folder is there before the volume fills up.
+    cli.pause()?;
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    ctx.wait_exists(&home.cloud.join(".vapor-root"), CONVERGE_TIMEOUT)?;
+    let filler = image.mount_point.join("filler.bin");
+    let mut file = fs::File::create(&filler)?;
+    let chunk = vec![0xA5u8; 1024 * 1024];
+    let mut filled = 0usize;
+    while file.write_all(&chunk).is_ok() {
+        filled += 1;
+        ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
+    }
+    let _ = file.sync_all();
+    drop(file);
+    cli.resume()?;
+
+    // The scan that the answer starts merges the two sides and deletes
+    // nothing. Its flag covers that one scan, and it is gone from the
+    // state database when the scan ends. Its uploads find no room.
+    let database = ctx.db();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the scan of the answer to end with its uploads waiting for room",
+        || {
+            cli.status()
+                .is_some_and(|status| status.run.reason.contains("uploads wait"))
+                && database.scalar_i64(
+                    "SELECT COUNT(*) FROM state_entries WHERE key = 'reconcile.merge_without_deletions';",
+                ) == Some(0)
+        },
+    )?;
+    ctx.allow_warning("The cloud has no room");
+
+    // A scan that the user asks for, and one more, while the files
+    // wait for their upload. Each of them is on this device and not in
+    // the new cloud folder. That is no deletion made in the cloud. A
+    // deletion that a scan queues waits a few seconds before it is
+    // planned, so each scan gets more time than that.
+    let nothing_left = || {
+        names.iter().all(|name| home.local.join(name).is_file())
+            && cli
+                .json(&["trash", "list", "--json"])
+                .is_ok_and(|trash| trash["entries"].as_array().is_some_and(Vec::is_empty))
+    };
+    for _ in 0..2 {
+        cli.reconcile()?;
+        wait::hold_for(
+            Duration::from_secs(15),
+            "no file of this device goes to the trash while its upload waits",
+            nothing_left,
+        )?;
+    }
+    ensure!(
+        names.iter().all(|name| !home.cloud.join(name).exists()),
+        "an upload got through to a volume with no room, so the scans proved nothing"
+    );
+
+    // Room comes back, and the request brings the uploads forward.
+    fs::remove_file(&filler)?;
+    cli.reconcile()?;
+    for name in &names {
+        ctx.wait_same_content(
+            &home.local.join(name),
+            &home.cloud.join(name),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(nothing_left(), "a file left this device after the uploads");
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    ctx.keep_alive(Box::new(image));
     Ok(())
 }
 

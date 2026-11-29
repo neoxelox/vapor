@@ -60,9 +60,8 @@ setting changed in one place survives a save in another.
   shows. A profile whose folders, provider, or mode changed stops and
   starts again with the new values. The other profiles go on. The
   first profile of a fresh install starts the same way, as soon as its
-  two roots are set. A profile that gets another folder holds with a
-  question, because it adopted the first one: it makes no folder and
-  deletes nothing until you answer or the folder is back.
+  two roots are set. What a profile does with another folder is under
+  `localRoot` and `cloudRoot` below.
 - **On the next start**: `deviceId`. `vapor status` reports
   `restartRequired`, naming the key, until the daemon restarts.
   `vapor service restart` applies it.
@@ -112,6 +111,17 @@ problem, and `vapor profiles add` writes the full path for a relative
 one. `vapor config get localRoot` prints an empty line while it is
 unset.
 
+A profile that gets another local folder adopted the first one, so it
+holds with a question and syncs nothing: `reattach` when a folder is
+at the new path, `recreate` when none is. Until you answer, the
+profile keeps what it knows about the first folder, and a path that is
+set back loses nothing. With the answer the profile starts from a
+clean sync state: it compares each file of the new folder with the
+cloud folder one time and merges the two. Nothing is deleted on either
+side, the first folder included. When you moved the folder itself to
+the new path, Vapor knows it, asks nothing, and compares the files one
+time.
+
 ### `cloudRoot`
 
 The folder on the provider side. It has no default either; the setup
@@ -121,6 +131,22 @@ With `filesystem` this is a local path with the rules of `localRoot`,
 and it must not overlap `localRoot`: one inside the other, or the same
 folder under two spellings on a volume that folds case, refuses to
 sync.
+
+A profile that gets another cloud folder path, with no folder at that
+path, makes the folder and fills it from the device. It asks nothing
+and deletes nothing, also not in the cloud folder that it had before.
+The rule is the same for `vapor profiles set --cloud` and for an edit
+of `vapor.json` by hand, so an editor that saves the file while you
+type a path leaves a folder for each path that it saved. A `pull-only`
+profile is the exception: it makes no folder, and waits with a
+`root-missing` question, because an empty cloud folder would empty the
+device once the mode is confirmed. A `push-only` profile makes the
+folder and asks for the confirmation of the mode again, since another
+pair of folders is another mirror. When a folder is at the new path
+already, the profile holds with a `root-replaced` question and syncs
+nothing with it until you answer `reattach`. Once a profile has its
+cloud folder, a folder that goes missing is waited for and never made
+again.
 
 ### `useGitignore` and `useVaporignore`
 
