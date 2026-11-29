@@ -136,6 +136,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: profile_changes_need_no_restart,
         },
         Scenario {
+            id: "S96",
+            name: "mirror-keeps-a-folder-that-holds-a-disk",
+            proves: "a pull-only mirror removes no folder while a disk is mounted somewhere inside it, by the list of the mounts of the host: the folder that the cloud removed stays with the disk and its files, a folder with no disk in it is removed at once, and when the disk leaves the first folder is removed and no file of the disk is in the trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: mirror_keeps_a_folder_that_holds_a_disk,
+        },
+        Scenario {
             id: "S89",
             name: "profiles-set-changes-one-profile",
             proves: "vapor profiles set changes the mode of one profile in vapor.json, and the daemon that runs starts the profile again in that mode with no restart: it holds until the user confirms the mirror, then removes a file that only the cloud has; a later change of the local folder holds the profile and deletes nothing",
@@ -452,6 +460,85 @@ fn one_way_mode_asks_first(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn mirror_keeps_a_folder_that_holds_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.local)?;
+    write_file(&home.cloud.join("photos/a.txt"), "a photo\n")?;
+    write_file(
+        &home.cloud.join("photos/album/b.txt"),
+        "a photo in an album\n",
+    )?;
+    write_file(
+        &home.cloud.join("plain/c.txt"),
+        "a folder with no disk in it\n",
+    )?;
+    write_file(&home.cloud.join("stays.txt"), "stays\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let cli = ctx.cli();
+    ctx.wait_exists(&home.local.join("photos/album/b.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.local.join("plain/c.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A disk is mounted two folders below `photos`. The daemon is
+    // paused for the moment between the new folder and the mount: an
+    // empty folder that only this device has is what a mirror removes.
+    cli.pause()?;
+    let disk = home.local.join("photos/album/disk");
+    let mut image = DiskImage::create_at(
+        &ctx.sandbox.root.join("in-photos.dmg"),
+        &disk,
+        "inphotos",
+        16,
+        ImageFs::Apfs,
+    )?;
+    write_file(&disk.join("of-the-disk.txt"), "disk\n")?;
+    cli.resume()?;
+
+    // The cloud removes both folders. The one with no disk in it goes
+    // at once: the disk is mounted beside it. The files of the other
+    // one that are on the volume of the root go too.
+    fs::remove_dir_all(home.cloud.join("photos"))?;
+    fs::remove_dir_all(home.cloud.join("plain"))?;
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&home.local.join("plain"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("photos/a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("photos/album/b.txt"), CONVERGE_TIMEOUT)?;
+    // The folder that holds the disk waits, and says why.
+    let db = ctx.db();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the removal of the folder to say that it waits for the disk",
+        || {
+            db.rows("SELECT last_error FROM queue_intents WHERE kind = 'apply_remote_delete'")
+                .iter()
+                .any(|reason| reason.contains("holds a disk that is mounted inside it"))
+        },
+    )?;
+    wait::hold_for(
+        Duration::from_secs(8),
+        "the folder that holds the disk stays, with the file of the disk",
+        || disk.join("of-the-disk.txt").is_file(),
+    )?;
+
+    // The disk leaves, and the folder goes.
+    image.detach();
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&home.local.join("photos"), Duration::from_secs(90))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        !trash.to_string().contains("of-the-disk.txt"),
+        "a file of the disk is in the trash: {trash}"
+    );
+    ensure!(
+        home.local.join("stays.txt").is_file(),
+        "a file that the cloud still holds was removed"
+    );
     Ok(())
 }
 

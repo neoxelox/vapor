@@ -237,19 +237,6 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-56 Check what a disk mounted inside the cloud folder of the
-      `filesystem` provider does. The local root leaves a folder on
-      another volume out since 2026-11-26
-      (`core/daemon/src/volumes.rs`). The provider refuses a path that
-      crosses onto another device (`enforce_same_device`), so no file
-      is read or written there. Not checked: what the listing of the
-      folder above and the watcher report for the mount point, and
-      whether a scan that meets it fails and is tried again without
-      end. A disk that was mounted over synced files hides them, and
-      that reads as removals in the cloud: each device then moves its
-      copy to the trash of Vapor. The same rule as on the local side
-      (an entry on another device is not listed) would close it. Read
-      from the code; no run showed it.
 - [ ] E-57 A folder on another volume is named in the daemon log only.
       `vapor status` and `vapor ignored` do not list it, so a user who
       asks why a folder does not sync has to read the log. The walk
@@ -258,24 +245,6 @@ a task costs a user.
       `ignoredPaths`, and a line in `vapor ignored`, would show them.
       It changes the IPC payload, so the app follows in the same
       change.
-- [ ] E-58 A folder that a disk is mounted at, and that gets another
-      name in the cloud, was not checked in a run. The engine makes no
-      rename on the device when the old or the new path is on another
-      volume, and works file by file: each intent for the old path
-      ends with no action, and the files of the new path come down
-      next to the mount point. Expected: nothing on the disk moves and
-      nothing is lost. A unit test covers the rename; no run with a
-      real disk showed the whole case.
-- [ ] E-61 The look for a disk inside a folder that a `pull-only`
-      mirror removes runs on the tick thread. A mirror removes a
-      folder as a whole, so the planner first walks the folders under
-      it (one `readdir` for each folder and one `stat` for each
-      subfolder, no file content) and waits when one is on another
-      volume. For a folder with a very large tree that is a long tick.
-      The list of the mounts of the host answers the same question in
-      one call (`getfsstat` on macOS, `/proc/self/mountinfo` on
-      Linux), behind a `core/platform` trait. Found by the review of
-      the pull request, 2026-11-29.
 - [ ] E-62 Two Google Drive profiles on one local folder with nested
       cloud folders run for a moment before the later one is held.
       The pair is known only when each provider found the ids of the
@@ -286,6 +255,55 @@ a task costs a user.
       state database, and judge the pair from them before the profile
       is composed. Open point 9 of the spec
       `docs/specs/2026-11-26-core-runtime-round-three.md`.
+- [ ] E-73 A scan of everything fails each second without end when
+      the listing of one cloud folder keeps failing. Seen in a run on
+      2026-11-29, with the `filesystem` provider and a cloud subfolder
+      with mode 000: the listing of that folder fails (`Transient`,
+      "Permission denied"), the walk ends with that error, and the
+      runtime queues the whole scan again after one second
+      (`BLOCKED_INTENT_REQUEUE_DELAY_MILLIS`), with one `WARNING` for
+      each try: 12 tries in 12 seconds, for as long as the folder
+      cannot be read. No other folder of the profile is compared in
+      that time, so a change that only a scan finds waits. The same
+      holds for every listing error of every provider that is not
+      "no such folder", "the cloud root is away", or "sign in": a rate
+      limit of Google Drive too. The retry is in `runtime.rs` (the
+      branch for a walk that failed). To close it: a delay that grows
+      with each failure, and a walk that sets one folder aside when
+      its listing fails for good and goes on with the others, as it
+      does for a folder of this device that it cannot read
+      (`unreadable_dirs`).
+- [ ] E-74 Nothing asks for a scan when a disk that was mounted inside
+      a sync folder leaves. The files that the disk hid are in sight
+      again, and no event says so: on this device the watcher reports
+      one event for the mount point, which is still a folder, and the
+      feed of a cloud folder on a disk drops the same event. So the
+      files under that folder sync again at the next scan of
+      everything (at a start, one time a day, or `vapor reconcile`).
+      An edit made on this device while a disk covered the cloud copy
+      ended with no action, and goes up only then. Until that scan the
+      index rows of those files keep the mark of a row that is no
+      evidence for a deletion, so a file that the user removes after
+      the disk left comes back. To close it: an event for a path that
+      was a mount point at the last look, and is none now, asks for
+      the walk of the folder above it, on both sides. The mount and
+      the unmount both give such an event on macOS (seen in the runs
+      of 2026-11-29); what inotify gives on Linux is not checked.
+      Found with the cloud side of the volume boundary, 2026-11-29.
+- [ ] E-75 A btrfs subvolume that is not mounted on its own is in no
+      list of mounts. Since 2026-11-29 the look for a disk inside a
+      folder that a `pull-only` mirror removes asks the mounts of the
+      host (`/proc/self/mountinfo`) and reads no folder. Before, it
+      compared the device of each subfolder, and the folder waited
+      for as long as a subvolume was inside it. Now the mirror moves
+      the folder to the trash with what the subvolume holds, which
+      never synced. In a cloud folder on a disk the provider leaves
+      such a subvolume out of its listings by its device, and an
+      intent for a path in it is refused for good and not ended with
+      no action. `STATX_MNT_ID` (PL-11) does not find a subvolume
+      either; the device of each folder on the way to a path does, at
+      the cost of the walk that the list of mounts replaced. Not
+      checked on a real btrfs volume.
 - [ ] E-77 One writer gets a conflict copy after a kill of the
       daemon. A daemon that is killed after an upload landed, and
       before it stored the outcome, finds its own write in the cloud
@@ -762,6 +780,16 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       child with the parent closes it. macOS and Linux replace the
       process, so one process is the daemon. Found by the review of
       the pull request, 2026-11-29.
+- [ ] C6-15 `core/platform/mounts` on Windows: the volume mount
+      points of the host (`FindFirstVolumeMountPointW`,
+      `GetVolumePathNamesForVolumeNameW`), into
+      `MountTable::mount_points`. It reports no mount today. With
+      none, a `pull-only` mirror does not wait for a volume that is
+      mounted inside a folder it removes, and the `filesystem`
+      provider leaves out no folder of the cloud folder that a volume
+      is mounted at: Windows metadata carries no volume either
+      (`fs_ops::volume_of_metadata`), so the two checks of the volume
+      boundary are both off there.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and

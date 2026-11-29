@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
-use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, read_string, write_file};
+use crate::scenario::{
+    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
+};
 use crate::scenarios::sync::start_primary;
 use crate::{Failure, ensure};
 
@@ -76,6 +78,22 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: disk_mounted_inside_the_local_root,
+        },
+        Scenario {
+            id: "S95",
+            name: "disk-mounted-inside-the-cloud-folder",
+            proves: "a disk mounted at a folder of a cloud folder on a disk syncs in no direction: its files do not come down, no file of this device is written onto it, the synced files that it hides are not removed from this device, no scan fails, and when the disk leaves nothing is deleted, an edit made meanwhile goes up, and no conflict copy is made",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: disk_mounted_inside_the_cloud_folder,
+        },
+        Scenario {
+            id: "S97",
+            name: "cloud-rename-of-a-folder-under-a-disk",
+            proves: "a synced folder that a disk is mounted at on this device, and that gets another name in the cloud: its files come down under the new name next to the mount point, nothing on the disk moves or is added, and when the disk leaves the copies under the old name go to the trash and nothing is lost",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: cloud_rename_of_a_folder_under_a_disk,
         },
         Scenario {
             id: "S87",
@@ -917,6 +935,233 @@ fn disk_mounted_inside_the_local_root(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         read_string(&kept)? == "synced before the disk came\n",
         "the synced file changed"
+    );
+    Ok(())
+}
+
+fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let kept = home.local.join("docs/kept.txt");
+    let deep = home.local.join("docs/sub/deep.txt");
+    let cloud_docs = home.cloud.join("docs");
+    let mark = ctx.mark();
+    write_file(&kept, "synced before the disk came\n")?;
+    write_file(&deep, "a file in a folder under it\n")?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&cloud_docs.join("sub/deep.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A disk at a folder of the cloud folder that held nothing, with
+    // files of its own.
+    let shared = home.cloud.join("shared-disk");
+    let mut at_empty_folder = DiskImage::create_at(
+        &ctx.sandbox.root.join("cloud-empty.dmg"),
+        &shared,
+        "shared",
+        16,
+        ImageFs::Apfs,
+    )?;
+    for index in 0..4 {
+        write_file(&shared.join(format!("of-the-disk-{index}.txt")), "disk\n")?;
+    }
+    // A disk over the synced folder. The synced files are out of sight
+    // in the cloud, and the files of the disk are there.
+    let mut over_synced_files = DiskImage::create_at(
+        &ctx.sandbox.root.join("cloud-over.dmg"),
+        &cloud_docs,
+        "over",
+        16,
+        ImageFs::Apfs,
+    )?;
+    ensure!(
+        !cloud_docs.join("kept.txt").exists(),
+        "the mount did not cover the cloud folder"
+    );
+    write_file(&cloud_docs.join("of-the-disk.txt"), "disk\n")?;
+    // A file of the disk with the name of a synced file that the disk
+    // hides.
+    write_file(&cloud_docs.join("kept.txt"), "a file of the disk\n")?;
+
+    // A scan of everything. On a build that lists the mount point as a
+    // folder, the scan fails at that folder and is tried again without
+    // end.
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // The file of the disk goes: that is no removal of the synced file
+    // of the same name. Then this device changes files whose cloud
+    // copies are out of sight.
+    fs::remove_file(cloud_docs.join("kept.txt"))?;
+    write_file(&kept, "edited while the disk hid the cloud copy\n")?;
+    write_file(&home.local.join("docs/new.txt"), "new on this device\n")?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        kept.is_file() && deep.is_file(),
+        "a file that the disk hides in the cloud was removed from this device"
+    );
+    ensure!(
+        !home.local.join("docs/of-the-disk.txt").exists()
+            && !home.local.join("shared-disk").exists(),
+        "a file of a disk came down to this device"
+    );
+    ensure!(
+        stored_names(&cloud_docs)
+            .iter()
+            .filter(|name| !name.starts_with('.'))
+            .eq(["of-the-disk.txt"].iter()),
+        "a file of this device was written onto the disk: {:?}",
+        stored_names(&cloud_docs)
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a file went to the trash while the disk was there: {trash}"
+    );
+
+    // The disk over the folder leaves. Nothing is deleted, the edit
+    // goes up, and the new file goes up.
+    over_synced_files.detach();
+    ensure!(
+        read_string(&cloud_docs.join("kept.txt"))? == "synced before the disk came\n",
+        "the cloud folder under the mount is not back"
+    );
+    cli.ok(&["reconcile"])?;
+    ctx.wait_same_content(&kept, &cloud_docs.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&cloud_docs.join("new.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&cloud_docs.join("kept.txt"))? == "edited while the disk hid the cloud copy\n",
+        "the edit of this device did not reach the cloud"
+    );
+    ensure!(
+        deep.is_file() && cloud_docs.join("sub/deep.txt").is_file(),
+        "the absence of the disk deleted a file"
+    );
+    ensure!(
+        !conflict_copy_exists(&home.local.join("docs"), "kept")
+            && !conflict_copy_exists(&cloud_docs, "kept"),
+        "the edit became a conflict copy"
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty)
+            && !home.cloud.join(".vapor/cloud-trash").exists(),
+        "a file went to a trash: {trash}"
+    );
+
+    // The trees are compared with no disk in them.
+    at_empty_folder.detach();
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn cloud_rename_of_a_folder_under_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let albums = home.local.join("albums");
+    let mark = ctx.mark();
+    write_file(&albums.join("first.txt"), "the first photo\n")?;
+    write_file(
+        &albums.join("more/second.txt"),
+        "the second photo, a longer one\n",
+    )?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("albums/more/second.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A disk is mounted at the folder on this device, with a file of
+    // its own. The synced files are out of sight here.
+    let mut image = DiskImage::create_at(
+        &ctx.sandbox.root.join("albums.dmg"),
+        &albums,
+        "albums",
+        16,
+        ImageFs::Apfs,
+    )?;
+    ensure!(
+        !albums.join("first.txt").exists(),
+        "the mount did not cover the folder"
+    );
+    write_file(&albums.join("of-the-disk.txt"), "disk\n")?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let on_the_disk = || {
+        let mut names: Vec<String> = stored_names(&albums)
+            .into_iter()
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    };
+    ensure!(
+        on_the_disk() == ["of-the-disk.txt"],
+        "the disk holds more than its own file: {:?}",
+        on_the_disk()
+    );
+
+    // Another device gives the folder another name in the cloud.
+    fs::rename(home.cloud.join("albums"), home.cloud.join("archive"))?;
+    ctx.wait_exists(&home.local.join("archive/first.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(
+        &home.local.join("archive/more/second.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.local.join("archive/first.txt"))? == "the first photo\n",
+        "the file under the new folder name has another content"
+    );
+    ensure!(
+        on_the_disk() == ["of-the-disk.txt"]
+            && read_string(&albums.join("of-the-disk.txt"))? == "disk\n",
+        "the rename in the cloud changed the disk: {:?}",
+        on_the_disk()
+    );
+    ensure!(
+        !home.cloud.join("albums").exists() && !home.cloud.join("archive/of-the-disk.txt").exists(),
+        "a file of the disk reached the cloud"
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a file went to the trash while the disk was there: {trash}"
+    );
+
+    // The disk leaves. The copies under the old name are back in
+    // sight. The cloud has no folder of that name any more, and each
+    // copy is what was synced: they go to the trash, and the files
+    // under the new name stay on both sides.
+    image.detach();
+    ensure!(
+        albums.join("first.txt").is_file(),
+        "the folder under the mount is not back"
+    );
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&albums.join("first.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&albums.join("more/second.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for (path, content) in [
+        ("archive/first.txt", "the first photo\n"),
+        (
+            "archive/more/second.txt",
+            "the second photo, a longer one\n",
+        ),
+    ] {
+        ensure!(
+            read_string(&home.local.join(path))? == content
+                && read_string(&home.cloud.join(path))? == content,
+            "{path} is not on both sides as it was synced"
+        );
+    }
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    let trashed = trash["entries"].as_array().map_or(0, Vec::len);
+    ensure!(
+        trashed == 2,
+        "the two copies under the old name are in the trash, and nothing else: {trash}"
     );
     Ok(())
 }

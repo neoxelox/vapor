@@ -20,6 +20,10 @@
 //! - **Strict scope enforcement**: every operation resolves its
 //!   [`RemotePath`] under the canonical root and refuses symlink
 //!   escapes, traversal, and device crossings.
+//! - **One volume**: a disk that is mounted at a folder inside the
+//!   root is not part of the cloud folder. The folder is left out of
+//!   listings and of the feed, named as left out, and never reported
+//!   as gone; a call for a path on it fails as transient.
 //! - **Op-id tagging**: xattr-primary with side-file fallback via
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
@@ -32,17 +36,21 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
-use vapor_platform::fs_caps::{FilesystemCapabilities, NativeFilesystemCapabilities};
+use vapor_platform::fs_caps::{
+    CaseSensitivity, FilesystemCapabilities, NativeFilesystemCapabilities,
+};
+use vapor_platform::fs_ops::{self, VolumeId};
+use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
 use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
 use crate::{
-    ChangesPoll, DownloadRequest, HashAlgorithm, Provider, ProviderCapabilities, ProviderError,
-    RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, TransferOutcome, TransferSession,
-    TransferStep, UploadRequest,
+    ChangesPoll, DownloadRequest, HashAlgorithm, LeftOut, Provider, ProviderCapabilities,
+    ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, TransferOutcome,
+    TransferSession, TransferStep, UploadRequest,
 };
 
 /// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
@@ -169,6 +177,114 @@ pub struct FilesystemProvider {
     deleted_retention: Mutex<Option<std::time::Duration>>,
     /// When the trash was last looked through for days to purge.
     last_trash_purge: Mutex<Option<std::time::Instant>>,
+    /// The mounts of the host: where a disk is mounted inside the
+    /// cloud folder, with no folder read.
+    mounts: Arc<dyn MountTable>,
+    /// For how long one reading of the mounts says that a path is on
+    /// no disk mounted inside the cloud folder. The engine asks for
+    /// each intent ([`Provider::leaves_out`]).
+    mounts_max_age: Duration,
+    /// The last reading of the mounts.
+    mounts_seen: Mutex<Option<MountsSeen>>,
+    /// How the volume of the cloud root compares two spellings of a
+    /// name. Read when the root is ensured, on a worker: the question
+    /// goes to the volume, and the tick thread asks no volume.
+    root_names: Mutex<NameRule>,
+}
+
+/// The mount points inside the cloud root, as one reading of the
+/// mounts of the host gave them.
+#[derive(Clone)]
+struct MountsSeen {
+    read_at: Instant,
+    root: PathBuf,
+    /// How the volume of the root compares two spellings of a name.
+    names: NameRule,
+    inside: Arc<[PathBuf]>,
+}
+
+/// One look at where the volume of the cloud root ends: the device of
+/// the root, and the mount points inside it. An entry beyond that edge
+/// (a disk mounted at a folder of the cloud folder) does not sync.
+pub(crate) struct VolumeEdge {
+    root: PathBuf,
+    /// `None` when the root cannot be read; then only the mounts say
+    /// where the volume ends.
+    root_volume: Option<VolumeId>,
+    mounts: MountsSeen,
+}
+
+impl VolumeEdge {
+    /// The edge of a root with no disk mounted inside it, by the
+    /// device of each path alone.
+    #[cfg(test)]
+    pub(crate) fn with_no_mount(root: &Path) -> Self {
+        Self::with_mounts_at(root, &[])
+    }
+
+    /// The edge of a root that has a mount at each of `inside`.
+    #[cfg(test)]
+    pub(crate) fn with_mounts_at(root: &Path, inside: &[PathBuf]) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            root_volume: fs::metadata(root)
+                .ok()
+                .and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
+            mounts: MountsSeen {
+                read_at: Instant::now(),
+                root: root.to_path_buf(),
+                names: NameRule::Exact,
+                inside: inside.to_vec().into(),
+            },
+        }
+    }
+
+    /// Whether the entry at `path`, whose metadata is in hand, is on
+    /// another volume than the cloud root.
+    pub(crate) fn entry_is_beyond(&self, path: &Path, metadata: &fs::Metadata) -> bool {
+        let another_device = match (&self.root_volume, fs_ops::volume_of_metadata(metadata)) {
+            (Some(root), Some(entry)) => *root != entry,
+            _ => false,
+        };
+        another_device || self.mount_at_or_above(path).is_some()
+    }
+
+    /// Whether `path` is on another volume than the cloud root. A path
+    /// that does not exist is judged by its nearest folder that is
+    /// left, which is where an object at that path would be.
+    pub(crate) fn path_is_beyond(&self, path: &Path) -> bool {
+        if self.mount_at_or_above(path).is_some() {
+            return true;
+        }
+        let Some(root) = &self.root_volume else {
+            return false;
+        };
+        for ancestor in path.ancestors() {
+            if ancestor == self.root || !ancestor.starts_with(&self.root) {
+                return false;
+            }
+            if let Ok(metadata) = fs::symlink_metadata(ancestor) {
+                return fs_ops::volume_of_metadata(&metadata).is_some_and(|volume| volume != *root);
+            }
+        }
+        false
+    }
+
+    /// The mount point inside the cloud root that `path` is at or
+    /// under, by the mounts of the host.
+    fn mount_at_or_above(&self, path: &Path) -> Option<&Path> {
+        mounts::mount_inside(&self.mounts.inside, &self.root, path, self.mounts.names)
+    }
+}
+
+/// What the scope check of one remote path found.
+enum Scope {
+    /// The path is inside the cloud root, on its volume.
+    Inside(PathBuf),
+    /// The path is inside the cloud root and on another volume: at or
+    /// under a folder that a disk is mounted at. It does not sync. The
+    /// error is what a call for the path answers.
+    LeftOut(ProviderError),
 }
 
 impl FilesystemProvider {
@@ -189,7 +305,20 @@ impl FilesystemProvider {
             reported_names: Mutex::new(std::collections::BTreeSet::new()),
             deleted_retention: Mutex::new(None),
             last_trash_purge: Mutex::new(None),
+            mounts: Arc::new(NativeMountTable::for_current_host()),
+            mounts_max_age: Duration::from_millis(constants::provider::MOUNT_TABLE_MAX_AGE_MILLIS),
+            mounts_seen: Mutex::new(None),
+            root_names: Mutex::new(NameRule::Exact),
         }
+    }
+
+    /// Reads the mounts from `mounts`, not from the host, and lets one
+    /// reading say for `max_age` that a path is on no disk. A test
+    /// that mounts a disk between two questions passes zero.
+    pub fn with_mounts(mut self, mounts: Arc<dyn MountTable>, max_age: Duration) -> Self {
+        self.mounts = mounts;
+        self.mounts_max_age = max_age;
+        self
     }
 
     /// Test constructor: the changes feed is driven manually through the
@@ -296,10 +425,93 @@ impl FilesystemProvider {
             })
     }
 
+    /// The mount points inside `root`, from a reading of the mounts of
+    /// the host that is `max_age` old at most. A list that cannot be
+    /// read names no mount: the device of each path is still checked
+    /// by every call that touches the cloud folder.
+    fn mounts_inside(&self, root: &Path, max_age: Duration) -> MountsSeen {
+        let mut seen = self
+            .mounts_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(last) = seen.as_ref()
+            && last.root == root
+            && last.read_at.elapsed() <= max_age
+            && !max_age.is_zero()
+        {
+            return last.clone();
+        }
+        let names = *self
+            .root_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inside = match self.mounts.mount_points() {
+            Ok(points) => mounts::mounts_inside(&points, root, names),
+            Err(error) => {
+                crate::logging::debug(
+                    "The mounts of the host could not be read; the device of each path still says where a disk is",
+                    &[("error", error.to_string())],
+                );
+                Vec::new()
+            }
+        };
+        let reading = MountsSeen {
+            read_at: Instant::now(),
+            root: root.to_path_buf(),
+            names,
+            inside: inside.into(),
+        };
+        *seen = Some(reading.clone());
+        reading
+    }
+
+    /// The mount point inside `root` that `path` is at or under, at
+    /// this moment. "None" can come from a reading that is as old as
+    /// [`Self::mounts_max_age`]: a disk that came since is found by
+    /// the device check of the call that would touch it. "Some" never
+    /// comes from an old reading: a disk that left since would keep
+    /// its folder out of sync for no reason, so the mounts are read
+    /// again before the answer is yes.
+    fn mount_over(&self, root: &Path, path: &Path) -> Option<PathBuf> {
+        let seen = self.mounts_inside(root, self.mounts_max_age);
+        mounts::mount_inside(&seen.inside, root, path, seen.names)?;
+        let now = if self.mounts_max_age.is_zero() {
+            seen
+        } else {
+            self.mounts_inside(root, Duration::ZERO)
+        };
+        mounts::mount_inside(&now.inside, root, path, now.names).map(Path::to_path_buf)
+    }
+
+    /// One look at where the volume of the cloud root ends, for the
+    /// entries of one listing or the events of one poll. The mounts
+    /// are read for it: a listing that named a folder as left out
+    /// after its disk left would hide the folder from a whole scan.
+    fn volume_edge(&self, root: &Path) -> VolumeEdge {
+        VolumeEdge {
+            root: root.to_path_buf(),
+            root_volume: fs::metadata(root)
+                .ok()
+                .and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
+            mounts: self.mounts_inside(root, Duration::ZERO),
+        }
+    }
+
     /// Resolves a remote path under the canonical root and enforces
     /// scope: the deepest existing ancestor must canonicalize inside
-    /// the root and live on the same device.
+    /// the root and live on the same device. A path on a disk that is
+    /// mounted inside the root fails as transient: the disk can leave.
     fn resolve_in_scope(&self, remote: &RemotePath) -> Result<PathBuf, ProviderError> {
+        match self.scope_of(remote)? {
+            Scope::Inside(resolved) => Ok(resolved),
+            Scope::LeftOut(refusal) => Err(refusal),
+        }
+    }
+
+    /// Where `remote` is: inside the cloud root on its volume, or
+    /// inside it on another volume. A path that leaves the root (a
+    /// link that leads out of it) is an error, as before.
+    fn scope_of(&self, remote: &RemotePath) -> Result<Scope, ProviderError> {
         let root = self.canonical_root()?;
         let resolved = remote.resolve_under(&root);
 
@@ -315,8 +527,21 @@ impl FilesystemProvider {
                 ),
             ));
         }
-        enforce_same_device(&root, &canonical_anchor, remote)?;
-        Ok(resolved)
+        if let Some(mount) = self.mount_over(&root, &canonical_anchor) {
+            return Ok(Scope::LeftOut(refusal_for_another_volume(
+                remote,
+                Some(&mount),
+            )));
+        }
+        if on_another_device(&root, &canonical_anchor)? {
+            // The reading of the mounts can be older than the disk.
+            let now = self.mounts_inside(&root, Duration::ZERO);
+            return Ok(Scope::LeftOut(refusal_for_another_volume(
+                remote,
+                mounts::mount_inside(&now.inside, &root, &canonical_anchor, now.names),
+            )));
+        }
+        Ok(Scope::Inside(resolved))
     }
 
     fn remote_entry_for(
@@ -324,37 +549,27 @@ impl FilesystemProvider {
         remote: &RemotePath,
         resolved: &Path,
     ) -> Result<Option<RemoteEntry>, ProviderError> {
-        if stored_under_another_spelling(resolved).is_some() {
-            return Ok(None);
-        }
-        let metadata = match fs::symlink_metadata(resolved) {
-            Ok(metadata) => metadata,
-            // `NotADirectory`: a folder on the way to the path is a
-            // file now, so the object is gone as surely as with
-            // `NotFound`.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(ProviderError::transient(format!(
-                    "cannot stat remote path {remote}: {error}"
-                )));
-            }
-        };
+        Ok(entry_metadata(remote, resolved)?
+            .and_then(|metadata| self.entry_from_metadata(remote, resolved, &metadata)))
+    }
+
+    /// The entry that `metadata` describes, or `None` for what is no
+    /// object of the cloud folder: a link, a pipe, a socket, a device.
+    fn entry_from_metadata(
+        &self,
+        remote: &RemotePath,
+        resolved: &Path,
+        metadata: &fs::Metadata,
+    ) -> Option<RemoteEntry> {
         if metadata.file_type().is_symlink() {
             // Symlinks are outside the provider's contract: following
             // them risks scope escape, so they are invisible.
-            return Ok(None);
+            return None;
         }
         if !metadata.is_dir() && !metadata.is_file() {
             // A pipe, a socket, a device: no content to transfer, and
             // opening a pipe waits for a writer that may never come.
-            return Ok(None);
+            return None;
         }
         let kind = if metadata.is_dir() {
             RemoteEntryKind::Directory
@@ -366,7 +581,7 @@ impl FilesystemProvider {
         } else {
             None
         };
-        Ok(Some(RemoteEntry {
+        Some(RemoteEntry {
             path: remote.clone(),
             kind,
             size_bytes: if kind == RemoteEntryKind::File {
@@ -380,7 +595,7 @@ impl FilesystemProvider {
             // A path on a mounted volume has no id that stays with the
             // object when a tool that is not Vapor moves it.
             id: None,
-        }))
+        })
     }
 
     /// Gives each folder on the way to `directory` the spelling the
@@ -499,6 +714,14 @@ impl Provider for FilesystemProvider {
                 "Filesystem provider ensured cloud root",
                 &[("path", canonical.display().to_string())],
             );
+            *self
+                .root_names
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                match self.caps.case_sensitivity_at(&canonical) {
+                    CaseSensitivity::Insensitive => NameRule::Folded,
+                    CaseSensitivity::Sensitive => NameRule::Exact,
+                };
         }
         *root = Some(canonical);
         drop(root);
@@ -629,8 +852,31 @@ impl Provider for FilesystemProvider {
         &self,
         directory: &RemotePath,
     ) -> Result<crate::RemoteListing, ProviderError> {
+        Ok(self.enumerate_with_left_out(directory)?.0)
+    }
+
+    fn enumerate_with_left_out(
+        &self,
+        directory: &RemotePath,
+    ) -> Result<(crate::RemoteListing, LeftOut), ProviderError> {
         let mut unsyncable = Vec::new();
-        let resolved = self.resolve_in_scope(directory)?;
+        let resolved = match self.scope_of(directory)? {
+            Scope::Inside(resolved) => resolved,
+            // The folder is on another volume than the cloud root. That
+            // is an answer, not a failure and not an empty folder:
+            // what a disk hides is still there.
+            Scope::LeftOut(_) => {
+                return Ok((
+                    crate::RemoteListing::default(),
+                    LeftOut {
+                        names: Vec::new(),
+                        directory: true,
+                    },
+                ));
+            }
+        };
+        let edge = self.volume_edge(&self.canonical_root()?);
+        let mut left_out = Vec::new();
         let reader = fs::read_dir(&resolved).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 ProviderError::not_found(format!("remote directory {directory} does not exist"))
@@ -701,16 +947,45 @@ impl Provider for FilesystemProvider {
                 });
                 continue;
             };
-            if let Some(entry) = self.remote_entry_for(&child, &dir_entry.path())? {
+            let child_path = dir_entry.path();
+            let Some(metadata) = entry_metadata(&child, &child_path)? else {
+                continue;
+            };
+            if edge.entry_is_beyond(&child_path, &metadata) {
+                // A disk is mounted at this folder. The name is there,
+                // and nothing at or under it syncs: it is named apart,
+                // so that it never reads as a name that is gone.
+                left_out.push(name.to_string());
+                continue;
+            }
+            if let Some(entry) = self.entry_from_metadata(&child, &child_path, &metadata) {
                 entries.push(entry);
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(crate::RemoteListing {
-            entries,
-            unsyncable,
-        })
+        left_out.sort();
+        Ok((
+            crate::RemoteListing {
+                entries,
+                unsyncable,
+            },
+            LeftOut {
+                names: left_out,
+                directory: false,
+            },
+        ))
+    }
+
+    fn leaves_out(&self, path: &RemotePath) -> bool {
+        let root = self
+            .root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(root) = root.as_ref() else {
+            return false;
+        };
+        self.mount_over(root, &path.resolve_under(root)).is_some()
     }
 
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
@@ -966,7 +1241,9 @@ impl Provider for FilesystemProvider {
         self.ensure_feed_started()?;
         let root = self.canonical_root()?;
         self.purge_trash_when_due(&root, SystemTime::now());
-        self.feed.poll(&root, &self.tags, cursor, max_changes)
+        let edge = self.volume_edge(&root);
+        self.feed
+            .poll_within(&root, &self.tags, &edge, cursor, max_changes)
     }
 
     fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
@@ -1257,38 +1534,73 @@ fn deepest_existing_ancestor(path: &Path) -> PathBuf {
     current
 }
 
-#[cfg(unix)]
-fn enforce_same_device(
-    root: &Path,
-    anchor: &Path,
-    remote: &RemotePath,
-) -> Result<(), ProviderError> {
-    use std::os::unix::fs::MetadataExt;
-
-    let root_dev = fs::metadata(root)
-        .map_err(|error| ProviderError::transient(format!("cannot stat cloud sync root: {error}")))?
-        .dev();
-    let anchor_dev = fs::metadata(anchor)
-        .map_err(|error| {
-            ProviderError::transient(format!("cannot stat {}: {error}", anchor.display()))
-        })?
-        .dev();
-    if root_dev != anchor_dev {
-        return Err(ProviderError::permanent(format!(
+/// What a call answers for a path inside the root that is on another
+/// volume. With a mount point inside the root on the way to it
+/// (`mount`), the path is on a disk that can leave: transient. With
+/// none, nothing says that the other device can leave (a subvolume, a
+/// list of mounts that could not be read), and the call is refused for
+/// good.
+fn refusal_for_another_volume(remote: &RemotePath, mount: Option<&Path>) -> ProviderError {
+    match mount {
+        Some(mount) => ProviderError::transient(format!(
+            "remote path {remote} is on a disk that is mounted inside the cloud folder (at {}); \
+             it does not sync while the disk is there",
+            mount.display()
+        )),
+        None => ProviderError::permanent(format!(
             "remote path {remote} crosses onto a different device; \
              the filesystem provider refuses device crossings"
-        )));
+        )),
     }
-    Ok(())
 }
 
-#[cfg(not(unix))]
-fn enforce_same_device(
-    _root: &Path,
-    _anchor: &Path,
-    _remote: &RemotePath,
-) -> Result<(), ProviderError> {
-    Ok(())
+/// Whether `anchor`, a path inside the root that exists, is on another
+/// device than the root. A host that has no device to compare says no.
+fn on_another_device(root: &Path, anchor: &Path) -> Result<bool, ProviderError> {
+    let root_volume = fs::metadata(root).map_err(|error| {
+        ProviderError::transient(format!("cannot stat cloud sync root: {error}"))
+    })?;
+    let anchor_volume = fs::metadata(anchor).map_err(|error| {
+        ProviderError::transient(format!("cannot stat {}: {error}", anchor.display()))
+    })?;
+    Ok(
+        match (
+            fs_ops::volume_of_metadata(&root_volume),
+            fs_ops::volume_of_metadata(&anchor_volume),
+        ) {
+            (Some(root), Some(anchor)) => root != anchor,
+            _ => false,
+        },
+    )
+}
+
+/// The metadata of the entry at `resolved`, with no link followed.
+/// `None` when no object answers for exactly this spelling of the
+/// path: it is gone, or the folder stores the name under another
+/// spelling.
+fn entry_metadata(
+    remote: &RemotePath,
+    resolved: &Path,
+) -> Result<Option<fs::Metadata>, ProviderError> {
+    if stored_under_another_spelling(resolved).is_some() {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(resolved) {
+        Ok(metadata) => Ok(Some(metadata)),
+        // `NotADirectory`: a folder on the way to the path is a file
+        // now, so the object is gone as surely as with `NotFound`.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(ProviderError::transient(format!(
+            "cannot stat remote path {remote}: {error}"
+        ))),
+    }
 }
 
 /// A HashEquals guard: the expected content hash plus the (size, mtime)
@@ -3264,5 +3576,352 @@ mod tests {
                 .expect("hash"),
             hash_hex_of_bytes(b"hash me")
         );
+    }
+
+    /// A cloud root with `docs/kept.txt` and `beside.txt` in it, and a
+    /// provider that reads its mounts from the list that comes back.
+    /// The list is read at each question.
+    fn provider_with_mounts() -> (
+        tempfile::TempDir,
+        PathBuf,
+        FilesystemProvider,
+        Arc<vapor_platform::InMemoryMountTable>,
+    ) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("cloud/docs")).expect("docs");
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        fs::write(cloud.join("docs/kept.txt"), b"synced before the disk came").expect("kept");
+        fs::write(cloud.join("beside.txt"), b"beside").expect("beside");
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let provider = provider_at(&cloud).with_mounts(mounts.clone(), Duration::ZERO);
+        (dir, cloud, provider, mounts)
+    }
+
+    fn remote(path: &str) -> RemotePath {
+        RemotePath::new(path).expect("remote path")
+    }
+
+    #[test]
+    fn a_folder_that_a_disk_is_mounted_at_is_named_apart_and_is_no_entry() {
+        let (_dir, cloud, provider, mounts) = provider_with_mounts();
+        let names = |entries: &[RemoteEntry]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| entry.path.as_str().to_string())
+                .collect()
+        };
+
+        let (listing, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(names(&listing.entries), ["beside.txt", "docs"]);
+        assert_eq!(left_out, LeftOut::default());
+
+        mounts.mount(cloud.join("docs"));
+        let (listing, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(names(&listing.entries), ["beside.txt"]);
+        assert_eq!(left_out.names, ["docs"]);
+        assert!(!left_out.directory);
+        // The plain listings leave the name out too: it is no entry.
+        assert_eq!(
+            names(&provider.enumerate(&RemotePath::root()).expect("plain")),
+            ["beside.txt"]
+        );
+
+        // The disk leaves: the folder that it hid is an entry again.
+        mounts.unmount(&cloud.join("docs"));
+        let (listing, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(names(&listing.entries), ["beside.txt", "docs"]);
+        assert_eq!(left_out, LeftOut::default());
+    }
+
+    #[test]
+    fn a_listing_of_a_folder_on_a_mounted_disk_is_an_answer_and_holds_nothing() {
+        let (_dir, cloud, provider, mounts) = provider_with_mounts();
+        fs::create_dir_all(cloud.join("docs/sub")).expect("sub");
+        mounts.mount(cloud.join("docs"));
+        // Not an error, which would fail a scan again and again, and
+        // not `NotFound`, which a scan reads as an empty folder.
+        for folder in ["docs", "docs/sub", "docs/no-such-folder"] {
+            let (listing, left_out) = provider
+                .enumerate_with_left_out(&remote(folder))
+                .unwrap_or_else(|error| panic!("{folder}: {error}"));
+            assert!(left_out.directory, "{folder}");
+            assert_eq!(listing, crate::RemoteListing::default(), "{folder}");
+        }
+        assert_eq!(
+            provider
+                .enumerate_with_unsyncable(&remote("docs"))
+                .expect("listing"),
+            crate::RemoteListing::default()
+        );
+    }
+
+    #[test]
+    fn a_call_for_a_path_on_a_mounted_disk_fails_as_transient_and_touches_nothing() {
+        let (dir, cloud, provider, mounts) = provider_with_mounts();
+        mounts.mount(cloud.join("docs"));
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"from this device").expect("source");
+        let kept = remote("docs/kept.txt");
+        let new = remote("docs/new/file.txt");
+        let refusals = [
+            provider.stat(&kept).err(),
+            provider.stat(&remote("docs")).err(),
+            provider.content_hash(&kept).err(),
+            provider.delete(&kept, "op-delete").err(),
+            provider
+                .move_object(&kept, &remote("moved.txt"), "op-move")
+                .err(),
+            provider
+                .move_object(&remote("beside.txt"), &remote("docs/beside.txt"), "op-move")
+                .err(),
+            provider
+                .begin_download(DownloadRequest {
+                    remote_path: kept.clone(),
+                    destination: dir.path().join("download.tmp"),
+                })
+                .err(),
+            provider
+                .begin_upload(UploadRequest {
+                    local_source: source.clone(),
+                    remote_path: new.clone(),
+                    op_id: "op-upload".to_string(),
+                    precondition: RemotePrecondition::None,
+                })
+                .err(),
+        ];
+        for (index, refusal) in refusals.into_iter().enumerate() {
+            let refusal = refusal.unwrap_or_else(|| panic!("call {index} went through"));
+            assert_eq!(
+                refusal.kind,
+                vapor_shared::ProviderErrorKind::Transient,
+                "call {index}: {refusal}"
+            );
+            assert!(
+                refusal
+                    .message
+                    .contains("is on a disk that is mounted inside the cloud folder"),
+                "call {index}: {refusal}"
+            );
+        }
+        assert_eq!(
+            fs::read(cloud.join("docs/kept.txt")).expect("kept"),
+            b"synced before the disk came"
+        );
+        assert!(cloud.join("beside.txt").is_file());
+        assert!(!cloud.join("docs/new").exists());
+        assert!(!cloud.join("moved.txt").exists());
+        assert!(!dir.path().join("download.tmp").exists());
+
+        // The same calls go through when the disk is away.
+        mounts.unmount(&cloud.join("docs"));
+        assert!(provider.stat(&kept).expect("stat").is_some());
+    }
+
+    #[test]
+    fn the_provider_leaves_out_a_path_at_or_under_a_mount_and_no_other() {
+        let (_dir, cloud, provider, mounts) = provider_with_mounts();
+        assert!(!provider.leaves_out(&remote("docs/kept.txt")));
+        mounts.mount(cloud.join("docs"));
+        // A mount above the root, and the mount of the root itself, are
+        // not inside the cloud folder.
+        mounts.mount(cloud.clone());
+        mounts.mount(cloud.parent().expect("parent").to_path_buf());
+        for left_out in ["docs", "docs/kept.txt", "docs/not/there/yet.txt"] {
+            assert!(provider.leaves_out(&remote(left_out)), "{left_out}");
+        }
+        for synced in ["beside.txt", "docs-two", "doc", "other/docs/kept.txt"] {
+            assert!(!provider.leaves_out(&remote(synced)), "{synced}");
+        }
+        assert!(!provider.leaves_out(&RemotePath::root()));
+        mounts.unmount(&cloud.join("docs"));
+        assert!(!provider.leaves_out(&remote("docs/kept.txt")));
+
+        // A provider with no ensured root leaves nothing out.
+        assert!(!FilesystemProvider::new().leaves_out(&remote("docs")));
+    }
+
+    #[test]
+    fn a_mount_under_another_spelling_is_found_where_the_volume_folds_names() {
+        // The OS holds a mount point in the spelling of the volume. A
+        // path of the engine can come in another one.
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("cloud/Photos")).expect("folder");
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        for (sensitivity, found) in [
+            (CaseSensitivity::Insensitive, true),
+            (CaseSensitivity::Sensitive, false),
+        ] {
+            let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([
+                cloud.join("Photos")
+            ]));
+            let provider = FilesystemProvider::with_capabilities(Arc::new(
+                InMemoryFilesystemCapabilities::new(true, sensitivity),
+            ))
+            .with_mounts(mounts, Duration::ZERO);
+            provider
+                .ensure_cloud_root(&cloud.to_string_lossy())
+                .expect("root");
+            assert_eq!(
+                provider.leaves_out(&remote("photos/2026/a.jpg")),
+                found,
+                "{sensitivity:?}"
+            );
+            assert!(provider.leaves_out(&remote("Photos/2026/a.jpg")));
+        }
+    }
+
+    /// Counts how often the list of mounts is read.
+    struct CountedMounts {
+        inner: vapor_platform::InMemoryMountTable,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MountTable for CountedMounts {
+        fn mount_points(&self) -> io::Result<Vec<PathBuf>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.mount_points()
+        }
+    }
+
+    #[test]
+    fn one_reading_of_the_mounts_answers_every_intent_of_a_tick() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("cloud/docs")).expect("docs");
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        let mounts = Arc::new(CountedMounts {
+            inner: vapor_platform::InMemoryMountTable::new([PathBuf::from("/")]),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let reads = || mounts.reads.load(std::sync::atomic::Ordering::SeqCst);
+        // An age that no test run reaches: every "no" after the first
+        // comes from the one reading.
+        let provider = provider_at(&cloud).with_mounts(mounts.clone(), Duration::from_secs(3_600));
+        for index in 0..1_000 {
+            assert!(!provider.leaves_out(&remote(&format!("docs/file-{index}.txt"))));
+        }
+        assert_eq!(reads(), 1);
+
+        // With a disk in the cloud folder, a path that is not on it is
+        // still answered from one reading.
+        mounts.inner.mount(cloud.join("docs"));
+        let provider = provider_at(&cloud).with_mounts(mounts.clone(), Duration::from_secs(3_600));
+        let before = reads();
+        for index in 0..1_000 {
+            assert!(!provider.leaves_out(&remote(&format!("other/file-{index}.txt"))));
+        }
+        assert_eq!(reads(), before + 1);
+
+        // With no age at all, each question reads the list.
+        let provider = provider_at(&cloud).with_mounts(mounts.clone(), Duration::ZERO);
+        let before = reads();
+        assert!(provider.leaves_out(&remote("docs/a.txt")));
+        assert!(!provider.leaves_out(&remote("other/b.txt")));
+        assert_eq!(reads(), before + 2);
+    }
+
+    #[test]
+    fn a_disk_that_left_since_the_last_reading_leaves_nothing_out() {
+        // The reading says that a disk is at `docs`. A "yes" from it
+        // would end the upload of an edit with no action in the moment
+        // after the disk left, and hide the folder from the scan that
+        // the user asks for. So "yes" is asked again.
+        let (_dir, cloud, _, mounts) = provider_with_mounts();
+        let provider = provider_at(&cloud).with_mounts(mounts.clone(), Duration::from_secs(3_600));
+        mounts.mount(cloud.join("docs"));
+        assert!(provider.leaves_out(&remote("docs/kept.txt")));
+        assert!(provider.stat(&remote("docs/kept.txt")).is_err());
+
+        mounts.unmount(&cloud.join("docs"));
+        assert!(!provider.leaves_out(&remote("docs/kept.txt")));
+        assert!(
+            provider
+                .stat(&remote("docs/kept.txt"))
+                .expect("stat")
+                .is_some()
+        );
+        let (listing, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(left_out, LeftOut::default());
+        assert_eq!(listing.entries.len(), 2);
+
+        // A disk that comes inside the age of a reading is found by a
+        // listing at once, which reads the mounts for itself.
+        mounts.mount(cloud.join("docs"));
+        let (_, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("listing");
+        assert_eq!(left_out.names, ["docs"]);
+    }
+
+    #[test]
+    fn a_list_of_mounts_that_cannot_be_read_leaves_nothing_out() {
+        let (_dir, cloud, provider, mounts) = provider_with_mounts();
+        mounts.mount(cloud.join("docs"));
+        mounts.set_unreadable(true);
+        assert!(!provider.leaves_out(&remote("docs/kept.txt")));
+        // The device of the path still decides each call, and here the
+        // folder is on the device of the root.
+        assert!(
+            provider
+                .stat(&remote("docs/kept.txt"))
+                .expect("stat")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn another_device_is_a_disk_that_can_leave_only_when_a_mount_says_so() {
+        let path = remote("docs/kept.txt");
+        let refusal = refusal_for_another_volume(&path, Some(Path::new("/cloud/docs")));
+        assert_eq!(refusal.kind, vapor_shared::ProviderErrorKind::Transient);
+        // No mount point inside the root explains the other device (a
+        // subvolume, a list of mounts that could not be read): the
+        // refusal is what it always was.
+        let refusal = refusal_for_another_volume(&path, None);
+        assert_eq!(refusal.kind, vapor_shared::ProviderErrorKind::Permanent);
+        assert!(refusal.message.contains("crosses onto a different device"));
+    }
+
+    /// `/dev` is another device, and a mount of the host. A link to it
+    /// leads out of the cloud root, which is refused for good whatever
+    /// the mounts say.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_onto_another_device_keeps_its_permanent_refusal() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        std::os::unix::fs::symlink("/dev", cloud.join("devices")).expect("symlink");
+        for path in ["devices/null", "devices"] {
+            let error = provider
+                .enumerate_with_left_out(&remote(path))
+                .expect_err("a path through the link is refused");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::Permanent,
+                "{path}: {error}"
+            );
+            assert!(error.message.contains("escapes"), "{path}: {error}");
+            assert!(!provider.leaves_out(&remote(path)), "{path}");
+        }
+        let error = provider
+            .stat(&remote("devices/null"))
+            .expect_err("stat through the link is refused");
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Permanent);
+        // The link itself is no entry and is not named as left out.
+        let (listing, left_out) = provider
+            .enumerate_with_left_out(&RemotePath::root())
+            .expect("root listing");
+        assert!(listing.entries.is_empty());
+        assert_eq!(left_out, LeftOut::default());
     }
 }

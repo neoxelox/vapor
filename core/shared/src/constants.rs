@@ -313,6 +313,15 @@ pub mod provider {
     /// The least time between two looks for day folders of the cloud
     /// trash that are past the retention.
     pub const CLOUD_TRASH_PURGE_INTERVAL_SECONDS: u64 = 3_600;
+    /// For how long one reading of the mounts of the host says that a
+    /// path of a cloud folder on a disk is on no disk mounted inside
+    /// it. The engine asks for each intent on its tick thread; the
+    /// length of a tick, so the list is read one time a tick for the
+    /// paths that are on no such disk. A disk that came since the
+    /// reading is found by the device check of the call that would
+    /// touch it. A path that the reading puts on a disk is asked about
+    /// again at once: the disk can have left.
+    pub const MOUNT_TABLE_MAX_AGE_MILLIS: u64 = 250;
     /// A hidden `TEMP_FILE_PREFIX` staging file older than this is
     /// orphaned crash residue (an interrupted upload/download stage), not
     /// an in-flight transfer, and is reaped so it cannot accumulate in the

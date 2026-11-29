@@ -12,7 +12,8 @@ Status: every trait below ships with a Rust trait definition, an
 in-memory fake usable on every OS, and native macOS and Linux
 implementations the runtime consumes end to end (fs watch, service
 install, secret store, metrics sampling, idle detection, filesystem
-capabilities, process supervision, trash). The Linux ones are verified
+capabilities, process supervision, trash, the mounts of the host). The
+Linux ones are verified
 in a container by the same Tier 1 tests and the e2e harness; Linux
 becomes a shipping surface when its app and release lane land. Windows
 implementations are stubs that compile and return `Unsupported` or
@@ -287,6 +288,47 @@ follows.
 The fake (`FixedProxySettings`) gives a fixed answer. The fake and the
 native settings run the same contract test.
 
+### `MountTable`
+
+The mounts of the host: the folders that a volume is mounted at.
+`mount_points()` gives them as absolute paths, in the spelling the OS
+holds, with no link on the way. One call answers for a whole tree, and
+it reads no folder and opens no file, so it is safe on the tick
+thread. An error means that the list could not be read, never that
+the host has no mount.
+
+A disk mounted inside a sync folder does not sync (`data-flow.md`
+§Directory and symlink semantics), and two questions go to this
+trait:
+
+- Does a folder that a `pull-only` mirror removes as a whole hold a
+  disk, at any depth? (`holds_a_mount`, from `core/daemon`'s volume
+  boundary.) A wrong "no" removes the folder with the disk in it, so
+  the caller asks with the canonical path of the folder and takes "the
+  list cannot be read" for a yes.
+- Is a path of the cloud folder of the `filesystem` provider at or
+  under a disk that is mounted inside that folder? (`mount_inside`,
+  for `Provider::leaves_out`.) The mount that the root is on, and the
+  mounts above it, do not count.
+
+Both compare path by path component, so `disk` holds no mount at
+`disk-two`. A caller passes the name rule of the volume (`NameRule`):
+on a volume that folds names, a mount point that the OS holds as
+`Sync/Disk` is inside `sync`.
+
+| OS | Mechanism | Status |
+|---|---|---|
+| macOS | `getfsstat` with `MNT_NOWAIT`, which gives what the kernel holds in memory and asks no filesystem, so a network volume whose server is away cannot hold the call | Shipped. |
+| Linux | `/proc/self/mountinfo`: the mounts of the mount namespace of the process, with the octal escapes of a path undone | Shipped. A bind mount is in the list. A btrfs subvolume that is not mounted on its own is not (`docs/tasks/core.md`). |
+| Windows | volume mount points (`FindFirstVolumeMountPointW`) | Planned. Reports no mount today. |
+
+The fake (`InMemoryMountTable`) holds the mount points that a test
+sets, and can be told that the list cannot be read. The fake and the
+native table run the same contract body (`mounts/contract.rs`), each
+with a mount point it is known to hold (`/dev` on macOS and on Linux):
+a mount at a folder, below it, above it, and beside it. Tier E2E
+proves the native table against a real disk image.
+
 ## Parity matrix
 
 Every trait must deliver the same contract on an OS before that OS
@@ -303,6 +345,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `ProcessSupervisor` | shipped (signals) | shipped (signals) | stub |
 | `TrashBin` | shipped (`NSFileManager`) | shipped (freedesktop trash) | stub |
 | `ProxySettings` | shipped (System Configuration) | none to read; the environment carries it | reports none |
+| `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
 
 macOS is the one shipping OS today. Linux has its native
 implementations and no app or release lane yet. The stubs compile, so

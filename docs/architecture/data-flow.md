@@ -41,7 +41,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    directory that appears there (created, moved in) is reported as
    one change per file inside it, because a per-directory watcher
    (inotify) never reports what landed before its watch was attached
-   and no watcher reports the contents of a moved tree.
+   and no watcher reports the contents of a moved tree. An event at
+   or under a folder that a disk is mounted at is no change
+   (§Directory and symlink semantics).
    Google Drive does the opposite: a folder that gets another name or
    another place is one entry of its feed, with none for the files in
    it. For a folder or a file whose old place the provider knows, it
@@ -209,6 +211,7 @@ mechanics and the "why":
 | Hard links | Synced as an ordinary independent file; the link relationship is not preserved on the other side. |
 | Special files (pipes, sockets, devices) | Ignored entirely: they carry no transferable content and never block the files around them. |
 | A folder on another volume (a disk mounted inside the local root) | Left out on this device, in both directions, like an ignored name: nothing on the disk is sent, and nothing from the cloud is written onto it. |
+| A disk mounted at a folder of the cloud folder (a cloud folder on a disk) | Left out by the provider, in both directions: nothing on the disk comes down, nothing is written onto it, and the files that it hides are not read as removed. |
 | Metadata (permissions, extended attributes, timestamps) | Content is the synced object. POSIX permissions carry over on filesystem-backed transfers (an executable script stays `0755` on the other side), but a permissions-only change does not propagate (sync state compares content hashes), and providers without a native mode concept (Google Drive) do not preserve modes. Extended attributes and timestamps are not synced. Vapor's own bookkeeping tags (op-id xattrs / side-files) stay invisible and never appear in listings. |
 
 **The engine is file-only by decision: directories are implicit
@@ -433,7 +436,14 @@ What removes or renames on this device stops at the boundary too. In
 enter a disk that is mounted inside it, so the folder stays with the
 mount point in it. A mirror removes a folder as a whole, so in
 `pull-only` the removal waits for as long as a disk is mounted
-anywhere inside the folder, and the status of the intent says so. A
+anywhere inside the folder, and the status of the intent says so. The
+planner does not walk the folder to find the disk. It asks the mounts
+of the host (`MountTable`, `platform-abstractions.md`), which is one
+call that reads no folder: a mount point at the folder or anywhere
+inside it holds the removal. The folder is compared in the spelling
+that the volume stores, with no link on the way, as the OS holds a
+mount point. When the mounts or the folder cannot be read, the folder
+stays. A
 name or a place that the cloud changed is not one rename on this
 device when the old or the new path is on another volume: the entry
 is handled file by file, and each of those files ends with no action.
@@ -444,9 +454,58 @@ comes back, as it does after a scan.
 The root itself may be on any volume; a root that is away is the
 matter of §Root identity. What the check does not see: on Linux a bind
 mount of a folder of the same filesystem has the device of its parent,
-and a btrfs subvolume has a device of its own and is left out. The
-cloud side of the `filesystem` provider has no such check
-(`docs/tasks/core.md`).
+and a btrfs subvolume has a device of its own and is left out. Such a
+subvolume is no mount point, so a mirror that removes the folder above
+it does not wait for it (`docs/tasks/core.md`).
+
+**A cloud folder on a disk has the same boundary.** A disk that is
+mounted at a folder of the cloud folder of the `filesystem` provider
+is not part of the cloud folder. The provider leaves that folder out:
+what the disk holds is no object, and what the disk hides is there
+again when the disk leaves. Left out is not gone, and the engine is
+never left to tell the two apart from a name that is missing.
+
+- A listing names the folders that it left out, apart from its
+  entries and in the same answer (`Provider::enumerate_with_left_out`).
+  The reconcile walk takes such a name out of sight on both sides, as
+  it does for a disk on this device: nothing at or under it is
+  compared, and its index rows get the mark of a row that is no
+  evidence for a deletion. The rows stay, under every spelling of the
+  name that the volume folds.
+- A listing of a folder that is itself on the disk says so. It is not
+  an error, which would fail the scan, and not an empty folder, which
+  would read as a folder that the cloud emptied: a deletion to apply
+  in `two-way`, and content that a `pull-only` mirror removes.
+- The feed reports no event at or under the mount point, and does not
+  walk into one. A file of the disk that goes is no removal of the
+  synced file that the disk hides under the same name.
+- Before the planner works on an intent, it asks the provider whether
+  it leaves the path out (`Provider::leaves_out`), and ends the intent
+  with no action. The question is part of the volume boundary, so
+  every check of the paragraphs above covers it: an upload, a
+  download, a deletion, a rename, the files of a folder that appeared.
+  The provider answers from the mounts of the host, on the tick
+  thread, with no file read. One reading of the mounts says for 250 ms
+  (`MOUNT_TABLE_MAX_AGE_MILLIS`) that a path is on no such disk. A
+  path that a reading puts on a disk is asked about again at once: the
+  disk can have left, and a late "yes" would end the upload of an edit
+  for a folder that syncs again.
+- A call that reaches the provider for such a path all the same (a
+  disk that came after the reading) fails as transient, and the next
+  try ends with no action. The provider knows a disk by the device of
+  the path and by the mounts of the host. A path on another device
+  that no mount point inside the cloud folder explains is refused for
+  good, as a path that leaves the cloud folder through a link is.
+
+When the disk leaves, the next scan compares the folder again. The
+rows say what each side held, so an edit made on this device meanwhile
+goes up as a change of this device, with no conflict copy, and nothing
+is deleted. A file that was removed on this device while its cloud
+copy was out of sight comes back: its row was no evidence. The runtime
+gets each folder that is left out from the walk, for either side, and
+the daemon log names it one time. Nothing asks for that scan when a
+disk leaves, on either side: the files wait for the next scan of
+everything or for `vapor reconcile` (`docs/tasks/core.md`).
 
 ## A name or a place that the cloud changed
 

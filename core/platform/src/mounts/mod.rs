@@ -1,0 +1,295 @@
+//! The mounts of the host: the folders that a volume is mounted at.
+//!
+//! A disk that is mounted at a folder inside a sync folder does not
+//! sync. Whether a folder holds such a disk, and whether a path is on
+//! one, are questions about the whole tree under the folder. The list
+//! of the mounts answers both in one call to the OS, with no folder
+//! read and no file opened, so the answer is safe on a thread that
+//! must not wait for a disk.
+//!
+//! macOS asks `getfsstat` (`macos.rs`) and Linux reads
+//! `/proc/self/mountinfo` (`linux.rs`). Windows is not a shipping
+//! surface yet and reports no mount (`windows.rs`).
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::NativeMountTable;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::NativeMountTable;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod windows;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub use windows::NativeMountTable;
+
+#[cfg(test)]
+mod contract;
+
+pub trait MountTable: Send + Sync {
+    /// The folders that a volume is mounted at, at this moment, as
+    /// absolute paths in the spelling the OS holds. The caller asks
+    /// again when it wants the mounts of now: a disk comes and goes
+    /// while the daemon runs. An error means that the list could not
+    /// be read, never that the host has no mount.
+    fn mount_points(&self) -> io::Result<Vec<PathBuf>>;
+}
+
+/// How two spellings of a name are compared on the volume of a path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NameRule {
+    /// The volume keeps `Disk` and `disk` apart.
+    Exact,
+    /// The volume folds names: `Disk` and `disk` are one folder.
+    Folded,
+}
+
+impl NameRule {
+    /// Whether `path` is `prefix` or a path under it, component by
+    /// component.
+    fn starts_with(self, path: &Path, prefix: &Path) -> bool {
+        match self {
+            Self::Exact => path.starts_with(prefix),
+            Self::Folded => {
+                let mut names = path.components();
+                prefix
+                    .components()
+                    .all(|wanted| names.next().is_some_and(|found| same_folded(found, wanted)))
+            }
+        }
+    }
+
+    fn same(self, a: &Path, b: &Path) -> bool {
+        self.starts_with(a, b) && a.components().count() == b.components().count()
+    }
+}
+
+fn same_folded(a: Component<'_>, b: Component<'_>) -> bool {
+    a == b
+        || match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+            (Some(a), Some(b)) => {
+                vapor_shared::paths::fold_name(a) == vapor_shared::paths::fold_name(b)
+            }
+            _ => false,
+        }
+}
+
+/// Whether one of `mount_points` is `folder` or a folder inside it, at
+/// any depth. `folder` is an absolute path with no link on the way
+/// (`vapor_shared::paths::canonicalize`), as a mount point is, and
+/// `names` is the rule of its volume.
+pub fn holds_a_mount(mount_points: &[PathBuf], folder: &Path, names: NameRule) -> bool {
+    mount_points
+        .iter()
+        .any(|point| names.starts_with(point, folder))
+}
+
+/// The mount point inside `root` that `path` is at or under: the one
+/// nearest to `root` when a disk is mounted inside another. The mount
+/// that `root` itself is on, and every mount above it, is not inside
+/// `root` and does not count. Both paths are absolute with no link on
+/// the way, and `names` is the rule of the volume of `root`.
+pub fn mount_inside<'a>(
+    mount_points: &'a [PathBuf],
+    root: &Path,
+    path: &Path,
+    names: NameRule,
+) -> Option<&'a Path> {
+    mount_points
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|point| is_inside(point, root, names) && names.starts_with(path, point))
+        .min_by_key(|point| point.components().count())
+}
+
+/// The mount points that are inside `root`, in the order of the list.
+pub fn mounts_inside(mount_points: &[PathBuf], root: &Path, names: NameRule) -> Vec<PathBuf> {
+    mount_points
+        .iter()
+        .filter(|point| is_inside(point, root, names))
+        .cloned()
+        .collect()
+}
+
+fn is_inside(point: &Path, root: &Path, names: NameRule) -> bool {
+    names.starts_with(point, root) && !names.same(point, root)
+}
+
+/// A list of mounts that a test sets.
+#[derive(Debug, Default)]
+pub struct InMemoryMountTable {
+    points: Mutex<Vec<PathBuf>>,
+    unreadable: Mutex<bool>,
+}
+
+impl InMemoryMountTable {
+    pub fn new(points: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            points: Mutex::new(points.into_iter().collect()),
+            unreadable: Mutex::new(false),
+        }
+    }
+
+    /// A volume is mounted at `point`.
+    pub fn mount(&self, point: impl Into<PathBuf>) {
+        let point = point.into();
+        let mut points = self.lock_points();
+        if !points.contains(&point) {
+            points.push(point);
+        }
+    }
+
+    /// The volume at `point` leaves.
+    pub fn unmount(&self, point: &Path) {
+        self.lock_points().retain(|known| known != point);
+    }
+
+    /// From now on the list cannot be read, or can be read again.
+    pub fn set_unreadable(&self, unreadable: bool) {
+        *self
+            .unreadable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = unreadable;
+    }
+
+    fn lock_points(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
+        self.points
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl MountTable for InMemoryMountTable {
+    fn mount_points(&self) -> io::Result<Vec<PathBuf>> {
+        if *self
+            .unreadable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return Err(io::Error::other("the list of mounts cannot be read"));
+        }
+        Ok(self.lock_points().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_in_memory_table_satisfies_the_contract() {
+        let mount = PathBuf::from("/sync/photos/disk");
+        let table = InMemoryMountTable::new([PathBuf::from("/"), mount.clone()]);
+        contract::run_contract(&table, &mount);
+    }
+
+    /// `/dev` is a mount of its own on macOS and on Linux, on a
+    /// developer machine and on a CI runner.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_native_table_satisfies_the_contract() {
+        contract::run_contract(&NativeMountTable::for_current_host(), Path::new("/dev"));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn the_stub_reports_no_mount() {
+        let points = NativeMountTable::for_current_host()
+            .mount_points()
+            .expect("the stub answers");
+        assert!(points.is_empty(), "{points:?}");
+    }
+
+    #[test]
+    fn a_folder_with_the_start_of_a_mount_name_holds_no_mount() {
+        let points = vec![PathBuf::from("/sync/disk-two")];
+        for names in [NameRule::Exact, NameRule::Folded] {
+            assert!(!holds_a_mount(&points, Path::new("/sync/disk"), names));
+            assert!(holds_a_mount(&points, Path::new("/sync"), names));
+            assert!(
+                mount_inside(
+                    &points,
+                    Path::new("/sync"),
+                    Path::new("/sync/disk-two-more"),
+                    names
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_inside_a_disk_answers_with_the_outer_mount() {
+        let points = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/cloud/outer/inner"),
+            PathBuf::from("/cloud/outer"),
+        ];
+        assert_eq!(
+            mount_inside(
+                &points,
+                Path::new("/cloud"),
+                Path::new("/cloud/outer/inner/file.txt"),
+                NameRule::Exact
+            ),
+            Some(Path::new("/cloud/outer"))
+        );
+    }
+
+    /// A wrong "no" lets a mirror remove a folder with a disk in it.
+    /// On a volume that folds names, the OS can hold the mount point
+    /// under another spelling than the one a path was asked with.
+    #[test]
+    fn a_volume_that_folds_names_finds_a_mount_under_another_spelling() {
+        let points = vec![PathBuf::from("/Sync/Photos/D\u{e9}j\u{e0} Vu")];
+        let asked = Path::new("/sync/photos");
+        let decomposed = Path::new("/sync/PHOTOS/De\u{301}ja\u{300} vu/file.txt");
+        assert!(holds_a_mount(&points, asked, NameRule::Folded));
+        assert!(!holds_a_mount(&points, asked, NameRule::Exact));
+        assert_eq!(
+            mount_inside(&points, Path::new("/SYNC"), decomposed, NameRule::Folded),
+            Some(points[0].as_path())
+        );
+        assert_eq!(
+            mount_inside(&points, Path::new("/SYNC"), decomposed, NameRule::Exact),
+            None
+        );
+        // The same folder under two spellings is not a mount inside
+        // itself.
+        assert_eq!(
+            mount_inside(
+                &points,
+                Path::new("/sync/photos/d\u{e9}j\u{e0} vu"),
+                decomposed,
+                NameRule::Folded
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_says_so() {
+        let table = InMemoryMountTable::new([PathBuf::from("/disk")]);
+        table.set_unreadable(true);
+        assert!(table.mount_points().is_err());
+        table.set_unreadable(false);
+        table.unmount(Path::new("/disk"));
+        assert_eq!(
+            table.mount_points().expect("readable"),
+            Vec::<PathBuf>::new()
+        );
+        table.mount("/disk");
+        table.mount("/disk");
+        assert_eq!(
+            table.mount_points().expect("readable"),
+            vec![PathBuf::from("/disk")]
+        );
+    }
+}

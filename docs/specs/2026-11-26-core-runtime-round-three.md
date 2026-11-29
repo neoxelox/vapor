@@ -501,3 +501,86 @@ file at the same moment (P-22), what is left of the small-file speed
 (CT-3, CT-4, CT-9 to CT-13, T-16, TR-8, PT-1, PT-2, D-1). This round
 added E-56 to E-62, P-23, P-24, PL-11, C6-14, and `cli.md` L1-12 and
 L1-13.
+
+## The cloud side of D1, 2026-11-29
+
+D1 says both directions and both folders. The first build covered the
+local root. This build covers the cloud folder of the `filesystem`
+provider, and moves the look for a disk inside a folder that a mirror
+removes off the directory walk.
+
+A check with a real disk image and the build of `de1be01` came first.
+The listing of the folder above listed the mount point as a folder,
+and the listing of the mount point failed for good. So the scan
+failed and was tried again each second, without end. An upload, a
+download, and a deletion under the mount each failed for good with an
+`ERROR` line. No file was removed: the refusal of a path on another
+device protected them.
+
+What was built, with the detail in `data-flow.md` §Directory and
+symlink semantics:
+
+- A listing names the folders that it leaves out, in the same answer
+  as its entries (`Provider::enumerate_with_left_out`). The walk takes
+  such a name out of sight on both sides, and its index rows keep the
+  mark that the first build gave the rows of a local disk
+  (`sync_index.hidden_since_ms`, no new schema version).
+- The provider says which paths it leaves out
+  (`Provider::leaves_out`), and the volume boundary of a root asks it.
+  Every check that ends an intent for a path on a local disk now ends
+  one for a path whose place in the cloud is on a disk.
+- The mounts of the host are a platform trait (`MountTable`). The
+  mirror asks it and walks no folder on the tick thread.
+
+Choices of this build that no decision fixed:
+
+13. **An intent for a path under a disk in the cloud folder ends with
+    no action.** Built: as on the local side. The other way is to keep
+    the intent and try it again until the disk leaves. Then a disk
+    that stays (a share that is always mounted there) holds each file
+    of this device under that name as blocked, for good.
+14. **A file removed on this device while a disk covered its cloud
+    copy comes back.** Its index row was out of sight, so it is no
+    evidence for a deletion. The first build does the same for a disk
+    on the local side.
+15. **A change made under the disk syncs at the next scan after the
+    disk leaves**, not when it leaves: nothing asks for a scan then,
+    on either side (`core.md` E-74).
+16. **`Transient` only for a real mount.** A path on another device
+    that no mount point inside the cloud folder explains is refused
+    for good, as before.
+17. **A "no disk here" answer can be 250 ms old, a "disk here" answer
+    never.** The first is caught by the call that would touch the
+    disk. The second would end the upload of an edit just after an
+    unmount: scenario S95 found that with a 250 ms reading for both.
+
+Verification of this build:
+
+- Tier 1: the provider contract suite has the rule of the listing.
+  The walk has one test for each sync mode of the first scan after a
+  start with a disk over a synced cloud folder. Eight of the walk's
+  tests fail with the fix taken out of the walk. The contract body of
+  `MountTable` runs against the fake and the native table: a mount at
+  a folder, below it, above it, and beside it.
+- Tier E2E, with real disk images: S95 (a disk at an empty folder of
+  the cloud folder and one over synced files, then the unmount) fails
+  with the binaries of `de1be01` and passes with this build. S96 (a
+  `pull-only` mirror and a disk two folders below a folder that the
+  cloud removed) and S97 (a folder under a disk on this device that
+  gets another name in the cloud) pass with both: S96 guards the
+  answer of the mount list, and S97 is the run that the rename task
+  asked for.
+- Google Drive with the test account, in a manual guest with the
+  Internet, for the paired rename: a folder with two files synced, a
+  disk image was mounted at that folder on the device, and the folder
+  got another name in Drive. The engine made no rename on the device
+  ("a place of the entry is on another volume") and worked file by
+  file: the two files came down under the new name next to the mount
+  point, the disk held its own file only, and the trash was empty.
+  After the unmount and a scan, the two copies under the old name were
+  in the trash, and both sides held the folder under the new name. The
+  daemon log held no `WARNING` and no `ERROR` line. The folder of the
+  session is in the trash of the account.
+- The soak, with the seed and the flags of the builds before, on the
+  final tree: 12 phases, 794 operations, 19 faults, no violation.
+- Open: `core.md` E-73, E-74, E-75, C6-15.

@@ -28,6 +28,7 @@ reasons in engine terms, are in
 | A change of permissions alone | Nothing changes on the other side until the content changes too. | A change is found by the content of a file. |
 | Files that an ignore rule covers | Nothing, in both directions. | `docs/product/ignore-rules.md` lists the rules and how to change them. |
 | A disk mounted at a folder inside the synced folder | Nothing of the disk, in both directions. What the cloud holds under that folder stays there, and comes to the device when the disk is away. | When the disk is unplugged its folder is empty, and nothing tells Vapor why. Files that had synced through it would read as deleted on this device. |
+| A disk mounted at a folder inside a cloud folder that is a folder on a disk | Nothing of the disk, in both directions. The files that the disk covers stay on your devices. A change that you make to one of them while the disk is there goes up after the disk is away, at the next scan. | A disk that covers a folder puts its files out of sight. They are not deleted, so no device removes its copy. |
 
 ## What to do about it
 
@@ -39,3 +40,8 @@ reasons in engine terms, are in
   has no commit yet.
 - Keep a file that must stay sparse (a disk image) outside the synced
   folder, or add an ignore rule for it.
+- After you take away a disk that was mounted inside a synced folder
+  or inside a cloud folder, run `vapor reconcile` (Sync now in the
+  app). Nothing tells Vapor that a disk left, so the files under that
+  folder sync again at the next scan of everything: one runs at each
+  start and one each day.
