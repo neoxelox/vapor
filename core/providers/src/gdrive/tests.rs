@@ -7,6 +7,8 @@ use crate::http::ScriptedHttpTransport;
 use vapor_platform::{InMemorySecretStore, SecretStore};
 use vapor_shared::ProviderErrorKind;
 
+mod twins;
+
 fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
     let secrets = InMemorySecretStore::new();
     secrets
@@ -19,7 +21,7 @@ fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
             ),
         )
         .expect("seed tokens");
-    GoogleDriveProvider::new(
+    let provider = GoogleDriveProvider::new(
         GdriveConfig {
             client_id: "client".to_string(),
             client_secret: None,
@@ -27,7 +29,12 @@ fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
         },
         Arc::new(secrets),
         transport,
-    )
+    );
+    // The check of a new name runs seconds after its create. A test
+    // that makes a file and polls must not depend on how fast the host
+    // is: the check runs only where a test sets the wait to nothing.
+    provider.twins.lock().expect("lock").wait = Some(Duration::from_secs(3_600));
+    provider
 }
 
 fn ensured_provider(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
@@ -859,7 +866,16 @@ fn a_second_file_under_one_name_never_reads_as_the_file_the_path_names() {
         r#"{"newStartPageToken":"next","changes":[{"fileId":"b-second","removed":true}]}"#,
     );
     assert!(poll("t3").is_empty(), "the path still names the kept file");
+    // A third file under the name: one lookup says which file the name
+    // stands for, and it is still the kept one.
     transport.push_response(200, change_of("c-third", "n.txt", "third"));
+    transport.push_response(
+        200,
+        r#"{"files":[
+            {"id":"c-third","name":"n.txt","mimeType":"text/plain","size":"3","md5Checksum":"third"},
+            {"id":"a-kept","name":"n.txt","mimeType":"text/plain","size":"3","md5Checksum":"kept-2"}
+        ]}"#,
+    );
     assert!(poll("t4").is_empty());
     transport.push_response(200, change_of("c-third", "other.txt", "third"));
     transport.push_response(

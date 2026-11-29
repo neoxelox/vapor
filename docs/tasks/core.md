@@ -581,18 +581,6 @@ a task costs a user.
       daemon in that time loses it, and a rename of that folder made
       while the daemon is stopped is applied file by file, by the ids
       of its files, with no transfer.
-- [ ] P-22 Two devices that send the same new file to Google Drive in
-      the same moment make it twice. Drive lets two files in one
-      folder have one name, and an upload of a new file is a lookup
-      and then a create: both devices find the name free and both
-      create. Each device then syncs one of the two, and a scan asks
-      about the other as a name that cannot sync. Seen with the test
-      account on 2026-11-26: the cloud root went to the trash, both
-      devices answered `recreate`, and both filled the empty folder at
-      once; every file and every folder was there twice, with the
-      same content. No data was lost. A check after a create, like
-      the one after an overwrite, could remove the copy of this device
-      when the other file has the same content and the lower id.
 - [ ] P-25 Two devices that make the same new Google Drive folder at
       the same moment make it twice. A first contact looks for the
       folder and then creates it, and Drive lets two folders in one
@@ -605,6 +593,63 @@ a task costs a user.
       for a second folder of that name after the create, as P-22 asks
       for a file, could merge the two. Read from the code; no run
       showed it.
+- [ ] P-41 The cloud root is made twice when two devices make it at
+      the same moment. Two devices that answer `recreate` in the same
+      moment, or that reach a new cloud folder path together, both
+      find no folder and both make one. A folder that an upload makes
+      on its way leaves a record, and the device whose folder Google
+      Drive made later merges it into the first one (`data-flow.md`
+      §The check after a Google Drive create). The cloud root is made
+      with no such record. Each device adopts its own folder, the path
+      then names the folder that Drive made first, and the other
+      device holds with a `root-replaced` question. Nothing is lost.
+      To close it: give the create of the root a record, and let the
+      device of the later folder take the first one as its root when
+      its own folder is empty. Reasoned from the code, 2026-11-29; no
+      run showed it.
+- [ ] P-42 What the check after a Google Drive create does not reach.
+      In each case two objects of one name stay, the name stands for
+      the one that Drive made first, and a listing asks about the name
+      after 10 minutes, as for any two objects of one name:
+      - A daemon that is killed in the tick of its create has stored
+        no record of it. The engine has no call for a create with no
+        recorded outcome: `note_unrecorded_write` needs an index row,
+        and a new file has none.
+      - The device that made the later object does not run again for
+        longer than those 10 minutes. The other devices get the
+        question, and it stays open until a scan of everything that
+        comes after the removal.
+      - A daemon that stops between the removal of its own object and
+        the read after it does not make that read. When the other
+        object left in that moment, both are in the trash of Google
+        Drive, and the deletion reaches every device.
+      - An object that a move makes under a name (`move_object`), and
+        the copy of a replaced version, leave no record.
+      - A deletion of the first object in the seconds before the
+        device of the later one made its check. The later object then
+        has the name alone, so it stays, and the file comes back on
+        the device that deleted it.
+      - The check goes by the time that Google Drive gives an object.
+        Whether a file that goes up in chunks gets that time when its
+        last chunk lands, or when its session opens, is not measured
+        yet: the sign-in of the test account had ended. If it is the
+        time of the session, a large file can be the first one by its
+        time and land last, after the check of the other device ended.
+      Found while the check was built, 2026-11-29.
+- [ ] P-43 An upload can still write into the later one of two objects
+      of one name. A device binds a path to the object that a lookup
+      finds. When its own new object is the only one that Google Drive
+      shows at that moment, and the user saves the file again before
+      the check ran, that save goes into the own object. The check
+      then finds the object written again and leaves it, and the two
+      objects hold other content: the name stands for the first one,
+      the newer save is in the other one, and the user is asked about
+      the name. The device then takes the content of the first one.
+      The newer save stays in Google Drive under the second object. To
+      close it: let an upload that finds its target bound by a lookup
+      that is younger than its create look at the name again before
+      its commit. Reasoned from the code, 2026-11-29; no run showed
+      it.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check
@@ -723,14 +768,18 @@ a task costs a user.
         clock that was set back between two saves reverses them. No
         data is lost in any of the three. Found by the review of the
         pull request, 2026-11-29.
-- [ ] P-5 Decide the Google verification path. The `drive` scope is
+- [ ] P-5 Decide the Google verification path again before other
+      people use Vapor. The owner decided on 2026-11-29 (D16 of
+      `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
+      full `drive` scope, the Google client stays in Testing with the
+      owner as a tester, and no verification is asked from Google for
+      now. A sign-in then ends after 7 days
+      (`docs/operations/provider-auth-operations.md`). The scope is
       restricted: Google requires app verification and a yearly
-      security assessment before more than 100 users can sign in, and a
-      client in Testing status signs every user out each week
-      (`docs/operations/provider-auth-operations.md`). The choice is
-      verification, or a narrower scope with what it costs. It gates
-      general availability of the Drive provider and waits for the
-      owner.
+      security assessment before more than 100 users can sign in. The
+      choice then is verification, or a narrower scope with what it
+      costs. The task stays open: it gates general availability of the
+      Drive provider.
 - [ ] P-9 Small files move through Google Drive at about 2 a second.
       400 files of 1 KB took 214 s from one device to the other (the
       upload, the changes poll, and the download together), and 31

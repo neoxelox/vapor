@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""drive_twins: two devices that make the same new file or folder in
+Google Drive at the same moment. Drive lets two objects in one folder
+have one name, so both creates land. Vapor then keeps the object that
+Drive made first, and the device that made the later one takes it out
+again (`docs/architecture/data-flow.md`, the check after a Google Drive
+create).
+
+  drive_twins.py seed [--files N] [--folders M] [--large MIB]
+  drive_twins.py recreate
+  <command that prints the sign-in> | drive_twins.py watch <cloud folder> [--timeout S]
+  <command that prints the sign-in> | drive_twins.py measure [rounds]
+
+The run with two devices, one command after the other:
+
+1. `seed` writes a tree into the folder of profile `default` and waits
+   until the folder of profile `second` holds it.
+2. `drive_probe.py cloud trash <cloud folder>` puts the cloud root in
+   the trash of the account. Both profiles then ask `root-missing`.
+3. `recreate` answers `recreate` for both profiles in the same moment,
+   so both devices fill the new folder at once.
+4. `watch` reads the cloud folder every 10 seconds and prints how many
+   names hold more than one object, until none does for three reads in
+   a row. Then it prints what both devices say: their open questions,
+   and whether the two local folders hold the same files.
+
+`measure` asks Drive what the check goes by, one line of JSON for each
+figure: which time a new object gets (`created`: for one request, for a
+session whose bytes go later, and for a body that is sent slowly),
+whether a read of a name shows an object the moment its create is
+answered (`listed`), and whether the device of the later one of two
+objects sees the first one at its first read (`pair`).
+
+`<cloud folder>` starts at the top of the Drive. The sign-in is the
+JSON document that `sign_in.py probe` prints. Only for the dedicated
+test account, and only inside a guest.
+"""
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vt  # noqa: E402  (refuses to start outside a guest)
+import drive_probe as probe  # noqa: E402
+from drive_tests import A, B, tree, w, wait_equal  # noqa: E402
+
+API, UPLOAD, FOLDER = probe.API, probe.UPLOAD, probe.FOLDER
+FIELDS = "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime"
+PROFILES = ("default", "second")
+SUB = "t-twins"
+
+
+def stamp_ms(text):
+    return probe.stamp_ms({"modifiedTime": text})
+
+
+def children(folder_id):
+    """Every object in a folder that is not in the trash."""
+    found, token = [], None
+    while True:
+        q = urllib.parse.quote(f"'{folder_id}' in parents and trashed = false")
+        url = f"{API}/files?q={q}&fields=nextPageToken,files({FIELDS})&pageSize=1000"
+        if token:
+            url += "&pageToken=" + urllib.parse.quote(token)
+        page = probe.js("GET", url)
+        found += page.get("files", [])
+        token = page.get("nextPageToken")
+        if not token:
+            return found
+
+
+def named(folder_id, name):
+    """The provider's read of one name in one folder."""
+    escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+    q = urllib.parse.quote(f"'{folder_id}' in parents and name = '{escaped}' and trashed = false")
+    files = probe.js("GET", f"{API}/files?q={q}&fields=nextPageToken,files({FIELDS})&pageSize=100").get("files", [])
+    return [f for f in files if f["name"] == name]
+
+
+# ---------------------------------------------------------------------
+# The run with two devices
+# ---------------------------------------------------------------------
+
+def seed(files, folders, large_mib):
+    names = []
+    for folder in range(folders):
+        for index in range(files):
+            rel = f"{SUB}/dir{folder:02d}/sub/note_{index:03d}.md"
+            w(os.path.join(A, rel), f"# note {folder}/{index}\n" + "text\n" * 40)
+            names.append(rel)
+    for index in range(files):
+        rel = f"{SUB}/top_{index:03d}.txt"
+        w(os.path.join(A, rel), f"top {index}\n")
+        names.append(rel)
+    if large_mib:
+        rel = f"{SUB}/large.bin"
+        w(os.path.join(A, rel), os.urandom(1 << 20) * large_mib)
+        names.append(rel)
+    started = time.time()
+    took = wait_equal(SUB, 1800)
+    print(json.dumps({"seed": len(names), "folders": folders * 2 + 1, "on_both_devices_after_s": took and round(took), "waited_s": round(time.time() - started)}), flush=True)
+    sys.exit(0 if took is not None else 1)
+
+
+def decisions(profile):
+    """The open questions of one profile. The command lists every
+    profile, and each question names its own."""
+    listed = vt.vapor_json("decisions", "list")
+    if listed is None:
+        return None
+    return [d for d in listed.get("decisions", []) if d.get("profileId") == profile]
+
+
+def recreate():
+    """Waits until both profiles ask about the cloud root, then answers
+    both in the same moment."""
+    deadline = time.time() + 300
+    asked = {}
+    while time.time() < deadline and len(asked) < len(PROFILES):
+        for profile in PROFILES:
+            for decision in decisions(profile) or []:
+                if decision.get("kind") == "root-missing":
+                    asked[profile] = decision["id"]
+        time.sleep(1)
+    if len(asked) < len(PROFILES):
+        sys.exit(f"drive_twins: not every profile asked about the cloud root: {asked}")
+    go = threading.Barrier(len(PROFILES))
+    answers = {}
+
+    def answer(profile):
+        go.wait()
+        answers[profile] = vt.vapor("decisions", "resolve", str(asked[profile]), "--choose", "recreate", "--profile", profile)[0]
+
+    threads = [threading.Thread(target=answer, args=(profile,)) for profile in PROFILES]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    print(json.dumps({"recreate": answers, "at_ms": int(time.time() * 1000)}), flush=True)
+    sys.exit(0 if all(code == 0 for code in answers.values()) else 1)
+
+
+def count(root_id):
+    """Walks the cloud folder. Returns (objects, the names that hold
+    more than one object, each as its path)."""
+    objects, twice, queue = 0, [], [(root_id, "")]
+    while queue:
+        folder_id, path = queue.pop()
+        by_name = {}
+        for child in children(folder_id):
+            objects += 1
+            by_name.setdefault(child["name"], []).append(child)
+        for name, held in by_name.items():
+            here = f"{path}/{name}" if path else name
+            if len(held) > 1:
+                twice.append({"path": here, "objects": len(held), "folders": sum(1 for h in held if h["mimeType"] == FOLDER),
+                              "one_content": len({h.get("md5Checksum") for h in held}) == 1})
+            for one in held:
+                if one["mimeType"] == FOLDER:
+                    queue.append((one["id"], here))
+    return objects, twice
+
+
+def watch(path, timeout):
+    started, clean = time.time(), 0
+    most = 0
+    while time.time() - started < timeout:
+        root = probe.find(path)
+        objects, twice = count(root["id"])
+        most = max(most, len(twice))
+        print(json.dumps({"after_s": round(time.time() - started), "objects": objects, "names_twice": len(twice),
+                          "folders_twice": sum(1 for t in twice if t["folders"]), "sample": twice[:5]}), flush=True)
+        clean = clean + 1 if not twice else 0
+        if clean >= 3:
+            break
+        time.sleep(10)
+    questions = {profile: [(d.get("kind"), d.get("path")) for d in decisions(profile) or []] for profile in PROFILES}
+    local_a, local_b = tree(A), tree(B)
+    verdict = {
+        "names_twice_at_the_end": len(twice),
+        "most_names_twice_seen": most,
+        "open_questions": questions,
+        "local_folders_equal": local_a == local_b,
+        "files_on_each_device": [len(local_a), len(local_b)],
+        "after_s": round(time.time() - started),
+    }
+    print("verdict:", json.dumps(verdict, ensure_ascii=False), flush=True)
+    sys.exit(0 if not twice and local_a == local_b and not any(questions.values()) else 1)
+
+
+# ---------------------------------------------------------------------
+# What Drive does
+# ---------------------------------------------------------------------
+
+def create_timed(parent, name, content):
+    """One multipart create. Returns (object, answer time of Drive in
+    ms, answer time of this guest in ms)."""
+    headers, body = probe.multipart({"name": name, "parents": [parent]}, content)
+    status, answer, raw = probe.call("POST", f"{UPLOAD}/files?uploadType=multipart&fields={FIELDS}", headers, body)
+    if status >= 300:
+        raise RuntimeError(f"create answered {status}: {raw[:300]!r}")
+    date = probe.http_date_ms(answer.get("Date") or answer.get("date"))
+    return json.loads(raw), date, int(time.time() * 1000)
+
+
+def m_created(root, rounds):
+    # One request: the time of the object against the time of the answer.
+    before_answer = []
+    for index in range(rounds):
+        made, date, _ = create_timed(root, f"one-request-{index}.txt", b"content\n")
+        before_answer.append(date - stamp_ms(made["createdTime"]))
+    probe.out("created.one_request", rounds=rounds, answer_date_minus_created_ms=before_answer,
+              note="the Date header has whole seconds")
+
+    # A session that opens, waits, and then sends its bytes: which of
+    # the two moments is the time of the object.
+    content = os.urandom(6 << 20)
+    status, headers, raw = probe.call("POST", f"{UPLOAD}/files?uploadType=resumable&fields={FIELDS}",
+                                      {"Content-Type": "application/json", "X-Upload-Content-Length": str(len(content))},
+                                      json.dumps({"name": "session.bin", "parents": [root]}).encode())
+    if status >= 300:
+        raise RuntimeError(f"the session did not open ({status}): {raw[:300]!r}")
+    opened = probe.http_date_ms(headers.get("Date") or headers.get("date"))
+    session = headers.get("Location") or headers.get("location")
+    time.sleep(30)
+    status, headers, raw = probe.call("PUT", session, {"Content-Range": f"bytes 0-{len(content) - 1}/{len(content)}"}, content)
+    if status not in (200, 201):
+        raise RuntimeError(f"the bytes answered {status}: {raw[:300]!r}")
+    made = json.loads(raw)
+    landed = probe.http_date_ms(headers.get("Date") or headers.get("date"))
+    created = stamp_ms(made["createdTime"])
+    probe.out("created.session", waited_s=30, created_minus_session_opened_ms=created - opened,
+              answer_minus_created_ms=landed - created,
+              the_time_is_of="the commit" if abs(landed - created) < abs(created - opened) else "the session")
+
+    # A body that is sent slowly: the first byte, the last byte, or the
+    # answer.
+    headers, body = probe.multipart({"name": "slow.bin", "parents": [root]}, os.urandom(1 << 20))
+    path = f"/upload/drive/v3/files?uploadType=multipart&fields={FIELDS}"
+    status, _, raw, first, last, answered = probe.slow_request("POST", path, headers, body, 20)
+    if status >= 300:
+        raise RuntimeError(f"the slow create answered {status}: {raw[:300]!r}")
+    created = stamp_ms(json.loads(raw)["createdTime"])
+    probe.out("created.slow_body", body_s=20, created_minus_first_byte_ms=created - int(first * 1000),
+              created_minus_last_byte_ms=created - int(last * 1000), answer_minus_created_ms=int(answered * 1000) - created,
+              note="the first two are against the clock of this guest")
+
+
+def m_listed(root, rounds):
+    """Is an object in a read of its name, and in a listing of its
+    folder, the moment the answer of its create is back."""
+    by_name, by_folder, read_ms = 0, 0, []
+    for index in range(rounds):
+        made, _, _ = create_timed(root, f"listed-{index}.txt", b"content\n")
+        started = time.time()
+        if any(f["id"] == made["id"] for f in named(root, made["name"])):
+            by_name += 1
+        read_ms.append(int((time.time() - started) * 1000))
+        if any(f["id"] == made["id"] for f in children(root)):
+            by_folder += 1
+    probe.out("listed", rounds=rounds, in_the_read_of_its_name=by_name, in_the_listing_of_its_folder=by_folder,
+              read_ms_min=min(read_ms), read_ms_max=max(read_ms))
+
+
+def m_pair(root, rounds):
+    """Two creates of one name in the same moment. The object with the
+    later time belongs to the device that must act: does its first read
+    show the object that Drive made first?"""
+    seen_at_once, seen_after_3s, same_time, apart_ms = 0, 0, 0, []
+    for index in range(rounds):
+        name = f"pair-{index}.txt"
+        go = threading.Barrier(2)
+        made = [None, None]
+        first_read = [None, None]
+
+        def device(slot):
+            go.wait()
+            made[slot], _, _ = create_timed(root, name, b"same content\n")
+            first_read[slot] = [f["id"] for f in named(root, name)]
+
+        threads = [threading.Thread(target=device, args=(slot,)) for slot in (0, 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        times = [stamp_ms(m["createdTime"]) for m in made]
+        apart_ms.append(abs(times[0] - times[1]))
+        if times[0] == times[1]:
+            same_time += 1
+        order = sorted((0, 1), key=lambda slot: (times[slot], made[slot]["id"]))
+        first, later = order
+        if made[first]["id"] in first_read[later]:
+            seen_at_once += 1
+        time.sleep(3)
+        if made[first]["id"] in [f["id"] for f in named(root, name)]:
+            seen_after_3s += 1
+    probe.out("pair", rounds=rounds, later_device_saw_the_first_object_at_its_first_read=seen_at_once,
+              and_3s_after_its_answer=seen_after_3s, both_with_one_time=same_time,
+              created_apart_ms_min=min(apart_ms), created_apart_ms_max=max(apart_ms))
+
+
+def m_trash(root):
+    """What the removal and its undo rest on: one request puts an
+    object in the trash and writes a property, its answer holds the
+    object as it went, the time of the object stays, and a property set
+    to null is gone."""
+    made, _, _ = create_timed(root, "trash.txt", b"content\n")
+    gone = probe.js("PATCH", f"{API}/files/{made['id']}?fields={FIELDS}", {"trashed": True, "appProperties": {"vaporTwin": "other-id"}})
+    back = probe.js("PATCH", f"{API}/files/{made['id']}?fields={FIELDS}", {"trashed": False, "appProperties": {"vaporTwin": None}})
+    probe.out("trash", in_the_trash=gone.get("trashed"), answer_holds_the_content=gone.get("md5Checksum") == made.get("md5Checksum"),
+              property_written=(gone.get("appProperties") or {}).get("vaporTwin") == "other-id",
+              time_unchanged=gone.get("createdTime") == made.get("createdTime") == back.get("createdTime"),
+              back_out=back.get("trashed") is False, property_gone="vaporTwin" not in (back.get("appProperties") or {}))
+
+
+def measure(rounds):
+    root = probe.js("POST", f"{API}/files?fields=id,name", {"name": f"VaporProbe-twins-{int(time.time())}", "mimeType": FOLDER, "parents": ["root"]})
+    print(f"probe folder: {root['name']}", flush=True)
+    try:
+        m_created(root["id"], rounds)
+        m_listed(root["id"], rounds)
+        m_pair(root["id"], rounds)
+        m_trash(root["id"])
+    finally:
+        probe.js("PATCH", f"{API}/files/{root['id']}?fields=id,trashed", {"trashed": True})
+        print("the probe folder is in the trash of the account", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("seed")
+    s.add_argument("--files", type=int, default=20, help="files in each folder, and at the top")
+    s.add_argument("--folders", type=int, default=5)
+    s.add_argument("--large", type=int, default=0, help="one file of this many MiB, which goes up in chunks above 5")
+    sub.add_parser("recreate")
+    wa = sub.add_parser("watch")
+    wa.add_argument("path")
+    wa.add_argument("--timeout", type=int, default=1800)
+    me = sub.add_parser("measure")
+    me.add_argument("rounds", type=int, nargs="?", default=10)
+    a = ap.parse_args()
+    if a.command == "seed":
+        seed(a.files, a.folders, a.large)
+    if a.command == "recreate":
+        recreate()
+    # The two that talk to Drive read the sign-in on stdin.
+    probe.refresh(json.loads(sys.stdin.read()))
+    if a.command == "watch":
+        watch(a.path, a.timeout)
+    measure(a.rounds)
+
+
+if __name__ == "__main__":
+    main()

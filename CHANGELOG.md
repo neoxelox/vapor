@@ -60,6 +60,7 @@ in its pull request and in the documents under `docs/`.
 - A rename that changes only the case of a name no longer removes the file from the cloud.
 - A folder that you remove always leaves the cloud. Before, when a subfolder left at the moment Vapor listed the folder, the empty folder could stay in the cloud, and a file that took its name got a question.
 - After a conflict with a slow download, the version that won is no longer deleted from the cloud.
+- Two devices that send the same new file or folder to Google Drive in the same moment no longer leave it there twice. One object stays, with every file one time, and no question opens.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
