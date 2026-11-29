@@ -58,8 +58,11 @@ Full checklist with acceptance criteria:
   memory, and names it in the same answer as the listing
   (`enumerate_with_left_out`). A listing of a directory that is left
   out itself is an answer that holds nothing, never an error and never
-  `NotFound`. A call for such a path fails as `Transient`. The
-  defaults leave nothing out.
+  `NotFound`. A call for such a path fails as `Transient`, and a call
+  that found no object checks again before it says "no such object".
+  `leaves_out_under(folder)` says whether anything at or under a
+  folder is left out, for a mirror that removes the folder as a whole.
+  The defaults leave nothing out.
 - **Capabilities.** Four flags, all honest: `supports_remote_changes_feed`,
   `supports_server_side_move`, `changes_feed_is_watched` (a poll costs
   no request), and `small_transfers_share_a_commit` (one flush of a

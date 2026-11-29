@@ -318,7 +318,7 @@ impl ChangesFeed {
                 );
                 continue;
             }
-            if let Some(change) = normalize_watch_event(root, tags, event, found_gone_at) {
+            if let Some(change) = normalize_watch_event(root, tags, edge, event, found_gone_at) {
                 ring.push(change);
             }
         }
@@ -408,6 +408,7 @@ fn report_directory_files(
 fn normalize_watch_event(
     root: &Path,
     tags: &OpIdTagStore,
+    edge: &VolumeEdge,
     event: WatchEvent,
     found_gone_at: SystemTime,
 ) -> Option<RemoteChange> {
@@ -472,6 +473,12 @@ fn normalize_watch_event(
             if error.kind() == io::ErrorKind::NotFound
                 || error.kind() == io::ErrorKind::NotADirectory =>
         {
+            // A disk that was mounted over the path since the look at
+            // the start of this poll makes the object under it look
+            // gone. That is no removal.
+            if edge.path_is_beyond_now(&event.path) {
+                return None;
+            }
             // A removal event carries the time the removal was seen.
             // Any other event of an object that is gone now was read
             // too late: it says that the object was there at that time,
@@ -1041,5 +1048,35 @@ mod tests {
             .map(|change| change.path.as_str())
             .collect();
         assert_eq!(paths, ["project/notes.txt"]);
+    }
+
+    #[test]
+    fn an_object_that_a_disk_just_covered_is_not_reported_as_removed() {
+        // The poll looked at the mounts, and then a disk was mounted at
+        // `docs`. An event for a synced file under it finds no file.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).expect("folder");
+        let edge = VolumeEdge::with_a_reading(root, &[], &[root.join("docs")]);
+        let baseline = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        );
+
+        handle.emit_modified(root.join("docs/kept.txt"), ts(1));
+        handle.emit_removed(root.join("docs/kept.txt"), ts(2));
+        handle.emit_removed(root.join("gone.txt"), ts(3));
+        let page = expect_page(
+            feed.poll_within(root, &tags, &edge, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        let paths: Vec<&str> = page
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        // A file that is gone from a folder with no disk at it is a
+        // removal, as before.
+        assert_eq!(paths, ["gone.txt"]);
     }
 }

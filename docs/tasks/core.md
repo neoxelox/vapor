@@ -280,30 +280,44 @@ a task costs a user.
       feed of a cloud folder on a disk drops the same event. So the
       files under that folder sync again at the next scan of
       everything (at a start, one time a day, or `vapor reconcile`).
-      An edit made on this device while a disk covered the cloud copy
-      ended with no action, and goes up only then. Until that scan the
-      index rows of those files keep the mark of a row that is no
-      evidence for a deletion, so a file that the user removes after
-      the disk left comes back. To close it: an event for a path that
-      was a mount point at the last look, and is none now, asks for
-      the walk of the folder above it, on both sides. The mount and
-      the unmount both give such an event on macOS (seen in the runs
-      of 2026-11-29); what inotify gives on Linux is not checked.
-      Found with the cloud side of the volume boundary, 2026-11-29.
-- [ ] E-75 A btrfs subvolume that is not mounted on its own is in no
-      list of mounts. Since 2026-11-29 the look for a disk inside a
-      folder that a `pull-only` mirror removes asks the mounts of the
-      host (`/proc/self/mountinfo`) and reads no folder. Before, it
-      compared the device of each subfolder, and the folder waited
-      for as long as a subvolume was inside it. Now the mirror moves
-      the folder to the trash with what the subvolume holds, which
-      never synced. In a cloud folder on a disk the provider leaves
-      such a subvolume out of its listings by its device, and an
-      intent for a path in it is refused for good and not ended with
-      no action. `STATX_MNT_ID` (PL-11) does not find a subvolume
-      either; the device of each folder on the way to a path does, at
-      the cost of the walk that the list of mounts replaced. Not
-      checked on a real btrfs volume.
+      A change made on this device while a disk covered the cloud copy
+      ended with no action, and goes to the cloud only then. For a
+      disk on this device, the index rows of the files that it hid
+      keep the mark of a row that is no evidence for a deletion until
+      that scan, so a file that the user removes after the disk left
+      comes back. To close it: an event for a path that was a mount
+      point at the last look, and is none now, asks for the walk of
+      the folder above it, on both sides. The mount and the unmount
+      both give such an event on macOS (seen in the runs of
+      2026-11-29); what inotify gives on Linux is not checked. Found
+      with the cloud side of the volume boundary, 2026-11-29.
+- [ ] E-75 On Linux the look for a disk inside a folder that a
+      `pull-only` mirror removes still walks the folders under it on
+      the tick thread. A btrfs subvolume that is not mounted on its
+      own has a device of its own and is in no list of mounts
+      (`/proc/self/mountinfo`), so the list alone would let the mirror
+      move the folder to the trash with what the subvolume holds. The
+      mount table of Linux says that it does not cover every volume
+      (`MountTable::covers_every_volume`), and the volume boundary
+      then compares the device of each subfolder, as before
+      2026-11-29. macOS reads no folder. The same subvolume inside a
+      cloud folder on a disk is left out of the listings by its
+      device, but the provider does not name it for the planner
+      (`leaves_out`, `leaves_out_under` read the mounts): an intent
+      for a path in it is refused for good and not ended with no
+      action, and a mirror does not wait for it. To close both: a way
+      to find a subvolume with no walk (`STATX_MNT_ID` does not find
+      one either, PL-11), or the look on a worker. Not checked on a
+      real btrfs volume.
+- [ ] E-76 A disk that is mounted inside a folder between the look
+      for a disk and the removal of the folder by a `pull-only`
+      mirror goes to the trash with the folder. The look and the
+      rename into the trash are one step of the planner, microseconds
+      apart. When the trash is on another volume, the copy runs on a
+      worker later and looks at the mounts no second time. The purge
+      of the trash then removes the files of the disk. Older than the
+      mount list: the walk that it replaced had the same gap. Found
+      by the review of the pull request, 2026-11-29.
 - [ ] E-77 One writer gets a conflict copy after a kill of the
       daemon. A daemon that is killed after an upload landed, and
       before it stored the outcome, finds its own write in the cloud
@@ -427,6 +441,17 @@ a task costs a user.
 
 ## Providers
 
+- [ ] P-26 A transfer that is in flight when a disk is mounted over
+      its folder in a cloud folder on a disk. The upload staged its
+      bytes in the folder before the disk came. Its last step cannot
+      tag the staged file, takes that for a volume with no extended
+      attributes, and writes the tag as a side-file next to the target
+      name, which is now on the disk. The rename then fails, and the
+      side-file is removed again in the same step, so nothing stays on
+      the disk and the upload is tried again. A look at the scope
+      before the last step would write nothing there. Read from the
+      code by the review of the pull request, 2026-11-29; no run
+      showed it.
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
       follow a proxy that an auto-configuration script names. The
       transport now trusts the system's root certificates next to the

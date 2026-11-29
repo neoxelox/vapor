@@ -20,17 +20,26 @@ impl MountTable for NativeMountTable {
     fn mount_points(&self) -> io::Result<Vec<PathBuf>> {
         mount_points()
     }
+
+    /// A volume of a Mac is where it is mounted, and nowhere else.
+    fn covers_every_volume(&self) -> bool {
+        true
+    }
 }
 
 /// Room for mounts that appear between the count and the read.
 const SPARE_ENTRIES: usize = 8;
+
+/// How often the list is read again when more mounts appeared between
+/// the count and the read than there was room for.
+const READS: usize = 8;
 
 #[allow(unsafe_code)]
 fn mount_points() -> io::Result<Vec<PathBuf>> {
     // `MNT_NOWAIT` gives what the kernel holds in memory. `MNT_WAIT`
     // would ask each filesystem, and a network volume whose server is
     // away does not answer.
-    loop {
+    for _ in 0..READS {
         // SAFETY: a null buffer of size 0 asks for the number of
         // mounts only; nothing is written.
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
@@ -67,4 +76,7 @@ fn mount_points() -> io::Result<Vec<PathBuf>> {
             })
             .collect());
     }
+    Err(io::Error::other(
+        "the mounts of the host changed at each read of their list",
+    ))
 }

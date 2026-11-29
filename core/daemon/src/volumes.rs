@@ -40,6 +40,10 @@ pub struct VolumeBoundary {
     /// second volume.
     #[cfg(test)]
     pretend_outside: Vec<PathBuf>,
+    /// Tests stand in folders with a device of their own that no list
+    /// of mounts holds (a subvolume).
+    #[cfg(test)]
+    pretend_other_device: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for VolumeBoundary {
@@ -59,6 +63,8 @@ impl VolumeBoundary {
             provider: None,
             #[cfg(test)]
             pretend_outside: Vec::new(),
+            #[cfg(test)]
+            pretend_other_device: Vec::new(),
         }
     }
 
@@ -80,6 +86,13 @@ impl VolumeBoundary {
     #[cfg(test)]
     pub(crate) fn pretend_outside(&mut self, folder: &Path) {
         self.pretend_outside.push(folder.to_path_buf());
+    }
+
+    /// A folder that is a volume of its own with no mount point: only
+    /// its device tells it apart.
+    #[cfg(test)]
+    pub(crate) fn pretend_volume_with_no_mount_point(&mut self, folder: &Path) {
+        self.pretend_other_device.push(folder.to_path_buf());
     }
 
     #[cfg(test)]
@@ -133,7 +146,7 @@ impl VolumeLook<'_> {
     pub fn path_is_outside(&self, path: &Path) -> bool {
         self.pretended(path)
             || self.is_on_another_volume(path)
-            || self.is_left_out_in_the_cloud(path)
+            || self.place_in_the_cloud_is_left_out(path)
     }
 
     fn is_on_another_volume(&self, path: &Path) -> bool {
@@ -154,7 +167,7 @@ impl VolumeLook<'_> {
     /// Whether the provider leaves the place of `path` in the cloud
     /// out of sync. The provider answers from memory, so the question
     /// is safe for each intent on the tick thread.
-    fn is_left_out_in_the_cloud(&self, path: &Path) -> bool {
+    pub fn place_in_the_cloud_is_left_out(&self, path: &Path) -> bool {
         let Some(provider) = &self.boundary.provider else {
             return false;
         };
@@ -162,14 +175,30 @@ impl VolumeLook<'_> {
             .is_some_and(|remote| provider.leaves_out(&remote))
     }
 
+    /// Whether the provider leaves out something at or under the place
+    /// of `directory` in the cloud: a disk mounted inside that folder
+    /// of the cloud folder.
+    fn cloud_folder_holds_what_is_left_out(&self, directory: &Path) -> bool {
+        let Some(provider) = &self.boundary.provider else {
+            return false;
+        };
+        RemotePath::from_local(&self.boundary.root, directory)
+            .is_some_and(|remote| provider.leaves_out_under(&remote))
+    }
+
     /// Whether a volume is mounted at `directory` or at a folder inside
-    /// it, at any depth. The list of the mounts of the host answers in
-    /// one call, and no folder is read. When the list or the folder
-    /// cannot be read, the answer is yes: the caller removes the folder
-    /// with everything in it, and a wrong "no" would take a disk with
-    /// it.
+    /// it, at any depth, on this device or at the place of the folder
+    /// in the cloud. The list of the mounts of the host answers in one
+    /// call, and no folder is read, on a host where each volume has a
+    /// mount point. When the list or the folder cannot be read, the
+    /// answer is yes: the caller removes the folder with
+    /// everything in it, and a wrong "no" would take with it a disk,
+    /// or the files of this device that a disk in the cloud folder
+    /// keeps out of sync.
     pub fn folder_holds_another_volume(&self, directory: &Path) -> bool {
-        if self.pretends_a_disk_inside(directory) {
+        if self.pretends_a_disk_inside(directory)
+            || self.cloud_folder_holds_what_is_left_out(directory)
+        {
             return true;
         }
         // A mount point is a path with no link on the way, in the
@@ -181,12 +210,43 @@ impl VolumeLook<'_> {
         let Ok(mount_points) = self.boundary.mounts.mount_points() else {
             return true;
         };
-        let names = if crate::name_collision::folds_case_at(&stored) {
+        // The rule of the volume of the root. The folder itself can be
+        // a mount point, and its own volume has another rule.
+        let names = if crate::name_collision::folds_case_at(&self.boundary.root) {
             NameRule::Folded
         } else {
             NameRule::Exact
         };
         mounts::holds_a_mount(&mount_points, &stored, names)
+            || (!self.boundary.mounts.covers_every_volume()
+                && self.folder_holds_another_device(directory))
+    }
+
+    /// Whether a folder under `directory`, at any depth, is on another
+    /// device than the root: one `readdir` for each folder and one
+    /// `stat` for each subfolder. Only for a host whose list of mounts
+    /// does not hold every volume.
+    fn folder_holds_another_device(&self, directory: &Path) -> bool {
+        let mut pending = vec![directory.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if self.entry_is_outside(&path, &metadata) {
+                    return true;
+                }
+                pending.push(path);
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -194,6 +254,7 @@ impl VolumeLook<'_> {
         self.boundary
             .pretend_outside
             .iter()
+            .chain(&self.boundary.pretend_other_device)
             .any(|folder| path.starts_with(folder))
     }
 
@@ -381,6 +442,31 @@ mod tests {
     }
 
     #[test]
+    fn a_host_whose_mounts_miss_volumes_still_looks_at_each_folder() {
+        // A btrfs subvolume has a device of its own and no mount point.
+        // Where the list of mounts can miss a volume, a folder with no
+        // mount point in it is looked at folder by folder, as before
+        // the list.
+        let (_temp, root, mut boundary, mounts) =
+            root_with_mounts(&["parent/between/volume", "plain/sub"]);
+        boundary.pretend_volume_with_no_mount_point(&root.join("parent/between/volume"));
+        let holds = |folder: &str| {
+            boundary
+                .look()
+                .folder_holds_another_volume(&root.join(folder))
+        };
+        assert!(
+            !holds("parent"),
+            "a host whose mounts hold every volume reads no folder"
+        );
+
+        mounts.set_misses_volumes(true);
+        assert!(holds("parent"));
+        assert!(holds("parent/between"));
+        assert!(!holds("plain"));
+    }
+
+    #[test]
     fn a_folder_that_cannot_be_asked_about_is_kept() {
         // The caller removes the folder with everything in it. With no
         // answer, the folder stays.
@@ -443,5 +529,41 @@ mod tests {
 
         mounts.unmount(&cloud.join("docs"));
         assert!(!outside("docs/kept.txt"));
+    }
+
+    #[test]
+    fn a_folder_whose_cloud_folder_holds_a_disk_is_not_removed_as_a_whole() {
+        // A mirror removes a folder of this device with everything in
+        // it. The files under `parent/disk` never synced, or have a
+        // cloud copy that the disk covers: they are not the mirror's to
+        // remove while the disk is there.
+        let (_temp, root, _, mounts) =
+            root_with_mounts(&["local/parent/disk", "local/plain", "cloud/parent/disk"]);
+        let local = root.join("local");
+        let cloud = root.join("cloud");
+        let provider = vapor_providers::FilesystemProvider::with_root(&cloud)
+            .expect("provider")
+            .with_mounts(mounts.clone(), std::time::Duration::ZERO);
+        // The mounts of this device hold no disk under the local root.
+        let local_mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let boundary = VolumeBoundary::new(&local)
+            .with_provider(Arc::new(provider))
+            .with_mounts(local_mounts);
+        let holds = |folder: &str| {
+            boundary
+                .look()
+                .folder_holds_another_volume(&local.join(folder))
+        };
+        assert!(!holds("parent"));
+
+        mounts.mount(cloud.join("parent/disk"));
+        assert!(holds("parent"));
+        assert!(holds("parent/disk"));
+        assert!(!holds("plain"));
+
+        mounts.unmount(&cloud.join("parent/disk"));
+        assert!(!holds("parent"));
     }
 }

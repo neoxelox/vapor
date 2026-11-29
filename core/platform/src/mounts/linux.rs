@@ -24,6 +24,12 @@ impl MountTable for NativeMountTable {
         // A file of the kernel: the read touches no disk.
         Ok(parse_mountinfo(&std::fs::read(MOUNTINFO)?))
     }
+
+    /// A btrfs subvolume has a device of its own, and it is in this
+    /// list only when it is mounted on its own.
+    fn covers_every_volume(&self) -> bool {
+        false
+    }
 }
 
 /// The mount point of each line: the fifth field. A line that is too

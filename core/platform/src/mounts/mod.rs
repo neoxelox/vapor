@@ -40,6 +40,13 @@ pub trait MountTable: Send + Sync {
     /// while the daemon runs. An error means that the list could not
     /// be read, never that the host has no mount.
     fn mount_points(&self) -> io::Result<Vec<PathBuf>>;
+
+    /// Whether every place where one volume ends and another begins is
+    /// a mount point of this list. Where it is not (a btrfs subvolume
+    /// on Linux sits in a folder with no mount of its own), a folder
+    /// with no mount point in it can still hold another volume, and
+    /// only a look at the device of each folder under it finds that.
+    fn covers_every_volume(&self) -> bool;
 }
 
 /// How two spellings of a name are compared on the volume of a path.
@@ -55,8 +62,10 @@ impl NameRule {
     /// Whether `path` is `prefix` or a path under it, component by
     /// component.
     fn starts_with(self, path: &Path, prefix: &Path) -> bool {
+        let path = in_one_spelling(path);
+        let prefix = in_one_spelling(prefix);
         match self {
-            Self::Exact => path.starts_with(prefix),
+            Self::Exact => path.starts_with(&prefix),
             Self::Folded => {
                 let mut names = path.components();
                 prefix
@@ -67,8 +76,28 @@ impl NameRule {
     }
 
     fn same(self, a: &Path, b: &Path) -> bool {
-        self.starts_with(a, b) && a.components().count() == b.components().count()
+        self.starts_with(a, b) && self.starts_with(b, a)
     }
+}
+
+/// The data volume of a Mac has two spellings for one folder:
+/// `/Users/sam` and `/System/Volumes/Data/Users/sam`. The mounts of
+/// the host carry the short one, whatever spelling the mount was made
+/// with, and a canonical path keeps the one it was asked with. Every
+/// path is compared in the short one.
+#[cfg(target_os = "macos")]
+fn in_one_spelling(path: &Path) -> std::borrow::Cow<'_, Path> {
+    match path.strip_prefix("/System/Volumes/Data") {
+        Ok(below) if below.components().next().is_some() => {
+            std::borrow::Cow::Owned(Path::new("/").join(below))
+        }
+        _ => std::borrow::Cow::Borrowed(path),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_one_spelling(path: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(path)
 }
 
 fn same_folded(a: Component<'_>, b: Component<'_>) -> bool {
@@ -106,7 +135,7 @@ pub fn mount_inside<'a>(
         .iter()
         .map(PathBuf::as_path)
         .filter(|point| is_inside(point, root, names) && names.starts_with(path, point))
-        .min_by_key(|point| point.components().count())
+        .min_by_key(|point| in_one_spelling(point).components().count())
 }
 
 /// The mount points that are inside `root`, in the order of the list.
@@ -127,6 +156,7 @@ fn is_inside(point: &Path, root: &Path, names: NameRule) -> bool {
 pub struct InMemoryMountTable {
     points: Mutex<Vec<PathBuf>>,
     unreadable: Mutex<bool>,
+    misses_volumes: Mutex<bool>,
 }
 
 impl InMemoryMountTable {
@@ -134,6 +164,7 @@ impl InMemoryMountTable {
         Self {
             points: Mutex::new(points.into_iter().collect()),
             unreadable: Mutex::new(false),
+            misses_volumes: Mutex::new(false),
         }
     }
 
@@ -159,6 +190,15 @@ impl InMemoryMountTable {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = unreadable;
     }
 
+    /// From now on the list stands for a host where a volume can sit
+    /// in a folder with no mount point of its own.
+    pub fn set_misses_volumes(&self, misses: bool) {
+        *self
+            .misses_volumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = misses;
+    }
+
     fn lock_points(&self) -> std::sync::MutexGuard<'_, Vec<PathBuf>> {
         self.points
             .lock()
@@ -177,6 +217,13 @@ impl MountTable for InMemoryMountTable {
         }
         Ok(self.lock_points().clone())
     }
+
+    fn covers_every_volume(&self) -> bool {
+        !*self
+            .misses_volumes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[cfg(test)]
@@ -185,8 +232,18 @@ mod tests {
 
     #[test]
     fn the_in_memory_table_satisfies_the_contract() {
-        let mount = PathBuf::from("/sync/photos/disk");
-        let table = InMemoryMountTable::new([PathBuf::from("/"), mount.clone()]);
+        // A path that is absolute on every OS: a path with no drive is
+        // not one on Windows.
+        let mount = std::env::temp_dir()
+            .join("sync")
+            .join("photos")
+            .join("disk");
+        let filesystem_root = mount
+            .ancestors()
+            .last()
+            .expect("a path has a root")
+            .to_path_buf();
+        let table = InMemoryMountTable::new([filesystem_root, mount.clone()]);
         contract::run_contract(&table, &mount);
     }
 
@@ -272,6 +329,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A mount made through either spelling of a folder of the data
+    /// volume is listed under the short one. A folder that is asked
+    /// for in the long one holds it all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_two_spellings_of_the_data_volume_are_one_folder() {
+        let points = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/System/Volumes/Data"),
+            PathBuf::from("/Users/sam/Sync/dir/disk"),
+        ];
+        let long = Path::new("/System/Volumes/Data/Users/sam/Sync");
+        for names in [NameRule::Exact, NameRule::Folded] {
+            assert!(holds_a_mount(&points, &long.join("dir"), names));
+            assert!(!holds_a_mount(&points, &long.join("other"), names));
+            assert_eq!(
+                mount_inside(&points, long, &long.join("dir/disk/file.txt"), names),
+                Some(points[2].as_path())
+            );
+            assert_eq!(mounts_inside(&points, long, names), vec![points[2].clone()]);
+            // The mount of the data volume itself is above every
+            // folder on it, in both spellings.
+            assert_eq!(
+                mount_inside(&points, Path::new("/Users/sam/Sync"), long, names),
+                None
+            );
+        }
     }
 
     #[test]

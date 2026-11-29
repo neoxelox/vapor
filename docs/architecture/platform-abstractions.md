@@ -295,7 +295,10 @@ The mounts of the host: the folders that a volume is mounted at.
 holds, with no link on the way. One call answers for a whole tree, and
 it reads no folder and opens no file, so it is safe on the tick
 thread. An error means that the list could not be read, never that
-the host has no mount.
+the host has no mount. `covers_every_volume()` says whether each
+place where one volume ends is a mount point of the list. Where it is
+not, a folder with no mount point in it can still hold another volume,
+and the caller looks at the device of each folder under it.
 
 A disk mounted inside a sync folder does not sync (`data-flow.md`
 §Directory and symlink semantics), and two questions go to this
@@ -314,20 +317,24 @@ trait:
 Both compare path by path component, so `disk` holds no mount at
 `disk-two`. A caller passes the name rule of the volume (`NameRule`):
 on a volume that folds names, a mount point that the OS holds as
-`Sync/Disk` is inside `sync`.
+`Sync/Disk` is inside `sync`. On macOS the two spellings of a folder
+of the data volume (`/Users/sam` and `/System/Volumes/Data/Users/sam`)
+are one folder: the mounts carry the short one, and a path that comes
+in the long one is compared in the short one.
 
 | OS | Mechanism | Status |
 |---|---|---|
-| macOS | `getfsstat` with `MNT_NOWAIT`, which gives what the kernel holds in memory and asks no filesystem, so a network volume whose server is away cannot hold the call | Shipped. |
-| Linux | `/proc/self/mountinfo`: the mounts of the mount namespace of the process, with the octal escapes of a path undone | Shipped. A bind mount is in the list. A btrfs subvolume that is not mounted on its own is not (`docs/tasks/core.md`). |
+| macOS | `getfsstat` with `MNT_NOWAIT`, which gives what the kernel holds in memory and asks no filesystem, so a network volume whose server is away cannot hold the call | Shipped. Covers every volume. The path of a mount point follows a rename of a folder above it (checked with a disk image). |
+| Linux | `/proc/self/mountinfo`: the mounts of the mount namespace of the process, with the octal escapes of a path undone | Shipped. A bind mount is in the list. A btrfs subvolume that is not mounted on its own is not, so the list does not cover every volume and the look at each folder stays (`docs/tasks/core.md`). |
 | Windows | volume mount points (`FindFirstVolumeMountPointW`) | Planned. Reports no mount today. |
 
 The fake (`InMemoryMountTable`) holds the mount points that a test
 sets, and can be told that the list cannot be read. The fake and the
 native table run the same contract body (`mounts/contract.rs`), each
-with a mount point it is known to hold (`/dev` on macOS and on Linux):
-a mount at a folder, below it, above it, and beside it. Tier E2E
-proves the native table against a real disk image.
+with a mount point it is known to hold (`/dev` on macOS and on Linux)
+and with the root of the filesystem: a mount at a folder, below it,
+above it, and beside it. Tier E2E proves the native table against a
+real disk image.
 
 ## Parity matrix
 

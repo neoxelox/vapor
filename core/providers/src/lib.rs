@@ -526,6 +526,23 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether the backend leaves out `folder` or anything under it,
+    /// at any depth, at this moment ([`Self::leaves_out`]). The engine
+    /// asks before a mirror removes the folder of this device as a
+    /// whole: the files under a name that the backend leaves out never
+    /// synced, or have a copy that is out of sight, and the folder
+    /// waits for as long as the answer is yes.
+    ///
+    /// Called on the tick thread, as [`Self::leaves_out`] is: no
+    /// request, no read of a file or of a folder. The answer is of
+    /// this moment, never an older one.
+    ///
+    /// The default is for a backend that leaves nothing out.
+    fn leaves_out_under(&self, folder: &RemotePath) -> bool {
+        let _ = folder;
+        false
+    }
+
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
 

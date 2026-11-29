@@ -703,6 +703,10 @@ fn contract_a_listing_names_what_it_leaves_out_and_lists_nothing_of_it() {
                     entry.path
                 );
             }
+            assert!(
+                !provider.leaves_out_under(&directory),
+                "{name}: {directory} holds nothing that is left out"
+            );
         }
     }
 }
@@ -757,6 +761,9 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
     assert!(provider.leaves_out(&disk));
     assert!(provider.leaves_out(&hidden));
     assert!(!provider.leaves_out(&RemotePath::new("docs/listed.txt").expect("path")));
+    assert!(provider.leaves_out_under(&disk));
+    assert!(provider.leaves_out_under(&RemotePath::root()));
+    assert!(!provider.leaves_out_under(&RemotePath::new("docs").expect("path")));
 
     // The folder itself: an answer that holds nothing and says why.
     let (listing, left_out) = provider
@@ -792,6 +799,7 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
     assert_eq!(entry_names(&listing), ["disk", "docs"]);
     assert_eq!(left_out, LeftOut::default());
     assert!(!provider.leaves_out(&hidden));
+    assert!(!provider.leaves_out_under(&RemotePath::root()));
     let entry = provider
         .stat(&hidden)
         .expect("stat")

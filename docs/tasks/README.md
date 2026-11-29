@@ -91,8 +91,10 @@ decides the order; this is the order by what a user loses.
 - Left by the cloud side of that boundary (2026-11-29): `core.md`
   E-73 (a scan fails each second without end when the listing of one
   cloud folder keeps failing), E-74 (nothing asks for a scan when a
-  disk leaves), E-75 (a btrfs subvolume inside a folder that a mirror
-  removes), C6-15 (the mounts of a Windows host).
+  disk leaves), E-75 (on Linux the look for a disk still walks the
+  folder, for a btrfs subvolume), E-76 (a disk mounted between the
+  look and the removal), C6-15 (the mounts of a Windows host), P-26
+  (an upload in flight when a disk is mounted over its folder).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
@@ -258,7 +260,7 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
 - `core.md` PL-11: a mount that the device number does not show (a
   bind mount), and a btrfs subvolume that it takes for one.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
-  show, inside a folder that a `pull-only` mirror removes.
+  show, so the look for a disk still walks the folder on Linux.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

@@ -16,7 +16,7 @@
 12. Non-reconcile work flows through a staged executor that leases durable intents into bounded planner, hash, transfer (upload/download), and apply-delete stages under workgate/throttle caps instead of finishing one leased intent at a time. Every blocking provider call (remote stats and hash probes during planning, `begin_upload`/`begin_download`, transfer-session steps, remote deletes) runs on a small provider-job worker pool, never on the tick thread. Hashing a local file runs on the same workers, and so does every other read of a local file's content: the probe of a cloud deletion reads the local files whose size is the indexed size and whose modification time is not, and a download job reads the local file its payload displaces when the size of that file could match. The tick thread uses such a hash only for a file that still has the size and the modification time the worker saw; a file with no usable hash (larger than one hash step, changed since, unreadable) counts as changed, which keeps it. The reads of a deletion's probe stop when the throttle puts hashing on hold, and a deletion whose check stopped part of the way is tried again; it is not decided on the files nobody read. A file that a transfer writes is durable before it gets its name: its bytes are flushed to the drive first (`vapor_platform::fs_ops::make_durable`). On macOS the costly part of that flush is for the whole drive, so the files that are written at the same moment share one flush; each still waits for a flush that started after its own bytes reached the drive. The same holds for a discard: when the volume of a file refuses a trash folder, a worker copies the file to the trash of the runtime directory and removes the original, and the tick thread only renames. The tick loop dispatches jobs and harvests their outcomes, so provider RTT and a large file stall neither fs-event draining nor debounce nor IPC status, and the upload/download concurrency caps buy real parallel transfers. The calls outside the executor follow the same rule with one thread per call: the changes poll, each directory listing of the reconcile walk, the walk's comparison of a file a crash left set aside with the file at its name, and the cloud-root retry start on one tick and are harvested on a later one (the walk resumes at the directory whose listing landed). An expired changes cursor is dropped, the whole-scope reconcile that repairs the gap is queued, and the next poll is the baseline. No reconcile walk starts while the feed waits for a cursor (the first poll after a start, the baseline after an expiry or after a root that came back), so each listing of a walk is newer than the cursor and a change is in the walk or in the feed. The wait ends with the answer of that poll, whatever it is, and it does not apply to a provider with no feed. When the answer is a failure (the device is offline at the start), a walk may start with no cursor; the baseline that answers later queues one more whole-scope reconcile, which finds a change made between that walk and the baseline. A daemon profile's first cloud-root check runs on a worker at its first tick, and the run state is `starting` until it answers, so IPC answers at once. Transfers remain chunked `TransferSession`s, and each provider owns its chunk size: workers re-check the throttle gates and draw a byte grant from the bandwidth token bucket between steps, so a `Suspended` throttle hands the session back at its checkpoint instead of aborting it, and an empty bucket holds the session until the bucket's wait is over. A step that moves more than its grant (a provider's chunk has a least size, 256 KiB for a Google Drive resumable upload) leaves the bucket in debt for the difference, and the next grant waits until the refill has paid it. Cheap stage transitions chain within one tick (lease → plan, permit-acquire → first hash chunk, hash-complete → transfer dispatch), so a small file no longer pays a fixed tick of latency per pipeline stage; durable leasing orders by priority class (`state-schema-migrations.md` §Current schema) so reconcile backlog never starves fresh edits.
 13. A file present on one side only is not always a file to transfer. When the sync index has a row for it and the surviving copy is exactly what was last synced (the rsync quick check on that side, or the provider's hash), the other side deleted it while no daemon was watching, and the walk propagates that deletion: a `Delete` for a file gone from this device, an `ApplyRemoteDelete` (into the trash) for a file gone from the cloud. A surviving copy that changed since the last sync is kept and transferred instead, and a pair the index cannot vouch for is transferred. The same evidence rule holds for a deletion that the watcher reports: with no index row for the path, the planner keeps the cloud object and downloads it again, because Vapor never deletes a cloud object that it did not compare, and a file that is back when the deletion is planned drops the deletion. A modification time never decides that a deletion wins; the sync index is the only evidence. Both deletion kinds still pass the executor's own guard. A cloud file with no index row (another device added it to a folder that was deleted here) stays. Only an answer that names the path itself (the side of a `type-mismatch` to remove) stands in for the row. A whole-scope walk after a `reattach` or `recreate` answer runs with `reconcile.merge_without_deletions` set and transfers every one-sided file. The walk also removes the index rows of names that neither side holds any more (a file that left both sides while no daemon watched, the old spelling of a name that both sides respelled), unless the row was written after the cloud listing was asked for. Left in place, such a row would later vouch for a deletion that never happened: the file put back on this device would read as deleted in the cloud and go to the trash.
 14. A rename is recognised from the sync index, not from the watcher, which reports it as a delete and a create (a `Rename` intent for the destination on macOS). At the upload gate, a new path whose hash and size match an index row whose local file is gone becomes one `Provider::move_object` of that cloud object, and the index row moves with it; the stale delete of the old path then converges as a no-op. A folder that got another name or place on this device does not go this way, file by file: it is one move of the cloud folder (§A name or a place that this device changed). In the download planner, a new cloud object with the size and remote mtime of an index row whose local file is present and untouched is confirmed by hash (the backend's, or one probe) and applied as a local rename with no transfer, but only when the cloud has no object under the old name any more: a copy that kept its time (`cp -p`, a Finder duplicate) has the same size, time, and content, and it is downloaded as a second file. So that the create half is seen first, the deletion of a synced file waits one settle window while the create may still come, at most `MOVE_SETTLE_MAX_DEFERRALS` times: on its first planning while changes of the same side are not in the queue yet (local events inside their quiet window, or a feed that has more to hand over), and on every planning while a transfer that could be the new name is queued. The two halves of a rename are seen at the same moment, so when neither holds, nothing can turn the deletion into a move, and it proceeds at once. An upload whose bytes the cloud already holds completes without transferring. A change in only the spelling of a name, on a volume that folds case, is a rename too and reaches the other side as a move (§Directory and symlink semantics). On a provider that has an id for each object, a rename made in the cloud is not found this way at all: the provider reports it as one move, and the device renames the same file or folder (§A name or a place that the cloud changed). The move at the upload gate has one more case there. When the cloud has no object at the old name and the index holds an id for it, the object may have another name in the cloud that the feed has not said yet. The upload then waits one settle window, at most `MOVE_SETTLE_MAX_DEFERRALS` times, and the feed is polled at once: an upload at that moment would put the name of this device in the cloud as a second object.
-15. The reconcile walk compares each file pair with the rsync quick check on **both** sides: a pair is converged when the sizes match, the local size and mtime are what the sync index recorded at the last transfer, and the remote size and mtime are what the index recorded from the provider at that transfer. A pair the index has no row for, or that fails either check, is verified once through the upload planner in two-way mode, which knows the last synced hash: identical content converges silently and records the row; a local copy still equal to the last synced hash means the change is remote-only and becomes a download; a remote copy still equal to it means the change is local-only and becomes a guarded overwrite; both moved is a keep-both conflict. The op-id tag on the remote is never taken as proof on its own that the remote is unchanged, because an in-place write keeps the tag on a filesystem; the remote quick check has to agree. The provider reports the remote mtime with every completed transfer (`TransferOutcome::remote_modified_at`).
+15. The reconcile walk compares each file pair with the rsync quick check on **both** sides: a pair is converged when the sizes match, the local size and mtime are what the sync index recorded at the last transfer, and the remote size and mtime are what the index recorded from the provider at that transfer. A pair the index has no row for, or that fails either check, is verified once through the upload planner in two-way mode, which knows the last synced hash: identical content converges silently and records the row; a local copy still equal to the last synced hash means the change is remote-only and becomes a download; a remote copy still equal to it means the change is local-only and becomes a guarded overwrite; both moved is a keep-both conflict. A row that holds no local time vouches for nothing either: an upload writes such a row when the file changed while it was sent, so the row holds the hash of the bytes that went up and no time for the file that is here. The pair goes to the planner, which hashes the file one time and records its time, so the next walk passes on the quick check. The op-id tag on the remote is never taken as proof on its own that the remote is unchanged, because an in-place write keeps the tag on a filesystem; the remote quick check has to agree. The provider reports the remote mtime with every completed transfer (`TransferOutcome::remote_modified_at`).
 
 On macOS the throttle inputs are read from the host every second: system and daemon CPU load, power source, thermal state, Low Power Mode, resident and physical memory, and keyboard/pointer presence. On Linux they come from `/proc` and `/sys`: CPU load and memory, whether a battery is discharging, the hottest thermal zone against its trip points, and whether a graphical session exists at all (a headless host counts as idle). Disk pressure has no source on either OS yet and keeps its neutral default, as does Low Power Mode on Linux. The speed of the network interface is read on macOS only; it is the first estimate of the link capacity (§User resource budgets). Windows is not a shipping surface; its sampler returns static defaults and the daemon logs a warning at startup saying so. The daemon's startup log names the inputs the host feeds it.
 
@@ -442,8 +442,11 @@ of the host (`MountTable`, `platform-abstractions.md`), which is one
 call that reads no folder: a mount point at the folder or anywhere
 inside it holds the removal. The folder is compared in the spelling
 that the volume stores, with no link on the way, as the OS holds a
-mount point. When the mounts or the folder cannot be read, the folder
-stays. A
+mount point, and by the name rule of the volume of the root. When the
+mounts or the folder cannot be read, the folder stays. On a host
+where a volume can sit in a folder with no mount point of its own (a
+btrfs subvolume on Linux), the planner still looks at the device of
+each folder under it, as before (`docs/tasks/core.md`). A
 name or a place that the cloud changed is not one rename on this
 device when the old or the new path is on another volume: the entry
 is handled file by file, and each of those files ends with no action.
@@ -454,9 +457,7 @@ comes back, as it does after a scan.
 The root itself may be on any volume; a root that is away is the
 matter of §Root identity. What the check does not see: on Linux a bind
 mount of a folder of the same filesystem has the device of its parent,
-and a btrfs subvolume has a device of its own and is left out. Such a
-subvolume is no mount point, so a mirror that removes the folder above
-it does not wait for it (`docs/tasks/core.md`).
+and a btrfs subvolume has a device of its own and is left out.
 
 **A cloud folder on a disk has the same boundary.** A disk that is
 mounted at a folder of the cloud folder of the `filesystem` provider
@@ -469,16 +470,22 @@ never left to tell the two apart from a name that is missing.
   entries and in the same answer (`Provider::enumerate_with_left_out`).
   The reconcile walk takes such a name out of sight on both sides, as
   it does for a disk on this device: nothing at or under it is
-  compared, and its index rows get the mark of a row that is no
-  evidence for a deletion. The rows stay, under every spelling of the
-  name that the volume folds.
+  compared. Its index rows stay as they are, with no mark. This device
+  still sees its own files under the name, so a file that is gone from
+  here was removed here. An entry of this device is under such a name
+  by the rule of its folder for two spellings, or by the word of the
+  provider: the two volumes can tell names apart in two ways.
 - A listing of a folder that is itself on the disk says so. It is not
   an error, which would fail the scan, and not an empty folder, which
   would read as a folder that the cloud emptied: a deletion to apply
-  in `two-way`, and content that a `pull-only` mirror removes.
+  in `two-way`, and content that a `pull-only` mirror removes. A disk
+  that is mounted while a folder is listed gets the same answer: the
+  provider looks at the scope again after it read the folder.
 - The feed reports no event at or under the mount point, and does not
   walk into one. A file of the disk that goes is no removal of the
-  synced file that the disk hides under the same name.
+  synced file that the disk hides under the same name. An object that
+  a poll finds gone is looked at again with the mounts of that moment,
+  so a disk that just covered it makes no removal.
 - Before the planner works on an intent, it asks the provider whether
   it leaves the path out (`Provider::leaves_out`), and ends the intent
   with no action. The question is part of the volume boundary, so
@@ -492,19 +499,37 @@ never left to tell the two apart from a name that is missing.
   for a folder that syncs again.
 - A call that reaches the provider for such a path all the same (a
   disk that came after the reading) fails as transient, and the next
-  try ends with no action. The provider knows a disk by the device of
-  the path and by the mounts of the host. A path on another device
-  that no mount point inside the cloud folder explains is refused for
-  good, as a path that leaves the cloud folder through a link is.
+  try ends with no action. A path is on a disk when the path as it is
+  written is at or under a mount point inside the cloud folder. The
+  provider asks the mounts of that moment before it touches anything
+  on the way to the path, so a volume that does not answer is left
+  out too. A call that found no object looks at the scope again
+  before it says so: "no such object" is what a deletion is applied
+  on, and a disk that came while the call ran makes every object
+  under it look gone.
+- A path that reaches another device with no mount point of its own
+  on the way (through a link, into a subvolume) is refused for good,
+  as before, and so is a path that leaves the cloud folder through a
+  link. A move whose source is on the disk is refused for good too:
+  the engine then uploads the new path as a new file.
+- A `pull-only` mirror removes a folder of this device as a whole. It
+  waits while a disk is mounted inside the cloud folder of that name
+  (`Provider::leaves_out_under`), as it waits for a disk on this
+  device: the files of this device under the mount point's name are
+  out of sync, not extra.
+- A cloud folder that this device removed, and that holds nothing but
+  a mounted disk, stays with the mount point in it, and its removal is
+  done. The trash of a cloud folder takes a file by a rename only: a
+  file on another volume is never copied into it.
 
 When the disk leaves, the next scan compares the folder again. The
-rows say what each side held, so an edit made on this device meanwhile
-goes up as a change of this device, with no conflict copy, and nothing
-is deleted. A file that was removed on this device while its cloud
-copy was out of sight comes back: its row was no evidence. The runtime
-gets each folder that is left out from the walk, for either side, and
-the daemon log names it one time. Nothing asks for that scan when a
-disk leaves, on either side: the files wait for the next scan of
+rows say what each side held. An edit made on this device meanwhile
+goes up as a change of this device, with no conflict copy. A file
+that the user removed here meanwhile leaves the cloud: the cloud copy
+is what its row last saw. Nothing else is deleted. The runtime gets
+each folder that is left out from the walk, for either side, and the
+daemon log names it one time. Nothing asks for that scan when a disk
+leaves, on either side: the files wait for the next scan of
 everything or for `vapor reconcile` (`docs/tasks/core.md`).
 
 ## A name or a place that the cloud changed
