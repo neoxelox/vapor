@@ -4,9 +4,9 @@
 //! Scenarios of the installed app share one guest and run in turn;
 //! scenarios of the install each get a fresh clone. Two macOS guests
 //! may run at a time, so the two groups run side by side when both
-//! places are free.
+//! places are free. Who gets a place is in `places.rs`.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -19,17 +19,25 @@ use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
 
 use crate::guest::{Guest, Session, guest_results, guest_stage};
+use crate::places::{self, Claim, Files, Place, Places, Ps};
 use crate::scenario::{
     APP_PATH, Build, CLI_PATH, CLOUD_ROOT, Copy, Ctx, GuestKind, INSTALLER, LOCAL_ROOT, Scenario,
     Start,
 };
 use crate::scenarios::{self, install::E2E_BINARIES};
-use crate::tart::Vm;
-use crate::tart::{self, MAX_MACOS_GUESTS, MIN_TART_VERSION, VM_PREFIX};
+use crate::tart::{self, MIN_TART_VERSION, Tart, VM_PREFIX};
 use crate::ui::{self, DRIVER};
 
-/// How long a run waits for a place when two macOS guests already run.
-const SLOT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a start that met Tart's internal error waits before its
+/// one more try. Tart gives that error for a start in the moment that
+/// another guest starts or stops. The harness does both one at a time,
+/// but a guest that a person or another tool stops is outside that
+/// order, and nothing on the host says when its moment is over.
+const START_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
+/// The places for guests, in Tart's store on this Mac.
+type TartPlaces = Places<Tart, Ps>;
+type TartClaim<'a> = Claim<'a, Tart, Ps>;
 
 /// The tag of a checkout in the names of its guests: Tart's store is
 /// shared by every checkout of the repository on a machine, and a
@@ -94,6 +102,9 @@ pub struct RunOptions {
     /// the screen.
     pub video: bool,
     pub json: Option<PathBuf>,
+    /// How long a guest waits for its place behind a guest that no
+    /// run owns.
+    pub wait: Duration,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -241,52 +252,6 @@ fn stage_driver(paths: &Paths) -> Result<(), Failure> {
 
 // -- The prepared guest -----------------------------------------------
 
-/// The two places a run has for guests. A clone resumes with the
-/// network address of the prepared guest it came from, and two VMs
-/// with one address cannot run together, so each place has a prepared
-/// guest of its own and holds one clone at a time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Place {
-    /// The guest that the scenarios of the installed app share, and
-    /// the manual guest unless it asks for the other place.
-    Shared,
-    /// The fresh guests, one after the other.
-    Fresh,
-}
-
-impl Place {
-    const ALL: [Place; 2] = [Place::Shared, Place::Fresh];
-
-    fn label(self) -> &'static str {
-        match self {
-            Place::Shared => "shared",
-            Place::Fresh => "fresh",
-        }
-    }
-
-    /// The start of the name of a manual guest in this place, after
-    /// the tag of its checkout. The name alone has to say the place,
-    /// because a run of another checkout reads it with [`Place::of`].
-    fn manual_prefix(self) -> &'static str {
-        match self {
-            Place::Shared => "manual-",
-            Place::Fresh => "manual2-",
-        }
-    }
-
-    /// The place a VM of the tier takes, read from its name.
-    fn of(name: &str) -> Option<Place> {
-        let rest = name.strip_prefix(VM_PREFIX)?;
-        if rest.starts_with("prepared-") {
-            None
-        } else if rest.contains("-manual-") || rest.ends_with("-shared") {
-            Some(Place::Shared)
-        } else {
-            Some(Place::Fresh)
-        }
-    }
-}
-
 /// The name of the prepared guest of a place. One exists for each
 /// image digest and place.
 pub fn prepared_name(place: Place) -> String {
@@ -298,26 +263,29 @@ pub fn prepared_name(place: Place) -> String {
 /// clone of the image that booted once, accepted the screen capture
 /// question of macOS, and was saved to disk. A clone of it starts in
 /// seconds.
-pub fn ensure_prepared(paths: &Paths) -> Result<(), Failure> {
-    // Another process that makes the same guests finishes first.
-    let _store = StoreLock::take()?;
-    let existing = tart::list()?;
-    for name in Place::ALL.iter().map(|place| prepared_name(*place)) {
-        match existing.iter().find(|vm| vm.name == name) {
-            Some(vm) if vm.state == "suspended" => continue,
-            // One that a failed setup left half made is in the way. A
-            // prepared guest of another image digest is left alone: a
-            // checkout that pins that digest uses it.
-            Some(_) => {
-                let _ = tart::stop(&name);
-                tart::delete(&name)?;
+fn ensure_prepared(paths: &Paths, places: &TartPlaces) -> Result<(), Failure> {
+    // Another process that makes the same guests finishes first, and
+    // no clean deletes one that is half made.
+    places.locked(|| {
+        let existing = tart::list()?;
+        for name in Place::ALL.iter().map(|place| prepared_name(*place)) {
+            match existing.iter().find(|vm| vm.name == name) {
+                Some(vm) if vm.state == "suspended" => continue,
+                // One that a failed setup left half made is in the
+                // way. A prepared guest of another image digest is
+                // left alone: a checkout that pins that digest uses
+                // it.
+                Some(_) => {
+                    let _ = tart::stop(&name);
+                    tart::delete(&name)?;
+                }
+                None => {}
             }
-            None => {}
+            println!("[vm] preparing `{name}`, a guest that runs are cloned from (one time)");
+            make_prepared(paths, &name)?;
         }
-        println!("[vm] preparing `{name}`, a guest that runs are cloned from (one time)");
-        make_prepared(paths, &name)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn make_prepared(paths: &Paths, name: &str) -> Result<(), Failure> {
@@ -330,7 +298,7 @@ fn make_prepared(paths: &Paths, name: &str) -> Result<(), Failure> {
         let _ = tart::delete(name);
         return Err(failure);
     }
-    let guest = Guest::adopt(name, &paths.stage, &results)?;
+    let guest = Guest::start(name, &paths.stage, &results, Session::Run)?;
     match prepare(&guest) {
         Ok(()) => guest.suspend(),
         Err(failure) => {
@@ -364,70 +332,61 @@ fn prepare(guest: &Guest) -> Result<(), Failure> {
 
 // -- Places for guests ------------------------------------------------
 
-/// Held while a process looks for a free place and starts a guest in
-/// it, and while it makes the prepared guests. Tart's store is shared
-/// by every checkout on the machine: without the lock two runs that
-/// both see a free place both take it. The lock is an empty file in
-/// the user's temporary directory, the one thing the tier keeps on the
-/// host outside the repository and Tart's store.
-struct StoreLock {
-    _file: File,
+/// The places as this process sees them. The lock file and the list
+/// are in the user's temporary directory, and they are all that the
+/// tier keeps on the host outside the repository and Tart's store.
+fn tart_places(paths: &Paths, wait: Duration) -> Result<TartPlaces, Failure> {
+    let checkout = vapor_shared::paths::canonicalize(&paths.repo_root).map_err(|error| {
+        Failure::new(format!(
+            "cannot resolve {}: {error}",
+            paths.repo_root.display()
+        ))
+    })?;
+    Places::new(
+        Tart,
+        Ps,
+        Files::of_this_user(),
+        &checkout,
+        std::process::id(),
+        wait,
+    )
 }
 
-impl StoreLock {
-    fn take() -> Result<Self, Failure> {
-        let path = std::env::temp_dir().join("vapor-vm.lock");
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|error| Failure::new(format!("cannot open {}: {error}", path.display())))?;
-        file.lock()
-            .map_err(|error| Failure::new(format!("cannot lock {}: {error}", path.display())))?;
-        Ok(Self { _file: file })
-    }
-}
-
-/// Why a guest cannot start in `place` now, or `None` when it can.
-fn blocker(place: Place) -> Option<String> {
-    let Ok(all) = tart::list() else {
-        return Some("`tart list` failed".to_string());
-    };
-    let running: Vec<&Vm> = all.iter().filter(|vm| vm.is_running()).collect();
-    if let Some(vm) = running.iter().find(|vm| Place::of(&vm.name) == Some(place)) {
-        return Some(format!("the guest `{}` runs in its place", vm.name));
-    }
-    // A guest of the tier runs macOS; for another VM Tart is asked.
-    let macos = running
-        .iter()
-        .filter(|vm| vm.is_ours() || tart::is_macos(&vm.name))
-        .count();
-    (macos >= MAX_MACOS_GUESTS).then(|| format!("{macos} macOS guests already run on this host"))
-}
-
-/// Starts a clone of the prepared guest of `place`, after waiting
-/// until the place is free and the host runs fewer than two macOS
-/// guests.
+/// Starts `name` as a clone of the prepared guest of the claim's
+/// place, after waiting for the place. The start itself runs under the
+/// lock of the tier, so no other guest of the tier starts or stops in
+/// that time.
 fn start_guest(
-    place: Place,
+    claim: &TartClaim<'_>,
     name: &str,
     paths: &Paths,
     results: &Path,
     session: Session,
 ) -> Result<Guest, Failure> {
-    let _store = StoreLock::take()?;
-    if let Some(reason) = blocker(place) {
-        println!(
-            "[vm] waiting to start `{name}`: {reason}. If no run is in progress, `./scripts/vm.sh --guest-stop` deletes the guests of this checkout"
-        );
+    let source = prepared_name(claim.place());
+    let mut tried_again = false;
+    loop {
+        // A start that fails deletes its clone.
+        let started = claim.start(&source, name, || {
+            Guest::start(name, &paths.stage, results, session)
+        });
+        match started {
+            Err(failure) if !tried_again && tart::is_internal_error(&failure.message) => {
+                tried_again = true;
+                println!(
+                    "[vm] Tart could not start `{name}`: the Virtualization framework gave its internal error, which comes when another guest starts or stops in the same moment. One more try in {}s",
+                    START_AGAIN_AFTER.as_secs()
+                );
+                thread::sleep(START_AGAIN_AFTER);
+            }
+            Err(failure) if tried_again => {
+                return Err(Failure::new(format!(
+                    "the second start failed too: {failure}"
+                )));
+            }
+            started => return started,
+        }
     }
-    wait_until(
-        SLOT_TIMEOUT,
-        "a place for a guest: Apple permits two macOS guests on one host, and the tier runs one guest of each kind",
-        || blocker(place).is_none(),
-    )?;
-    Guest::start(&prepared_name(place), name, &paths.stage, results, session)
 }
 
 // -- The shared guest -------------------------------------------------
@@ -545,7 +504,12 @@ struct Run<'a> {
     build: &'a Build,
     keep: bool,
     video: bool,
+    places: &'a TartPlaces,
 }
+
+/// The claim of a group of scenarios on its place, or `None` for a
+/// group with no scenario.
+type GroupClaim<'a> = Option<TartClaim<'a>>;
 
 impl Run<'_> {
     fn guest_name(&self, suffix: &str) -> String {
@@ -556,26 +520,32 @@ impl Run<'_> {
     /// Deletes a guest, or with `--keep` leaves the guest of a failure
     /// running as the tier started it (no window, no route to the
     /// Internet) and says how to look at it and how to delete it.
-    fn finish(&self, guest: Guest, any_failed: bool) {
+    /// Returns whether the guest was kept.
+    fn finish(&self, guest: Guest, any_failed: bool) -> bool {
         if self.keep && any_failed {
             println!(
                 "[vm] kept the guest `{name}`, which still runs. A command in it: `tart exec {name} /usr/local/bin/vapor status`. It holds its place until `./scripts/vm.sh --guest-stop` deletes it",
                 name = guest.name()
             );
             guest.detach();
-        } else if let Err(failure) = guest.destroy() {
+            return true;
+        }
+        // Under the lock, like a start: a guest that stops while
+        // another one starts can fail that start inside Tart.
+        if let Err(failure) = self.places.locked(|| guest.destroy()) {
             println!("[vm] {failure}");
         }
+        false
     }
 
     /// The scenarios of the installed app, in one guest, in turn.
-    fn shared(&self, scenarios: &[Scenario]) -> Vec<ScenarioResult> {
-        if scenarios.is_empty() {
+    fn shared(&self, scenarios: &[Scenario], claim: GroupClaim<'_>) -> Vec<ScenarioResult> {
+        let Some(claim) = claim else {
             return Vec::new();
-        }
+        };
         let name = self.guest_name("shared");
-        let started = start_guest(Place::Shared, &name, self.paths, self.dir, Session::Run)
-            .and_then(|guest| {
+        let started =
+            start_guest(&claim, &name, self.paths, self.dir, Session::Run).and_then(|guest| {
                 guest.sh_ok(&format!(
                     "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
                     guest_stage()
@@ -602,21 +572,42 @@ impl Run<'_> {
             .map(|scenario| run_scenario(scenario, &mut guest, self.copy, self.build, self.video))
             .collect();
         let any_failed = results.iter().any(|result| result.verdict.is_red());
-        self.finish(guest, any_failed);
+        if self.finish(guest, any_failed) {
+            claim.leave_guest();
+        }
         results
     }
 
-    /// The scenarios of the install, each in a fresh clone.
-    fn fresh(&self, scenarios: &[Scenario]) -> Vec<ScenarioResult> {
-        scenarios
+    /// The scenarios of the install, each in a fresh clone. The run
+    /// has the place of the fresh guests from the first clone to the
+    /// last, so no other process takes it between two scenarios.
+    fn fresh(&self, scenarios: &[Scenario], claim: GroupClaim<'_>) -> Vec<ScenarioResult> {
+        let Some(claim) = claim else {
+            return Vec::new();
+        };
+        // A guest that `--keep` left runs in the place, so no later
+        // scenario can have it.
+        let mut kept: Option<String> = None;
+        let results = scenarios
             .iter()
             .map(|scenario| {
+                if let Some(kept) = &kept {
+                    return failed(
+                        scenario,
+                        format!(
+                            "not run: `--keep` left the guest `{kept}` in the place of the fresh guests"
+                        ),
+                        self.dir,
+                    );
+                }
                 let name = self.guest_name(scenario.id);
-                match start_guest(Place::Fresh, &name, self.paths, self.dir, Session::Run) {
+                match start_guest(&claim, &name, self.paths, self.dir, Session::Run) {
                     Ok(mut guest) => {
                         let result =
                             run_scenario(scenario, &mut guest, self.copy, self.build, self.video);
-                        self.finish(guest, result.verdict.is_red());
+                        if self.finish(guest, result.verdict.is_red()) {
+                            kept = Some(name);
+                        }
                         result
                     }
                     Err(failure) => failed(
@@ -626,7 +617,11 @@ impl Run<'_> {
                     ),
                 }
             })
-            .collect()
+            .collect();
+        if kept.is_some() {
+            claim.leave_guest();
+        }
+        results
     }
 }
 
@@ -669,8 +664,20 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
     let copy = Copy::load(&options.repo_root)?;
     let build = Build::load(&options.repo_root)?;
     stage(&paths)?;
-    remove_stopped_manual_guests(&paths)?;
-    ensure_prepared(&paths)?;
+    let (shared, fresh): (Vec<Scenario>, Vec<Scenario>) = selected
+        .iter()
+        .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_)));
+    // The run asks for its places before anything else in the store:
+    // from here it has its turn, and a clean of another checkout
+    // leaves the prepared guests for it.
+    let places = tart_places(&paths, options.wait)?;
+    let ask = |place: Place, group: &[Scenario]| {
+        (!group.is_empty()).then(|| places.ask(place)).transpose()
+    };
+    let shared_claim = ask(Place::Shared, &shared)?;
+    let fresh_claim = ask(Place::Fresh, &fresh)?;
+    remove_stopped_manual_guests(&paths, &places)?;
+    ensure_prepared(&paths, &places)?;
 
     let id = run_id();
     let dir = paths.vm_root.join(format!("run-{id}"));
@@ -681,9 +688,6 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         dir.display()
     );
 
-    let (shared, fresh): (Vec<Scenario>, Vec<Scenario>) = selected
-        .iter()
-        .partition(|scenario| matches!(scenario.guest, GuestKind::Shared(_)));
     let run = Run {
         id: &id,
         dir: &dir,
@@ -692,25 +696,21 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
         build: &build,
         keep: options.keep,
         video: options.video,
+        places: &places,
     };
-    // The two groups run side by side; each waits for its own place.
-    let mut results = if !shared.is_empty() && !fresh.is_empty() {
-        thread::scope(|scope| {
-            let shared_results = scope.spawn(|| run.shared(&shared));
-            let mut results = run.fresh(&fresh);
-            results.extend(shared_results.join().unwrap_or_else(|_| {
-                shared
-                    .iter()
-                    .map(|scenario| failed(scenario, "the harness panicked".to_string(), &dir))
-                    .collect()
-            }));
-            results
-        })
-    } else {
-        let mut results = run.fresh(&fresh);
-        results.extend(run.shared(&shared));
+    // The two groups run side by side; each waits for its own place,
+    // and gives it back when its last scenario ended.
+    let mut results = thread::scope(|scope| {
+        let shared_results = scope.spawn(|| run.shared(&shared, shared_claim));
+        let mut results = run.fresh(&fresh, fresh_claim);
+        results.extend(shared_results.join().unwrap_or_else(|_| {
+            shared
+                .iter()
+                .map(|scenario| failed(scenario, "the harness panicked".to_string(), &dir))
+                .collect()
+        }));
         results
-    };
+    });
     results.sort_by(|a, b| a.id.cmp(&b.id));
 
     // A run leaves no VM of its own, except a guest that --keep asked for.
@@ -774,6 +774,7 @@ pub fn run(options: &RunOptions) -> Result<bool, Failure> {
 pub fn setup(repo_root: &Path) -> Result<(), Failure> {
     let paths = Paths::new(repo_root)?;
     check_host()?;
+    let places = tart_places(&paths, places::DEFAULT_WAIT)?;
     if tart::image_present()? {
         println!("[vm] the guest image is already in Tart's store");
     } else {
@@ -783,7 +784,7 @@ pub fn setup(repo_root: &Path) -> Result<(), Failure> {
         );
         tart::pull_image()?;
     }
-    ensure_prepared(&paths)?;
+    ensure_prepared(&paths, &places)?;
     println!("[vm] ready: ./scripts/vm.sh runs the scenarios");
     Ok(())
 }
@@ -791,30 +792,34 @@ pub fn setup(repo_root: &Path) -> Result<(), Failure> {
 /// Deletes the manual guests of this checkout that no longer run: a
 /// person closed the window, or the Mac restarted. A manual guest that
 /// runs is never touched here; only its owner ends it.
-fn remove_stopped_manual_guests(paths: &Paths) -> Result<(), Failure> {
+fn remove_stopped_manual_guests(paths: &Paths, places: &TartPlaces) -> Result<(), Failure> {
     // Under the lock no guest is between its clone and its start.
-    let _store = StoreLock::take()?;
-    let prefixes = Place::ALL.map(|place| paths.guest_name(place.manual_prefix()));
-    for vm in tart::list()?.iter().filter(|vm| {
-        vm.is_ours()
-            && !vm.is_running()
-            && prefixes.iter().any(|prefix| vm.name.starts_with(prefix))
-    }) {
-        tart::delete(&vm.name)?;
-    }
-    Ok(())
+    places.locked(|| {
+        let prefixes = Place::ALL.map(|place| paths.guest_name(place.manual_prefix()));
+        for vm in tart::list()?.iter().filter(|vm| {
+            vm.is_ours()
+                && !vm.is_running()
+                && prefixes.iter().any(|prefix| vm.name.starts_with(prefix))
+        }) {
+            tart::delete(&vm.name)?;
+        }
+        Ok(())
+    })
 }
 
 /// Starts a guest with the build installed and the app started, and
 /// leaves it running for manual work. It has no time limit. With
 /// `second` it takes the place of the fresh guests, so the scenarios
 /// of the installed app and another manual guest still have theirs.
-/// With `internet` it has a route to the Internet.
+/// With `internet` it has a route to the Internet. It waits for its
+/// place in the same queue as a run, for `wait` behind a guest that no
+/// run owns.
 pub fn manual_guest(
     repo_root: &Path,
     window: bool,
     second: bool,
     internet: bool,
+    wait: Duration,
 ) -> Result<(), Failure> {
     let paths = Paths::new(repo_root)?;
     check_host()?;
@@ -822,16 +827,18 @@ pub fn manual_guest(
     let copy = Copy::load(repo_root)?;
     let build = Build::load(repo_root)?;
     stage(&paths)?;
-    remove_stopped_manual_guests(&paths)?;
-    ensure_prepared(&paths)?;
+    let place = if second { Place::Fresh } else { Place::Shared };
+    let places = tart_places(&paths, wait)?;
+    let claim = places.ask(place)?;
+    remove_stopped_manual_guests(&paths, &places)?;
+    ensure_prepared(&paths, &places)?;
 
     let id = run_id();
     let dir = paths.vm_root.join(format!("manual-{id}"));
     fs::create_dir_all(&dir)?;
-    let place = if second { Place::Fresh } else { Place::Shared };
     let name = paths.guest_name(&format!("{}{id}", place.manual_prefix()));
     let mut guest = start_guest(
-        place,
+        &claim,
         &name,
         &paths,
         &dir,
@@ -844,7 +851,7 @@ pub fn manual_guest(
         ctx.wait_service_running()
     })();
     if let Err(failure) = ready {
-        let _ = guest.destroy();
+        let _ = places.locked(|| guest.destroy());
         return Err(failure);
     }
     println!("[vm] the guest `{name}` runs with this build installed and the app started.");
@@ -871,75 +878,35 @@ pub fn manual_guest(
     println!("  files from the guest:    {}", dir.display());
     println!("  stop and delete it:      ./scripts/vm.sh --guest-stop");
     guest.detach();
+    claim.leave_guest();
     Ok(())
-}
-
-/// Stops and deletes the guests whose names start with `prefix`.
-/// Returns how many it deleted.
-fn delete_guests(prefix: &str) -> Result<usize, Failure> {
-    let mut deleted = 0;
-    for vm in tart::list()?
-        .iter()
-        .filter(|vm| vm.is_ours() && vm.name.starts_with(prefix))
-    {
-        let _ = tart::stop(&vm.name);
-        tart::delete(&vm.name)?;
-        deleted += 1;
-    }
-    Ok(deleted)
 }
 
 /// Stops and deletes every guest of this checkout: a manual guest, a
 /// guest that `--keep` left, and a guest of a run that was killed.
 pub fn stop_guests(repo_root: &Path) -> Result<usize, Failure> {
-    delete_guests(&Paths::new(repo_root)?.guest_name(""))
+    places::delete_guests(&Tart, &Paths::new(repo_root)?.guest_name(""))
 }
 
 /// Stops and deletes the guests of this checkout, then the prepared
-/// guests, which every checkout shares. The pulled image stays.
+/// guests, which every checkout shares, unless another checkout still
+/// needs them. The pulled image stays.
 pub fn clean(repo_root: &Path) -> Result<usize, Failure> {
-    let mut deleted = stop_guests(repo_root)?;
-    // What still runs belongs to a run of another checkout, which
-    // clones the prepared guests.
-    if tart::list()?
-        .iter()
-        .any(|vm| vm.is_ours() && vm.is_running())
-    {
-        println!("[vm] another checkout runs the tier; the prepared guests stay");
-    } else {
-        deleted += delete_guests(&format!("{VM_PREFIX}prepared-"))?;
+    let paths = Paths::new(repo_root)?;
+    let cleaned = tart_places(&paths, places::DEFAULT_WAIT)?
+        .clean(&paths.guest_name(""), &format!("{VM_PREFIX}prepared-"))?;
+    if !cleaned.prepared_kept_for.is_empty() {
+        println!(
+            "[vm] the prepared guests stay, because another checkout needs them: {}",
+            cleaned.prepared_kept_for.join("; ")
+        );
     }
-    Ok(deleted)
+    Ok(cleaned.deleted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_guest_name_tells_its_place() {
-        assert_eq!(
-            Place::of("vapor-vm-1a2b3c4d-run-17-99-shared"),
-            Some(Place::Shared)
-        );
-        assert_eq!(
-            Place::of("vapor-vm-1a2b3c4d-manual-17-99"),
-            Some(Place::Shared)
-        );
-        assert_eq!(
-            Place::of("vapor-vm-1a2b3c4d-run-17-99-v03"),
-            Some(Place::Fresh)
-        );
-        // A manual guest says its place in its name.
-        for place in Place::ALL {
-            let name = format!("vapor-vm-1a2b3c4d-{}17-99", place.manual_prefix());
-            assert_eq!(Place::of(&name), Some(place));
-        }
-        // A prepared guest never runs during a run, and a VM of
-        // someone else takes no place of the tier.
-        assert_eq!(Place::of(&prepared_name(Place::Shared)), None);
-        assert_eq!(Place::of("my-own-vm"), None);
-    }
 
     #[test]
     fn the_two_places_have_prepared_guests_of_their_own() {

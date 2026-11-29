@@ -12,6 +12,7 @@
 //! Process doc: `docs/development/vm-verification.md`.
 
 pub mod guest;
+pub mod places;
 pub mod runner;
 pub mod scenario;
 pub mod scenarios;

@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use vapor_vm::places::DEFAULT_WAIT;
 use vapor_vm::runner::{self, RunOptions};
 use vapor_vm::scenario::GuestKind;
 use vapor_vm::scenarios;
@@ -38,6 +40,11 @@ enum Cmd {
         /// Write the JSON report here (default: inside the run directory).
         #[arg(long)]
         json: Option<PathBuf>,
+        /// How many seconds a guest waits for its place behind a guest
+        /// that no run owns: a manual guest, a kept guest, a VM of
+        /// someone else. A wait behind a run has no limit.
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
+        wait: u64,
     },
     /// List the scenarios with the guest each one needs.
     List,
@@ -55,16 +62,21 @@ enum Cmd {
         /// manual guest of another checkout, still run next to it.
         #[arg(long)]
         second: bool,
-        /// Give the guest a route to the Internet, to test a real
-        /// cloud provider. A guest has none without this option.
+        /// Give the guest a route to the Internet, to test what needs
+        /// it, such as a real cloud provider. A guest has none without
+        /// this option.
         #[arg(long)]
         internet: bool,
+        /// How many seconds the guest waits for its place behind a
+        /// guest that no run owns. A wait behind a run has no limit.
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_WAIT.as_secs())]
+        wait: u64,
     },
     /// Stop and delete every guest of this checkout: a manual guest,
     /// a guest that `--keep` left, a guest of a run that was killed.
     GuestStop,
-    /// Stop and delete the guests of this checkout and the prepared
-    /// guests. The image stays.
+    /// Stop and delete the guests of this checkout, and the prepared
+    /// guests unless another checkout needs them. The image stays.
     Clean,
 }
 
@@ -88,12 +100,14 @@ fn main() -> ExitCode {
             keep,
             video,
             json,
+            wait,
         } => runner::run(&RunOptions {
             repo_root,
             only,
             keep,
             video,
             json,
+            wait: Duration::from_secs(wait),
         }),
         Cmd::List => {
             for scenario in scenarios::all() {
@@ -113,7 +127,15 @@ fn main() -> ExitCode {
             window,
             second,
             internet,
-        } => runner::manual_guest(&repo_root, window, second, internet).map(|()| true),
+            wait,
+        } => runner::manual_guest(
+            &repo_root,
+            window,
+            second,
+            internet,
+            Duration::from_secs(wait),
+        )
+        .map(|()| true),
         Cmd::GuestStop => runner::stop_guests(&repo_root).map(|count| {
             println!("[vm] deleted {count} guest(s) of this checkout");
             true

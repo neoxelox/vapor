@@ -58,6 +58,66 @@ impl Vm {
     }
 }
 
+/// What the harness asks of Tart's store when it gives out the places
+/// for guests and when it cleans. The harness uses [`Tart`]; a test
+/// uses a store in memory, so no test needs a real guest.
+pub trait Store {
+    fn list(&self) -> Result<Vec<Vm>, Failure>;
+    /// See [`is_macos`].
+    fn is_macos(&self, name: &str) -> bool;
+    fn clone_vm(&self, source: &str, name: &str) -> Result<(), Failure>;
+    fn stop(&self, name: &str) -> Result<(), Failure>;
+    fn delete(&self, name: &str) -> Result<(), Failure>;
+}
+
+impl<T: Store + ?Sized> Store for &T {
+    fn list(&self) -> Result<Vec<Vm>, Failure> {
+        (**self).list()
+    }
+
+    fn is_macos(&self, name: &str) -> bool {
+        (**self).is_macos(name)
+    }
+
+    fn clone_vm(&self, source: &str, name: &str) -> Result<(), Failure> {
+        (**self).clone_vm(source, name)
+    }
+
+    fn stop(&self, name: &str) -> Result<(), Failure> {
+        (**self).stop(name)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), Failure> {
+        (**self).delete(name)
+    }
+}
+
+/// Tart's store on this Mac.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tart;
+
+impl Store for Tart {
+    fn list(&self) -> Result<Vec<Vm>, Failure> {
+        list()
+    }
+
+    fn is_macos(&self, name: &str) -> bool {
+        is_macos(name)
+    }
+
+    fn clone_vm(&self, source: &str, name: &str) -> Result<(), Failure> {
+        clone(source, name)
+    }
+
+    fn stop(&self, name: &str) -> Result<(), Failure> {
+        stop(name)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), Failure> {
+        delete(name)
+    }
+}
+
 /// A host directory a guest sees under `/Volumes/My Shared Files/<name>`.
 #[derive(Clone, Debug)]
 pub struct Share<'a> {
@@ -177,11 +237,12 @@ pub fn configure(name: &str) -> Result<(), Failure> {
 
 /// Starts a VM with no sound and no shared clipboard. Its network
 /// reaches the host only, unless `internet` asks for Tart's shared
-/// network: that is for a manual guest that tests a real cloud
-/// provider, never for a run. It has no window either, unless `window`
-/// asks for Tart's own: that is for a person who wants to use a manual
-/// guest. A `detached` VM outlives the harness. The child lives as
-/// long as the VM runs; its output goes to `log`.
+/// network: that is for a guest that tests what needs the Internet,
+/// such as a real cloud provider. It has no window either, unless
+/// `window` asks for Tart's own: that is for a person who wants to use
+/// a manual guest. A `detached` VM outlives the harness. The child
+/// lives as long as the VM runs; its output is added to `log`, so the
+/// log of a start that was tried again holds both tries.
 pub fn start(
     name: &str,
     shares: &[Share<'_>],
@@ -191,7 +252,7 @@ pub fn start(
     detached: bool,
 ) -> Result<Child, Failure> {
     ours(name)?;
-    let out = File::create(log)?;
+    let out = File::options().create(true).append(true).open(log)?;
     let err = out.try_clone()?;
     let mut command = tart();
     command.args(run_arguments(name, shares, window, internet));
@@ -305,6 +366,18 @@ pub fn exec(name: &str, arguments: &[&str], timeout: Duration) -> Result<Output,
     })
 }
 
+/// The words of the error that Apple's Virtualization framework gives
+/// when it cannot start a VM and does not say why.
+const INTERNAL_ERROR: &str = "Internal Virtualization error";
+
+/// Whether `text`, the output of a `tart run` that ended, shows the
+/// internal error of the Virtualization framework. Tart reports it
+/// for a start in the moment that another guest starts or stops, and
+/// the same start works a moment later.
+pub fn is_internal_error(text: &str) -> bool {
+    text.contains(INTERNAL_ERROR)
+}
+
 /// Whether a VM runs macOS. Apple's limit of two guests counts macOS
 /// guests only, and `tart list` does not say what a VM runs.
 pub fn is_macos(name: &str) -> bool {
@@ -390,6 +463,18 @@ mod tests {
         let internet = run_arguments("vapor-vm-x-manual-1", &shares, false, true);
         assert!(!has(&internet, "--net-host") && has(&internet, "--no-graphics"));
         assert!(has(&internet, "--no-audio") && has(&internet, "--no-clipboard"));
+    }
+
+    #[test]
+    fn the_internal_error_of_the_virtualization_framework_is_told_from_other_ends() {
+        // As Tart 2.42 printed it for a guest that did not resume.
+        assert!(is_internal_error(
+            "Error Domain=VZErrorDomain Code=1 \"The virtual machine failed to start.\" UserInfo={NSLocalizedFailure=Internal Virtualization error., NSLocalizedFailureReason=The virtual machine failed to start.}"
+        ));
+        assert!(!is_internal_error(
+            "Error: VM \"vapor-vm-x-run-1-shared\" is already running!"
+        ));
+        assert!(!is_internal_error(""));
     }
 
     #[test]

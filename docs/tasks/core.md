@@ -328,6 +328,33 @@ a task costs a user.
       the tag can have written the object since (P-12). Found by the
       run with the account, 2026-11-29.
 
+### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
+
+- [ ] E-92 The status shows a throttle state with the reason of
+      another state. The daemon holds a state for 5 seconds before it
+      leaves it, and for that time it reports the held state with the
+      reason of the state that it wants next
+      (`ThrottleController::evaluate` in `core/daemon/src/throttle.rs`,
+      which says that the pairing is intended for an operator). `vapor
+      status` and the app show the two as they come: the Dashboard of
+      a Tier VM run read "Throttled" with "idle, plugged in, and cool"
+      under it. A user reads a contradiction. Decide what a held state
+      gives as its reason.
+- [ ] E-93 An upload that waited for room in the cloud folder stayed
+      queued after a smaller file took its place. Seen one time, in a
+      manual Tier VM guest with the `filesystem` provider, and not
+      verified. The steps: the volume of the cloud folder had 3.7 GB
+      free; a sparse 6.4 GB file was made in the local folder; the
+      daemon hashed it, and `vapor status` said `error (uploads wait:
+      the cloud folder's volume is full)` with one queued; the file
+      was removed and a sparse 1 GB file with the same name was made;
+      for the next 190 seconds the queue stayed at one and the daemon
+      used no CPU. `resourceLimits.cpuPercent` was 50 and
+      `resourceLimits.bandwidthPercent` was 1 at that time, and no
+      `vapor reconcile` was tried. Find out whether the wait ends by
+      itself and when, and whether a new version of the file should
+      end it at once.
+
 ## Providers
 
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and

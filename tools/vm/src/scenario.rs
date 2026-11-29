@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use vapor_e2e::wait::wait_until;
 use vapor_e2e::{Failure, ensure};
+use vapor_shared::constants::engine::THROTTLE_INPUTS_STATIC;
+use vapor_shared::constants::env::VAPOR_THROTTLE_INPUTS;
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
+use vapor_shared::constants::throttle_state;
 
 use crate::guest::{Guest, guest_results, guest_stage};
 use crate::ui::{self, Node, Ui};
@@ -330,6 +333,48 @@ impl<'a> Ctx<'a> {
             return None;
         }
         serde_json::from_slice(&output.stdout).ok()
+    }
+
+    /// The throttle state of the daemon and its reason, or `None`
+    /// while the daemon does not answer.
+    pub fn throttle(&self) -> Option<(String, String)> {
+        let status = self.status()?;
+        let field = |name: &str| status["throttle"][name].as_str().map(str::to_string);
+        Some((field("state")?, field("reason").unwrap_or_default()))
+    }
+
+    /// Starts the daemon again on neutral throttle inputs: no user at
+    /// the device, no load, no heat. It then works at the pace of an
+    /// idle Mac, whatever the guest does, and it moves bytes at one
+    /// fixed rate on every host.
+    ///
+    /// A guest is not an idle Mac. A click of the driver is input, one
+    /// busy core of its four is above the daemon's default CPU
+    /// ceiling, and after a resume macOS runs the maintenance work
+    /// that was due. Each of these gives the pace of `Throttled`.
+    /// `vapor service install` carries the variable that pins the
+    /// inputs from its own environment into the service definition,
+    /// for a harness. The definition goes with the service at the
+    /// reset before the next scenario.
+    pub fn restart_daemon_on_neutral_inputs(&self) -> Result<(), Failure> {
+        self.guest.sh_ok(&format!(
+            "{VAPOR_THROTTLE_INPUTS}={THROTTLE_INPUTS_STATIC} '{CLI_PATH}' service install"
+        ))?;
+        self.wait_service_running()?;
+        ensure!(
+            self.guest.succeeds(&format!(
+                "launchctl print gui/$(id -u)/{DAEMON_LABEL} | grep -q '{VAPOR_THROTTLE_INPUTS} => {THROTTLE_INPUTS_STATIC}'"
+            )),
+            "the daemon job does not carry {VAPOR_THROTTLE_INPUTS}={THROTTLE_INPUTS_STATIC}"
+        );
+        wait_until(
+            PROCESS_TIMEOUT,
+            "the daemon to report the throttle state `idle` on neutral inputs",
+            || {
+                self.throttle()
+                    .is_some_and(|(state, _)| state == throttle_state::IDLE)
+            },
+        )
     }
 
     /// Whether a process with exactly this name runs in the guest.

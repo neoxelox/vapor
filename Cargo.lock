@@ -1490,6 +1490,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "vapor-e2e",
  "vapor-shared",
 ]

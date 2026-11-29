@@ -2,6 +2,7 @@
 //! in, and deletes at the end. Nothing here touches the host beyond
 //! Tart's own store and the two directories the guest shares.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,7 +47,7 @@ pub enum Session {
     /// someone stops it, also after the harness and the process that
     /// started the harness are gone. With `window`, Tart shows its
     /// screen on the host. With `internet`, it has a route to the
-    /// Internet, to test a real cloud provider.
+    /// Internet, to test what needs it, such as a real cloud provider.
     Manual { window: bool, internet: bool },
 }
 
@@ -59,17 +60,16 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Clones `source` as `name`, starts the clone, and waits until it
-    /// answers commands with both shares mounted and its clock set.
-    /// `stage` is shared read-only and `results` read-write.
+    /// Starts the VM `name`, which exists and does not run, and waits
+    /// until it answers commands with both shares mounted and its
+    /// clock set. `stage` is shared read-only and `results`
+    /// read-write.
     pub fn start(
-        source: &str,
         name: &str,
         stage: &Path,
         results: &Path,
         session: Session,
     ) -> Result<Self, Failure> {
-        tart::clone(source, name)?;
         let mut guest = Self {
             name: name.to_string(),
             child: None,
@@ -78,31 +78,20 @@ impl Guest {
             session,
         };
         if let Err(failure) = guest.boot() {
-            // A clone that never came up must not stay behind.
+            // A VM that never came up must not stay behind.
             let _ = guest.destroy();
             return Err(failure);
         }
         Ok(guest)
     }
 
-    /// Takes over a VM that exists and does not run, without a clone.
-    pub fn adopt(name: &str, stage: &Path, results: &Path) -> Result<Self, Failure> {
-        let mut guest = Self {
-            name: name.to_string(),
-            child: None,
-            stage: stage.to_path_buf(),
-            results: results.to_path_buf(),
-            session: Session::Run,
-        };
-        if let Err(failure) = guest.boot() {
-            let _ = guest.destroy();
-            return Err(failure);
-        }
-        Ok(guest)
+    /// What Tart prints for this guest.
+    fn tart_log(&self) -> PathBuf {
+        self.results.join(format!("{}.tart.log", self.name))
     }
 
     fn boot(&mut self) -> Result<(), Failure> {
-        let log = self.results.join(format!("{}.tart.log", self.name));
+        let log = self.tart_log();
         let shares = [
             Share {
                 name: STAGE_SHARE,
@@ -173,9 +162,14 @@ impl Guest {
             },
         );
         if let Some(status) = exited {
+            // The reason is in what Tart printed, so the failure
+            // quotes its last lines.
+            let log = self.tart_log();
+            let printed = fs::read_to_string(&log).unwrap_or_default();
             return Err(Failure::new(format!(
-                "tart stopped before the guest `{name}` came up ({status}); see {}.tart.log",
-                self.results.join(&name).display()
+                "tart stopped before the guest `{name}` came up ({status}): {}; see {}",
+                last_lines(&printed, 3),
+                log.display()
             )));
         }
         ready
@@ -286,6 +280,19 @@ impl Guest {
     }
 }
 
+/// The last `count` lines of `text` that are not empty, on one line.
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return "it printed nothing".to_string();
+    }
+    lines[lines.len().saturating_sub(count)..].join(" | ")
+}
+
 impl Drop for Guest {
     /// A guest that a panic or an early return left behind is stopped
     /// and its clone deleted, so a failure on any path leaves no VM.
@@ -294,5 +301,21 @@ impl Drop for Guest {
             self.stop_now();
             let _ = tart::delete(&self.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_start_quotes_the_end_of_what_tart_printed() {
+        let printed = "tart: starting\n\nError: one\n  Error: two \nError: three\nError: four\n\n";
+        assert_eq!(
+            last_lines(printed, 3),
+            "Error: two | Error: three | Error: four"
+        );
+        assert_eq!(last_lines("only this\n", 3), "only this");
+        assert_eq!(last_lines("\n \n", 3), "it printed nothing");
     }
 }
