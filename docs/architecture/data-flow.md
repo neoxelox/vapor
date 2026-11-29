@@ -586,9 +586,10 @@ completes, and the next file of the folder costs index reads only.
 
 **The move.** The pairing writes a row in `name_carries` (the index
 rows and the cloud object are under the old name, the folder of this
-device is under the new one) and does nothing else. An intent at or
-under either name then makes the move before it is planned, whichever
-is planned first, and the others wait for it. Three checks come before
+device is under the new one) and queues one intent for the new name.
+It sends nothing. An intent at or under either name then makes the
+move before it is planned, whichever is planned first, and the others
+wait for it. Three checks come before
 the request. No other intent is in work at, under, or above one of the
 two names: such work was planned on the index rows and on the cloud as
 they are, and it records its outcome by its own path. The move of a
@@ -611,23 +612,28 @@ folder of many files costs one move and the listings of its folders.
 
 **When the folder does not move.** The cloud refuses the move when the
 new name is taken there, and when no folder is under the old name any
-more. The executor then removes the `name_carries` row, leaves the
-index rows where they are, and asks for a comparison of the folders
-that hold the two names. Each file goes on as a move of its own into
-the folder that has the name, and nothing is replaced. The same holds
-when an upload was on its way to the new name, and when the evidence
-no longer held. A pair that was given up is not tried again until the
-daemon starts again.
+more. The executor then removes the `name_carries` row and leaves the
+index rows where they are. In `two-way` each file goes on as a move of
+its own into the folder that has the name, and nothing is replaced. A
+`push-only` mirror sends each of those files, because its upload asks
+the cloud nothing first (`docs/tasks/core.md`). The same holds when an
+upload was on its way to the new name, and when the evidence no longer
+held. When the cloud has no folder under the old name, the folders
+that hold the two names are compared too: that scan has both listings.
+A pair that was given up is not tried again until the daemon starts
+again.
 
 **A stop of the daemon.** The `name_carries` row is durable. A daemon
 that stops before the move is made makes it after the next start. A
 daemon that stops after the cloud made the move, and before the write
 that records it, finds no folder under the old name at the next start.
 It gives the move up, and the comparison finds each file under the new
-name on both sides with no index row: it verifies each one time and
-transfers nothing. The rows of the old name describe a name that
-neither side holds, and are removed as such. They are never read as
-deletions of the files under the new name.
+name on both sides with no index row: in `two-way` it verifies each
+one time and transfers nothing. Where the provider has ids, its feed
+reports the move, and the index rows follow the folder with no
+comparison. The rows of the old name describe a name that neither side
+holds, and are removed as such. They are never read as deletions of
+the files under the new name.
 
 **When the cloud changed the same folder.** A folder that the cloud
 removed is not under its old name, so the move is refused, and the

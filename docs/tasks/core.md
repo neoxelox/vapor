@@ -131,7 +131,11 @@ this device changed). What that change found and did not build:
       scan compares each file under the new name: one hash on this
       device for each file, and no transfer. Where the provider has
       ids, the id of the folder under the new name says that it is
-      the folder of the index, and the rows could follow at once.
+      the folder of the index, and the rows could follow at once;
+      they do so already when the feed of the provider reports the
+      move before the scan compares the folder. In `push-only` the
+      files are sent again, because the upload of a mirror compares
+      nothing (E-55).
 - [ ] E-66 A deletion waits 9 seconds for the other half of a rename,
       and no longer. Where the files of a renamed folder still go one
       by one (E-63, E-64, a move that the cloud refused), the
@@ -151,11 +155,15 @@ this device changed). What that change found and did not build:
       such a path with the content of its row reads as a file that
       the cloud deleted, and goes to the trash of this device. Read
       from the code; no run showed it.
-- [ ] E-68 A pair of folders whose move the cloud refused is not tried
-      again until the daemon starts again. The pair is kept in memory
-      so that a refusal costs one request and not one for each file.
-      A second rename of the same folder to the same name in one run
-      of the daemon goes file by file.
+- [ ] E-68 A pair of folders whose move was given up is not tried
+      again until the daemon starts again. A move is given up when
+      the cloud refuses it, when an upload is on its way to the new
+      name, and when the folder is no longer what the index describes
+      at the moment the move is sent. The pair is kept in memory, so
+      that a refusal costs one request and not one for each file; the
+      memory holds 1 024 pairs and starts again when it is full. A
+      second rename of the same folder to the same name in one run of
+      the daemon goes file by file.
 - [ ] E-87 The removal of a local folder that the cloud deleted acts on
       an answer of the cloud that can be out of date. The planner asks
       the cloud whether the folder is gone, and a later tick removes
@@ -346,6 +354,12 @@ a task costs a user.
       and the rename is then a download. Seen on 2026-11-26 in the
       end-to-end scenario of a cloud rename, on the `filesystem`
       provider, about one run in six until the scenario waited longer.
+      Seen with the test account on 2026-11-29, in one of four tries:
+      a folder got another name in the cloud one second before the
+      second device started, the scan of that start had a removal in
+      work under the old path, and the rename was refused ("work is
+      queued under the old path"). 20 files were renamed one by one,
+      and 9 went through the trash and were fetched again.
 - [ ] P-16 A folder signal costs a walk of everything under the folder
       that holds the path. A folder that gets another name in Google
       Drive is one rename since 2026-11-25 and costs no walk. The

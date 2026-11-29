@@ -50,7 +50,7 @@ in its pull request and in the documents under `docs/`.
 - The Mac app is built for Apple silicon. There is no Intel Mac build.
 - `vapor pause`, `resume`, and `reconcile` take `--profile`, and `reconcile` tries at once the uploads that wait for room in the cloud. Profiles whose folders would lose or multiply files next to each other are refused, and a cloud folder that was swapped never removes a local file.
 - The mass-delete guard and the `safeguards` settings are gone: a deletion syncs at once, with no question. Vapor's trash on each device, the trash of Google Drive, and the trash of a cloud folder on a mounted volume (`.vapor/cloud-trash` inside it, kept for `trash.retentionDays`) are the undo. A folder or a file that gets another name or place in Google Drive is one rename on each device, with no transfer and nothing in the trash, also when Vapor was not running. When both sides gave it another name before a sync, the name on this device stays in `two-way` and `push-only`, and the cloud's in `pull-only`. Two devices that save one file to Google Drive in the same moment keep both versions, also when Vapor is killed right after its upload. `.directory`, the file that KDE writes into a folder, is ignored by default.
-- A folder that you rename or move on this device is one move of the folder in the cloud. No file is sent again, other devices get one rename, and a folder of thousands of files costs one request and not one for each file.
+- A folder that you rename or move on this device is one move of the folder in the cloud. No file is sent again, and a folder of thousands of files costs one move and not one for each file. On Google Drive, another device gets one rename.
 
 ### Fixed
 

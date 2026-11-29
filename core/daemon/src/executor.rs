@@ -6790,11 +6790,11 @@ mod tests {
                 total.failed += report.failed;
                 total.conflict_paths.extend(report.conflict_paths);
                 if done(self) {
-                    break;
+                    return total;
                 }
                 std::thread::yield_now();
             }
-            total
+            panic!("the workers did not get to the state that the test waits for");
         }
 
         /// The conflict copies of `name` in the local root.
@@ -10049,6 +10049,9 @@ mod tests {
         let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
         fixture
             .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+        // One request is at the provider: the move of the file. A move
+        // of the folder that was sent would wait there too.
+        assert_eq!(held.waiting(), 1);
         assert!(
             held.moves().is_empty(),
             "the move of the folder is not sent"

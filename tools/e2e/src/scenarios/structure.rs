@@ -32,7 +32,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S91",
             name: "local-folder-rename-is-one-move",
-            proves: "a synced folder with nested folders, empty folders, and more than sixteen files that is renamed on this device is one move of the cloud folder: the folder and a folder in it are the same ones under the new name (same inode), no file is moved or sent one by one, and nothing goes to a trash",
+            proves: "a synced folder with nested folders, empty folders, and more than sixteen files that is renamed on this device is one move of the cloud folder: the folder, a folder in it, and each file are the same ones under the new name (same inode), no file is moved or sent one by one, and nothing goes to a trash",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: local_folder_rename_is_one_move,
@@ -40,7 +40,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S92",
             name: "local-folder-rename-while-stopped-is-one-move",
-            proves: "a synced folder that is renamed on this device while Vapor does not run, with one file changed and one file added in it, is one move of the cloud folder at the next start (same inode); the changed file and the new file are sent, and no other file is",
+            proves: "a synced folder that is renamed on this device while Vapor does not run, with one file changed and one file added in it, is one move of the cloud folder at the next start (same inode); the changed file and the new file are sent, and each other file is the same object as before",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: local_folder_rename_while_stopped_is_one_move,
@@ -470,8 +470,9 @@ fn local_rename_is_a_move(ctx: &mut Ctx) -> Result<(), Failure> {
 /// Fills `folder` with what a renamed folder has to carry: folders in
 /// folders, folders that hold nothing, files that share one content,
 /// and more files than the engine reads to tell that a folder under a
-/// new name is the one the index holds. Returns the number of files.
-fn write_library(folder: &std::path::Path) -> Result<i64, Failure> {
+/// new name is the one the index holds. Returns the files, each as its
+/// path under the folder.
+fn write_library(folder: &std::path::Path) -> Result<Vec<String>, Failure> {
     let mut files = Vec::new();
     for number in 0..12 {
         files.push((
@@ -504,7 +505,29 @@ fn write_library(folder: &std::path::Path) -> Result<i64, Failure> {
     }
     fs::create_dir_all(folder.join("empty"))?;
     fs::create_dir_all(folder.join("photos/raw/empty-too"))?;
-    Ok(files.len() as i64)
+    Ok(files.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Waits until the cloud folder holds each of `files`, and until the
+/// daemon holds no event for any of them. A rename that comes while
+/// one file is still on its way is another test.
+fn wait_until_all_are_synced(
+    ctx: &Ctx,
+    cloud_folder: &std::path::Path,
+    files: &[String],
+) -> Result<(), Failure> {
+    for file in files {
+        ctx.wait_exists(&cloud_folder.join(file), Duration::from_secs(90))?;
+    }
+    settle_past_the_longest_debounce(ctx)
+}
+
+/// The inode of each of `files` under `folder`, in the order given.
+fn inodes_of(folder: &std::path::Path, files: &[String]) -> Result<Vec<u64>, Failure> {
+    files
+        .iter()
+        .map(|file| inode_of(&folder.join(file)))
+        .collect()
 }
 
 /// The daemon moved one folder in the cloud and did nothing else for
@@ -545,15 +568,11 @@ fn local_folder_rename_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
     start_primary(ctx)?;
     let mark = ctx.mark();
     let files = write_library(&home.local.join("library"))?;
-    ctx.converge_from(&mark, files, Duration::from_secs(90))?;
-    ctx.wait_exists(
-        &home.cloud.join("library/photos/raw/r5.txt"),
-        CONVERGE_TIMEOUT,
-    )?;
-    ctx.settle(Duration::from_secs(90))?;
+    ctx.converge_from(&mark, files.len() as i64, Duration::from_secs(90))?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("library"), &files)?;
     let folder = inode_of(&home.cloud.join("library"))?;
     let nested = inode_of(&home.cloud.join("library/photos/raw"))?;
-    let file = inode_of(&home.cloud.join("library/photos/p07.txt"))?;
+    let objects = inodes_of(&home.cloud.join("library"), &files)?;
 
     fs::rename(home.local.join("library"), home.local.join("archive"))?;
     ctx.wait_exists(
@@ -572,8 +591,8 @@ fn local_folder_rename_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
         "a folder in the renamed folder must be the same one, not a new folder"
     );
     ensure!(
-        inode_of(&home.cloud.join("archive/photos/p07.txt"))? == file,
-        "a file of the renamed folder must be the same object, not a new upload"
+        inodes_of(&home.cloud.join("archive"), &files)? == objects,
+        "each file of the renamed folder must be the same object, not a new upload"
     );
     ensure_the_rename_was_one_move(ctx)
 }
@@ -582,18 +601,23 @@ fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Fa
     let home = ctx.primary.clone();
     let first = start_primary(ctx)?;
     let mark = ctx.mark();
-    for number in 0..18 {
+    let unchanged: Vec<String> = (0..18).map(|number| format!("a{number:02}.txt")).collect();
+    for (number, file) in unchanged.iter().enumerate() {
         write_file(
-            &home.local.join(format!("reports/a{number:02}.txt")),
+            &home.local.join("reports").join(file),
             format!("report {number}\n"),
         )?;
     }
     write_file(&home.local.join("reports/zz-last.txt"), "the last report\n")?;
     ctx.converge_from(&mark, 19, Duration::from_secs(90))?;
-    ctx.wait_exists(&home.cloud.join("reports/zz-last.txt"), CONVERGE_TIMEOUT)?;
-    ctx.settle(Duration::from_secs(90))?;
+    // Every file is in the cloud and in the index before the daemon
+    // stops: the engine tells the renamed folder by the first sixteen
+    // files of its index, and the file that changes is none of them.
+    let mut synced = unchanged.clone();
+    synced.push("zz-last.txt".to_string());
+    wait_until_all_are_synced(ctx, &home.cloud.join("reports"), &synced)?;
     let folder = inode_of(&home.cloud.join("reports"))?;
-    let file = inode_of(&home.cloud.join("reports/a05.txt"))?;
+    let objects = inodes_of(&home.cloud.join("reports"), &unchanged)?;
 
     // While Vapor does not run: one file of the folder changes, one is
     // new, and the folder gets another name. No event says so. The
@@ -620,8 +644,8 @@ fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Fa
         "the cloud folder must be the same one under its new name, not a new folder"
     );
     ensure!(
-        inode_of(&home.cloud.join("reports-2026/a05.txt"))? == file,
-        "a file that did not change must be the same object, not a new upload"
+        inodes_of(&home.cloud.join("reports-2026"), &unchanged)? == objects,
+        "each file that did not change must be the same object, not a new upload"
     );
     ensure!(
         read_string(&home.cloud.join("reports-2026/zz-last.txt"))? == edit,
