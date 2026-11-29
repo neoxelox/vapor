@@ -722,6 +722,10 @@ fn push_only_sends_only_what_differs(ctx: &mut Ctx) -> Result<(), Failure> {
         CONVERGE_TIMEOUT,
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.cloud.join("d.txt"))? == "this device's d\n",
+        "push-only must replace the cloud's d.txt with this device's"
+    );
     for (name, inode) in same.iter().zip(&inodes) {
         ensure!(
             inode_of(&home.cloud.join(name))? == *inode,

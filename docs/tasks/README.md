@@ -198,8 +198,10 @@ the change found and did not build:
   of an untagged cloud object is read at every look), E-95 (a mirror
   revert is counted for an upload that sends nothing).
 - The Drive check of a write with no record: `core.md` P-39 (the
-  digest in the tag could tell the write of another program from the
+  record of an upload could tell the write of another program from the
   write of this device).
+- Two installs with one device id: `core.md` E-96 (a copied
+  `~/.vapor` mixes up what still trusts the id).
 - A case of the provider contract suite: `core.md` CT-14 (the tag of
   an upload lands with its content).
 

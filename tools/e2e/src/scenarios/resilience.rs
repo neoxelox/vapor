@@ -674,6 +674,7 @@ fn save_after_an_unrecorded_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.stop_daemon(first)?;
 
     // The state database before the next upload. Put back after that
+    // upload, with the record that the daemon writes when it sends an
     // upload, it is the database of a daemon that was killed after the
     // upload reached the cloud and before it recorded the outcome: a
     // kill in that moment is the same state, and it is not a moment a
@@ -690,12 +691,50 @@ fn save_after_an_unrecorded_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_same_content(&doc, &object, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.stop_daemon(second)?;
+    // The op-id and the content hash of the second upload, as its
+    // record held them before the outcome replaced the record.
+    let (path, op_id, content_hash) = {
+        let connection = rusqlite::Connection::open(&database)
+            .map_err(|error| Failure::new(format!("open the state DB: {error}")))?;
+        connection
+            .query_row(
+                "SELECT path_text, last_op_id, content_hash FROM sync_index
+                 WHERE path_text LIKE '%/doc.txt'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|error| Failure::new(format!("read the row of doc.txt: {error}")))?
+    };
     for entry in fs::read_dir(&state_dir)?.flatten() {
         if is_database_file(&entry.path(), &database) {
             fs::remove_file(entry.path())?;
         }
     }
     copy_database_files(&saved, &state_dir, &database)?;
+    {
+        let connection = rusqlite::Connection::open(&database)
+            .map_err(|error| Failure::new(format!("open the state DB: {error}")))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or_default();
+        connection
+            .execute(
+                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    constants::state::upload_record_key(&path),
+                    constants::state::upload_record_value(&path, &[(op_id, content_hash)]),
+                    now_ms
+                ],
+            )
+            .map_err(|error| Failure::new(format!("write the record of the upload: {error}")))?;
+    }
 
     // The user saves once more while no daemon runs.
     write_file(&doc, "the third save\n")?;

@@ -146,6 +146,52 @@ pub mod state {
     pub const MAX_STATE_KEY_LENGTH: usize = 128;
     pub const MAX_STATE_VALUE_LENGTH: usize = 4_096;
     pub const MAX_TIMESTAMP_MILLIS: i64 = 32_503_680_000_000;
+    /// The uploads of a local path whose outcome is not recorded yet:
+    /// written in the tick that sends an upload, removed with the next
+    /// outcome of the path. One entry for each path.
+    pub const UPLOAD_RECORD_KEY_PREFIX: &str = "upload.unrecorded.";
+    /// How many uploads of one path its entry keeps, newest first: an
+    /// upload that failed before its commit leaves the one before it
+    /// provable.
+    pub const UPLOAD_RECORDS_PER_PATH: usize = 4;
+
+    /// The key of the upload record of `local_path`: a hash of the
+    /// path, since a key is short. The value holds the path itself, so
+    /// two paths with one hash read as no record.
+    pub fn upload_record_key(local_path: &str) -> String {
+        // FNV-1a: stable across builds, with no dependency.
+        let hash = local_path
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        format!("{UPLOAD_RECORD_KEY_PREFIX}{hash:016x}")
+    }
+
+    /// The value of an upload record: the local path on the first line,
+    /// then one line for each upload, its op-id and the content hash of
+    /// what it sent, newest first.
+    pub fn upload_record_value(local_path: &str, uploads: &[(String, String)]) -> String {
+        let mut value = local_path.to_string();
+        for (op_id, content_hash) in uploads {
+            value.push('\n');
+            value.push_str(op_id);
+            value.push(' ');
+            value.push_str(content_hash);
+        }
+        value
+    }
+
+    /// The path and the uploads of an upload record; `None` for a value
+    /// that is not one.
+    pub fn parse_upload_record(value: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+        let mut lines = value.split('\n');
+        let path = lines.next().filter(|path| !path.is_empty())?;
+        let uploads = lines
+            .map(|line| line.split_once(' '))
+            .collect::<Option<Vec<_>>>()?;
+        Some((path, uploads))
+    }
 }
 
 pub mod config {

@@ -15,9 +15,9 @@ reached Drive and before the daemon recorded it is the case under test.
 The folder of profile `second` (~/VaporDrive2) on the same Drive folder
 writes nothing. It shows what the cloud holds. At the end, for each
 file, the last save must hold the name on this device and in the cloud,
-and no file may have a copy named after this device or a
-`~conflict-replaced` copy. The report gives the number of saves, of
-kills, and of copies, and the files whose name holds another save.
+and no file may have a conflict copy of any name. The report gives the
+number of saves, of kills, and of copies, and the files whose name
+holds another save. A run with fewer kills than asked for fails.
 """
 import argparse
 import json
@@ -98,7 +98,9 @@ def main():
         name = names[number % len(names)]
         save(os.path.join(A, sub, name), name, number)
         last[name] = number
-        if number in kill_at and kill_the_daemon():
+        # A kill that finds no daemon (the supervisor is starting the
+        # next one) waits for it, so every planned kill happens.
+        if number in kill_at and wait_for_a_daemon() and kill_the_daemon():
             kills += 1
             print(json.dumps({"kill": kills, "after_save": number, "file": name}), flush=True)
         time.sleep(rng.uniform(0.0, a.gap))
@@ -109,7 +111,7 @@ def main():
     # while: a copy of a version, when one is made, comes after the file.
     equal = wait_settled(sub, a.quiet, timeout=1800)
 
-    copies, replaced, wrong = [], [], []
+    copies, replaced, other_copies, wrong = [], [], [], []
     held = {}
     for root, side in ((A, "device"), (B, "cloud")):
         for entry in sorted(os.listdir(os.path.join(root, sub))):
@@ -117,6 +119,10 @@ def main():
                 copies.append(f"{side}: {entry}")
             elif "~conflict-replaced-" in entry:
                 replaced.append(f"{side}: {entry}")
+            elif "~conflict-" in entry:
+                # One device writes here: a copy under any other name
+                # is as wrong as one named after it.
+                other_copies.append(f"{side}: {entry}")
         for name in names:
             content = (r(os.path.join(root, sub, name)) or b"").decode(errors="replace").strip()
             held[(side, name)] = content
@@ -135,16 +141,20 @@ def main():
         "kills": kills,
         "copies_named_after_the_device": len(copies),
         "replaced_copies": len(replaced),
+        "other_copies": len(other_copies),
         "the_name_holds_the_last_save": {side: f"{count} of {a.files}" for side, count in holds_the_last.items()},
         "both_folders_equal": equal,
     }
     print("total:", json.dumps(report), flush=True)
-    for item in copies + replaced:
+    for item in copies + replaced + other_copies:
         print("COPY", item, flush=True)
     for item in wrong:
         print("NOT THE LAST SAVE", json.dumps(item), flush=True)
+    if kills < len(kill_at):
+        print(f"FEWER KILLS: {kills} of {len(kill_at)}", flush=True)
     print("log:", json.dumps(vt.logscan(start_ms), ensure_ascii=False)[:2500], flush=True)
-    sys.exit(1 if copies or replaced or wrong or not equal else 0)
+    failed = copies or replaced or other_copies or wrong or not equal or kills < len(kill_at)
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

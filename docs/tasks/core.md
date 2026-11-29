@@ -447,11 +447,11 @@ a task costs a user.
 
 ### Left open by one writer with no conflict copy (2026-11-29)
 
-An upload tags its cloud object with a digest of the content that it
-sends, and a save that follows an upload with no recorded outcome goes
-over it (`docs/architecture/data-flow.md` §Conflict handling). A
-`push-only` mirror sends only what the cloud does not hold. What that
-change found and did not build:
+The engine records each upload of a path before it goes out, and a
+save that follows an upload with no recorded outcome goes over it
+(`docs/architecture/data-flow.md` §Conflict handling). A `push-only`
+mirror sends only what the cloud does not hold. What that change found
+and did not build:
 
 - [ ] E-94 Read the hash of an untagged cloud object once, not at
       every look. The probe of the upload planner reads the hash of an
@@ -473,6 +473,19 @@ change found and did not build:
       revert. The executor knows when an upload replaced other bytes;
       the count could come from there. Found while the mirror
       comparison was built, 2026-11-29.
+- [ ] E-96 Give each install its own device id. The device id comes
+      from `vapor.json` and is never derived again, so a `~/.vapor`
+      that a migration copied to another Mac gives two installs one
+      id, and the same profile ids. What still trusts the id then
+      mixes the two up: the echo check of the changes feed and the
+      check of the provider take an op-id of the other install for
+      their own, and the conflict copies of both are named the same.
+      The record of each upload belongs to one install, so a save goes
+      over an upload of the other install only when that upload was on
+      its way while the folder was copied. To close it: keep an
+      id of the machine (from the platform layer) next to `deviceId`,
+      and derive a new device id when the two differ. Found by the
+      review of the pull request, 2026-11-29.
 
 ## Providers
 
@@ -762,18 +775,20 @@ change found and did not build:
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
-- [ ] P-39 Use the digest in the tag of an upload for the check of a
-      write with no record. Since 2026-11-29 the tag of an upload
-      names a digest of the content that it sent, so the engine can
-      tell when the object holds other content under that tag: a
-      program that keeps the tag (the Drive website) wrote after the
-      upload. The engine still tells the provider about such content
-      as the write of this device (`note_unrecorded_write`), and the
-      check then takes the newer content for that write (P-12, the
-      first point that is still open). With the digest, the engine
-      could say that the content is another writer's, and the check
-      could look for the version that the upload wrote by its digest.
-      Found while the proof of an own write was built, 2026-11-29.
+- [ ] P-39 Use the record of an upload for the check of a write with
+      no record of its outcome. Since 2026-11-29 the engine records
+      the op-id and the content hash of each `two-way` upload before
+      it goes out, so it can tell when the object holds other content
+      under that op-id: a program that keeps the tag (the Drive
+      website) wrote after the upload. The engine still tells the
+      provider about such content as the write of this device
+      (`note_unrecorded_write`), and the check then takes the newer
+      content for that write (P-12, the first point that is still
+      open). With the record, the engine could say that the content
+      is another writer's and give the provider the hash of the
+      upload, so the check looks for the version that the upload
+      wrote. Found while the proof of an own write was built,
+      2026-11-29.
 ## Platform layer
 
 - [ ] C3-11 Remaining throttle inputs. macOS: a disk-pressure source
@@ -944,12 +959,12 @@ runners. What remains before Linux ships a surface:
       2026-11-24.
 - [ ] CT-14 Lock in the provider contract suite that a provider writes
       the tag of an upload with its content. The engine takes a cloud
-      object for an upload of this device that has no record when the
-      tag names the digest of the content that the object holds
-      (`docs/architecture/provider-onboarding.md`). A provider that
-      writes the tag in a step of its own, after the content or before
-      it, makes a moment in which the two disagree. The digest makes
-      that moment harmless, and no case of
+      object for an upload of this install whose outcome it did not
+      record when the object carries the recorded op-id and holds the
+      recorded hash (`docs/architecture/provider-onboarding.md`). A
+      provider that writes the tag in a step of its own, after the
+      content or before it, makes a moment in which the two disagree.
+      The hash makes that moment harmless, and no case of
       `core/providers/tests/provider_contract.rs` shows that the tag
       and the content land together. Found while the proof of an own
       write was built, 2026-11-29.
