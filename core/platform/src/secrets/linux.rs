@@ -359,10 +359,20 @@ mod tests {
     /// A stand-in for `secret-tool` that runs `body` with the
     /// arguments of the call.
     fn secret_tool_stand_in(dir: &std::path::Path, body: &str) -> NativeSecretStore {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("secret-tool");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        // Another process writes the script. A file that this process
+        // has open for writing can reach the child of another test
+        // thread, and a program that anything has open for writing does
+        // not start.
+        let made = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#)
+            .arg("sh")
+            .arg(&script)
+            .arg(body)
+            .status()
+            .expect("make the stand-in");
+        assert!(made.success(), "the stand-in is in place");
         NativeSecretStore {
             backend: Backend::SecretTool {
                 program: script.display().to_string(),

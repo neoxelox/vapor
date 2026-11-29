@@ -890,8 +890,19 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
                 .json(&["trash", "list", "--json"])
                 .is_ok_and(|trash| trash["entries"].as_array().is_some_and(Vec::is_empty))
     };
+    let scans_in_the_queue = || {
+        database.scalar_i64("SELECT COUNT(*) FROM queue_intents WHERE kind = 'reconcile_subtree';")
+    };
     for _ in 0..2 {
+        // The hold starts when the scan has ended: the scan is what
+        // queues a deletion, and the window is for what follows it.
+        let queued_before = database.enqueue_high_water();
         cli.reconcile()?;
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "the scan that was asked for to end",
+            || database.enqueue_high_water() > queued_before && scans_in_the_queue() == Some(0),
+        )?;
         wait::hold_for(
             Duration::from_secs(15),
             "no file of this device goes to the trash while its upload waits",
@@ -918,7 +929,6 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(nothing_left(), "a file left this device after the uploads");
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
-    ctx.allow_warning("cloud root");
     ctx.keep_alive(Box::new(image));
     Ok(())
 }

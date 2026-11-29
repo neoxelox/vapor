@@ -189,8 +189,8 @@ pub struct AdoptedCloudRoot {
     /// another path, or another provider. The user set it. A root that
     /// is missing there is not the adopted root gone away.
     pub elsewhere: bool,
-    /// The profile found no folder at that place before and recorded
-    /// that it makes one.
+    /// The profile found no folder at that place a short time ago and
+    /// recorded that it makes one.
     pub creation_recorded: bool,
 }
 
@@ -198,16 +198,26 @@ pub fn adopted_cloud_root(
     state_db: &DurableStateDb,
     provider: &str,
     cloud_root: &str,
+    now: SystemTime,
 ) -> Result<Option<AdoptedCloudRoot>, StateDbError> {
     let Some(identity) = recorded_identity(state_db, RootSide::Cloud)? else {
         return Ok(None);
     };
     let elsewhere = recorded_place(state_db, RootSide::Cloud)?
         .is_some_and(|place| !is_cloud_place(&place, provider, cloud_root));
+    // The record is for the attempt that it was written for. A folder
+    // that is at the place long after it is one that somebody else
+    // made, and it asks. A clock that went back makes the record old.
+    let recent = |written: SystemTime| {
+        now.duration_since(written)
+            .is_ok_and(|age| age.as_secs() <= constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS)
+    };
     let creation_recorded = elsewhere
         && state_db
             .state(constants::state::CLOUD_ROOT_PENDING_KEY)?
-            .is_some_and(|entry| is_cloud_place(&entry.value, provider, cloud_root));
+            .is_some_and(|entry| {
+                is_cloud_place(&entry.value, provider, cloud_root) && recent(entry.updated_at)
+            });
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
@@ -490,6 +500,28 @@ pub fn merge_after_an_answer(
         state_db.discard_queued_of_kind(kind)?;
     }
     Ok(())
+}
+
+/// Withdraws every open question about the root of `side`, and says
+/// how many there were.
+pub fn withdraw_questions(
+    state_db: &mut DurableStateDb,
+    side: RootSide,
+    now: SystemTime,
+) -> Result<usize, StateDbError> {
+    let open: Vec<i64> = state_db
+        .decisions(false)?
+        .into_iter()
+        .filter(|decision| {
+            (decision.kind == MISSING_DECISION_KIND || decision.kind == DECISION_KIND)
+                && decision.evidence["side"] == side.label()
+        })
+        .map(|decision| decision.id)
+        .collect();
+    for id in &open {
+        state_db.withdraw_decision(*id, now)?;
+    }
+    Ok(open.len())
 }
 
 /// Compares what the provider reports for the cloud root against the
@@ -871,7 +903,7 @@ mod tests {
     fn a_cloud_root_is_elsewhere_only_when_the_record_names_another_place() {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let adopted = |state_db: &DurableStateDb, provider: &str, root: &str| {
-            adopted_cloud_root(state_db, provider, root).expect("read")
+            adopted_cloud_root(state_db, provider, root, at(4)).expect("read")
         };
         // No root was adopted yet: the first contact.
         assert_eq!(adopted(&state_db, "filesystem", "/cloud/Vapor"), None);
@@ -929,6 +961,29 @@ mod tests {
                 .creation_recorded,
             "the adopted root is never made again"
         );
+        // The record is for the attempt that it was written for. Long
+        // after it, a folder at that place is somebody else's.
+        let limit = constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS;
+        let recorded_at = |seconds_later: u64| {
+            adopted_cloud_root(
+                &state_db,
+                "filesystem",
+                "/cloud/Other",
+                at(3 + seconds_later),
+            )
+            .expect("read")
+            .expect("adopted")
+            .creation_recorded
+        };
+        assert!(recorded_at(limit));
+        assert!(!recorded_at(limit + 1));
+        // A clock that went back gives the record no more time.
+        assert!(
+            !adopted_cloud_root(&state_db, "filesystem", "/cloud/Other", at(2))
+                .expect("read")
+                .expect("adopted")
+                .creation_recorded
+        );
     }
 
     #[test]
@@ -965,7 +1020,7 @@ mod tests {
                 .is_some()
         );
         assert_eq!(
-            adopted_cloud_root(&state_db, "filesystem", "/cloud/Other").expect("read"),
+            adopted_cloud_root(&state_db, "filesystem", "/cloud/Other", at(3)).expect("read"),
             Some(AdoptedCloudRoot {
                 identity: "xyz".into(),
                 elsewhere: false,

@@ -4001,6 +4001,32 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_with_a_part_that_cannot_be_taken_back_alone_does_not_commit() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("of-the-tick", "1", at).expect("write");
+        // The part fails, and its mark in the transaction is gone by
+        // then, so its writes cannot be taken back alone.
+        let failed: Result<(), _> = state_db.in_one_write(|state_db| {
+            state_db.set_state("half", "1", at)?;
+            state_db.connection.execute_batch("RELEASE one_write")?;
+            Err(StateDbError::InvalidStateValue("refused".to_string()))
+        });
+        assert!(failed.is_err());
+        // The batch would land with half of the part in it. It does not
+        // land at all, and the caller learns that.
+        assert!(state_db.commit_batch().is_err());
+        assert!(state_db.state("of-the-tick").expect("read").is_none());
+        assert!(state_db.state("half").expect("read").is_none());
+        // The next batch is a batch like any other.
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("next", "1", at).expect("write");
+        state_db.commit_batch().expect("commit");
+        assert!(state_db.state("next").expect("read").is_some());
+    }
+
+    #[test]
     fn the_intents_outside_a_local_root_go_and_the_ones_inside_stay() {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);

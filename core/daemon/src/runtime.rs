@@ -1855,6 +1855,7 @@ impl DaemonRuntime {
                     state_db,
                     provider_name,
                     sync_scope.cloud_root.as_str(),
+                    now,
                 )?,
                 makes_a_new_cloud_folder(sync_scope.sync_mode),
                 &device_id,
@@ -2994,6 +2995,7 @@ impl DaemonRuntime {
             &self.state_db,
             self.app.provider().name(),
             self.sync_scope.cloud_root.as_str(),
+            self.clock.now_system(),
         ) {
             Ok(adopted) => adopted,
             Err(error) => {
@@ -3906,6 +3908,16 @@ impl DaemonRuntime {
         };
         let local_root = &local_root;
         self.queue_whole_scope_reconcile_intent(local_root, now)?;
+        self.hold_other_work_behind_the_scan();
+        Ok(())
+    }
+
+    /// Holds every other piece of work behind the whole-scope scan that
+    /// is in the queue, up to the deadline of the barrier.
+    fn hold_other_work_behind_the_scan(&mut self) {
+        let Some(local_root) = self.sync_scope.local_root.as_deref() else {
+            return;
+        };
         self.startup_reconstruction_barrier = true;
         // Monotonic deadline: a wall-clock rewind must not extend the
         // barrier (discipline, same as every other elapsed check).
@@ -3920,7 +3932,6 @@ impl DaemonRuntime {
                 ),
             ],
         );
-        Ok(())
     }
 
     /// Events can be lost: a watcher that dropped some, a folder the
@@ -4842,18 +4853,28 @@ impl DaemonRuntime {
             _ => RootSide::Local,
         };
         let recreate = decision.kind == crate::root_identity::MISSING_DECISION_KIND;
+        // An answer is for the hold that asks. It can wait for its turn
+        // (a device with no network), and the root can settle another
+        // way in that time: the folder comes back, or the user sets
+        // another path. Applied then, the answer would drop the index
+        // and the queued deletions of a profile that runs. It is closed
+        // with no action.
+        let asked = self
+            .root_hold
+            .as_ref()
+            .is_some_and(|hold| hold.side == side && hold.missing == recreate);
+        if !asked {
+            return Ok("not needed any more: the root is settled".to_string());
+        }
         let device_id = self.device_id.clone();
-        // What started before the hold belongs to the folders that the
-        // profile had: a transfer that ends now would write an index
-        // row for a file of the folder before, a deletion that waits
-        // for its turn would go on from a row that the answer drops,
-        // and a scan in progress holds listings of the folder before.
-        // None of it goes on. The intents return to the queue, and the
-        // scan of the answer starts from nothing.
-        self.abort_and_release(now);
-        self.reconcile_walker = None;
-        self.whole_scope_rescan_wanted = false;
-        let queue_went_too = match side {
+        // What the answer changes outside the state database comes
+        // first. When that fails, nothing of the profile has changed,
+        // and the answer is tried again.
+        enum Adopted {
+            Local(PathBuf),
+            Cloud(String),
+        }
+        let adopted = match side {
             RootSide::Local => {
                 let root = self
                     .sync_scope
@@ -4867,63 +4888,109 @@ impl DaemonRuntime {
                 if !root.is_dir() {
                     return Err(format!("{} is not there", root.display()));
                 }
-                self.state_db
-                    .in_one_write(|state_db| {
-                        let moved =
-                            crate::root_identity::reattach_local(state_db, &root, &device_id, now)?;
-                        crate::root_identity::merge_after_an_answer(state_db, now)?;
-                        Ok(moved)
-                    })
-                    .map_err(|error| error.to_string())?
+                Adopted::Local(root)
             }
             RootSide::Cloud => {
-                // Rare and user-triggered: the one provider call the
-                // tick thread makes outside startup. The root is
-                // ensured for `reattach` too: the provider works on the
-                // folder that it last ensured, and until it ensures the
-                // folder of the answer it has none (a profile that was
-                // composed on a replaced root) or the folder before.
-                let cloud_root = self.sync_scope.cloud_root.clone();
-                self.app
-                    .provider()
-                    .ensure_cloud_root(cloud_root.as_str())
+                // Rare and user-triggered: the provider calls that the
+                // tick thread makes outside startup.
+                if !recreate {
+                    // `reattach` is for the folder that is there. One
+                    // that is gone by now is not made in its place: the
+                    // answer is closed, and the profile asks about a
+                    // root that is missing.
+                    let there = self
+                        .app
+                        .provider()
+                        .root_identity(self.sync_scope.cloud_root.as_str());
+                    match there {
+                        Ok(_) => {}
+                        Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                            self.mark_cloud_root_unavailable("the cloud root is missing", now);
+                            self.hold_for_missing_root(RootSide::Cloud, now)
+                                .map_err(|error| format!("{error:?}"))?;
+                            return Ok(
+                                "not applied: the folder of the question is gone, and the profile \
+                                 asks about a root that is missing"
+                                    .to_string(),
+                            );
+                        }
+                        Err(error) => return Err(error.message),
+                    }
+                }
+                let cloud_root = self.sync_scope.cloud_root.as_str();
+                let provider = self.app.provider();
+                // The root is ensured for `reattach` too. The provider
+                // works on the folder that it ensured last: until it
+                // takes the folder of the answer it has none (a profile
+                // that was composed on a replaced root) or the folder
+                // before.
+                provider
+                    .ensure_cloud_root(cloud_root)
                     .map_err(|error| error.message)?;
-                let identity = self
-                    .app
-                    .provider()
-                    .adopt_root(cloud_root.as_str(), &device_id)
+                let identity = provider
+                    .adopt_root(cloud_root, &device_id)
                     .map_err(|error| error.message)?;
-                let provider_name = self.app.provider().name();
-                self.state_db
-                    .in_one_write(|state_db| {
+                Adopted::Cloud(identity.unwrap_or_default())
+            }
+        };
+        // What started before the hold belongs to the folders that the
+        // profile had: a transfer that ends now would write an index
+        // row for a file of the folder before, a deletion that waits
+        // for its turn would go on from a row that the answer drops,
+        // and a scan in progress holds listings of the folder before.
+        // None of it goes on. The intents return to the queue, and the
+        // scan of the answer starts from nothing. A check of the cloud
+        // root that is on its way read the root as it was before the
+        // answer, so its word is dropped too.
+        self.abort_and_release(now);
+        self.reconcile_walker = None;
+        self.whole_scope_rescan_wanted = false;
+        if side == RootSide::Cloud {
+            self.cloud_root_call = None;
+        }
+        let provider_name = self.app.provider().name();
+        let cloud_root = self.sync_scope.cloud_root.clone();
+        let scan_root = self.sync_scope.local_root.clone();
+        let (queue_went_too, withdrawn) = self
+            .state_db
+            .in_one_write(|state_db| {
+                let moved = match &adopted {
+                    Adopted::Local(root) => {
+                        crate::root_identity::reattach_local(state_db, root, &device_id, now)?
+                    }
+                    Adopted::Cloud(identity) => {
                         crate::root_identity::adopt_cloud(
                             state_db,
                             provider_name,
                             cloud_root.as_str(),
-                            identity.as_deref().unwrap_or(""),
+                            identity,
                             now,
                         )?;
-                        crate::root_identity::merge_after_an_answer(state_db, now)
-                    })
-                    .map_err(|error| error.to_string())?;
-                false
-            }
-        };
-        // The steps that can still fail come before the hold lifts: an
-        // answer that is tried again must find the profile held, with
-        // nothing leased in between.
-        self.state_db
-            .recover_leased(now)
+                        false
+                    }
+                };
+                crate::root_identity::merge_after_an_answer(state_db, now)?;
+                state_db.recover_leased(now)?;
+                // The answer settles the root: a second question about
+                // it, left by a start that came between the answer and
+                // this tick, has nothing to ask.
+                let withdrawn = crate::root_identity::withdraw_questions(state_db, side, now)?;
+                if let Some(root) = &scan_root {
+                    state_db.enqueue_startup_reconcile_intent(root, now)?;
+                }
+                Ok((moved, withdrawn))
+            })
             .map_err(|error| error.to_string())?;
-        self.forget_the_outage()
-            .map_err(|error| error.to_string())?;
-        // The answer settles the root: a second question about it, left
-        // by a start that came between the answer and this tick, has
-        // nothing to ask.
-        self.withdraw_root_questions(side, now)
-            .map_err(|error| format!("{error:?}"))?;
-        self.enqueue_startup_reconstruction_reconcile(now)
-            .map_err(|error| format!("{error:?}"))?;
+        // Nothing from here on can fail: the answer is applied whole.
+        for kind in [
+            PendingIntentKind::Delete,
+            PendingIntentKind::ApplyRemoteDelete,
+        ] {
+            self.scheduler.discard_pending_of_kind(kind);
+        }
+        self.remote_poller.discard_history();
+        self.decision_changes += withdrawn as u64;
+        self.hold_other_work_behind_the_scan();
         self.root_hold = None;
         self.cloud_root_ready |= side == RootSide::Cloud;
         self.local_root_changed |= side == RootSide::Local;
@@ -7743,6 +7810,185 @@ mod tests {
             vec![7_u8; 64 * 1024]
         );
         assert!(slow.is_file());
+    }
+
+    #[test]
+    fn an_answer_about_a_root_that_settled_another_way_is_closed_with_no_action() {
+        // An answer can wait for its turn: `recreate` needs the cloud,
+        // and the device has no network. The folder comes back in that
+        // time, and the profile runs. When the answer is tried again it
+        // must do nothing: applied to a profile that runs, it drops the
+        // index, and a deletion that the user just made comes back.
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switch = offline.clone();
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: switch,
+                    listings_held: Arc::default(),
+                })
+            },
+        );
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the file syncs");
+        let in_the_cloud = fixture.cloud_root.join("kept.txt");
+        assert!(in_the_cloud.is_file());
+
+        // The cloud folder goes away, and the user asks for a new one
+        // while the device has no network.
+        let parked = fixture._temp.path().join("parked");
+        std::fs::rename(&fixture.cloud_root, &parked).expect("unmount");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-missing decision is open");
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        // Two tries fail, so the next one is a minute away.
+        fixture.tick(250);
+        fixture.tick(6_000);
+        let waits = constants::decision::APPLY_RETRY_SECONDS;
+        let next_try = fixture.runtime.decision_retries[&decision.id].next_attempt;
+        assert_eq!(fixture.runtime.decision_retries[&decision.id].failures, 2);
+        assert!(!fixture.cloud_root.exists(), "nothing was made");
+
+        // The folder comes back on its own and the network with it: the
+        // profile runs, with its index.
+        std::fs::rename(&parked, &fixture.cloud_root).expect("mount again");
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut running = false;
+        for _ in 0..4 {
+            fixture.tick(6_000);
+            if fixture.runtime.app().snapshot().run_state == RunState::Running {
+                running = true;
+                break;
+            }
+        }
+        assert!(running, "the root that came back lifts the hold");
+        assert!(
+            timestamp_ms(fixture.now_ms) < next_try,
+            "the answer was not tried again yet"
+        );
+        fixture.converge(12);
+
+        // The user deletes the file, just before the answer has its
+        // next try.
+        let until_the_try = next_try
+            .duration_since(timestamp_ms(fixture.now_ms))
+            .expect("the try is ahead")
+            .as_millis() as u64;
+        assert!(until_the_try <= waits[1] * 1_000);
+        std::fs::remove_file(&kept).expect("delete local");
+        fixture.record_local_event(&kept, FsEventKind::Removed, fixture.now_ms);
+        fixture.tick(until_the_try + 250);
+        fixture.converge(30);
+        assert!(
+            !in_the_cloud.exists(),
+            "the deletion of the user reached the cloud"
+        );
+        assert!(!kept.exists(), "the deleted file did not come back");
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty(),
+            "the answer is closed"
+        );
+    }
+
+    #[test]
+    fn reattach_of_a_cloud_folder_that_is_gone_by_then_makes_no_folder_and_asks() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        // Another folder where the cloud root was: the profile asks.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        std::fs::create_dir_all(&fixture.cloud_root).expect("empty folder");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-replaced decision is open");
+
+        // That folder goes too, and then the user answers for it.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "reattach", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        for _ in 0..5 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            !fixture.cloud_root.exists(),
+            "`reattach` is for a folder that is there, and makes none"
+        );
+        assert!(kept.is_file());
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty(),
+            "the answer is closed"
+        );
+        let missing = fixture
+            .runtime
+            .state_db()
+            .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
+            .expect("query")
+            .expect("the profile asks about a root that is missing");
+        assert_eq!(missing.evidence["side"], "cloud");
+
+        // The question that fits is answered: the folder is made and
+        // the device fills it.
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(missing.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        fixture.converge(30);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("kept.txt")).expect("uploaded"),
+            b"kept"
+        );
     }
 
     #[test]

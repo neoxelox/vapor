@@ -5469,15 +5469,45 @@ mod tests {
         let synced = profile.indexed("home", "first.txt");
         let row = profile.database().sync_index(&synced).expect("index");
         assert!(row.is_some());
-        profile.queue_an_upload("home", "second.txt");
+        let queued = profile.queue_an_upload("home", "second.txt");
+        let the_intent = profile
+            .database()
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| intent.path == queued)
+            .expect("the intent is queued")
+            .id;
 
         profile.set_folders("moved", "cloud-a");
         assert!(profile.tick_until(|profile| profile.asks("root-replaced (local)")));
 
-        // The first folder again, with no answer given: the question
-        // goes, the index is as it was, and the change that waited in
-        // the queue is sent.
+        // The first folder again, with no answer given. The daemon is
+        // paused for the change, so the queue can be read before the
+        // profile sends what is in it: the question goes, and the
+        // intent is the one from before, not one that a scan queued
+        // again.
+        let control = Arc::new(RuntimeControl::new());
+        profile.multi.attach_control(control.clone());
+        control.request_pause();
         profile.set_folders("home", "cloud-a");
+        assert!(
+            profile.tick_until(|profile| profile.open_questions().is_empty()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(
+            profile
+                .database()
+                .intent_record(the_intent)
+                .expect("queue")
+                .is_some(),
+            "the queued intent is still there"
+        );
+        assert!(!profile.path("cloud-a/second.txt").exists());
+
+        // The index is as it was, and the change that waited is sent.
+        control.request_resume();
         assert!(
             profile.tick_until(|profile| profile.path("cloud-a/second.txt").is_file()),
             "questions: {:?}",

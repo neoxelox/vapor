@@ -93,14 +93,6 @@ decides the order; this is the order by what a user loses.
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
   known).
-- Left by the change of a profile's folders (2026-11-29): `core.md`
-  E-69 (an answer about the cloud root calls the provider on the tick
-  thread), E-70 (another spelling of the adopted cloud folder path
-  reads as another place), E-71 (a local root that is a link and gets
-  another target), E-72 (failed intents keep the paths of a folder
-  that the profile left), E-80 (what `recreate` for the cloud root
-  says and does in `pull-only`), P-25 (two devices that make one new
-  Google Drive folder at the same moment).
 - Left by the review of that pull request (2026-11-29): `core.md`
   E-61 (the look for a disk inside a folder that a mirror removes
   walks its folders on the tick thread), P-24 (the purge
@@ -108,6 +100,16 @@ decides the order; this is the order by what a user loses.
   C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
   `provider` and `syncMode` after the first profile moved into the
   list).
+- Left by the change of a profile's folders (2026-11-29): `core.md`
+  E-69 (an answer about the cloud root calls the provider on the tick
+  thread), E-70 (another spelling of the adopted cloud folder path
+  reads as another place), E-71 (a local root that is a link and gets
+  another target), E-72 (failed intents keep the paths of a folder
+  that the profile left), E-80 (what `recreate` for the cloud root
+  says and does in `pull-only`), E-98 (two fixes of its review that
+  have no test), E-99 (a replaced cloud root that is not checked again,
+  and a root that a check makes again), P-25 (two devices that make
+  one new Google Drive folder at the same moment).
 - Left by the Drive check for a replaced version (2026-11-29):
   `core.md` E-77 (one writer gets a conflict copy when the daemon is
   killed between an upload and its record), and what stays of P-12.

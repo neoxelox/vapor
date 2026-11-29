@@ -358,6 +358,27 @@ a task costs a user.
       question offers to wait, and the user can change the path or
       the mode (`docs/specs/2026-11-29-core-cli-round-four.md`). Not
       built yet. Older than 2026-11-29; seen with the test account.
+- [ ] E-98 Two fixes of the review of the change of a profile's
+      folders (2026-11-29) have no test of their own. One: an answer
+      about a sync root lifts the hold only after its last step that
+      can fail. A test needs a fault in the state database in the
+      middle of an answer, after the one write of the answer landed.
+      Two: an answer drops a scan that is in progress, and a check of
+      the cloud root that is on its way. A test needs a scan that
+      spans ticks and a check that runs on a worker, and the tick
+      harness of the tests runs both inside one tick.
+- [ ] E-99 Two gaps in the check of the cloud root, older than
+      2026-11-29. One: a cloud root that holds as replaced is not
+      checked again. The periodic check leaves the cloud alone while
+      the hold is on that side, and the retry of an unavailable root
+      does not run, because the root counts as there. So the original
+      folder that comes back does not lift the hold, as it does for a
+      root that is missing: only an answer does. Two: a check reads
+      the identity of the root and then ensures the root, so that the
+      provider holds it. A root that is deleted between the two calls
+      is made again, empty, and counts as the adopted root until the
+      next check finds no identity in it. Found by the review of the
+      pull request; read from the code.
 
 ## Providers
 

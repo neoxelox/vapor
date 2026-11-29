@@ -1013,27 +1013,28 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
 
     // A cloud folder path that names no folder is a first contact:
     // the folder is made, adopted, and filled from the device.
-    let made_or_filled = |ctx: &Ctx, folder: &Path, how: &str| -> Result<(), Failure> {
-        ctx.wait_exists(&folder.join("kept.txt"), CONVERGE_TIMEOUT)?;
-        cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
-        ctx.settle(CONVERGE_TIMEOUT)?;
-        let open = open_decisions(&cli)?;
-        ensure!(open.is_empty(), "{how} opened a question: {open:?}");
-        ensure!(
-            folder.join(".vapor-root").is_file(),
-            "{how}: the new cloud folder was not adopted"
-        );
-        ensure!(
-            home.local.join("kept.txt").is_file() && home.cloud.join("kept.txt").is_file(),
-            "{how} removed a file from the device or from the cloud folder before"
-        );
-        let trash = cli.json(&["trash", "list", "--json"])?;
-        ensure!(
-            trash["entries"].as_array().is_some_and(Vec::is_empty),
-            "{how} put a file in the trash: {trash}"
-        );
-        Ok(())
-    };
+    let made_or_filled =
+        |ctx: &Ctx, folder: &Path, before: &Path, how: &str| -> Result<(), Failure> {
+            ctx.wait_exists(&folder.join("kept.txt"), CONVERGE_TIMEOUT)?;
+            cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+            ctx.settle(CONVERGE_TIMEOUT)?;
+            let open = open_decisions(&cli)?;
+            ensure!(open.is_empty(), "{how} opened a question: {open:?}");
+            ensure!(
+                folder.join(".vapor-root").is_file(),
+                "{how}: the new cloud folder was not adopted"
+            );
+            ensure!(
+                home.local.join("kept.txt").is_file() && before.join("kept.txt").is_file(),
+                "{how} removed a file from the device or from the cloud folder before"
+            );
+            let trash = cli.json(&["trash", "list", "--json"])?;
+            ensure!(
+                trash["entries"].as_array().is_some_and(Vec::is_empty),
+                "{how} put a file in the trash: {trash}"
+            );
+            Ok(())
+        };
     let second = ctx.sandbox.root.join("cloud-second");
     cli.ok(&[
         "profiles",
@@ -1042,7 +1043,7 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
         "--cloud",
         &second.to_string_lossy(),
     ])?;
-    made_or_filled(ctx, &second, "vapor profiles set --cloud")?;
+    made_or_filled(ctx, &second, &home.cloud, "vapor profiles set --cloud")?;
     // The profile syncs with the new folder, and not with the one
     // before.
     write_file(&home.local.join("after.txt"), "after\n")?;
@@ -1063,10 +1064,14 @@ fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
     };
     entry["cloudRoot"] = serde_json::Value::String(third.to_string_lossy().into_owned());
     write_file(&home.config_path(), config.to_string())?;
-    made_or_filled(ctx, &third, "an edit of vapor.json")?;
+    made_or_filled(ctx, &third, &second, "an edit of vapor.json")?;
     ensure!(
         third.join("after.txt").is_file(),
         "the new cloud folder does not hold every file of the device"
+    );
+    ensure!(
+        second.join("after.txt").is_file() && home.cloud.join("kept.txt").is_file(),
+        "a cloud folder that the profile left lost a file"
     );
 
     // A path that names a folder that exists is a folder that the
@@ -1146,6 +1151,16 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
             rows_named("queue_intents", name).is_some_and(|rows| rows > 0)
         })
     };
+    // The rows of the first folder, by the path that the daemon holds:
+    // the folder with its links resolved.
+    let first_folder = vapor_shared::paths::canonicalize(&home.local)?
+        .to_string_lossy()
+        .replace('\'', "''");
+    let rows_of_the_first_folder = |table: &str| {
+        database.scalar_i64(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE instr(path_text, '{first_folder}/') > 0;"
+        ))
+    };
     let moved = ctx.sandbox.root.join("moved-local");
     write_file(&moved.join("other.txt"), "other\n")?;
     let set_local = |folder: &Path| {
@@ -1165,6 +1180,23 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     // the question shows: until then the profile of the first folder
     // would send the change.
     queue_a_change(ctx, "first-change.txt")?;
+    // The intent and the index row as they are now. An intent that is
+    // queued again gets a new id, and a row that is written again gets
+    // a new time, so both tell "kept" from "dropped and built again".
+    let the_intent = database
+        .scalar_i64("SELECT id FROM queue_intents WHERE path_text LIKE '%/first-change.txt';")
+        .ok_or_else(|| Failure::new("the queued change has no row"))?;
+    let the_row_time = database
+        .scalar_i64("SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';")
+        .ok_or_else(|| Failure::new("the synced file has no index row"))?;
+    let kept_as_they_were = || {
+        database.scalar_i64(&format!(
+            "SELECT COUNT(*) FROM queue_intents WHERE id = {the_intent};"
+        )) == Some(1)
+            && database.scalar_i64(
+                "SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';",
+            ) == Some(the_row_time)
+    };
     set_local(&moved)?;
     let question =
         crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
@@ -1176,27 +1208,27 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     wait::hold_for(
         Duration::from_secs(5),
         "the index and the queue of the first folder stay until the answer, and nothing syncs",
-        || {
-            rows_named("sync_index", "kept.txt") == Some(1)
-                && rows_named("queue_intents", "first-change.txt").is_some_and(|rows| rows > 0)
-                && !home.cloud.join("other.txt").exists()
-        },
+        || kept_as_they_were() && !home.cloud.join("other.txt").exists(),
     )?;
     ctx.allow_warning("Sync root replaced");
 
-    // The path set back before the answer loses nothing: the question
-    // goes, and the change that waited in the queue is sent.
+    // The path set back before the answer loses nothing. The daemon is
+    // paused for the change, so that the queue can be read before the
+    // profile sends what is in it: the question goes, and the intent
+    // and the index row are the ones from before.
+    cli.pause()?;
     set_local(&home.local)?;
-    ctx.wait_exists(&home.cloud.join("first-change.txt"), CONVERGE_TIMEOUT)?;
-    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.wait_until(CONVERGE_TIMEOUT, "the question to be withdrawn", || {
         open_decisions(&cli).is_ok_and(|open| open.is_empty())
     })?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
-        rows_named("sync_index", "kept.txt") == Some(1),
-        "the profile lost its index row when the path was set back"
+        kept_as_they_were(),
+        "the profile dropped its queue or its index when the path was set back"
     );
+    cli.resume()?;
+    ctx.wait_exists(&home.cloud.join("first-change.txt"), CONVERGE_TIMEOUT)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
         !moved.join("kept.txt").exists(),
         "a file was written into a folder that the user did not confirm"
@@ -1210,6 +1242,15 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     set_local(&moved)?;
     let question =
         crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    // Before the answer both tables name the first folder, which also
+    // shows that the count below can find such a row.
+    for table in ["sync_index", "queue_intents"] {
+        let rows = rows_of_the_first_folder(table);
+        ensure!(
+            rows.is_some_and(|rows| rows > 0),
+            "{table} holds {rows:?} rows of the first folder before the answer"
+        );
+    }
     cli.resume()?;
     let id = question["id"].as_i64().unwrap_or_default().to_string();
     cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
@@ -1218,11 +1259,8 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_exists(&moved.join("kept.txt"), CONVERGE_TIMEOUT)?;
     ctx.wait_exists(&moved.join("first-change.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
-    let first_folder = home.local.to_string_lossy().replace('\'', "''");
     for table in ["sync_index", "queue_intents"] {
-        let left = database.scalar_i64(&format!(
-            "SELECT COUNT(*) FROM {table} WHERE instr(path_text, '{first_folder}/') > 0;"
-        ));
+        let left = rows_of_the_first_folder(table);
         ensure!(
             left == Some(0),
             "{table} still holds {left:?} rows of the folder before"
