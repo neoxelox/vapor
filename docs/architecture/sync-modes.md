@@ -57,13 +57,19 @@ The cloud side is a read-only backup of the local folder. Symmetrically,
 the engine will:
 
 - **Upload** local creates and edits to the cloud (the normal local→remote
-  path).
+  path), and only them: an upload compares the local file with the
+  cloud object first and sends nothing when the cloud holds the same
+  bytes (`data-flow.md` §Sync modes).
 - **Delete on the cloud** any file that was deleted locally.
 - **Overwrite** a remotely-modified file with the local canonical content.
 - **Remove** cloud-only files that do not exist in the local folder.
 - **Move** the cloud folder when its folder on this device gets
   another name or another place, with one move of the folder and no
-  file sent again.
+  file sent again, and the cloud object of a file that gets another
+  name or another place, with no transfer.
+- **Put back** the content of a file that the cloud changed under a
+  name that the mirror moves back, in the same moment, with no wait
+  for a scan.
 - **Move back** a cloud file or folder that got another name or another
   place in the cloud, with one move of the cloud object where the
   provider has an id for it. When this device renamed the same entry
@@ -226,7 +232,8 @@ warning is answered):
   occurs.
 - `push-only`: a remote edit is overwritten by the local canonical; a
   cloud-only file is removed; a local deletion removes the cloud copy; no
-  download ever occurs.
+  download ever occurs; a file whose bytes the cloud holds is not sent,
+  and a renamed file is one move (S117 and S118 end to end).
 - `two-way`: keep-both behavior is unchanged; one-way gates never fire.
 - A name that both sides changed: `two-way` and `push-only` end under the
   name of this device, `pull-only` under the cloud's, for a folder, a

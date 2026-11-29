@@ -96,7 +96,20 @@ Nothing else is a flag, because the engine does not plan around
 anything else. An entry or a change carries the engine's op-id tag when
 the backend has one for that object (xattr, side-file,
 `appProperties`), and none when it has not: loop prevention uses the
-tag when it is there and the content hash when it is not. A change
+tag when it is there and the content hash when it is not.
+
+A provider writes the tag of an upload with its content: the
+filesystem provider sets the xattr on the staging file, or writes the
+side-file, before the rename that commits the file, and Google Drive
+sends `appProperties` in the request that commits the content. The
+op-id of an upload ends with a digest of the content hash of the bytes
+it sends, and the engine takes an object whose hash gives that digest
+for exactly what the upload sent (`data-flow.md` §Conflict handling).
+The digest makes a tag without its content harmless: a tag that lands
+in a step of its own, before or after the content, and a tag that a
+program kept while it wrote other bytes, give a digest that the object
+does not match, and prove nothing. The provider treats the op-id as
+opaque text and stores it whole. A change
 also carries the object's size and mtime when the backend reports them
 (`RemoteChange::size_bytes`, `modified_at`); the engine needs both to
 tell an in-place edit of a tagged object from an echo. An entry carries

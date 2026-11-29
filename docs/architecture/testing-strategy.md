@@ -54,7 +54,11 @@ Target modules with heavy coverage expected in `core/daemon`:
   download that meets a cloud object with an op-id of this device
   that the index row does not hold tells the provider, whatever the
   local file holds; content of another writer and a path with no base
-  give no call; the move of a folder that this device renamed waits
+  give no call; a save that follows an upload of this device with no
+  recorded outcome goes over it with no copy, and every other writer
+  keeps both; a `push-only` upload sends nothing that the cloud holds
+  already; a row with no remote time lets the content decide, never
+  the tag; the move of a folder that this device renamed waits
   for a deletion that is in work under its old name, and is given up
   for an upload that is in work under its new one; an upload whose file
   changed while it was read waits with no try spent, is due with the

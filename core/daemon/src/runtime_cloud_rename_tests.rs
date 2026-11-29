@@ -2665,8 +2665,8 @@ fn push_only_moves_the_cloud_folder_and_pull_only_sends_nothing() {
 #[test]
 fn push_only_moves_a_folder_that_went_into_another_folder_as_one() {
     // Nothing next to the old name pairs this folder: the first file
-    // under the new name does, at the upload gate. The planner of a
-    // mirror asks the cloud nothing before that.
+    // under the new name does, at the upload gate, after the planner of
+    // the mirror found no object under that name.
     let mut push = device_with_photos(SyncMode::PushOnly);
     push.start();
     push.converge();
@@ -2686,6 +2686,79 @@ fn push_only_moves_a_folder_that_went_into_another_folder_as_one() {
             "Archive/Photos/a.jpg",
             "report.txt"
         ]
+    );
+}
+
+#[test]
+fn push_only_carries_a_file_renamed_on_this_device_as_one_move() {
+    // The upload of the new name finds no object under it, and the
+    // index has the same bytes under a name that is gone: one move. A
+    // cloud without ids moves it the same way.
+    for without_ids in [false, true] {
+        let mut push = Device::synced_on(SyncMode::PushOnly, PHOTOS, without_ids);
+        push.start();
+        push.converge();
+        let before = push.cloud.traffic();
+        std::fs::rename(push.local("report.txt"), push.local("summary.txt")).expect("rename");
+        push.converge();
+        assert_eq!(
+            traffic_since(&push, &before),
+            (0, 0, 0, one_move("report.txt", "summary.txt")),
+            "without ids: {without_ids}"
+        );
+        assert_eq!(
+            files_under(&push.cloud.root),
+            vec!["Photos/2026/b.jpg", "Photos/a.jpg", "summary.txt"]
+        );
+        assert!(push.has_row("summary.txt") && !push.has_row("report.txt"));
+    }
+}
+
+#[test]
+fn push_only_puts_back_content_that_the_cloud_changed_under_a_name_it_moves() {
+    // While the daemon runs, both sides rename two files, and the
+    // other device also writes new content into one of them. The name
+    // is this device's, and so is the content: the mirror moves both
+    // objects to the names of this device, puts its own content back
+    // into the changed one with no wait for a scan, and sends nothing
+    // for the other.
+    let mut push = Device::synced(SyncMode::PushOnly, PHOTOS);
+    push.start();
+    push.converge();
+    std::fs::rename(push.local("report.txt"), push.local("mine.txt")).expect("local rename");
+    std::fs::rename(push.local("Photos/a.jpg"), push.local("Photos/one.jpg"))
+        .expect("local rename");
+    push.cloud
+        .rename_with_no_feed_entry("report.txt", "theirs.txt");
+    std::fs::write(
+        push.cloud.root.join("theirs.txt"),
+        b"the numbers of the next quarter, with a page more",
+    )
+    .expect("cloud edit");
+    push.cloud.announce("report.txt", "theirs.txt");
+    push.cloud.rename("Photos/a.jpg", "Photos/first.jpg");
+    let before = push.cloud.traffic();
+
+    push.converge();
+
+    let (uploads, downloads, deletes, mut moves) = traffic_since(&push, &before);
+    assert_eq!(
+        (uploads, downloads, deletes),
+        (1, 0, 0),
+        "one transfer, for the changed file"
+    );
+    moves.sort();
+    assert_eq!(
+        moves,
+        vec![
+            ("Photos/first.jpg".to_string(), "Photos/one.jpg".to_string()),
+            ("theirs.txt".to_string(), "mine.txt".to_string()),
+        ]
+    );
+    assert_eq!(
+        synced_content(&push.cloud.root),
+        synced_content(&push.watch_root),
+        "the cloud holds what this device holds"
     );
 }
 
