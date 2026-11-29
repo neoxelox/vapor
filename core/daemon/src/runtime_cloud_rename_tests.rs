@@ -2341,7 +2341,12 @@ fn a_disk_that_holds_a_copy_of_the_folder_is_not_its_new_name() {
 /// A device that renamed its folder, ticked until the daemon asked the
 /// cloud for the move of the folder and got `fault` for an answer.
 fn device_whose_folder_move_got(fault: MoveFault) -> Device {
-    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device_whose_folder_move_got_on(fault, false)
+}
+
+/// The same, on a cloud with ids or on one with none.
+fn device_whose_folder_move_got_on(fault: MoveFault, without_ids: bool) -> Device {
+    let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, without_ids);
     device.start();
     device.converge();
     device.cloud.book().next_move = Some(fault);
@@ -2397,38 +2402,45 @@ fn a_daemon_that_stops_before_the_move_is_made_makes_it_after_the_restart() {
 
 #[test]
 fn a_daemon_that_stops_after_the_cloud_made_the_move_compares_the_files_and_sends_none() {
-    // The cloud made the move, and the daemon died before it knew: the
-    // index rows are still under the old name.
-    let mut device = device_whose_folder_move_got(MoveFault::MadeAndTheAnswerLost);
-    assert_eq!(
-        files_under(&device.cloud.root),
-        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
-    );
-    let before = device.cloud.traffic();
-    device.stop();
-    device.start();
-    device.converge();
+    // A cloud with ids has the move in its feed, and the index rows
+    // follow the folder. A cloud with none says nothing, and the files
+    // under the new name are compared. The end is the same.
+    for without_ids in [false, true] {
+        // The cloud made the move, and the daemon died before it knew:
+        // the index rows are still under the old name.
+        let mut device =
+            device_whose_folder_move_got_on(MoveFault::MadeAndTheAnswerLost, without_ids);
+        assert_eq!(
+            files_under(&device.cloud.root),
+            vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+        );
+        let before = device.cloud.traffic();
+        device.stop();
+        device.start();
+        device.converge();
 
-    // The rows of the old name were no evidence for a deletion under
-    // the new one: each file is compared one time, and nothing moves.
-    assert_eq!(
-        traffic_since(&device, &before),
-        (0, 0, 0, Vec::new()),
-        "no file is sent, fetched, or removed, and no second move is made"
-    );
-    assert_eq!(assert_both_sides_agree(&device).len(), 3);
-    assert!(device.has_row("Pics/a.jpg") && device.has_row("Pics/2026/b.jpg"));
-    let state_db = device.runtime().state_db();
-    assert!(
-        !state_db
-            .sync_index_has_rows_under(&device.local("Photos"))
-            .expect("read")
-    );
-    assert!(state_db.name_carries().expect("read").is_empty());
-    assert_eq!(device.runtime().conflict_count(), 0);
+        // The rows of the old name were no evidence for a deletion
+        // under the new one, and nothing moves a second time.
+        assert_eq!(
+            traffic_since(&device, &before),
+            (0, 0, 0, Vec::new()),
+            "no file is sent, fetched, or removed, and no second move is made \
+             (a cloud without ids: {without_ids})"
+        );
+        assert_eq!(assert_both_sides_agree(&device).len(), 3);
+        assert!(device.has_row("Pics/a.jpg") && device.has_row("Pics/2026/b.jpg"));
+        let state_db = device.runtime().state_db();
+        assert!(
+            !state_db
+                .sync_index_has_rows_under(&device.local("Photos"))
+                .expect("read")
+        );
+        assert!(state_db.name_carries().expect("read").is_empty());
+        assert_eq!(device.runtime().conflict_count(), 0);
 
-    device.scan();
-    assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+        device.scan();
+        assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+    }
 }
 
 #[test]
