@@ -766,12 +766,20 @@ impl FollowUpRecord {
 struct ReplacedOrigin {
     check: FollowUpRecord,
     record: String,
+    /// When a poll of this run first read the versions of the file and
+    /// found none that the upload wrote, on the clock that does not
+    /// jump ([`OWN_VERSION_LISTED_WITHIN`]).
+    first_read_without_the_upload: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl ReplacedOrigin {
     fn new(check: FollowUpRecord) -> Self {
         let record = serde_json::to_string(&check).expect("a check serializes");
-        Self { check, record }
+        Self {
+            check,
+            record,
+            first_read_without_the_upload: std::sync::OnceLock::new(),
+        }
     }
 
     /// The check of a stored record, or the record when this build
@@ -779,7 +787,11 @@ impl ReplacedOrigin {
     /// its entry by it.
     fn from_record(record: String) -> Result<Self, String> {
         match serde_json::from_str(&record) {
-            Ok(check) => Ok(Self { check, record }),
+            Ok(check) => Ok(Self {
+                check,
+                record,
+                first_read_without_the_upload: std::sync::OnceLock::new(),
+            }),
             Err(_) => Err(record),
         }
     }
@@ -934,13 +946,15 @@ fn unrecorded_commit_took_ms() -> u64 {
 const COMMIT_AFTER_ITS_BYTES: Duration = Duration::from_secs(3);
 
 /// How long the list of a file's versions may be behind a write. A
-/// check that finds no version of its upload in a list that it read
-/// sooner than this after the write asks again at a later poll. In
-/// the runs with the test account the list was never behind: 166
-/// reads, each sent the moment the answer of a commit was back, held
-/// the version of that commit. The slowest of those reads took 1.7
-/// seconds, and this is room on top of it. A list that still has no
-/// such version after this time says that the write did not land.
+/// check that finds no version of its upload in the list asks again
+/// at later polls, and ends when a read that came this long after the
+/// first one still finds none: the write did not land. The time runs
+/// from that first read, on the clock that does not jump, because the
+/// time of the write is no measure of it: a slow commit lands long
+/// after its record was made. In the runs with the test account the
+/// list was never behind: 166 reads, each sent the moment the answer
+/// of a commit was back, held the version of that commit. The slowest
+/// of those reads took 1.7 seconds, and this is room on top of it.
 const OWN_VERSION_LISTED_WITHIN: Duration = Duration::from_secs(10);
 
 /// What a check knows of the time that its commit took.
@@ -997,9 +1011,11 @@ impl SameMoment {
     /// The upload's own version is lost too when another write of that
     /// moment holds the name. The device that wrote the head keeps it,
     /// when that device runs Vapor: its upload put its own tag on the
-    /// file. `head_carries_own_tag` says that the file still has the
-    /// tag of this upload, so the head came from a program that does
-    /// not check what it replaces, and nobody else keeps this version.
+    /// file. `no_other_upload_tagged_the_head` says that no such tag
+    /// is there: the file still has the tag of this upload, or a tag
+    /// that a move put on it. The head then came from a program that
+    /// does not check what it replaces, or nothing says who wrote it,
+    /// and nobody else is known to keep this version.
     ///
     /// The name can also hold content that is not of this moment: the
     /// check ran late, and a later write is there. Nothing says which
@@ -1007,7 +1023,11 @@ impl SameMoment {
     /// the upload's own too. One of those copies is then of a version
     /// that its next writer saw. Only another writer in the moment
     /// leads here: with no such version, nothing is kept.
-    fn into_kept(self, head_md5: Option<&str>, head_carries_own_tag: bool) -> Vec<GdRevision> {
+    fn into_kept(
+        self,
+        head_md5: Option<&str>,
+        no_other_upload_tagged_the_head: bool,
+    ) -> Vec<GdRevision> {
         let another_writer_wrote_then = !self.others.is_empty();
         let another_write_holds_the_name = head_md5.is_some_and(|head| {
             self.others
@@ -1020,8 +1040,9 @@ impl SameMoment {
             .and_then(|own| own.md5_checksum.as_deref());
         let a_later_write_holds_the_name =
             head_md5.is_some_and(|head| !another_write_holds_the_name && Some(head) != own_md5);
-        let nobody_else_keeps_the_own_version =
-            (another_write_holds_the_name && head_carries_own_tag) || a_later_write_holds_the_name;
+        let nobody_else_keeps_the_own_version = (another_write_holds_the_name
+            && no_other_upload_tagged_the_head)
+            || a_later_write_holds_the_name;
         let mut keep: Vec<GdRevision> = self
             .others
             .into_iter()
@@ -1102,12 +1123,15 @@ fn versions_of_the_same_moment(
     let own_ms = time_ms(&revisions[own]);
     let took = match commit {
         CommitSpan::Took(took) => took.as_millis(),
-        CommitSpan::Since(looked_at_ms) => match own_ms {
-            Some(own) => {
-                own.saturating_sub(u128::from(looked_at_ms)) + COMMIT_AFTER_ITS_BYTES.as_millis()
-            }
-            None => UNRECORDED_COMMIT_TOOK.as_millis(),
-        },
+        // The time of the look is on the clock of Drive when the answer
+        // carried one, and on the clock of this device when it did
+        // not. A device clock that is ahead puts the look after the
+        // version, and the time between them is then worth nothing: at
+        // the least, the commit counts as one that left no record.
+        CommitSpan::Since(looked_at_ms) => UNRECORDED_COMMIT_TOOK.as_millis().max(
+            own_ms.map_or(0, |own| own.saturating_sub(u128::from(looked_at_ms)))
+                + COMMIT_AFTER_ITS_BYTES.as_millis(),
+        ),
     };
     let of_the_moment = |revision: &GdRevision| match (own_ms, time_ms(revision)) {
         (Some(own), Some(at)) => {
@@ -1205,6 +1229,8 @@ pub struct GoogleDriveProvider {
     /// of this device is in the list of the versions too, and it is no
     /// write of another device.
     own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
+    own_version_listed_within: Duration,
 }
 
 impl GoogleDriveProvider {
@@ -1240,6 +1266,7 @@ impl GoogleDriveProvider {
             replaced: Arc::default(),
             replaced_running: Mutex::new(()),
             own_writes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
         }
     }
 
@@ -1374,7 +1401,7 @@ impl GoogleDriveProvider {
             // poll does no more of the work: it failed, or it cannot
             // be done yet.
             let mut waits = false;
-            match self.advance_replaced_work(&origin.check, work.clone()) {
+            match self.advance_replaced_work(&origin, work.clone()) {
                 // What follows keeps the tries of the piece it follows:
                 // a copy that opens a session each time and never ends
                 // must run out of them too.
@@ -1486,9 +1513,10 @@ impl GoogleDriveProvider {
     /// follows it.
     fn advance_replaced_work(
         &self,
-        check: &FollowUpRecord,
+        origin: &ReplacedOrigin,
         work: ReplacedWork,
     ) -> Result<Advance, ProviderError> {
+        let check = &origin.check;
         if check.is_out_of_date(SystemTime::now()) {
             self.log_no_verdict(check, "Google Drive keeps no version that long");
             return Ok(Advance::done());
@@ -1513,11 +1541,11 @@ impl GoogleDriveProvider {
                 ));
             }
         }
-        let origin = check;
+        let owed = check;
         match work {
             ReplacedWork::Check => {
                 let read_by_the_path;
-                let check = match origin {
+                let check = match owed {
                     FollowUpRecord::ReplacedCheck(check) => check,
                     FollowUpRecord::ReplacedCheckAtPath(at_path) => {
                         match self.replaced_check_at(at_path)? {
@@ -1553,15 +1581,20 @@ impl GoogleDriveProvider {
                     .any(|revision| revision.md5_checksum.as_deref() == Some(own_md5.as_str()));
                 if !own_is_listed {
                     // The write did not land, or the list is behind
-                    // it. A list that was read this soon after the
-                    // write does not say which.
-                    if epoch_millis_now().abs_diff(check.landed_at_ms)
-                        < u64::try_from(OWN_VERSION_LISTED_WITHIN.as_millis()).unwrap_or(u64::MAX)
-                    {
+                    // it. One read does not say which: the check asks
+                    // again, and a read that comes long enough after
+                    // the first one is the answer.
+                    let Some(first) = origin.first_read_without_the_upload.get() else {
+                        let _ = origin
+                            .first_read_without_the_upload
+                            .set(std::time::Instant::now());
+                        return Ok(Advance::Later);
+                    };
+                    if first.elapsed() < self.own_version_listed_within {
                         return Ok(Advance::Later);
                     }
                     self.log_no_verdict(
-                        origin,
+                        owed,
                         "the versions of the file hold none that the upload wrote",
                     );
                     return Ok(Advance::done());
@@ -1582,7 +1615,7 @@ impl GoogleDriveProvider {
                     versions_of_the_same_moment(&revisions, base_md5, own_md5, commit, &own_writes);
                 if same_moment.own.is_none() {
                     self.log_no_verdict(
-                        origin,
+                        owed,
                         "the versions of the file hold none of what the upload replaced",
                     );
                     return Ok(Advance::done());
@@ -1615,10 +1648,21 @@ impl GoogleDriveProvider {
                     );
                     return Ok(Advance::done());
                 }
-                let head_carries_own_tag = property(OP_ID_PROPERTY).is_some_and(|tag| tag == op_id);
+                // The tag says who wrote the content only when an
+                // upload put it there. A move by any device since the
+                // upload changed the tag and wrote nothing: the content
+                // can be from a program that does not look at what it
+                // replaces, and then nobody else keeps this version.
+                let no_other_upload_tagged_the_head = property(OP_ID_PROPERTY).is_some_and(|tag| {
+                    tag == op_id
+                        || property(OP_MOVED_PROPERTY).is_some_and(|mark| *mark == moved_mark(tag))
+                });
                 Ok(Advance::Then(
                     same_moment
-                        .into_kept(head.md5_checksum.as_deref(), head_carries_own_tag)
+                        .into_kept(
+                            head.md5_checksum.as_deref(),
+                            no_other_upload_tagged_the_head,
+                        )
                         .into_iter()
                         .map(|revision| {
                             ReplacedWork::Copy(Box::new(RevisionCopy {
@@ -1785,10 +1829,11 @@ impl GoogleDriveProvider {
     }
 
     /// Whether the folder `folder_id` is under the cloud root now, with
-    /// no folder on the way in the trash. Each folder on the way is
-    /// read, because the read of a file does not say it: Drive reports
-    /// a file in a trashed folder as not trashed, and it creates a new
-    /// file in such a folder with no error.
+    /// no folder on the way in the trash or under a name that no sync
+    /// path can carry. Each folder on the way is read, because the
+    /// read of a file does not say it: Drive reports a file in a
+    /// trashed folder as not trashed, and it creates a new file in
+    /// such a folder with no error.
     fn folder_is_under_the_root(
         &self,
         folder_id: &str,
@@ -1799,7 +1844,7 @@ impl GoogleDriveProvider {
             if current == root_id {
                 return Ok(true);
             }
-            let url = format!("{API_BASE}/files/{current}?fields=id,parents,trashed");
+            let url = format!("{API_BASE}/files/{current}?fields=id,name,parents,trashed");
             let folder: GdFile = match self.api_json("GET", url, None) {
                 Ok(folder) => folder,
                 Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
@@ -1807,7 +1852,9 @@ impl GoogleDriveProvider {
                 }
                 Err(error) => return Err(error),
             };
-            if folder.trashed {
+            // Nothing under a folder whose name cannot be a part of a
+            // sync path reaches a device.
+            if folder.trashed || !is_a_path_segment(&folder.name) {
                 return Ok(false);
             }
             let Some(above) = folder.parents.first() else {
@@ -1847,7 +1894,10 @@ impl GoogleDriveProvider {
                         replaced_at_ms,
                         sequence,
                     );
-                    match self.find_child(&parent_id, &name)? {
+                    match self
+                        .find_child(&parent_id, &name)
+                        .map_err(Self::the_copy_starts_again)?
+                    {
                         None => break name,
                         // A copy of this version that is there already
                         // (another device kept it, or a try of this one
@@ -1917,7 +1967,7 @@ impl GoogleDriveProvider {
                     body,
                 )?;
                 if response.status >= 300 {
-                    return Err(classify_api_failure(&response));
+                    return Err(Self::the_copy_starts_again(classify_api_failure(&response)));
                 }
                 self.report_kept_copy(&target);
                 return Ok(Advance::done());
@@ -1932,7 +1982,7 @@ impl GoogleDriveProvider {
                 metadata.to_string().into_bytes(),
             )?;
             if response.status >= 300 {
-                return Err(classify_api_failure(&response));
+                return Err(Self::the_copy_starts_again(classify_api_failure(&response)));
             }
             let session_url = response
                 .header("Location")
@@ -1990,7 +2040,23 @@ impl GoogleDriveProvider {
                 self.report_kept_copy(&target);
                 Ok(Advance::done())
             }
-            _ => Err(classify_api_failure(&response)),
+            _ => Err(Self::the_copy_starts_again(classify_api_failure(&response))),
+        }
+    }
+
+    /// A copy whose session or folder is gone starts again: it reads
+    /// the place of the file again and opens a new session. Only the
+    /// file or the version that is gone ends the work, because then
+    /// nothing is left to keep. The error counts as a try, so a copy
+    /// that can never be made ends with its warning.
+    fn the_copy_starts_again(error: ProviderError) -> ProviderError {
+        if error.kind == vapor_shared::ProviderErrorKind::NotFound {
+            ProviderError::permanent(format!(
+                "the folder or the session of the copy is gone: {}",
+                error.message
+            ))
+        } else {
+            error
         }
     }
 
@@ -3122,7 +3188,10 @@ impl Provider for GoogleDriveProvider {
         for record in records {
             match ReplacedOrigin::from_record(record) {
                 Ok(origin) if !origin.check.is_out_of_date(now) => resumed.push(origin),
-                Ok(origin) => not_taken.push(origin.record),
+                Ok(origin) => {
+                    self.log_no_verdict(&origin.check, "Google Drive keeps no version that long");
+                    not_taken.push(origin.record);
+                }
                 Err(record) => not_taken.push(record),
             }
         }
@@ -3854,19 +3923,13 @@ impl GdriveUploadSession {
         })
     }
 
-    /// Notes what this upload writes as content of this device
+    /// Notes what this upload wrote as content of this device
     /// ([`GoogleDriveProvider::own_writes`]).
     fn remember_own_write(&self, file_id: &str, own_md5: &str) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if own_writes
-            .back()
-            .is_some_and(|(file, content)| file == file_id && content == own_md5)
-        {
-            return;
-        }
         own_writes.push_back((file_id.to_string(), own_md5.to_string()));
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
@@ -3881,12 +3944,15 @@ impl GdriveUploadSession {
     /// check knows from when on another write could land unseen,
     /// however long the body took on the link.
     ///
-    /// The record is for the daemon only. No poll works on it in this
-    /// run: the check that the outcome of the commit leaves takes its
-    /// place ([`Self::check_for_a_replaced_version`]), or the record
-    /// ends with a commit that Drive refused
-    /// ([`Self::end_the_check_before_the_commit`]). The commit does not
-    /// wait for the daemon to store it.
+    /// The record is for the daemon only. No poll works on it while
+    /// the commit is on its way: the check that the outcome of the
+    /// commit leaves takes its place
+    /// ([`Self::check_for_a_replaced_version`]), or the record ends
+    /// with a commit that Drive refused
+    /// ([`Self::end_the_check_before_the_commit`]). A session that goes
+    /// away with the record still open hands it to the line, as a
+    /// check of this run. The commit does not wait for the daemon to
+    /// store it.
     fn report_the_check_before_the_commit(&mut self, own_md5: &str) {
         let Some(looked_at_ms) = self.looked_at_ms else {
             return;
@@ -3894,10 +3960,6 @@ impl GdriveUploadSession {
         let Some(check) = self.replaced_check(own_md5, Duration::ZERO, Some(looked_at_ms)) else {
             return;
         };
-        // A poll can read the versions of the file between the commit
-        // and its answer, for the check of an earlier save: the
-        // version of this upload is a save of this device by then.
-        self.remember_own_write(&check.file_id, own_md5);
         let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
         self.replaced
             .lock()
@@ -3907,8 +3969,8 @@ impl GdriveUploadSession {
         self.begun = Some(origin);
     }
 
-    /// Ends the record from before the commit: the commit has an
-    /// outcome that needs no check, or another record takes its place.
+    /// Ends the record from before the commit: Drive did not commit
+    /// the write, so no check is owed.
     fn end_the_check_before_the_commit(&mut self) {
         if let Some(begun) = self.begun.take() {
             self.replaced
@@ -3929,8 +3991,10 @@ impl GdriveUploadSession {
     /// The check is in the line, and reported to the daemon as
     /// started, before the step of the upload returns: the daemon
     /// stores it with the outcome of the transfer. It holds the time
-    /// that the commit took, and it replaces the record from before
-    /// the commit in one step, so the daemon never stores neither.
+    /// that the commit took, and it takes the place of the record from
+    /// before the commit. The daemon is told of the new record first
+    /// and of the end of the old one after it: whenever it stops
+    /// between the two, it holds a record of this write.
     fn check_for_a_replaced_version(&mut self, own_md5: &str) {
         let commit_took = self
             .reverified_at
@@ -3945,23 +4009,22 @@ impl GdriveUploadSession {
             .replaced
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(check) = check {
+            let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
+            state
+                .changes
+                .push(FollowUpChange::Started(origin.record.clone()));
+            state.queue.push_back(ReplacedEntry {
+                origin,
+                work: ReplacedWork::Check,
+                attempts: 0,
+            });
+        }
         if let Some(begun) = begun {
             state
                 .changes
                 .push(FollowUpChange::Finished(begun.record.clone()));
         }
-        let Some(check) = check else {
-            return;
-        };
-        let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
-        state
-            .changes
-            .push(FollowUpChange::Started(origin.record.clone()));
-        state.queue.push_back(ReplacedEntry {
-            origin,
-            work: ReplacedWork::Check,
-            attempts: 0,
-        });
     }
 
     /// Whether a failed commit can have landed all the same: the
@@ -4246,7 +4309,12 @@ impl TransferSession for GdriveUploadSession {
                         if let (Some(sent), Some(stored)) = (&sent_hash, &stored_hash)
                             && !sent.eq_ignore_ascii_case(stored)
                         {
-                            self.end_the_check_before_the_commit();
+                            // The write landed all the same, with
+                            // these bytes under the tag of this
+                            // upload: what it replaced unseen needs
+                            // its check.
+                            let stored = stored.clone();
+                            self.check_for_a_replaced_version(&stored);
                             return Err(ProviderError::transient(
                                 "Google Drive stored other bytes than the upload sent",
                             ));
@@ -4287,7 +4355,27 @@ impl TransferSession for GdriveUploadSession {
 
     fn abort(&mut self) {
         self.state = UploadState::Done;
-        self.end_the_check_before_the_commit();
+    }
+}
+
+impl Drop for GdriveUploadSession {
+    /// A step that reported its check and never came to an outcome
+    /// (a panic in the request) leaves a record with the daemon and
+    /// nothing in the line. The commit can have landed, so the record
+    /// becomes a check of this run. Every other way out of a step has
+    /// closed the record by now.
+    fn drop(&mut self) {
+        if let Some(begun) = self.begun.take() {
+            self.replaced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .queue
+                .push_back(ReplacedEntry {
+                    origin: begun,
+                    work: ReplacedWork::Check,
+                    attempts: 0,
+                });
+        }
     }
 }
 
@@ -4621,10 +4709,19 @@ fn parse_http_date_millis(raw: &str) -> Option<u64> {
 }
 
 /// A UTC date and time in milliseconds since the Unix epoch, or `None`
-/// for one before it or one that is no date.
+/// for one before it, one after the year 9999, or one that is no
+/// date.
 fn utc_millis(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month).contains(&day)
         || !(0..24).contains(&hour)
         || !(0..60).contains(&minute)
         || !(0..=60).contains(&second)

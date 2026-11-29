@@ -404,16 +404,42 @@ a task costs a user.
         the tick. A tick whose writes the database did not take, or a
         tick that ends later than the commit lands in a daemon that
         is then killed, leaves none, and 10 seconds stand for the
-        commit. A version that a slower commit replaced unseen is
-        then only in the version history of the file in Google Drive.
-        Reasoned from the code; no run showed it.
-      - A file that moves between two tries of one copy, across a
-        stop. The daemon made the copy next to the file and stopped
-        before it stored the end of the record, and the file got
-        another folder or another name before the next start. The
-        check then looks for the copy where the file is now, finds
-        none, and makes a second one there. No data is lost. Found
-        while the place of a late copy was built, 2026-11-29.
+        commit. The same 10 seconds count when the answer of the last
+        look carried no time and the clock of this device is ahead of
+        the clock of Drive. A version that a slower commit replaced
+        unseen is then only in the version history of the file in
+        Google Drive. Reasoned from the code; no run showed it.
+      - A file that moves between two tries of one copy. The daemon
+        made the copy next to the file and stopped before it stored
+        the end of the record, or the answer of the request that made
+        the copy did not come, and the file got another folder or
+        another name before the next try. The check then looks for
+        the copy where the file is now, finds none, and makes a
+        second one there. No data is lost. Found while the place of a
+        late copy was built, 2026-11-29.
+      - The check knows a version by its content, and the same
+        content can be in the list two times. When the user goes back
+        to the content of an upload later, the check takes the last
+        version with that content for the upload, and a write of the
+        moment of the first one is not found. When another program
+        puts the content of the base back in the moment of the
+        upload, the check sees no other version, and the version of
+        this device is not kept. A late check that finds the content
+        of a write of the moment under the name, written again later,
+        takes it for that write. To close it: read `headRevisionId`
+        with the answer of the commit and with the file, and compare
+        versions by their ids. Found by the review of the pull
+        request, 2026-11-29.
+      - After a stop the provider knows the saves of this device
+        whose checks are still owed, and no others. With a base that
+        carries a time its writer set, an earlier save of this device
+        that is inside the window of the check is kept as a copy. A
+        check that knows its file by the path and one that knows it
+        by the id are not held in one order. The records that come
+        back are put in the order of the clock of the device, so a
+        clock that was set back between two saves reverses them. No
+        data is lost in any of the three. Found by the review of the
+        pull request, 2026-11-29.
 - [ ] P-5 Decide the Google verification path. The `drive` scope is
       restricted: Google requires app verification and a yearly
       security assessment before more than 100 users can sign in, and a
