@@ -414,6 +414,28 @@ a task costs a user.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
+- [ ] E-91 In `push-only`, a sync index row with no time for the
+      cloud copy still counts as "not touched" in the walk. A change of
+      the cloud copy that keeps the byte count is then not seen, so
+      the mirror does not put the version of this device back. In
+      `two-way` and `pull-only` such a row is compared by content one
+      time since 2026-11-29, and the planner of the download records
+      the time of the object. In `push-only` nothing comes down, and
+      the upload that finds its bytes in the cloud already keeps the
+      remote time that the row had ("Upload skipped" in
+      `executor.rs`): the row would never get one, and each scan
+      would stat and hash the pair again. To close it: for such a row
+      the planner of the upload compares the object by its hash, and
+      the row then takes the time of the object that the planner saw.
+      After that the walk reads "no remote time" as touched in every
+      mode.
+      The planner of a deletion has the same reading
+      (`remote_quick_check_passes` in `executor.rs`): for a row with
+      no remote time the tag of the object decides alone, with no
+      look at its size. An edit in the cloud that keeps the tag then
+      goes to the cloud trash when this device removes the file. The
+      planner of an upload reads the row the same way, but its
+      overwrite is guarded by the hash of the object.
 - [ ] E-92 The status shows a throttle state with the reason of
       another state. The daemon holds a state for 5 seconds before it
       leaves it, and for that time it reports the held state with the

@@ -1315,7 +1315,12 @@ impl ReconcileWalker {
                     (false, RemoteEntryKind::File) => {
                         let diverged = local.size_bytes != remote.size_bytes
                             || touched_since_last_sync(state_db, &local_path, &local)?
-                            || remote_touched_since_last_sync(state_db, &local_path, &remote)?;
+                            || remote_touched_since_last_sync(
+                                state_db,
+                                &local_path,
+                                &remote,
+                                sync_mode,
+                            )?;
                         if diverged {
                             match sync_mode {
                                 SyncMode::TwoWay
@@ -1643,20 +1648,27 @@ fn only_the_cloud_changed(
 
 /// The cloud-side twin of [`touched_since_last_sync`]: a remote edit
 /// that kept the byte count is only visible through the remote mtime
-/// the index recorded at the last transfer. A row without one (written
-/// before the provider reported it) cannot claim divergence here; the
-/// local check and the size comparison still apply.
+/// the index recorded at the last transfer. A row with no remote time
+/// vouches for nothing either: taken for "not touched", an edit in the
+/// cloud that kept the byte count would never come down. The pair is
+/// compared by content one time, and the planner of that download
+/// records the time of the cloud copy, so the next walk passes on the
+/// quick check.
+///
+/// `push-only` keeps the row as it is. Nothing comes down in that
+/// mode, and an upload whose bytes the cloud already holds writes no
+/// remote time: the row would never get one, and each scan would
+/// compare the pair again.
 fn remote_touched_since_last_sync(
     state_db: &DurableStateDb,
     local_path: &Path,
     remote: &RemoteEntry,
+    sync_mode: SyncMode,
 ) -> Result<bool, WalkError> {
     Ok(match state_db.sync_index(local_path)? {
         None => true,
-        Some(index) => {
-            index.remote_modified_at.is_some()
-                && !index.matches_remote(remote.size_bytes, remote.modified_at)
-        }
+        Some(index) if index.remote_modified_at.is_none() => sync_mode != SyncMode::PushOnly,
+        Some(index) => !index.matches_remote(remote.size_bytes, remote.modified_at),
     })
 }
 
@@ -2535,12 +2547,25 @@ mod tests {
             vec![(local.clone(), PendingIntentKind::Upload)]
         );
 
+        // The row as the planner records it for identical content: the
+        // time of the file here and the time of the cloud copy.
         let mtime = std::fs::symlink_metadata(&local)
+            .and_then(|m| m.modified())
+            .ok();
+        let cloud_mtime = std::fs::symlink_metadata(fixture.cloud_root.join("same.txt"))
             .and_then(|m| m.modified())
             .ok();
         fixture
             .state_db
-            .set_sync_index(&local, "hash-of-12345", 5, mtime, None, "op-1", ts(1))
+            .set_sync_index(
+                &local,
+                "hash-of-12345",
+                5,
+                mtime,
+                cloud_mtime,
+                "op-1",
+                ts(1),
+            )
             .expect("index row");
         fixture.run_walk(SyncMode::TwoWay);
         assert!(fixture.queued_kinds().is_empty());
@@ -3779,5 +3804,84 @@ mod tests {
         seed_synced_on_both_sides(&mut fixture, "notes/report.txt", b"synced");
         fixture.run_walk(SyncMode::TwoWay);
         assert_eq!(fixture.queued_kinds(), vec![]);
+    }
+
+    /// A file on both sides with one byte count. The row vouches for
+    /// the file of this device, and holds no time for the cloud copy,
+    /// which another device wrote again since.
+    fn seed_a_row_with_no_remote_time(fixture: &mut Fixture) -> PathBuf {
+        let path = fixture.local_root.join("notes/report.txt");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(&path, b"the version synced").expect("local");
+        let local_time = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let cloud_file = fixture.cloud_root.join("notes/report.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"edited in a cloud!").expect("cloud");
+        fixture
+            .state_db
+            .set_sync_index(
+                &path,
+                "hash-of-the-version-synced",
+                18,
+                local_time,
+                None,
+                "op",
+                ts(0) - std::time::Duration::from_secs(60),
+            )
+            .expect("index");
+        path
+    }
+
+    #[test]
+    fn a_row_with_no_remote_time_does_not_vouch_for_the_cloud_copy() {
+        // The sizes are equal, and the file of this device is what the
+        // row last saw. Only the content says that the cloud copy
+        // changed. Taken for "not touched", that edit never comes
+        // down.
+        for mode in [SyncMode::TwoWay, SyncMode::PullOnly] {
+            let mut fixture = Fixture::new();
+            let path = seed_a_row_with_no_remote_time(&mut fixture);
+            fixture.run_walk(mode);
+            assert_eq!(
+                fixture.queued_kinds(),
+                vec![(path, PendingIntentKind::Download)],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_gets_its_remote_time_from_the_compare_and_is_compared_no_second_time() {
+        let mut fixture = Fixture::new();
+        let path = seed_a_row_with_no_remote_time(&mut fixture);
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(fixture.queued_kinds().len(), 1);
+
+        // What the planner of that download writes when the content of
+        // the cloud copy is the content last synced: the time of the
+        // object. From then on the row vouches for the cloud copy.
+        let cloud_time = std::fs::metadata(fixture.cloud_root.join("notes/report.txt"))
+            .and_then(|metadata| metadata.modified())
+            .expect("the time of the cloud copy");
+        fixture
+            .state_db
+            .set_sync_index_remote_state(&path, cloud_time, "op")
+            .expect("the remote state of the row");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(fixture.queued_kinds(), vec![]);
+    }
+
+    #[test]
+    fn push_only_does_not_compare_a_row_with_no_remote_time_at_each_scan() {
+        // Nothing comes down in this mode, and an upload whose bytes
+        // the cloud holds writes no remote time. The row stays as it
+        // is, and a scan does not hash the pair again and again.
+        let mut fixture = Fixture::new();
+        seed_a_row_with_no_remote_time(&mut fixture);
+        let stats = fixture.run_walk(SyncMode::PushOnly);
+        assert_eq!(fixture.queued_kinds(), vec![]);
+        assert_eq!(stats.mirror_reverts, 0);
     }
 }

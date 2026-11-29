@@ -539,7 +539,11 @@ counted as "not touched" in the walk. An upload writes such a row
 when the file changed while it was sent. With equal byte counts the
 walk took the older version in the cloud for the file, and no later
 scan found it. A row with no local time now vouches for nothing, and
-the pair is compared by content one time.
+the pair is compared by content one time. A row with no time for the
+cloud copy gets the same reading in `two-way` and `pull-only`, so an
+edit in the cloud that kept the byte count comes down. `push-only`
+keeps the old reading: its row would never get that time, and each
+scan would compare the pair again (`core.md` E-91).
 
 Choices of this build that no decision fixed:
 
@@ -622,7 +626,7 @@ Verification of this build:
   session is in the trash of the account.
 - The soak, with the seed and the flags of the builds before: 12
   phases, 794 operations, 19 faults, no violation.
-- Open: `core.md` E-73, E-74, E-75, E-76, C6-15, P-26.
+- Open: `core.md` E-73, E-74, E-75, E-76, E-91, C6-15, P-26.
 
 ### The review of pull request #33
 
