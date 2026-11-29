@@ -379,7 +379,7 @@ fn start_guest(
                 );
                 thread::sleep(START_AGAIN_AFTER);
             }
-            Err(failure) if tried_again => {
+            Err(failure) if tried_again && !places::is_no_place(&failure) => {
                 return Err(Failure::new(format!(
                     "the second start failed too: {failure}"
                 )));
@@ -546,11 +546,18 @@ impl Run<'_> {
         let name = self.guest_name("shared");
         let started =
             start_guest(&claim, &name, self.paths, self.dir, Session::Run).and_then(|guest| {
-                guest.sh_ok(&format!(
+                let installed = guest.sh_ok(&format!(
                     "sudo installer -pkg '{}/{INSTALLER}' -target / && test -d '{APP_PATH}'",
                     guest_stage()
-                ))?;
-                Ok(guest)
+                ));
+                match installed {
+                    Ok(_) => Ok(guest),
+                    Err(failure) => {
+                        // Under the lock, like every stop of a guest.
+                        let _ = self.places.locked(|| guest.destroy());
+                        Err(failure)
+                    }
+                }
             });
         let mut guest = match started {
             Ok(guest) => guest,
@@ -588,6 +595,10 @@ impl Run<'_> {
         // A guest that `--keep` left runs in the place, so no later
         // scenario can have it.
         let mut kept: Option<String> = None;
+        // A wait that ended with no place is not repeated for each
+        // scenario that comes after: the run waited as long as it was
+        // told to.
+        let mut no_place: Option<String> = None;
         let results = scenarios
             .iter()
             .map(|scenario| {
@@ -597,6 +608,13 @@ impl Run<'_> {
                         format!(
                             "not run: `--keep` left the guest `{kept}` in the place of the fresh guests"
                         ),
+                        self.dir,
+                    );
+                }
+                if let Some(reason) = &no_place {
+                    return failed(
+                        scenario,
+                        format!("not run: an earlier scenario of the install got {reason}"),
                         self.dir,
                     );
                 }
@@ -610,11 +628,16 @@ impl Run<'_> {
                         }
                         result
                     }
-                    Err(failure) => failed(
-                        scenario,
-                        format!("the fresh guest did not come up: {failure}"),
-                        self.dir,
-                    ),
+                    Err(failure) => {
+                        if places::is_no_place(&failure) {
+                            no_place = Some(failure.message.clone());
+                        }
+                        failed(
+                            scenario,
+                            format!("the fresh guest did not come up: {failure}"),
+                            self.dir,
+                        )
+                    }
                 }
             })
             .collect();
@@ -856,7 +879,7 @@ pub fn manual_guest(
     }
     println!("[vm] the guest `{name}` runs with this build installed and the app started.");
     if internet {
-        println!("  it has a route to the Internet, for a test with a real cloud provider");
+        println!("  it has a route to the Internet, for a test that needs it");
     }
     if window {
         println!(
@@ -884,8 +907,11 @@ pub fn manual_guest(
 
 /// Stops and deletes every guest of this checkout: a manual guest, a
 /// guest that `--keep` left, and a guest of a run that was killed.
+/// Under the lock, like every stop of a guest.
 pub fn stop_guests(repo_root: &Path) -> Result<usize, Failure> {
-    places::delete_guests(&Tart, &Paths::new(repo_root)?.guest_name(""))
+    let paths = Paths::new(repo_root)?;
+    tart_places(&paths, places::DEFAULT_WAIT)?
+        .locked(|| places::delete_guests(&Tart, &paths.guest_name("")))
 }
 
 /// Stops and deletes the guests of this checkout, then the prepared

@@ -3,6 +3,7 @@
 //! scenario reads the menu and the Dashboard. The app reads the daemon
 //! on a timer, so each assertion waits for the next read.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use vapor_e2e::wait::{wait_for, wait_until};
@@ -156,6 +157,40 @@ const STEADY_FILE_MEGABYTES: u32 = 200;
 /// user for the whole of the work.
 const CLICK_EVERY: Duration = Duration::from_secs(5);
 
+/// The reason that the daemon gives for its pace while it counts a
+/// user at the device. It is the daemon's own text
+/// (`core/daemon/src/throttle.rs`), which no catalog holds.
+const USER_ACTIVITY_REASON: &str = "user activity is active";
+
+/// A person who uses the Mac: a click every few seconds, and what the
+/// daemon said of its pace meanwhile. A click on the sidebar item that
+/// is already selected changes nothing in the app, and macOS counts it
+/// as input like any other.
+#[derive(Default)]
+struct Person {
+    clicked: Option<Instant>,
+    reasons: BTreeSet<String>,
+}
+
+impl Person {
+    /// Clicks when a click is due, and notes the daemon's reason.
+    fn act(&mut self, ctx: &Ctx) -> Result<(), Failure> {
+        if self.clicked.is_none_or(|at| at.elapsed() >= CLICK_EVERY) {
+            ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW))?;
+            self.clicked = Some(Instant::now());
+        }
+        if let Some((_, reason)) = ctx.throttle() {
+            self.reasons.insert(reason);
+        }
+        Ok(())
+    }
+
+    /// Whether the daemon counted the clicks as a user at the device.
+    fn was_counted(&self) -> bool {
+        self.reasons.contains(USER_ACTIVITY_REASON)
+    }
+}
+
 /// Puts a file of `megabytes` and a small one into the local folder,
 /// and waits until the daemon has them queued.
 fn make_work(ctx: &Ctx, megabytes: u32) -> Result<(), Failure> {
@@ -227,26 +262,25 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.open_main_window()?;
     make_work(ctx, LARGE_FILE_MEGABYTES)?;
 
-    // A person who uses the Mac while the files sync. A click on the
-    // sidebar item that is already selected changes nothing in the
-    // app, and macOS counts it as input like any other.
     let label = ctx.copy.get("sync_state_throttled_label")?.to_string();
-    let mut clicked: Option<Instant> = None;
+    let mut person = Person::default();
     let mut last: Option<Node> = None;
     let seen = wait_for(
         STATUS_TIMEOUT,
         "the Dashboard to show the work as Throttled while clicks arrive",
         || {
-            if clicked.is_none_or(|at| at.elapsed() >= CLICK_EVERY) {
-                ctx.app().click(SIDEBAR_DASHBOARD, Some(MAIN_WINDOW)).ok()?;
-                clicked = Some(Instant::now());
+            // A click that fails ends the wait with its own reason.
+            if let Err(failure) = person.act(ctx) {
+                return Some(Err(failure));
             }
             last = ctx
                 .app()
                 .find(DASHBOARD_STATUS, Some(MAIN_WINDOW))
                 .ok()
                 .flatten();
-            last.clone().filter(|node| node.text().contains(&label))
+            last.clone()
+                .filter(|node| node.text().contains(&label))
+                .map(Ok)
         },
     )
     .map_err(|failure| {
@@ -255,12 +289,38 @@ fn throttled(ctx: &mut Ctx) -> Result<(), Failure> {
             ctx,
             Failure::new(format!("{failure}; the Dashboard last read \"{read}\"")),
         )
-    })?;
+    })??;
     ctx.note(format!(
         "while the files synced and clicks arrived the Dashboard showed: {}",
         seen.text()
     ));
     ctx.shot("throttled")?;
+
+    // A busy guest gives the same label with nobody at it. So the
+    // daemon must also have named the user as the reason for its pace.
+    wait_for(
+        PROCESS_TIMEOUT,
+        "the daemon to give a user at the device as the reason for its pace",
+        || {
+            if person.was_counted() {
+                return Some(Ok(()));
+            }
+            match person.act(ctx) {
+                Ok(()) => person.was_counted().then_some(Ok(())),
+                Err(failure) => Some(Err(failure)),
+            }
+        },
+    )
+    .map_err(|failure| {
+        Failure::new(format!(
+            "{failure}; the reasons it gave were {:?}",
+            person.reasons
+        ))
+    })??;
+    ctx.note(format!(
+        "the daemon's reasons for its pace while clicks arrived: {:?}",
+        person.reasons
+    ));
 
     expect_converged(ctx)
 }

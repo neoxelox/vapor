@@ -83,6 +83,9 @@ that catalog too, never from a sentence in the scenario.
    `vapor-vm.places.json` of who holds a place for a guest and who
    waits for one; and in Tart's store the image and the two prepared
    guests. Only the user can read the list: it names checkout paths.
+   The directory is the one that macOS gives the user (`getconf
+   DARWIN_USER_TEMP_DIR`), so a shell with another `TMPDIR` uses the
+   same two files.
 9. **No script of the repository runs Homebrew.** The contributor
    installs Tart by hand.
 
@@ -220,9 +223,11 @@ Every checkout on a Mac shares the two places. A run asks for the
 places that its scenarios need when it starts, and a manual guest asks
 for one. `tools/vm/src/places.rs` decides who gets a place:
 
-- **A free place goes at once to whoever asks.** When more processes
-  ask than places exist, the one that asked first gets the next place
-  that is given back. A manual guest waits in the same queue as a run.
+- **A free place goes at once to whoever asks.** Each place has a
+  queue of its own. When more than one process waits for a place, the
+  one that asked first gets it when it is given back. A process that
+  waits for one place does not take the other. A manual guest waits
+  in the same queue as a run.
 - **A run keeps its place** from its first guest in it to its last
   scenario for it, also in the moment between two fresh guests, when
   no guest of the run exists. It gives the place back when that group
@@ -246,7 +251,9 @@ for one. `tools/vm/src/places.rs` decides who gets a place:
   checkout, so a person knows where `./scripts/vm.sh --guest-stop`
   frees the place. A run whose own guest still runs in the place,
   because it could not stop it, does not wait: the start of its next
-  guest fails at once.
+  guest fails at once. A run that got no place for one scenario of
+  the install does not wait again for the ones after it: they are not
+  run, and the report says so.
 - **Tart's store has the last word.** A guest that runs in a place
   holds it, whoever started it and whatever the list says. A list that
   does not parse counts as empty, and the harness says so in one line.
@@ -266,10 +273,12 @@ that a guest of another checkout stopped, and for the two guests of
 one run that started in the same moment. The same start worked a
 moment later. So the harness starts and stops one guest at a time,
 and it tries a start that still meets the error one more time after
-5 seconds, with a printed line: a person, or a harness that is not up
-to date, can stop a guest outside that order. A start that fails for
-any other reason, or two times, fails the scenario with the last
-lines that Tart printed. The cause inside the framework is not known
+5 seconds, with a printed line. Four things still stop a guest
+outside that order: a person, `./scripts/clean.sh`, a harness that is
+not up to date, and a run that ends in a panic. A start that fails for
+any other reason, or two times, fails the scenario. When the
+`tart run` of the guest ended, the failure quotes the last lines that
+Tart printed for that try. The cause inside the framework is not known
 (`docs/tasks/macos.md`).
 
 **Next to an older harness.** A checkout that is not up to date with
@@ -315,8 +324,8 @@ fails, as a scenario of the app does behind a default manual guest
 longer). Stop a manual guest as soon as its work is done.
 
 With `--internet`, the guest is on Tart's shared network and reaches
-the Internet through the host. It is for a test with a real cloud
-provider, such as a Google Drive sign-in with the dedicated test
+the Internet through the host. It is for a test that needs the
+Internet, such as a Google Drive sign-in with the dedicated test
 account. The guest can then also reach the local network of the host.
 Without the option the guest stays on the host-only network.
 A change to the Google Drive provider is checked this way with the
@@ -417,7 +426,9 @@ its pace like this:
 - **A person at the Mac.** The scenario keeps the real inputs and
   clicks every few seconds while the work lasts. `V26` does this, on
   the sidebar item that is already selected, and must read
-  "Throttled".
+  "Throttled". A busy guest gives that label with nobody at it, so
+  `V26` also needs the daemon to name the user as the reason for its
+  pace ("user activity is active") at least one time.
 
 When the label is not the expected one, the failure also gives the
 throttle state and the reason of the daemon, because the app shows the
@@ -458,8 +469,9 @@ pace that the daemon reports.
 - **The idle pace on real inputs.** A daemon that reads the guest
   itself gives `throttled` for causes that no scenario controls, so
   the scenario of the idle pace gives it neutral inputs (see "The pace
-  of the daemon in a guest"). What the daemon makes of real inputs is
-  proven in Tier 1 and Tier E2E.
+  of the daemon in a guest"). Tier 1 and Tier E2E prove what the
+  daemon makes of inputs that a test gives it. `V26` is the one
+  scenario on the real inputs of a Mac.
 - **Another macOS.** The tier tests on the newest macOS that Tart has
   an image for. The minimum that Vapor supports is not tested.
 

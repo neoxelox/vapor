@@ -357,7 +357,9 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       cause inside Apple's framework is not known. Start two guests of
       one checkout in the same moment many times, and find what the
       framework cannot do at one time. Then the second try can go, or
-      the lock can be shorter than a whole start.
+      the lock can be shorter than a whole start. `./scripts/clean.sh`
+      still stops the guests of its checkout with `tart` and with no
+      lock, and so does a run that ends in a panic.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

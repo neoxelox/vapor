@@ -351,7 +351,7 @@ impl<'a> Ctx<'a> {
     /// A guest is not an idle Mac. A click of the driver is input, one
     /// busy core of its four is above the daemon's default CPU
     /// ceiling, and after a resume macOS runs the maintenance work
-    /// that was due. Each of these gives the pace of `Throttled`.
+    /// that was due. Each of these can give the pace of `Throttled`.
     /// `vapor service install` carries the variable that pins the
     /// inputs from its own environment into the service definition,
     /// for a harness. The definition goes with the service at the

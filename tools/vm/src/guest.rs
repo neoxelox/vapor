@@ -57,6 +57,9 @@ pub struct Guest {
     stage: PathBuf,
     results: PathBuf,
     session: Session,
+    /// How long Tart's log was when this start began. A second try of
+    /// a start adds to the log of the first.
+    log_before: u64,
 }
 
 impl Guest {
@@ -76,6 +79,7 @@ impl Guest {
             stage: stage.to_path_buf(),
             results: results.to_path_buf(),
             session,
+            log_before: 0,
         };
         if let Err(failure) = guest.boot() {
             // A VM that never came up must not stay behind.
@@ -92,6 +96,7 @@ impl Guest {
 
     fn boot(&mut self) -> Result<(), Failure> {
         let log = self.tart_log();
+        self.log_before = fs::metadata(&log).map_or(0, |log| log.len());
         let shares = [
             Share {
                 name: STAGE_SHARE,
@@ -162,13 +167,12 @@ impl Guest {
             },
         );
         if let Some(status) = exited {
-            // The reason is in what Tart printed, so the failure
-            // quotes its last lines.
+            // The reason is in what Tart printed for this start, so
+            // the failure quotes its last lines.
             let log = self.tart_log();
-            let printed = fs::read_to_string(&log).unwrap_or_default();
             return Err(Failure::new(format!(
                 "tart stopped before the guest `{name}` came up ({status}): {}; see {}",
-                last_lines(&printed, 3),
+                last_lines(&printed_since(&log, self.log_before), 3),
                 log.display()
             )));
         }
@@ -280,6 +284,13 @@ impl Guest {
     }
 }
 
+/// What `log` holds after its first `before` bytes.
+fn printed_since(log: &Path, before: u64) -> String {
+    let bytes = fs::read(log).unwrap_or_default();
+    let from = usize::try_from(before).map_or(bytes.len(), |before| before.min(bytes.len()));
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
+}
+
 /// The last `count` lines of `text` that are not empty, on one line.
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text
@@ -317,5 +328,24 @@ mod tests {
         );
         assert_eq!(last_lines("only this\n", 3), "only this");
         assert_eq!(last_lines("\n \n", 3), "it printed nothing");
+    }
+
+    #[test]
+    fn a_second_try_quotes_only_what_tart_printed_for_it() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let log = directory.path().join("guest.tart.log");
+        let first = "restoring VM state from a snapshot...\nError: the first try failed\n";
+        fs::write(&log, first).expect("the first try is written");
+        let before = fs::metadata(&log).expect("the log exists").len();
+        fs::write(&log, format!("{first}resuming VM...\n")).expect("the second try is added");
+
+        assert_eq!(
+            last_lines(&printed_since(&log, before), 3),
+            "resuming VM..."
+        );
+        // A log that is shorter than it was, or missing, quotes nothing
+        // of an earlier try.
+        assert_eq!(printed_since(&log, 10_000), "");
+        assert_eq!(printed_since(&directory.path().join("none.log"), 0), "");
     }
 }

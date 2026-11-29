@@ -38,6 +38,16 @@ use crate::tart::{MAX_MACOS_GUESTS, Store, VM_PREFIX, Vm};
 /// guest, and a VM of someone else do not.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(600);
 
+/// The start of the failure of a wait that ended with no place.
+const NO_PLACE: &str = "no place for the guest";
+
+/// Whether `failure` is a wait for a place that ended with none, and
+/// not a guest that had its place and did not start. A run that got
+/// no place for one guest does not wait again for the next one.
+pub fn is_no_place(failure: &Failure) -> bool {
+    failure.message.starts_with(NO_PLACE)
+}
+
 /// How often a process that waits looks again.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -57,7 +67,7 @@ const LIST_FILE: &str = "vapor-vm.places.json";
 /// network address of the prepared guest it came from, and two VMs
 /// with one address cannot run together, so each place has a prepared
 /// guest of its own and holds one clone at a time.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
     /// The guest that the scenarios of the installed app share, and
@@ -206,8 +216,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn order(&self) -> (u64, u32) {
-        (self.asked, self.owner.pid)
+    /// The turn of the entry. No two entries have the same one: a
+    /// process has one entry for each place.
+    fn order(&self) -> (u64, u32, Place) {
+        (self.asked, self.owner.pid, self.place)
     }
 }
 
@@ -227,7 +239,7 @@ impl Files {
     /// The user's temporary directory: one place for every checkout
     /// on the machine, and outside every repository.
     pub fn of_this_user() -> Self {
-        Self::in_directory(&std::env::temp_dir())
+        Self::in_directory(&user_temp_dir())
     }
 
     pub fn in_directory(directory: &Path) -> Self {
@@ -236,6 +248,22 @@ impl Files {
             list: directory.join(LIST_FILE),
         }
     }
+}
+
+/// The temporary directory that macOS gives the user. Every process
+/// of the user gets the same one, whatever its `TMPDIR` says: a shell
+/// with another `TMPDIR` would else have a lock and a list of its own,
+/// and its guests would start next to those of every other process.
+fn user_temp_dir() -> PathBuf {
+    Command::new("getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|directory| !directory.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
 /// The lock, and the list as it was read under it.
@@ -403,10 +431,11 @@ impl<S: Store, P: Processes> Places<S, P> {
         })
     }
 
-    /// Takes the lock, and says so when that is slow. A process of
-    /// this harness holds the lock for seconds, so a long wait has
-    /// another cause, and a person who looks at a silent run needs to
-    /// know which ones there are.
+    /// Takes the lock, and says so when that is slow. This harness
+    /// holds the lock for seconds, in another process or in the other
+    /// thread of this one, so a long wait has another cause, and a
+    /// person who looks at a silent run needs to know which ones there
+    /// are.
     fn take(&self, lock: &File) -> std::io::Result<()> {
         let started = Instant::now();
         while started.elapsed() < LOCK_QUIET {
@@ -418,7 +447,7 @@ impl<S: Store, P: Processes> Places<S, P> {
         }
         if !self.said_lock_is_slow.swap(true, Ordering::Relaxed) {
             println!(
-                "[vm] another process of the tier has the lock of Tart's store for more than {}s. A start or a stop of a guest takes seconds. A setup that prepares guests, a guest that does not come up, or the harness of a checkout that is not up to date, which keeps the lock while it waits for a place, takes longer. This process goes on when the lock is free",
+                "[vm] the lock of Tart's store is taken for more than {}s. A start or a stop of a guest takes seconds. A setup that prepares guests, a guest that does not come up, or the harness of a checkout that is not up to date, which keeps the lock while it waits for a place, takes longer. The wait goes on until the lock is free",
                 LOCK_QUIET.as_secs()
             );
         }
@@ -631,7 +660,7 @@ fn blocker(
         .iter()
         .find(|entry| entry.owner == *me && entry.place == place);
     let holds = mine.is_some_and(|entry| entry.holds);
-    let my_turn = mine.map_or((u64::MAX, me.pid), Entry::order);
+    let my_turn = mine.map_or((u64::MAX, me.pid, place), Entry::order);
     let of_a_run = |entry: &Entry| entry.owner != *me && alive.maybe(&entry.owner);
     // A run ends on its own, so a wait behind one needs no limit. That
     // holds only for a process that is known to run.
@@ -732,13 +761,18 @@ fn blocker(
         .iter()
         .any(|vm| vm.is_ours() && Place::of(&vm.name) == Some(other));
     // A process that holds the other place starts its guest there in a
-    // moment, and so does one that waits for it and asked earlier.
+    // moment, and so does one that waits for it and asked earlier. Two
+    // processes that each hold a place must not keep the last room for
+    // each other: there the one that asked first goes first.
     let starts_soon = (!other_runs)
         .then(|| {
             list.entries.iter().find(|entry| {
-                entry.place == other
-                    && alive.maybe(&entry.owner)
-                    && (entry.holds || (!holds && entry.owner != *me && entry.order() < my_turn))
+                let goes_first = if entry.holds {
+                    !holds || entry.order() < my_turn
+                } else {
+                    !holds && entry.owner != *me && entry.order() < my_turn
+                };
+                entry.place == other && alive.maybe(&entry.owner) && goes_first
             })
         })
         .flatten();
@@ -881,13 +915,13 @@ impl<S: Store, P: Processes> Claim<'_, S, P> {
             };
             if blocker.ends == Ends::Never {
                 return Err(Failure::new(format!(
-                    "no place for the guest `{name}`: {}",
+                    "{NO_PLACE} `{name}`: {}",
                     blocker.text
                 )));
             }
             if patience.is_over(blocker.ends == Ends::Alone, Instant::now()) {
                 return Err(Failure::new(format!(
-                    "no place for the guest `{name}` after {}s: {}. `--wait <seconds>` waits longer",
+                    "{NO_PLACE} `{name}` after {}s: {}. `--wait <seconds>` waits longer",
                     self.places.wait.as_secs(),
                     blocker.text
                 )));
@@ -1035,6 +1069,11 @@ mod tests {
 
         /// A process of the harness that works for `checkout`.
         fn process(&self, pid: u32, checkout: &str) -> TestPlaces<'_> {
+            self.process_that_waits(pid, checkout, DEFAULT_WAIT)
+        }
+
+        /// The same, with its own limit for a wait.
+        fn process_that_waits(&self, pid: u32, checkout: &str, wait: Duration) -> TestPlaces<'_> {
             self.running
                 .0
                 .borrow_mut()
@@ -1045,7 +1084,7 @@ mod tests {
                 self.files(),
                 Path::new(checkout),
                 pid,
-                DEFAULT_WAIT,
+                wait,
             )
             .expect("the process is listed")
         }
@@ -1391,6 +1430,65 @@ mod tests {
         // A Linux VM does not count.
         mac.store.linux.borrow_mut().push("my-own-vm".to_string());
         assert_eq!(look(&fresh, "vapor-vm-aaaaaaaa-run-1-1-v01"), Look::Cloned);
+    }
+
+    #[test]
+    fn two_runs_that_each_hold_a_place_do_not_keep_the_last_room_for_each_other() {
+        let mac = Mac::new();
+        // A macOS VM of someone else runs, so one more guest can start.
+        mac.store.add("my-own-vm", "running");
+        let (first, second) = (mac.process(1, "/work/a"), mac.process(2, "/work/b"));
+        // Each run holds its place and has no guest at this moment: one
+        // is between two fresh guests, the other starts its guest again.
+        let fresh = first.ask_at(Place::Fresh, 10).expect("asks");
+        mac.store.linux.borrow_mut().push("my-own-vm".to_string());
+        assert_eq!(look(&fresh, "vapor-vm-aaaaaaaa-run-1-1-v01"), Look::Cloned);
+        let shared = second.ask_at(Place::Shared, 20).expect("asks");
+        assert_eq!(
+            look(&shared, "vapor-vm-bbbbbbbb-run-1-2-shared"),
+            Look::Cloned
+        );
+        for guest in mac.store.names() {
+            if guest != "my-own-vm" {
+                mac.store.delete(&guest).expect("deleted");
+            }
+        }
+        mac.store.linux.borrow_mut().clear();
+
+        // The run that asked later waits for the one that asked first,
+        // and that one goes: the room is not lost to both.
+        let waiting = look(&shared, "vapor-vm-bbbbbbbb-run-1-2-shared");
+        assert!(waits(&waiting).text.contains("starts now"));
+        assert_eq!(look(&fresh, "vapor-vm-aaaaaaaa-run-1-1-v02"), Look::Cloned);
+    }
+
+    #[test]
+    fn a_wait_that_ended_with_no_place_is_told_from_a_start_that_failed() {
+        let mac = Mac::new();
+        mac.store.add("vapor-vm-aaaaaaaa-manual2-1-1", "running");
+        // This run does not wait behind a guest that no run owns.
+        let run = mac.process_that_waits(2, "/work/b", Duration::ZERO);
+
+        let fresh = run.ask_at(Place::Fresh, 10).expect("asks");
+        let failure = fresh
+            .start(SOURCE, "vapor-vm-bbbbbbbb-run-1-2-v01", || Ok(()))
+            .expect_err("no place");
+        assert!(is_no_place(&failure), "{failure}");
+        assert!(failure.message.contains("vapor-vm-aaaaaaaa-manual2-1-1"));
+
+        // A guest that had its place and did not come up is another
+        // failure: the next guest of the run gets its try.
+        let shared = run.ask_at(Place::Shared, 10).expect("asks");
+        let failure = shared
+            .start(
+                SOURCE,
+                "vapor-vm-bbbbbbbb-run-1-2-shared",
+                || -> Result<(), Failure> {
+                    Err(Failure::new("tart stopped before the guest came up"))
+                },
+            )
+            .expect_err("the start fails");
+        assert!(!is_no_place(&failure));
     }
 
     #[test]

@@ -126,7 +126,7 @@ hang.
 ./scripts/vm.sh --guest [--skip-build]
 ./scripts/vm.sh --guest --window     # only when a person asks to try it by hand
 ./scripts/vm.sh --guest --second     # in the place of the fresh guests, for a long session
-./scripts/vm.sh --guest --internet   # with a route to the Internet, for a real cloud provider
+./scripts/vm.sh --guest --internet   # with a route to the Internet, for a test that needs it
 ```
 
 With `--window` the screen of the guest shows in a window on the
@@ -164,8 +164,9 @@ for the place and then fails, so stop the guest as soon as its work is
 done.
 
 With `--internet` the guest has a route to the Internet. Use it only
-to test a real cloud provider, and only with the dedicated test
-account, never with the owner's own. Start one whenever a change to
+for a test that needs the Internet, such as a real cloud provider. A
+cloud provider gets the dedicated test account only, never the
+owner's own. Start one whenever a change to
 the Google Drive provider needs its check, with no question to the
 owner (`AGENTS.md` §10.1). The first sign-in of an account needs a person: start the guest
 with `--window` too, say that the window is up, and let the owner sign
