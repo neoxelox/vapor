@@ -1,0 +1,284 @@
+# The third round on the core and the CLI before the Mac app
+
+Status: agreed. The first build is of 2026-11-26, and the build of
+the decisions of round 1 is of 2026-11-29. D8 of round 2 is agreed and
+not built yet (`docs/tasks/core.md` E-60). The open points wait for
+the owner.
+
+## Goal
+
+The owner asked again for the open tasks of the core, the daemon, and
+the runtime, so that the core and the CLI are fast, efficient, and
+robust before the Mac app work starts, because the app is mostly a
+front end for the `vapor` CLI (owner, 2026-11-26). The work is one
+branch, `feat/core-runtime-tasks`.
+
+The owner gave the goal and no rulings on the way. This round built
+the tasks that lose data or stop a profile first, then the tasks that
+a user or the app meets each day. Each place where the work had more
+than one reasonable answer is under Open points, with the choice that
+was built. Until the owner answers, the built choice stands. The tasks
+that need a design were not built. Their questions are under Design
+round 1, and none of them is a decision.
+
+## Facts
+
+- `docs/tasks/core.md` and `docs/tasks/cli.md` held about 55 open
+  tasks. Windows and Linux tasks stay closed until the owner opens
+  those surfaces (`docs/tasks/README.md`).
+- The rules that could not move: a deletion propagates on the evidence
+  of the sync index only, keep-both in `two-way`, no provider I/O and
+  no file content on the tick thread, no migration of the state
+  database before GA, and no network in a test (`AGENTS.md` §3 to §5,
+  §9.1).
+- A disk image mounted at a folder of the local root and then
+  unmounted lost data on the base build (`3b87f25`). Scenario S88
+  mounts an image over a folder that holds one synced file. The scan
+  that follows reads the hidden file as deleted on this device and
+  removes it from the cloud folder.
+- A wait of the planner added one to `attempt_count` at each look. A
+  queue row above 10 000 cannot be read, and the lease of the queue
+  then fails for the whole profile. At one look each 3 seconds that is
+  8 hours (`docs/tasks/core.md`, the former E-46).
+- The scan of `vapor reconcile` held every other piece of work of the
+  profile until it ended, for 60 seconds at most. The same wait serves
+  a start, where the scan finds what the last run held in memory only.
+- No command changed the folders, the provider, or the mode of one
+  profile of the `profiles` list. `vapor config set` sets the
+  top-level value, which a profile with its own value does not take.
+
+## What was built
+
+By what a user or the app notices. The detail of each item is in the
+document that owns it.
+
+1. **A disk mounted inside a sync folder is left out of sync.** A
+   folder on another volume than the local root syncs in no direction.
+   Nothing on the disk is sent, and nothing from the cloud is written
+   onto it. When the disk leaves, no file is deleted, and the folder
+   syncs again (`data-flow.md` §Directory and symlink semantics,
+   `docs/product/what-syncs.md`).
+2. **A long wait no longer stops a profile.** A wait of the planner
+   has its own count (`wait_count`, state schema 11) and uses none of
+   the retries of an intent. A wait that goes on is looked at half as
+   often after each 50 looks, down to one look in 5 minutes. Status
+   still lists it as blocked, with its reason, after 5 tries of either
+   kind.
+3. **A scan that the user asks for holds no other work.** A file that
+   changes while `vapor reconcile` or Sync now walks syncs next to the
+   scan. The scan after a change of the ignore rules holds nothing
+   either. The scan of a start still holds the rest (`data-flow.md`
+   §Queue priority and the reconcile boost).
+4. **`vapor profiles set <id>`** changes the folders, the provider, or
+   the mode of one profile, with the flags of `vapor profiles add`. It
+   refuses what `add` refuses, and it writes nothing when the profile
+   has the values already. `vapor config set` names the command when a
+   profile keeps its own value, and `vapor config get` says on stderr
+   when the value is in the entries of the profiles
+   (`docs/product/configuration.md`).
+5. **A profile that changes to `pull-only` drops the renames that it
+   still owed the cloud.** Before, the scan left the names of such a
+   rename out of the comparison for as long as the record was there.
+6. **The throttle has a property test.** Of two readings of the
+   device where the second is at least as bad in every condition, the
+   second never gives a wider state or a wider cap
+   (`docs/architecture/testing-strategy.md`).
+
+One task was measured and not changed: at a start the engine reads the
+ids of 100 000 synced files and 5 000 folders and hands them to the
+provider in 45 ms to 50 ms (a release build on the contributor Mac,
+with a soak on the host). What the Google Drive provider does with the
+list is still to measure (`docs/tasks/core.md` E-53).
+
+## Verification
+
+- Tier 1: `./scripts/test.sh`, green on the contributor Mac. Each fix
+  has a test that fails without it: the gate of the planner and the
+  hidden rows of the walk for item 1, the pull-only start for item 5,
+  and the scan for item 3 were each checked by taking the fix out.
+- Tier E2E: `./scripts/e2e.sh`, 86 scenarios pass and 2 are skipped on
+  the contributor Mac. S88 (a disk image mounted inside the local
+  root) and S89 (`vapor profiles set`) are new. Run against the
+  binaries of the base commit (`3b87f25`), S88 fails with "the file
+  that the disk hides was removed from the cloud", and S89 fails
+  because the command does not exist. Both pass on this build.
+- The throttle property passes 20 000 cases.
+- The soak: `./scripts/soak.sh --seed 4217 --duration 15m --faults all
+  --throttle walk`, the seed of the two rounds before, on the final
+  tree: 12 phases, 794 operations, 19 faults, no violation.
+- Not run: Tier VM (no file of the app or of the installer changed),
+  and Google Drive with the test account. No file under
+  `core/providers` changed, and the engine reads a listing and a feed
+  as before. What changed next to them: a scan that the user asks for
+  runs next to other work, as the daily scan already does, and a wait
+  that goes on asks for its listing less often.
+
+## Open points
+
+Each one is a choice that the build made with no ruling. The first
+option of each is what is built.
+
+1. **A disk mounted inside the local root.** Built: it does not sync.
+   The check holds no state, and it is safe for every order of mount,
+   unmount, and scan. The other way: sync the disk while it is
+   mounted, and wait for it while it is away, as a sync root is waited
+   for. That needs a record of each mount point and an identity for
+   the disk, so that another disk at the same folder is not taken for
+   the first one. Settled by D1: the built choice stays.
+2. **Which scans hold other work.** Built: the scan of a start, the
+   scan after a sync root came back or was attached again, and the
+   scan after an answer about a file where the other side has a
+   folder. A scan that the user asks for and the scan after a change
+   of the ignore rules hold nothing. D3 added: the scan of a start
+   after a stop in order holds nothing either.
+3. **What a long wait costs.** Built: the delay of a wait doubles
+   after each 50 looks, up to 5 minutes. A folder removal that waits
+   for thousands of entries to leave can then end up to 5 minutes
+   after the last entry left. The numbers are fixed, where the owner
+   asked for measured limits (owner, 2026-11-14).
+4. **The shape of `vapor profiles set`.** Built: the flags of `add`
+   (`--provider`, `--local`, `--cloud`, `--mode`), all in one write.
+   The other way was `set <id> <key> <value>`, one key for each call:
+   a change of the provider and of the cloud folder then passes
+   through a profile that names a folder of the wrong provider.
+5. **A one-way mode set by `vapor profiles set`** is not confirmed on
+   the terminal. The command prints the warning, and the daemon asks
+   before the profile runs, as after `vapor config set syncMode`.
+   `vapor profiles add` asks on a terminal.
+6. **A change by `vapor profiles set` needs a restart for a profile
+   that runs.** That is open point 1 of
+   `2026-11-24-core-cli-strengthening.md`, and question Q2 below.
+   Settled by D2: the change applies with no restart.
+7. **A rename that a profile owed the cloud is dropped in
+   `pull-only`.** The cloud's name then stands, and the mirror moves
+   the entry on this device to it. In `push-only` the record stays and
+   the move is made.
+
+## Design round 1, 2026-11-26
+
+Sent to the owner on 2026-11-26. The recommendation of each question
+is in brackets. The owner took every recommendation on 2026-11-29; the
+decisions are under the table.
+
+| # | Question | Recommendation |
+|---|---|---|
+| Q1 | A disk mounted inside a sync folder does not sync (open point 1). Keep that? | Yes. It is one rule with no state, and no order of events loses a file. A disk that must sync gets a profile of its own, with the disk as the local root. |
+| Q2 | Does a change of the folders, the provider, or the mode of one profile apply with no restart of the daemon (`cli.md` L1-10)? | Yes. The daemon ends the runtime of that profile and composes it again, as it does for `disable` and `enable`. A path that an editor saved half-typed names a folder that the profile did not adopt, so the profile holds with a question and nothing is created or deleted. |
+| Q3 | Does the start of a profile hold all other work behind its scan (`core.md` E-45)? | Only after a stop that was not clean. The daemon writes a mark at a clean stop, and a start that finds the mark holds nothing. |
+| Q4 | Two Google Drive profiles that share a local folder, with one cloud folder inside the other (`core.md` E-12): refuse the pair? | Yes, at the start of the second profile. The provider gives the ids of the folders above a cloud root, and a root whose chain holds the other root is refused, as the `filesystem` provider refuses such a pair by path. |
+| Q5 | A trash for the cloud side of the `filesystem` provider (`core.md` P-19): build it now? | Yes. Since the mass-delete guard is gone, a removal that syncs to such a cloud folder has no undo. A hidden trash folder in the cloud root, kept for `trash.retentionDays`. |
+| Q6 | `vapor run` on a build with no Developer ID cannot read the sign-in (`core.md` PL-8). Which fix? | `vapor run` starts the `vapord` next to it. One binary then writes and reads the keychain item, and no second item has to be kept in step. |
+| Q7 | The second of two Google Drive files with one name (`core.md` P-1): give it a local name of its own? | No. The question that names the file is enough, and an alias adds a name that exists on one device only. |
+
+### Decisions of round 1, 2026-11-29
+
+| # | Decision |
+|---|---|
+| D1 | A disk mounted inside a sync folder does not sync, in either direction. A disk that must sync gets a profile of its own, with the disk as the local root (owner, 2026-11-29). This settles open point 1. |
+| D2 | A change of the folders, the provider, or the mode of one profile applies with no restart of the daemon. The daemon ends the runtime of that one profile and composes it again, as it does for `disable` and `enable` (owner, 2026-11-29). This replaces the built choice of open point 1 of `2026-11-24-core-cli-strengthening.md`, and of open point 12 there. |
+| D3 | The start of a profile holds all other work behind its scan only after a stop that was not clean. The daemon writes a mark at a clean stop, and a start that finds the mark holds nothing (owner, 2026-11-29). |
+| D4 | Two Google Drive profiles that share a local folder are refused when the cloud folder of one is the cloud folder of the other, or inside it. The check runs at the start of the second profile, by the ids of the folders above each cloud root (owner, 2026-11-29). |
+| D5 | The cloud side of the `filesystem` provider gets a trash: a hidden folder in the cloud root that keeps what a deletion removes there, for `trash.retentionDays` (owner, 2026-11-29). |
+| D6 | `vapor run` starts the `vapord` next to it, so one binary writes and reads the keychain item (owner, 2026-11-29). |
+| D7 | The second of two Google Drive files with one name in one folder gets no local name of its own. The `unsyncable-name` question that names the file stays as the answer (owner, 2026-11-29). |
+
+## What the decisions of round 1 built, 2026-11-29
+
+D1 was built in the first round, and D7 builds nothing: the task that
+asked for a local name is closed.
+
+- **D2.** A profile whose folders, provider, or mode changed in
+  `vapor.json` ends and is composed again in the daemon that runs.
+  Every runtime on a definition that the file no longer has ends in
+  the same step, so the rule "no profile starts while another one
+  waits for a restart" is gone with the restart. `deviceId` is the one
+  key that still waits for a restart. A profile that gets another
+  folder holds behind the question about its root, makes no folder,
+  and deletes nothing (`data-flow.md` §Multi-profile watch
+  coordination, `docs/product/configuration.md`).
+- **D3.** A runtime that ends in order writes a mark into its state
+  database after its last flush. The start that finds the mark takes
+  it away and holds nothing behind its scan. A profile that is
+  disabled and enabled, and one that D2 composes again, start that
+  way.
+- **D4.** A provider reports the ids of the folders on the way to its
+  cloud root (`Provider::root_ancestry`; Google Drive remembers them
+  from the walk that finds the root). After each tick the daemon holds
+  the later of two profiles on one local folder when the root of one
+  is in the list of the other. The profile is composed and judged
+  again at the next change of the profile set.
+- **D5.** A deletion on the `filesystem` provider moves the file to
+  `.vapor/cloud-trash/<UTC day>/<path>` in the cloud root. The engine
+  passes the `trash` settings to the provider
+  (`Provider::set_deleted_retention`): the retention, or nothing when
+  the user turned the trash off. The provider removes a day that is
+  past the retention, at most one time an hour.
+- **D6.** `vapor run` becomes the `vapord` next to the CLI (`exec` on
+  Unix). A CLI with no `vapord` next to it runs the daemon in its own
+  process, as before.
+
+Verification of this build:
+
+- Tier 1 is green. Each decision has a test that fails without it;
+  the five tests that asserted the rule before D2 now assert D2.
+- Tier E2E: S89 now proves D2 through the real binaries, S90 is new
+  for D5, and S22 uses `deviceId` as the key that needs a restart. On
+  the final tree 87 scenarios pass and 2 are skipped on the
+  contributor Mac. S88, S89, and S90 fail with the binaries of the
+  base commit (`3b87f25`).
+- The soak, with the seed and the flags of the first build, on the
+  final tree: 12 phases, 794 operations, 19 faults, no violation.
+- Tier VM: V24 and V25 changed with D2 and pass in a guest with the
+  installed build. V24 no longer restarts the daemon after `vapor
+  config set syncMode`; V25 uses `deviceId`.
+- Google Drive with the test account, in a manual guest with the
+  Internet (D4). A second profile on the local folder of the first
+  one, with its cloud folder inside the cloud folder of the first, was
+  held with the reason, and no file was copied. A third profile on the
+  same local folder with a cloud folder apart ran. A profile on
+  another local folder with the same cloud folder ran and got the file
+  of the first one. The daemon log held no `ERROR` line. The folder of
+  the session is in the trash of the account.
+
+Choices of this build that wait for the owner, as open points 8 to
+12:
+
+8. **Where the trash of a cloud folder is, and what it does not do.**
+   Built: one folder for each UTC day under `.vapor/cloud-trash`, with
+   the path that the file had. `vapor trash` neither lists nor
+   restores it; the user moves a file out by hand. It holds its room
+   on the volume until the retention ends (`core.md` P-23).
+9. **Which profile of a pair is held, and when.** Built: the later one
+   in the order of the file, after the tick in which both roots are
+   known. The later profile can run for one tick before that.
+10. **A new cloud folder path asks before the folder is made.** Built:
+    a profile that adopted a cloud folder reads another path that does
+    not exist as a root that is missing, and asks (`core.md` E-60).
+11. **What a profile keeps of its old local folder.** Built: nothing
+    is dropped when the local folder of a profile changes (`core.md`
+    E-59).
+12. **`vapor run` with no `vapord` next to it** runs the daemon in its
+    own process. The other way is to refuse.
+
+## Round 2, 2026-11-29
+
+One question, after the run with the test account showed open point
+10: when `vapor profiles set --cloud` names a path that does not
+exist, does Vapor make and adopt the folder with no question? The
+recommendation was yes, and the owner took it.
+
+| # | Decision |
+|---|---|
+| D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. |
+
+## Not done
+
+What is still open is in the task files. The larger items: the
+requests that the check of the cloud root costs on Google Drive
+(P-17), Google Drive speed for small files (P-9), what is left of the
+check for a replaced version (P-12), the rename tasks (E-48, E-49,
+E-52, E-55, P-15, P-16, P-20, P-21), two devices that send one new
+file at the same moment (P-22), what is left of the small-file speed
+(E-31), latency in the perf gate (PT-3), and the test and tool tasks
+(CT-3, CT-4, CT-9 to CT-13, T-16, TR-8, PT-1, PT-2, D-1). This round
+added E-56 to E-60, P-23, PL-11, and L1-11.

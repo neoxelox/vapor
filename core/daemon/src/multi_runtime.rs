@@ -102,6 +102,11 @@ struct ProfileSlot {
     /// otherwise start from the shortest wait every time, and each
     /// attempt opens a database and builds a filter on the tick thread.
     relapse: Option<Relapse>,
+    /// The profile is held because its cloud folder and the cloud
+    /// folder of another profile on the same local folder are one
+    /// folder, or one is inside the other. The next change of the
+    /// profile set composes it again, and it is judged again.
+    refused_as_neighbour: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,14 +123,15 @@ struct Relapse {
     forgiven_at: Instant,
 }
 
-/// What a change of the profile set came to.
+/// Why the runtime of a profile ends while the daemon runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Reshape {
-    /// The profiles that run are the ones the configuration names.
-    Applied,
-    /// A profile that runs has other folders, another provider, or
-    /// another mode in the file than the ones it was composed with.
-    NeedsRestart,
+enum Retirement {
+    /// The configuration no longer names the profile, or names it
+    /// disabled.
+    Left,
+    /// The configuration gives the profile other folders, another
+    /// provider, or another mode. It is composed again from them.
+    Changed,
 }
 
 /// Whether `wanted` is the profile that `running` was composed from. A
@@ -657,17 +663,16 @@ impl MultiProfileRuntime {
     /// configuration names now. A profile with the definition it was
     /// composed from stays as it is, and takes a new name. One the set
     /// no longer names, or names disabled, ends. One that is new is
-    /// composed. A profile that runs and whose definition changed keeps
-    /// running as it was composed: that change waits for a restart, and
-    /// the answer says so.
+    /// composed. A profile whose folders, provider, or mode changed
+    /// ends and is composed again from the new ones, and the other
+    /// profiles go on meanwhile.
     ///
-    /// While one profile runs on a definition that the file no longer
-    /// has, no profile starts. The file says which profiles may run
-    /// next to each other (a one-way profile and another profile on
-    /// one folder may not), and it says so for the set it names, which
-    /// is not the set that runs. A profile that the file now allows
-    /// could start next to the old folders of the one that waits.
-    fn reshape_profiles(&mut self, set: crate::profiles::ProfileSet, now: SystemTime) -> Reshape {
+    /// The file says which profiles may run next to each other (a
+    /// one-way profile and another profile on one folder may not), for
+    /// the set it names. Every runtime on a definition that the file
+    /// no longer has ends in this same step, so the set that runs
+    /// afterwards is the set the file was checked for.
+    fn reshape_profiles(&mut self, set: crate::profiles::ProfileSet, now: SystemTime) {
         self.config_problems = set.problems;
         self.disabled_profiles = set
             .profiles
@@ -685,18 +690,18 @@ impl MultiProfileRuntime {
         // decided again from the set of now.
         self.awaiting_retirement.clear();
 
-        let waits_for_restart = self.slots.iter().any(|slot| {
-            !slot.failed_at_composition
-                && wanted.iter().any(|profile| {
-                    profile.id == slot.profile.id && !same_definition(&slot.profile, profile)
-                })
-        });
-        let mut outcome = Reshape::Applied;
         let mut changed = false;
         let mut kept: Vec<ProfileSlot> = Vec::new();
         for mut slot in std::mem::take(&mut self.slots) {
             let target = wanted.iter().find(|profile| profile.id == slot.profile.id);
             match target {
+                // A profile that was held for the cloud folder of a
+                // neighbour is composed and judged again: the
+                // neighbour may be the one that changed.
+                Some(_) if slot.refused_as_neighbour => {
+                    drop(slot);
+                    changed = true;
+                }
                 Some(profile) if same_definition(&slot.profile, profile) => {
                     if slot.profile.name != profile.name {
                         logging::info(
@@ -714,16 +719,16 @@ impl MultiProfileRuntime {
                 // A stand-in for a profile that was never composed
                 // holds no state and no work: the profile is composed
                 // from what the file says now.
-                Some(_) if slot.failed_at_composition && !waits_for_restart => {
+                Some(_) if slot.failed_at_composition => {
                     drop(slot);
                     changed = true;
                 }
                 Some(_) => {
-                    outcome = Reshape::NeedsRestart;
-                    kept.push(slot);
+                    self.retire_slot(slot, now, Retirement::Changed);
+                    changed = true;
                 }
                 None => {
-                    self.retire_slot(slot, now);
+                    self.retire_slot(slot, now, Retirement::Left);
                     changed = true;
                 }
             }
@@ -732,13 +737,6 @@ impl MultiProfileRuntime {
         let mut composed = false;
         for profile in wanted {
             if self.slots.iter().any(|slot| slot.profile.id == profile.id) {
-                continue;
-            }
-            if waits_for_restart {
-                logging::info(
-                    "A profile of the new configuration starts with the restart that another profile's change needs",
-                    &[("profile_id", profile.id.clone())],
-                );
                 continue;
             }
             if self.retiring.iter().any(|(id, _)| *id == profile.id) {
@@ -751,7 +749,76 @@ impl MultiProfileRuntime {
         if changed || composed {
             self.after_reshape();
         }
-        outcome
+    }
+
+    /// Two profiles may share one local folder, each with its own cloud
+    /// folder. When the cloud folder of one is the cloud folder of the
+    /// other, or inside it, each file that one profile downloads the
+    /// other uploads one level deeper, without end. For a cloud folder
+    /// on a disk the paths say so and the configuration refuses the
+    /// pair. For a cloud API the path says nothing (two accounts can
+    /// both hold `/Vapor`), so the pair is known only when each
+    /// provider found the ids of the folders on the way to its root.
+    /// The later profile of such a pair is held here, with the reason
+    /// in its status, until the profile set changes.
+    fn hold_profiles_whose_cloud_roots_hold_each_other(&mut self, now: SystemTime) {
+        let chains: Vec<Vec<String>> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                if slot.failed.is_some() {
+                    Vec::new()
+                } else {
+                    slot.runtime.cloud_root_ancestry()
+                }
+            })
+            .collect();
+        for later in 1..self.slots.len() {
+            let Some(root_of_later) = chains[later].last() else {
+                continue;
+            };
+            let clash = (0..later).find(|&earlier| {
+                let Some(root_of_earlier) = chains[earlier].last() else {
+                    return false;
+                };
+                let (one, other) = (&self.slots[earlier].profile, &self.slots[later].profile);
+                one.provider_kind == other.provider_kind
+                    && one.scope.local_root.is_some()
+                    && one.scope.local_root == other.scope.local_root
+                    && (chains[later].contains(root_of_earlier)
+                        || chains[earlier].contains(root_of_later))
+            });
+            let Some(earlier) = clash else {
+                continue;
+            };
+            let reason = format!(
+                "its cloud folder and the cloud folder of profile `{}` are one folder, or one \
+                 is inside the other, and both profiles sync {}; give this profile a cloud \
+                 folder that is apart (vapor profiles set {} --cloud <path>)",
+                self.slots[earlier].profile.id,
+                self.slots[later]
+                    .profile
+                    .scope
+                    .local_root
+                    .as_deref()
+                    .map(|root| root.display().to_string())
+                    .unwrap_or_default(),
+                self.slots[later].profile.id,
+            );
+            let slot = &mut self.slots[later];
+            logging::warning(
+                "Holding a profile whose cloud folder holds, or is inside, the cloud folder of another profile on the same local folder",
+                &[
+                    ("profile_id", slot.profile.id.clone()),
+                    ("reason", reason.clone()),
+                ],
+            );
+            let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
+            slot.runtime.set_error_state(reason.clone());
+            slot.failed = Some(reason);
+            slot.failed_at_composition = true;
+            slot.refused_as_neighbour = true;
+        }
     }
 
     /// Composes a profile that joins while the daemon runs.
@@ -801,19 +868,27 @@ impl MultiProfileRuntime {
         self.last_published_slot_states.clear();
     }
 
-    /// Ends the runtime of a profile that left the configuration. What
-    /// its watcher reported goes to the durable queue first, as at a
-    /// shutdown, so a profile that is enabled again finds it there.
-    fn retire_slot(&mut self, mut slot: ProfileSlot, now: SystemTime) {
+    /// Ends the runtime of a profile that left the configuration, or
+    /// that the configuration changed. What its watcher reported goes
+    /// to the durable queue first, as at a shutdown, so the runtime
+    /// that is composed for the profile next finds it there.
+    fn retire_slot(&mut self, mut slot: ProfileSlot, now: SystemTime, why: Retirement) {
         let profile_id = slot.profile.id.clone();
-        logging::info(
-            "A profile left the configuration or was disabled; ending its runtime",
-            &[("profile_id", profile_id.clone())],
-        );
+        let (log, entry) = match why {
+            Retirement::Left => (
+                "A profile left the configuration or was disabled; ending its runtime",
+                "profile stopped: it is disabled or no longer in the configuration",
+            ),
+            Retirement::Changed => (
+                "The folders, the provider, or the mode of a profile changed; ending its runtime to compose it again",
+                "profile restarted: its folders, its provider, or its mode changed",
+            ),
+        };
+        logging::info(log, &[("profile_id", profile_id.clone())]);
         self.timeline.push(
             constants::timeline::KIND_PROFILE,
             profile_id.clone(),
-            "profile stopped: it is disabled or no longer in the configuration",
+            entry,
             now,
         );
         if slot.failed.is_none() {
@@ -903,8 +978,7 @@ impl MultiProfileRuntime {
                 *key,
                 keys::KEY_RESOURCE_LIMITS | keys::KEY_IDLE_BOOST | keys::KEY_PROFILES
             )
-        }) || change.restart.contains(&keys::KEY_PROFILES)
-        {
+        }) {
             let budget = crate::resource_budget::EffectiveBudgetConfig::resolve(&config);
             let ceiling = budget.concurrent_transfers;
             // A profile composed later starts from the settings that
@@ -961,9 +1035,9 @@ impl MultiProfileRuntime {
         }
         // A change of the profile set applies now: a profile that was
         // added or enabled is composed, one that was removed or
-        // disabled ends, and a new name is taken. A profile that runs
-        // keeps the folders, the provider, and the mode it was composed
-        // with until a restart.
+        // disabled ends, a new name is taken, and a profile with other
+        // folders, another provider, or another mode ends and is
+        // composed again.
         let scope_keys = [
             keys::KEY_PROFILES,
             keys::KEY_LOCAL_ROOT,
@@ -971,20 +1045,12 @@ impl MultiProfileRuntime {
             keys::KEY_PROVIDER,
             keys::KEY_SYNC_MODE,
         ];
-        let mut restart = change.restart;
-        if restart.iter().any(|key| scope_keys.contains(key)) {
+        if change.live.iter().any(|key| scope_keys.contains(key)) {
             let set = crate::profiles::resolve_profile_set_from(&config);
             let now = self.clock.now_system();
-            if self.reshape_profiles(set, now) == Reshape::Applied {
-                restart.retain(|key| !scope_keys.contains(key));
-                // An earlier change that waited for a restart is
-                // applied now or was taken back: the profiles that run
-                // are the ones the file names.
-                self.restart_required
-                    .retain(|key| !scope_keys.contains(key));
-            }
+            self.reshape_profiles(set, now);
         }
-        for key in restart {
+        for key in change.restart {
             if !self.restart_required.contains(&key) {
                 self.restart_required.push(key);
             }
@@ -1215,6 +1281,7 @@ impl MultiProfileRuntime {
             let watchers = start_deduplicated_watchers(&mut self.slots, &self.tick_waker);
             self._watchers = watchers;
         }
+        self.hold_profiles_whose_cloud_roots_hold_each_other(now);
 
         let now_inst = self.clock.now();
         // Publish a fresh status snapshot only when something observable
@@ -1528,8 +1595,8 @@ impl MultiProfileRuntime {
                             profile_id: slot.profile.id.clone(),
                             path: intent.path.to_string_lossy().into_owned(),
                             action: intent.kind.wire_action().to_string(),
+                            attempts: intent.tries(),
                             reason: intent.last_error.unwrap_or_default(),
-                            attempts: intent.attempt_count,
                             next_attempt_ms: intent
                                 .available_at
                                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -1905,6 +1972,7 @@ fn compose_slot(
         missing_root: None,
         runtime_retry,
         relapse: None,
+        refused_as_neighbour: false,
     }
 }
 
@@ -1955,6 +2023,7 @@ fn suspended_placeholder(
         missing_root: None,
         runtime_retry: None,
         relapse: None,
+        refused_as_neighbour: false,
     }
 }
 
@@ -2082,6 +2151,7 @@ fn missing_root_placeholder(
         missing_root: Some(root),
         runtime_retry: None,
         relapse: None,
+        refused_as_neighbour: false,
     }
 }
 
@@ -2951,6 +3021,160 @@ mod tests {
         }
     }
 
+    /// A quiet provider that found these folder ids on the way to its
+    /// cloud root, as a cloud API with ids does.
+    struct ChainedProvider(Vec<String>);
+
+    impl vapor_providers::Provider for ChainedProvider {
+        fn name(&self) -> &'static str {
+            "chained_test_provider"
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            vapor_providers::ProviderCapabilities::FILESYSTEM
+        }
+        fn ensure_cloud_root(
+            &self,
+            _cloud_root: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            Ok(())
+        }
+        fn root_ancestry(&self) -> Vec<String> {
+            self.0.clone()
+        }
+        fn enumerate(
+            &self,
+            _directory: &vapor_providers::RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            Ok(Vec::new())
+        }
+        fn stat(
+            &self,
+            _path: &vapor_providers::RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            Ok(None)
+        }
+        fn content_hash(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<String, vapor_providers::ProviderError> {
+            Err(vapor_providers::ProviderError::not_found(format!(
+                "no object at {path}"
+            )))
+        }
+        fn begin_upload(
+            &self,
+            request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            Err(vapor_providers::ProviderError::transient(format!(
+                "no upload of {}",
+                request.remote_path
+            )))
+        }
+        fn begin_download(
+            &self,
+            request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            Err(vapor_providers::ProviderError::not_found(format!(
+                "no object at {}",
+                request.remote_path
+            )))
+        }
+        fn delete(
+            &self,
+            path: &vapor_providers::RemotePath,
+            _op_id: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            Err(vapor_providers::ProviderError::not_found(format!(
+                "no object at {path}"
+            )))
+        }
+        fn poll_changes(
+            &self,
+            _cursor: Option<&str>,
+            _max_changes: usize,
+        ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            Ok(vapor_providers::ChangesPoll::CursorExpired)
+        }
+    }
+
+    #[test]
+    fn of_two_profiles_on_one_folder_whose_cloud_folders_hold_each_other_the_later_one_is_held() {
+        use crate::clock::Clock as _;
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let config_path = temp.path().join("vapor.json");
+        let root = |name: &str| temp.path().join(name);
+        let with_cloud_of_two = |cloud: &str| {
+            serde_json::json!({ "profiles": [
+                { "id": "one", "localRoot": root("shared"), "cloudRoot": root("one-cloud") },
+                { "id": "two", "localRoot": root("shared"), "cloudRoot": root(cloud) },
+                { "id": "three", "localRoot": root("shared"), "cloudRoot": root("three-cloud") },
+                { "id": "apart", "localRoot": root("other"), "cloudRoot": root("apart-cloud") },
+            ] })
+            .to_string()
+        };
+        std::fs::write(&config_path, with_cloud_of_two("two-cloud")).expect("seed config");
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        multi.tick_all(clock.now_system());
+        assert_eq!(multi.failed_profile_count(), 0);
+        let found = |multi: &mut MultiProfileRuntime, id: &str, chain: &[&str]| {
+            multi
+                .runtime_for(id)
+                .expect("the profile runs")
+                .replace_provider_for_testing(Box::new(ChainedProvider(
+                    chain.iter().map(|id| id.to_string()).collect(),
+                )));
+        };
+        let held = |multi: &MultiProfileRuntime| -> Vec<String> {
+            multi
+                .slots
+                .iter()
+                .filter(|slot| slot.failed.is_some())
+                .map(|slot| slot.profile.id.clone())
+                .collect()
+        };
+
+        // Each provider found another folder: every profile runs. A
+        // profile on another local folder may hold the cloud folder of
+        // one of them; that pair copies nothing in a circle.
+        found(&mut multi, "one", &["vapor"]);
+        found(&mut multi, "two", &["notes"]);
+        found(&mut multi, "three", &["music"]);
+        found(&mut multi, "apart", &["vapor"]);
+        multi.tick_all(clock.now_system());
+        assert!(held(&multi).is_empty());
+
+        // The cloud folder of the second profile is inside the cloud
+        // folder of the first one, and the cloud folder of the first
+        // one is inside the cloud folder of the third. Of each pair
+        // the later profile is held, with the reason.
+        found(&mut multi, "one", &["top", "vapor"]);
+        found(&mut multi, "two", &["top", "vapor", "sub"]);
+        found(&mut multi, "three", &["top"]);
+        found(&mut multi, "apart", &["top"]);
+        multi.tick_all(clock.now_system());
+        assert_eq!(held(&multi), ["two", "three"]);
+        let reason = multi
+            .slots
+            .iter()
+            .find(|slot| slot.profile.id == "two")
+            .and_then(|slot| slot.failed.clone())
+            .expect("a reason");
+        assert!(
+            reason.contains("profile `one`") && reason.contains("vapor profiles set two --cloud"),
+            "{reason}"
+        );
+
+        // A change of the profile set: the profiles that were held are
+        // composed again, with their own providers, and judged again.
+        rewrite_config(&config_path, &with_cloud_of_two("two-cloud-apart"), 5);
+        clock.advance(Duration::from_secs(2));
+        multi.tick_all(clock.now_system());
+        assert!(held(&multi).is_empty());
+    }
+
     /// A daemon composed from the configuration at `config_path`, the
     /// way the bootstrap composes it.
     fn daemon_from_config(
@@ -3143,16 +3367,26 @@ mod tests {
         assert!(multi.restart_required().is_empty());
         assert!(local.is_dir(), "the profile adopted its local root");
 
-        // A profile that runs is reshaped only by a restart.
+        // Another cloud folder for the profile that runs: it is composed
+        // again from the file, with no restart. The folder it adopted
+        // is not at the new path, so nothing is made there.
+        let other = temp.path().join("other");
         rewrite_config(
             &config_path,
-            &serde_json::json!({ "localRoot": local, "cloudRoot": temp.path().join("other") })
-                .to_string(),
+            &serde_json::json!({ "localRoot": local, "cloudRoot": other }).to_string(),
             15,
         );
         clock.advance(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
-        assert_eq!(multi.restart_required(), &["cloudRoot"]);
+        assert!(multi.restart_required().is_empty());
+        assert_eq!(
+            multi.slots[0].profile.scope.cloud_root,
+            other.to_string_lossy()
+        );
+        assert!(
+            !other.exists(),
+            "a cloud folder that was not adopted is not made"
+        );
     }
 
     #[test]
@@ -3213,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn no_profile_starts_while_a_running_profile_waits_for_a_restart() {
+    fn the_profiles_that_run_after_a_change_are_the_set_the_file_allows() {
         use crate::clock::Clock as _;
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
@@ -3258,10 +3492,9 @@ mod tests {
         assert!(composed(&multi, "mirror"));
         assert!(!composed(&multi, "work"), "two profiles on one folder");
 
-        // The mirror gets another folder in the file. It runs on the
-        // old one until a restart, so the file's "these two may run"
-        // is about a set that does not run: the second profile stays a
-        // stand-in next to the folder that the mirror still holds.
+        // The mirror gets another folder in the file. Its runtime on
+        // the old folder ends in the same step that starts the second
+        // profile there, so the two never hold one folder.
         write(
             vec![
                 profile("mirror", "elsewhere", "pull-only", true),
@@ -3271,17 +3504,22 @@ mod tests {
         );
         clock.advance(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
-        assert!(!multi.restart_required().is_empty());
-        assert!(composed(&multi, "mirror"));
-        assert!(
-            !composed(&multi, "work"),
-            "a profile that the file now allows does not start next to what still runs"
+        assert!(multi.restart_required().is_empty());
+        assert!(composed(&multi, "work"), "the file allows it now");
+        let mirror = multi
+            .slots
+            .iter()
+            .find(|slot| slot.profile.id == "mirror")
+            .expect("the mirror is composed again");
+        assert_eq!(
+            mirror.profile.scope.local_root.as_deref(),
+            Some(root("elsewhere").as_path())
         );
 
         // The other way round: a two-way profile runs alone, and a
         // mirror on its folder is enabled before it in the file. The
-        // file refuses the profile that runs; that waits for a restart,
-        // and the mirror does not start next to it.
+        // file refuses the profile that ran: its runtime ends, and the
+        // mirror is the one that is composed.
         let temp = TempDir::new().expect("temp dir");
         let config_path = temp.path().join("vapor.json");
         let root = |name: &str| temp.path().join(name);
@@ -3317,12 +3555,12 @@ mod tests {
         );
         clock.advance(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
-        assert!(!multi.restart_required().is_empty());
-        assert!(composed(&multi, "work"), "what runs keeps running");
+        assert!(multi.restart_required().is_empty());
         assert!(
-            multi.slots.iter().all(|slot| slot.profile.id != "mirror"),
-            "the mirror waits for the restart"
+            !composed(&multi, "work"),
+            "the profile that the file refuses does not go on"
         );
+        assert!(composed(&multi, "mirror"));
     }
 
     #[test]
@@ -3508,42 +3746,83 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_that_runs_keeps_its_definition_until_a_restart_and_a_change_taken_back_clears_it()
-    {
+    fn a_profile_whose_folders_change_is_composed_again_and_the_other_profile_goes_on() {
         use crate::clock::Clock as _;
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
         let config_path = temp.path().join("vapor.json");
-        let local = temp.path().join("local");
-        let cloud = temp.path().join("cloud");
-        let with_cloud = |cloud: &Path| {
+        let root = |name: &str| temp.path().join(name);
+        let with_home_local = |local: &str| {
             serde_json::json!({ "profiles": [
-                { "id": "home", "localRoot": local, "cloudRoot": cloud },
+                { "id": "home", "localRoot": root(local), "cloudRoot": root("home-cloud") },
+                { "id": "work", "localRoot": root("work"), "cloudRoot": root("work-cloud") },
             ] })
             .to_string()
         };
-        std::fs::write(&config_path, with_cloud(&cloud)).expect("seed config");
+        std::fs::write(&config_path, with_home_local("home")).expect("seed config");
         let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
         multi.tick_all(clock.now_system());
         assert_eq!(multi.failed_profile_count(), 0);
-
-        let other = temp.path().join("other");
-        rewrite_config(&config_path, &with_cloud(&other), 5);
+        let sync = |multi: &mut MultiProfileRuntime, local: &Path, cloud: &Path| {
+            std::fs::write(local, b"payload").expect("a file to sync");
+            for _ in 0..60 {
+                clock.advance(Duration::from_secs(6));
+                clock.advance_system(Duration::from_secs(6));
+                multi.tick_all(clock.now_system());
+                if cloud.is_file() {
+                    return true;
+                }
+            }
+            false
+        };
+        // The scan of the start finds a file that no event reported.
+        assert!(sync(
+            &mut multi,
+            &root("home/first.txt"),
+            &root("home-cloud/first.txt")
+        ));
+        // Another local folder for one profile, with no restart: the
+        // profile is composed again from the file. The folder that it
+        // adopted is not at the new path, so the profile holds, makes
+        // no folder there, and removes nothing from its cloud folder.
+        rewrite_config(&config_path, &with_home_local("moved"), 5);
         clock.advance(Duration::from_secs(2));
+        clock.advance_system(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
-        assert_eq!(multi.restart_required(), &["profiles"]);
+        assert!(multi.restart_required().is_empty());
         assert!(
-            !other.exists(),
-            "the profile still runs on the folder it was composed with"
+            !root("moved").exists(),
+            "a folder that was not adopted is not made"
         );
+        for _ in 0..10 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(
+            root("home-cloud/first.txt").is_file(),
+            "a profile whose folder moved away deletes nothing"
+        );
+        let restarted: Vec<String> = multi
+            .timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.message.starts_with("profile restarted"))
+            .map(|entry| entry.profile_id)
+            .collect();
+        assert_eq!(restarted, ["home"], "the other profile keeps its runtime");
 
-        rewrite_config(&config_path, &with_cloud(&cloud), 10);
+        // The change taken back: the profile runs on its folder again.
+        rewrite_config(&config_path, &with_home_local("home"), 10);
         clock.advance(Duration::from_secs(2));
+        clock.advance_system(Duration::from_secs(2));
         multi.tick_all(clock.now_system());
-        assert!(
-            multi.restart_required().is_empty(),
-            "the file names what runs again: nothing waits for a restart"
-        );
+        assert!(multi.restart_required().is_empty());
+        assert!(sync(
+            &mut multi,
+            &root("home/second.txt"),
+            &root("home-cloud/second.txt")
+        ));
     }
 
     #[test]
@@ -3611,7 +3890,7 @@ mod tests {
         let mut edited = roots.clone();
         edited["resourceLimits"] = serde_json::json!({ "cpuPercent": 7, "concurrentTransfers": 3 });
         edited["postIgnoreRules"] = serde_json::json!(["*.late"]);
-        edited["provider"] = serde_json::json!("gdrive");
+        edited["deviceId"] = serde_json::json!("another-device");
         std::fs::write(&config_path, edited.to_string()).expect("edit config");
         let later = std::fs::metadata(&config_path)
             .expect("metadata")
@@ -3645,13 +3924,13 @@ mod tests {
             multi.composer.filter_options.post_user_rules,
             vec!["*.late".to_string()]
         );
-        assert_eq!(multi.restart_required(), &["provider"]);
+        assert_eq!(multi.restart_required(), &["deviceId"]);
         let status = multi.aggregate_status(clock.now_system());
         assert!(
             status
                 .restart_required
                 .as_deref()
-                .is_some_and(|notice| notice.contains("provider") && notice.contains("restart")),
+                .is_some_and(|notice| notice.contains("deviceId") && notice.contains("restart")),
             "{:?}",
             status.restart_required
         );

@@ -120,7 +120,9 @@ is not visible in another: sign in again there.
   that creates the item. An item that `vapor` creates is closed to
   `vapord` on a build with no Developer ID, whatever its access list
   says. So the binary that reads the token writes it. The access list
-  still names both binaries.
+  still names both binaries. `vapor run` is that binary too: it
+  becomes the `vapord` next to it, so a daemon that is started by hand
+  reads the sign-in as the daemon of the service does.
 - A store over an item that exists removes the item and adds it again,
   because only the creation writes the two lists: a sign-in after an
   update gives the item the lists of the binaries that run now.

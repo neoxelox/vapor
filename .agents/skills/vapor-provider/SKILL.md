@@ -101,7 +101,11 @@ Full checklist with acceptance criteria:
   `supports_server_side_move`, refusing an occupied destination with
   `PreconditionFailed`. Both feed safety paths (`data-flow.md` §Root
   identity, item 14 of §Local to remote), so their answers must be
-  exact, never a best guess. Every transfer outcome carries the remote
+  exact, never a best guess. A backend with folder ids also reports
+  the ids of the folders on the way to the root (`root_ancestry`,
+  from memory): the daemon holds one of two profiles on one local
+  folder whose cloud roots hold each other. A backend that keeps a
+  trash for Vapor takes its retention through `set_deleted_retention`. Every transfer outcome carries the remote
   mtime when the backend has one.
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,

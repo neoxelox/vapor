@@ -164,6 +164,11 @@ pub struct FilesystemProvider {
     /// that this provider has said so about, so each is reported one
     /// time and not at every listing.
     reported_names: Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// How long a deleted file stays in the trash of the cloud root;
+    /// `None` removes it for good. Off until the engine says how long.
+    deleted_retention: Mutex<Option<std::time::Duration>>,
+    /// When the trash was last looked through for days to purge.
+    last_trash_purge: Mutex<Option<std::time::Instant>>,
 }
 
 impl FilesystemProvider {
@@ -182,6 +187,8 @@ impl FilesystemProvider {
             feed: feed::ChangesFeed::new(),
             feed_mode: FeedMode::Native,
             reported_names: Mutex::new(std::collections::BTreeSet::new()),
+            deleted_retention: Mutex::new(None),
+            last_trash_purge: Mutex::new(None),
         }
     }
 
@@ -205,6 +212,68 @@ impl FilesystemProvider {
         let provider = Self::new();
         provider.ensure_cloud_root(&root.to_string_lossy())?;
         Ok(provider)
+    }
+
+    /// Moves the file at `resolved` into the trash of the cloud root,
+    /// under the day of `now` and the path it had. A name that the day
+    /// already holds (the file was deleted, made again, and deleted
+    /// again) gets the time in it; nothing in the trash is replaced.
+    fn move_to_trash(&self, root: &Path, resolved: &Path, now: SystemTime) -> io::Result<()> {
+        let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
+        let day = cloud_trash_root(root).join(cloud_trash_day(now));
+        let mut destination = day.join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&destination).is_ok() {
+            let millis = now
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|since| since.as_millis())
+                .unwrap_or(0);
+            let name = destination
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            destination.set_file_name(format!("{name}~{millis}"));
+        }
+        match vapor_platform::fs_ops::atomic_noclobber_rename(resolved, &destination) {
+            Ok(()) => Ok(()),
+            // The file is on another volume than the trash (a disk
+            // mounted inside the cloud folder): it is copied there.
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                fs::copy(resolved, &destination)?;
+                fs::remove_file(resolved)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Removes the day folders of the trash that are past the
+    /// retention, at most one time in
+    /// `CLOUD_TRASH_PURGE_INTERVAL_SECONDS`. Best effort: a day that
+    /// cannot be removed is tried again at the next look.
+    fn purge_trash_when_due(&self, root: &Path, now: SystemTime) {
+        let Some(retention) = *self
+            .deleted_retention
+            .lock()
+            .expect("filesystem provider retention mutex poisoned")
+        else {
+            return;
+        };
+        {
+            let mut last = self
+                .last_trash_purge
+                .lock()
+                .expect("filesystem provider purge mutex poisoned");
+            let interval = std::time::Duration::from_secs(
+                constants::provider::CLOUD_TRASH_PURGE_INTERVAL_SECONDS,
+            );
+            if last.is_some_and(|last| last.elapsed() < interval) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        purge_cloud_trash(root, retention, now);
     }
 
     fn canonical_root(&self) -> Result<PathBuf, ProviderError> {
@@ -839,7 +908,18 @@ impl Provider for FilesystemProvider {
                 "remote file {path} was already gone"
             )));
         }
-        match fs::remove_file(&resolved) {
+        let retention = *self
+            .deleted_retention
+            .lock()
+            .expect("filesystem provider retention mutex poisoned");
+        let is_file = fs::symlink_metadata(&resolved).is_ok_and(|metadata| metadata.is_file());
+        let removed = if retention.is_some() && is_file {
+            let root = self.canonical_root()?;
+            self.move_to_trash(&root, &resolved, SystemTime::now())
+        } else {
+            fs::remove_file(&resolved)
+        };
+        match removed {
             Ok(()) => {
                 let _ = self.tags.remove(&resolved);
                 Ok(())
@@ -878,7 +958,54 @@ impl Provider for FilesystemProvider {
     ) -> Result<ChangesPoll, ProviderError> {
         self.ensure_feed_started()?;
         let root = self.canonical_root()?;
+        self.purge_trash_when_due(&root, SystemTime::now());
         self.feed.poll(&root, &self.tags, cursor, max_changes)
+    }
+
+    fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
+        *self
+            .deleted_retention
+            .lock()
+            .expect("filesystem provider retention mutex poisoned") = retention;
+    }
+}
+
+/// The trash of the cloud root at `root`: `<root>/.vapor/cloud-trash`.
+/// `.vapor` is an internal name, so no listing and no feed shows it.
+pub fn cloud_trash_root(root: &Path) -> PathBuf {
+    root.join(constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES[0])
+        .join(constants::provider::CLOUD_TRASH_DIRECTORY)
+}
+
+/// The name of the day folder for `at`, in UTC: `2026-11-29`. The
+/// names sort as the days do.
+fn cloud_trash_day(at: SystemTime) -> String {
+    let day = vapor_platform::time::utc_time(at);
+    format!("{:04}-{:02}-{:02}", day.year, day.month, day.day)
+}
+
+/// Removes each day folder of the trash whose day ended more than
+/// `retention` before `now`. A folder that is no day of this trash is
+/// left alone, and so is a day after `now`: a wall clock that went
+/// back says nothing about the age of what is in it.
+fn purge_cloud_trash(root: &Path, retention: std::time::Duration, now: SystemTime) {
+    // The oldest day that may still hold a file inside the retention.
+    let Some(oldest_kept) = now.checked_sub(retention).map(cloud_trash_day) else {
+        return;
+    };
+    let Ok(days) = fs::read_dir(cloud_trash_root(root)) else {
+        return;
+    };
+    for day in days.flatten() {
+        let name = day.file_name().to_string_lossy().into_owned();
+        let is_a_day = name.len() == 10
+            && name.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            });
+        if is_a_day && name < oldest_kept {
+            let _ = fs::remove_dir_all(day.path());
+        }
     }
 }
 
@@ -2510,6 +2637,101 @@ mod tests {
             .delete(&RemotePath::new("a.txt").expect("path"), "op-6")
             .expect_err("second delete reports not found");
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_deleted_file_waits_in_the_trash_of_the_cloud_root_when_the_engine_says_how_long() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("docs/report.txt").expect("path");
+        let file = cloud.join("docs/report.txt");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        let trashed = |name: &str| {
+            cloud_trash_root(&vapor_shared::paths::canonicalize(&cloud).expect("root"))
+                .join(cloud_trash_day(SystemTime::now()))
+                .join("docs")
+                .join(name)
+        };
+
+        fs::write(&file, b"first").expect("seed");
+        provider.delete(&path, "op-1").expect("delete");
+        assert!(!file.exists(), "the file left the cloud folder");
+        assert_eq!(fs::read(trashed("report.txt")).expect("kept"), b"first");
+        assert!(
+            provider
+                .enumerate(&RemotePath::root())
+                .expect("listing")
+                .iter()
+                .all(|entry| entry.path.as_str() == "docs"),
+            "no listing shows the trash"
+        );
+
+        // The same name, deleted again on the same day: both versions
+        // stay.
+        fs::write(&file, b"second").expect("made again");
+        provider.delete(&path, "op-2").expect("delete again");
+        assert_eq!(fs::read(trashed("report.txt")).expect("first"), b"first");
+        let kept_twice = fs::read_dir(trashed("report.txt").parent().expect("day folder"))
+            .expect("the day")
+            .flatten()
+            .filter(|entry| fs::read(entry.path()).is_ok_and(|bytes| bytes == b"second"))
+            .count();
+        assert_eq!(
+            kept_twice, 1,
+            "the second version is kept under its own name"
+        );
+
+        let gone = provider
+            .delete(&path, "op-3")
+            .expect_err("nothing to delete");
+        assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
+
+        // The user turned the trash off: a deletion is for good.
+        provider.set_deleted_retention(None);
+        fs::write(&file, b"third").expect("made again");
+        provider.delete(&path, "op-4").expect("delete for good");
+        assert!(!file.exists());
+        assert_eq!(
+            fs::read_dir(trashed("report.txt").parent().expect("day folder"))
+                .expect("the day")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_trash_of_the_cloud_root_loses_the_days_that_are_past_the_retention() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        let trash = cloud_trash_root(root);
+        let day = std::time::Duration::from_secs(86_400);
+        let now = SystemTime::UNIX_EPOCH + day * 20_000;
+        let folder_of = |days_ago: u32| trash.join(cloud_trash_day(now - day * days_ago));
+        for days_ago in [0, 6, 7, 8, 40] {
+            fs::create_dir_all(folder_of(days_ago)).expect("day");
+            fs::write(folder_of(days_ago).join("file.txt"), b"x").expect("file");
+        }
+        // A day after `now` (the clock went back), and a folder that
+        // is no day of this trash.
+        let tomorrow = trash.join(cloud_trash_day(now + day));
+        fs::create_dir_all(&tomorrow).expect("tomorrow");
+        fs::create_dir_all(trash.join("notes")).expect("another folder");
+
+        purge_cloud_trash(root, day * 7, now);
+
+        for days_ago in [0, 6, 7] {
+            assert!(folder_of(days_ago).is_dir(), "{days_ago} days ago is kept");
+        }
+        for days_ago in [8, 40] {
+            assert!(
+                !folder_of(days_ago).exists(),
+                "{days_ago} days ago is purged"
+            );
+        }
+        assert!(tomorrow.is_dir());
+        assert!(trash.join("notes").is_dir());
     }
 
     #[test]

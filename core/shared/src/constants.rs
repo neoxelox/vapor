@@ -114,6 +114,10 @@ pub mod state {
     /// Set by a `reattach` answer: the next whole-scope reconcile merges
     /// the two roots without propagating any deletion.
     pub const MERGE_WITHOUT_DELETIONS_KEY: &str = "reconcile.merge_without_deletions";
+    /// Written when a runtime ends in order, after everything that it
+    /// held in memory only went to the durable queue. A start that
+    /// finds the mark takes it away, and holds no work behind its scan.
+    pub const CLEAN_STOP_KEY: &str = "runtime.clean_stop";
     /// Terminally-failed intent records older than this are pruned at
     /// daemon startup: a single auth outage can finalize thousands of
     /// rows, and the diagnostics surface only needs recent failures.
@@ -182,22 +186,22 @@ pub mod config {
         KEY_RESOURCE_LIMITS,
         KEY_IDLE_BOOST,
         KEY_TRASH,
-    ];
-
-    /// Keys that reshape the pipeline of a profile that runs (roots,
-    /// provider, direction, its entry in the profile set) and therefore
-    /// take effect on the next daemon start; a running daemon reports
-    /// them as `restartRequired` in status until it is restarted. A
-    /// change of these keys that only adds, removes, enables, disables,
-    /// or renames a profile applies at once.
-    pub const RESTART_REQUIRED_KEYS: &[&str] = &[
+        // The profile set and the scope of each profile: roots,
+        // provider, direction. A profile that is added, removed,
+        // enabled, disabled, or renamed is started, ended, or renamed.
+        // A profile whose scope changed is ended and composed again;
+        // the other profiles go on.
         KEY_LOCAL_ROOT,
         KEY_CLOUD_ROOT,
         KEY_PROVIDER,
         KEY_SYNC_MODE,
         KEY_PROFILES,
-        KEY_DEVICE_ID,
     ];
+
+    /// Keys that take effect on the next daemon start; a running daemon
+    /// reports them as `restartRequired` in status until it is
+    /// restarted.
+    pub const RESTART_REQUIRED_KEYS: &[&str] = &[KEY_DEVICE_ID];
 
     /// Every recognized key in one slice. Kept in lockstep with the
     /// `KEY_*` constants above; the CLI uses this for `validate_key`.
@@ -283,6 +287,14 @@ pub mod provider {
     /// identity). Hidden from enumeration, feeds, and local ingest
     /// like the other internal names; never synced.
     pub const ROOT_MARKER_FILE_NAME: &str = ".vapor-root";
+    /// Where a backend that is a folder on a disk keeps what a deletion
+    /// removes from it: under the hidden `.vapor` directory of the
+    /// cloud root, one folder for each day (`2026-11-29`), with the
+    /// path that the file had. A cloud API has a trash of its own.
+    pub const CLOUD_TRASH_DIRECTORY: &str = "cloud-trash";
+    /// The least time between two looks for day folders of the cloud
+    /// trash that are past the retention.
+    pub const CLOUD_TRASH_PURGE_INTERVAL_SECONDS: u64 = 3_600;
     /// A hidden `TEMP_FILE_PREFIX` staging file older than this is
     /// orphaned crash residue (an interrupted upload/download stage), not
     /// an in-flight transfer, and is reaped so it cannot accumulate in the
@@ -1170,6 +1182,13 @@ pub mod engine {
     /// it proceeds as a deletion.
     pub const MOVE_SETTLE_DELAY_SECONDS: u64 = 3;
     pub const MOVE_SETTLE_MAX_DEFERRALS: u32 = 3;
+    /// A wait of the planner for something else (the entries of a
+    /// removed folder that have to leave, the files of a folder that
+    /// the cloud replaced) keeps its delay for this many looks. Each
+    /// further run of that many looks doubles the delay, up to
+    /// `PLANNER_WAIT_MAX_SECONDS`.
+    pub const PLANNER_WAIT_STRETCH_AFTER: u32 = 50;
+    pub const PLANNER_WAIT_MAX_SECONDS: u64 = 300;
     /// Directories the reconcile comparison walk processes per runtime
     /// tick while a reconcile slice is active. Bounds per-tick I/O so
     /// the slice checkpoints keep their interruptibility guarantee.

@@ -35,6 +35,33 @@ impl Error for ProcessSupervisorError {
     }
 }
 
+/// Makes this process the program at `program`: the same process id,
+/// the same environment, and the same standard streams, so a signal
+/// for the caller reaches the program and its exit status is the
+/// caller's. Returns only when the program could not be started.
+///
+/// Where a process cannot be replaced (Windows) the program runs as a
+/// child, and this process ends with the status of the child.
+pub fn become_program(program: &std::path::Path, args: &[std::ffi::OsString]) -> std::io::Error {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    replace_with(command)
+}
+
+#[cfg(unix)]
+fn replace_with(mut command: std::process::Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    command.exec()
+}
+
+#[cfg(windows)]
+fn replace_with(mut command: std::process::Command) -> std::io::Error {
+    match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    }
+}
+
 /// Registers a graceful-shutdown handler.
 ///
 /// The handler argument is invoked when the OS asks the daemon to stop:

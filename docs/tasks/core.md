@@ -33,27 +33,6 @@ are never reused.
       the watcher still delivers events under the path the daemon holds.
       The filesystem provider refuses every path under a cloud root that
       was respelled, until a restart.
-- [ ] E-12 Refuse two Google Drive profiles that share a local folder
-      when their cloud folders are one folder, or one inside the other
-      (`/Vapor` and `/Vapor/sub` of one account). Each file is copied
-      one level deeper without end. The `filesystem` provider refuses
-      such a pair by its paths. For Drive a path does not say whether
-      two folders are one, because two accounts may both use `/Vapor`:
-      the check needs the identity of each cloud folder and the chain
-      of its parents, which the provider trait does not give today.
-- [ ] E-46 A wait of the planner counts as a try, and two waits have
-      no upper limit. A download waits for the files of a folder that
-      the cloud replaced with a file, and looks again each 3 s. The
-      removal of a cloud folder waits for its entries, and looks again
-      each 2 s to 30 s. Each look adds one to `attempt_count`
-      (`defer_leased`), and a row above `MAX_ATTEMPT_COUNT` (10 000)
-      cannot be read: the lease of the queue then fails with
-      `InvalidAttemptCount`. At 3 s that is 8 hours of a folder whose
-      files cannot leave, for example one that refuses a change. Read
-      from the code and checked at the state database with 10 001 waits
-      of one row (2026-11-24). What the runtime does after the failed
-      lease was not checked. The rename waits stop after
-      `MOVE_SETTLE_MAX_DEFERRALS`.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -89,12 +68,6 @@ found and did not build:
       discard of such a file needs a copy, which only a worker makes.
       The file then stays, and the folder with it. Read from the code;
       no run showed it.
-- [ ] E-51 A row of `name_carries` stays when its move can no longer
-      be made. The row is written in `two-way` and `push-only`. When
-      the profile changes to `pull-only` before the move ran, nothing
-      removes the row, and the scan leaves its three paths out of the
-      comparison for as long as it is there. A change of the sync mode
-      has to drop the rows of the profile.
 - [ ] E-52 The daemon remembers a rename that it made for 30 seconds
       (the life of a self-write record). A watcher that reports the
       rename later than that is not recognised: each file under the
@@ -106,11 +79,15 @@ found and did not build:
       moves in at that moment, read as the echo of the rename and wait
       for the next scan. In `pull-only` a file that the user changed
       around the rename gets no restore until that scan.
-- [ ] E-53 Measure the start of a profile with a large index. Before
-      the first tick the runtime reads the id of every synced file and
-      folder and hands the list to the provider. That is one read of
-      two tables on the thread that starts the profile; it was not
-      measured on a tree of a hundred thousand files.
+- [ ] E-53 Measure what the Google Drive provider does at a start
+      with the ids of a large index. Before the first tick the runtime
+      reads the id of every synced file and folder and hands the list
+      to the provider, on the thread that starts the profile. The
+      engine's part is measured (2026-11-26, a release build on the
+      contributor Mac, with a soak on the host): 105 000 ids, of
+      100 000 files and 5 000 folders, are read and handed over in
+      45 ms to 50 ms. The provider then builds its maps from the list
+      under its lock; that part was not measured.
 - [ ] E-55 Revert content that the cloud changed under a name that a
       `push-only` profile moves back. When both sides gave a file
       another name and the cloud also changed its content, the cloud
@@ -168,44 +145,59 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-45 A scan that the user asks for, or that a profile starts
-      with, holds every other piece of work of the profile until the
-      scan ends, for 60 seconds at most
-      (`STARTUP_RECONSTRUCTION_BARRIER_DEADLINE_MILLIS`). The wait is
-      there for a start after a crash, where the scan rebuilds what the
-      daemon held in memory. `vapor reconcile` and Sync now queue the
-      same scan with the same wait, so on a large Google Drive folder a
-      file that changed on another device arrives up to a minute later
-      because the user asked for a sync. With the test account on
-      2026-11-24 a profile that was enabled again got a waiting file
-      after 64 s, on a tree of 77 folders whose scan took 90 s then and
-      takes about 10 s now. Decide which scans need the wait, and
-      whether a scan asked for by the user needs it at all.
-- [ ] E-47 A disk that is mounted inside the sync folder and then
-      unmounted reads as deletions. The watcher reports nothing at the
-      unmount. The next scan of everything (at start, once a day, or
-      on request) finds the empty folder where the disk was, with an
-      index row for each file, and removes the files from the cloud:
-      "Removed from the cloud ... it was deleted on this device". The
-      identity check covers the two roots only. Seen in the e2e manual
-      sandbox on 2026-11-24, with a disk image of 6 files mounted at a
-      folder of the local root: the scan removed all 6 from the cloud
-      folder. On the `filesystem` provider that removal has no undo
-      (P-19). A folder on another device than its root could be held
-      as a root is: wait for the disk, never mirror its absence. The
-      mass-delete guard caught this only for 10 files or more and a
-      quarter of the profile; it is gone since 2026-11-24.
+- [ ] E-56 Check what a disk mounted inside the cloud folder of the
+      `filesystem` provider does. The local root leaves a folder on
+      another volume out since 2026-11-26
+      (`core/daemon/src/volumes.rs`). The provider refuses a path that
+      crosses onto another device (`enforce_same_device`), so no file
+      is read or written there. Not checked: what the listing of the
+      folder above and the watcher report for the mount point, and
+      whether a scan that meets it fails and is tried again without
+      end. A disk that was mounted over synced files hides them, and
+      that reads as removals in the cloud: each device then moves its
+      copy to the trash of Vapor. The same rule as on the local side
+      (an entry on another device is not listed) would close it. Read
+      from the code; no run showed it.
+- [ ] E-57 A folder on another volume is named in the daemon log only.
+      `vapor status` and `vapor ignored` do not list it, so a user who
+      asks why a folder does not sync has to read the log. The walk
+      already hands the folders to the runtime
+      (`take_other_volume_dirs`); a field of the profile status next to
+      `ignoredPaths`, and a line in `vapor ignored`, would show them.
+      It changes the IPC payload, so the app follows in the same
+      change.
+- [ ] E-59 What a profile holds for its old local folder stays after
+      the profile gets another one. A change of `localRoot` applies to
+      a running daemon since 2026-11-29, and the profile then holds
+      until the user answers `reattach` or `recreate`. The sync index
+      and the queue still name paths under the old folder. An intent
+      for such a path fails for good at its next try ("not inside the
+      local sync root"), which is an `ERROR` line for each one, and
+      the rows stay in the index with nothing that reads them. A
+      change of the local root has to drop both. Read from the code;
+      no run showed it.
+- [ ] E-60 Make and adopt a cloud folder that the user set for a
+      profile and that does not exist, with no question (decided:
+      owner, 2026-11-29; `docs/specs/2026-11-26-core-runtime-round-three.md`).
+      Today the profile adopted its first cloud folder, so the daemon
+      reads the new path as a root that is missing, holds the profile,
+      and opens a `root-missing` question; `recreate` makes the folder
+      and fills it from the device. Seen with the test account on
+      2026-11-29. To build: the profile records the path that it
+      adopted next to the identity. A path that differs from it and
+      does not exist gets what `recreate` does (the folder is made and
+      adopted, and the scan that follows merges with no deletion). A
+      path that names a folder that exists still asks.
+- [ ] E-58 A folder that a disk is mounted at, and that gets another
+      name in the cloud, was not checked. The engine renames the entry
+      on the device in one step where the provider has an id, and the
+      rename of a mount point fails (`EBUSY`). The file-by-file path
+      that follows ends each intent with no action, because the path
+      is on another volume. Expected: nothing moves and nothing is
+      lost. Read from the code; no run showed it.
 
 ## Providers
 
-- [ ] P-1 Give the second of two Google Drive files with one name in
-      one folder a local name of its own (an alias, as a case collision
-      gets). Today one of the two syncs, the choice is stable, a
-      warning names the other, and since 2026-11-24 an
-      `unsyncable-name` question says that a second file of that name
-      stays in the cloud. Checked with the test account on 2026-11-24:
-      both devices ask, and the question goes when one of the two
-      files gets another name in Google Drive.
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
       follow a proxy that an auto-configuration script names. The
       transport now trusts the system's root certificates next to the
@@ -300,16 +292,16 @@ a task costs a user.
       feed, with the timer as a fallback at a longer interval, costs
       nothing while nothing changes. Seen with the test account,
       2026-11-24.
-- [ ] P-19 A trash for the cloud side of the `filesystem` provider. A
-      deletion that Vapor carries to a cloud folder on a mounted volume
-      removes the file there for good. Google Drive moves it to its
-      trash, and a device keeps what Vapor removes in Vapor's trash.
-      Since the mass-delete guard is gone (2026-11-24), a mistaken
-      removal on a device has no undo in such a cloud folder once it
-      synced. A trash folder in the cloud root, kept for the retention
-      of `trash.retentionDays` and hidden from listings as the other
-      internal names are, would give one (owner, 2026-11-24: a separate
-      feature).
+- [ ] P-23 The trash of a cloud folder on a disk holds its room until
+      the retention ends. A deletion there moves the file into
+      `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
+      frees no room on that volume for `trash.retentionDays` (7 by
+      default). On a small volume an upload then waits for room that
+      the user thinks was freed. The trash of a device has the same
+      limit. A trash that gives its oldest days up when an upload
+      finds the volume full would close it. `vapor trash` does not
+      list or restore what is in the trash of the cloud folder; the
+      user moves a file out by hand.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -451,21 +443,6 @@ a task costs a user.
         on the Linux CI job, as the macOS test does, and
         `docs/architecture/platform-abstractions.md` no longer says
         "with no interface speed".
-- [ ] PL-8 On a build with no Developer ID, a daemon started as
-      `vapor run` with Google Drive cannot read the sign-in that
-      `vapord` wrote to the keychain. The keychain lets a process read
-      an item with no dialog only when the item names the code of that
-      process, and an item holds the code of the one binary that made
-      it. The daemon binary makes it, so the daemon of an install
-      reads it, and `vapor run` holds for a sign-in that a new sign-in
-      does not give it. A release signed with a Developer ID has one
-      team for both and is not affected. A second item made by `vapor`
-      itself would close it, at the cost of two items that a sign-out
-      and a refresh must keep in step; `vapor run` could also start
-      the `vapord` next to it. The look for the cloud folder in `vapor
-      init` no longer reads the keychain: it uses the sign-in of that
-      run from memory. Found by the review of the pull request,
-      2026-11-23.
 - [ ] PL-1 Check in Finder that a file which Vapor moved to the macOS
       trash offers Put Back. The move goes through
       `NSFileManager.trashItem` now, and a contract test proves the
@@ -575,6 +552,14 @@ runners. What remains before Linux ships a surface:
       real locked keyring. The same run settles whether `secret-tool
       search` prints the attributes on stdout or on stderr: the listing
       of the store reads stdout only.
+- [ ] PL-11 Know a mount by more than its device number on Linux. The
+      volume boundary of a sync root compares `st_dev`
+      (`core/daemon/src/volumes.rs`). A bind mount of a folder of the
+      same filesystem has the device of its parent, so it syncs, and
+      its absence after an unmount reads as deletions. A btrfs
+      subvolume inside the root has a device of its own and is left
+      out, though it is no disk that can go away. The mount id of
+      `statx` (`STATX_MNT_ID`) tells a mount from a subvolume.
 - The `vapor service` round-trip against a real `systemctl --user`
   session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
 
@@ -599,11 +584,11 @@ runners. What remains before Linux ships a surface:
       drop-count semantics. Run under the Tier-2 release gate; not a PR
       gate. Keep the test set small: `loom` is slow.
 - [ ] CT-11 Add the properties that explicit cases cover today:
-      throttle monotonicity, ignore-rule precedence, and the IPC
-      handshake skew matrix. Path normalization, scheduler
-      superseding, retry backoff, the order of the durable queue, and
-      conflict copy names have theirs, and the release gate runs all
-      of them at 4 000 cases each (`scripts/perf.sh`).
+      ignore-rule precedence and the IPC handshake skew matrix. Path
+      normalization, scheduler superseding, retry backoff, the order
+      of the durable queue, conflict copy names, and throttle
+      monotonicity have theirs, and the release gate runs all of them
+      at 4 000 cases each (`scripts/perf.sh`).
 - [ ] CT-12 A Tier 1 test of a profile that ends while the daemon
       runs with transfer workers on. The end of a runtime on its own
       thread, and a profile with the same id that waits for that end

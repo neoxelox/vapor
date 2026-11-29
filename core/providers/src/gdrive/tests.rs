@@ -42,6 +42,42 @@ fn ensured_provider(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvide
 }
 
 #[test]
+fn the_root_ancestry_holds_the_id_of_each_folder_on_the_way_to_the_root() {
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    assert!(provider.root_ancestry().is_empty(), "no walk was made yet");
+
+    // The first contact makes the folder that is missing.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"id-docs"}"#);
+    provider.ensure_cloud_root("/Vapor/Docs").expect("ensure");
+    assert_eq!(provider.root_ancestry(), ["id-vapor", "id-docs"]);
+
+    // A later check of the root reads the chain again. The root is
+    // another folder now: the chain follows it.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, folder("id-docs-2", "Docs"));
+    assert_eq!(
+        provider.root_identity("/Vapor/Docs").expect("identity"),
+        Some("id-docs-2".to_string())
+    );
+    assert_eq!(provider.root_ancestry(), ["id-vapor", "id-docs-2"]);
+    let requests = transport.recorded_requests().len();
+    let _ = provider.root_ancestry();
+    assert_eq!(
+        transport.recorded_requests().len(),
+        requests,
+        "the ancestry is read from memory"
+    );
+}
+
+#[test]
 fn ensure_creates_missing_folder_chain() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     // "Vapor" missing under root → create; "Docs" missing → create.

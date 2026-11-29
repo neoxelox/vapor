@@ -66,6 +66,7 @@ pub mod timeline;
 pub mod trash;
 pub mod type_mismatch;
 pub mod unsyncable;
+pub mod volumes;
 pub mod workgate;
 
 pub struct DaemonApp {

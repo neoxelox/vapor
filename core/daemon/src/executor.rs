@@ -299,6 +299,10 @@ pub struct ExecutionEnv<'a> {
     /// asks them first: an ignored name never syncs. `None` in a
     /// fixture with no rules.
     pub path_filter: Option<&'a crate::fs_events::SharedEventPathFilter>,
+    /// Which paths are on the volume of the local root. An intent for
+    /// a path on another volume (a disk mounted inside the root) does
+    /// nothing. `None` in a fixture with no runtime around it.
+    pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
 }
 
 /// One row of [`StagedExecutor::active_stages`].
@@ -673,7 +677,7 @@ impl StagedExecutor {
                     now_inst
                         .saturating_duration_since(execution.stage_started_inst)
                         .as_millis() as u64,
-                    execution.intent.attempt_count,
+                    execution.intent.tries(),
                     execution.intent.last_error.clone().unwrap_or_default(),
                 )
             })
@@ -1087,6 +1091,7 @@ impl StagedExecutor {
                 Ok(None)
             }
             PlanOutcome::Defer { delay, reason } => {
+                let delay = stretched_wait(delay, intent.wait_count);
                 crate::logging::debug(
                     "Intent deferred during planning",
                     &[
@@ -1477,7 +1482,7 @@ impl StagedExecutor {
                 ProviderJobOutcome::Move(Err(error))
                     if error.kind == vapor_shared::ProviderErrorKind::NotFound
                         && source.remote_id.is_some()
-                        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
+                        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
                 {
                     // The cloud has no object under the old name, and
                     // the provider knows its objects by id: the object
@@ -2930,7 +2935,7 @@ fn cloud_place_is_about_to_move(
     intent: &DurableIntentRecord,
 ) -> bool {
     intent.kind != PendingIntentKind::ReconcileSubtree
-        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
         && env.sync_mode.allows_local_to_remote()
         && app.provider().capabilities().supports_server_side_move
         && state_db.name_carries().is_ok_and(|carries| {
@@ -3191,6 +3196,23 @@ fn plan_intent(
     };
     let op_id = allocate_op_id(env, intent, now);
 
+    // A path on a disk that is mounted inside the root syncs in no
+    // direction. An index row for it would read as a deletion on this
+    // device the day the disk is away.
+    if matches!(
+        intent.kind,
+        PendingIntentKind::Upload
+            | PendingIntentKind::Rename
+            | PendingIntentKind::Delete
+            | PendingIntentKind::Download
+            | PendingIntentKind::ApplyRemoteDelete
+    ) && env
+        .volumes
+        .is_some_and(|volumes| volumes.look().path_is_outside(&intent.path))
+    {
+        return PlanOutcome::Noop("the path is on another volume than the sync root");
+    }
+
     // Direction gates: a one-way mode drops intents of
     // the gated direction as logged no-ops. This also absorbs stale
     // intents that were durably enqueued before a mode change.
@@ -3327,10 +3349,10 @@ fn plan_intent(
             // feed has more to hand over, and on every planning while a
             // download that could be the new name is queued.
             if env.sync_mode == vapor_shared::SyncMode::TwoWay
-                && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+                && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
                 && let Ok(Some(_)) = state_db.sync_index(&intent.path)
                 && fs::symlink_metadata(&intent.path).is_ok()
-                && ((intent.attempt_count == 0 && env.remote_changes_pending)
+                && ((intent.tries() == 0 && env.remote_changes_pending)
                     || env
                         .move_hints
                         .download_could_be_a_move(state_db, &intent.path))
@@ -3441,8 +3463,8 @@ fn plan_delete(
     // upload of the same size is queued. With neither, nothing can turn
     // this deletion into a move, and waiting only costs the user time.
     if let Some(index) = &index
-        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
-        && ((intent.attempt_count == 0 && local_changes_pending)
+        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+        && ((intent.tries() == 0 && local_changes_pending)
             || move_hints.upload_of_size_is_queued(state_db, index.size_bytes))
     {
         return PlanOutcome::Defer {
@@ -5804,6 +5826,20 @@ fn apply_downloaded_payload_keep_both(
     Ok(DownloadApply::KeptBoth)
 }
 
+/// How long a wait of the planner lasts at its `waits`-th look. The
+/// first looks keep the delay the planner asked for. A wait that goes
+/// on is looked at half as often for each further
+/// `PLANNER_WAIT_STRETCH_AFTER` looks, up to one look in
+/// `PLANNER_WAIT_MAX_SECONDS`: a wait that cannot end (a file that
+/// refuses to leave its folder) then costs a look each few minutes,
+/// which for a cloud API is a request, and not one each few seconds
+/// for as long as it lasts.
+fn stretched_wait(delay: Duration, waits: u32) -> Duration {
+    let doublings = (waits / constants::engine::PLANNER_WAIT_STRETCH_AFTER).min(16);
+    let longest = Duration::from_secs(constants::engine::PLANNER_WAIT_MAX_SECONDS).max(delay);
+    delay.saturating_mul(1 << doublings).min(longest)
+}
+
 fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: SystemTime) -> String {
     let now_ms = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5813,7 +5849,7 @@ fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: Sys
         "{}{}-a{}-t{now_ms}",
         own_op_id_prefix(env.device_id, env.profile_id),
         intent.id,
-        intent.attempt_count
+        intent.tries()
     )
 }
 
@@ -6089,6 +6125,7 @@ mod tests {
                     local_changes_pending: self.local_changes_pending,
                     remote_changes_pending: false,
                     path_filter: None,
+                    volumes: None,
                 };
                 // Wall time sits past the move-settle window, so a
                 // delete under test is never mistaken for a rename in
@@ -6164,6 +6201,7 @@ mod tests {
                     local_changes_pending: false,
                     remote_changes_pending: false,
                     path_filter: None,
+                    volumes: None,
                 };
                 let report = self
                     .executor
@@ -6197,6 +6235,20 @@ mod tests {
 
     /// The fixture's wall clock: past the move-settle window, so a
     /// delete under test is never mistaken for a rename in flight.
+    #[test]
+    fn a_wait_that_goes_on_is_looked_at_less_often_up_to_a_longest_delay() {
+        let asked = Duration::from_secs(3);
+        let run = constants::engine::PLANNER_WAIT_STRETCH_AFTER;
+        let longest = Duration::from_secs(constants::engine::PLANNER_WAIT_MAX_SECONDS);
+        assert_eq!(stretched_wait(asked, 0), asked);
+        assert_eq!(stretched_wait(asked, run - 1), asked);
+        assert_eq!(stretched_wait(asked, run), asked * 2);
+        assert_eq!(stretched_wait(asked, run * 3), asked * 8);
+        assert_eq!(stretched_wait(asked, u32::MAX), longest);
+        // A delay that is longer than the longest stretch is kept.
+        assert_eq!(stretched_wait(longest * 2, u32::MAX), longest * 2);
+    }
+
     #[test]
     fn a_small_transfer_takes_the_lane_only_where_commits_are_shared() {
         // The filesystem provider flushes one drive for the transfers
@@ -8624,6 +8676,7 @@ mod tests {
             local_changes_pending: false,
             remote_changes_pending: false,
             path_filter: None,
+            volumes: None,
         };
         let made_copy = apply_downloaded_payload_keep_both(
             &mut env,

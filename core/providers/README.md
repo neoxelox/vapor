@@ -10,7 +10,8 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
 - `FilesystemProvider` (`src/filesystem/`) is the default. It treats a
   local directory as the cloud side, with a real changes feed, write
   preconditions, op-id tags (xattr, side-file on filesystems without
-  them), and atomic downloads. It validated every provider-neutral
+  them), atomic downloads, and a trash for deleted files inside the
+  cloud folder (`.vapor/cloud-trash`). It validated every provider-neutral
   mechanic before an external provider shipped and is the reference
   implementation for the contract suite.
 - `GoogleDriveProvider` (`src/gdrive/`) is selected by

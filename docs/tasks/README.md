@@ -65,9 +65,9 @@ Status: open. The review (`docs/specs/2026-11-14-full-review.md`)
 fixed what it found, and left a short list that is not built and a
 list of choices that wait for the owner.
 
-- Engine: `core.md` E-7, E-9, E-12. The owner put E-7 off: no
-  shipping setup reaches it. E-12 needs a design.
-- Providers: `core.md` P-1, P-3, P-5. P-5 needs the owner: the
+- Engine: `core.md` E-7, E-9. The owner put E-7 off: no shipping
+  setup reaches it.
+- Providers: `core.md` P-3, P-5. P-5 needs the owner: the
   Google verification decision.
 - Platform: `core.md` PL-1, a check in Finder that needs the owner.
 - The open points of the spec: each one is a question with the choice
@@ -81,14 +81,19 @@ Status: open. The installed product was used hard in a Mac guest for
 one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
-- Data: `core.md` E-47 (a disk that is mounted inside the sync folder
-  and then unmounted reads as deletions).
-- Speed: `core.md` E-31, E-45, P-9.
+- Speed: `core.md` E-31, P-9.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
-- The rest: `core.md` E-44, E-46, P-12, P-14, P-15, P-16, P-17, P-19,
-  P-22, PL-8, CT-12, CT-13, `cli.md` L1-9, `macos.md` O-5, MT-7, M3-20,
+- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
+  P-23, CT-12, CT-13, `cli.md` L1-11, `macos.md` O-5, MT-7, M3-20,
   M3-21.
+- Left by the volume boundary of a sync root (2026-11-26): `core.md`
+  E-56 (the cloud side of the `filesystem` provider), E-57 (status
+  does not name a folder that is left out), E-58.
+- Left by the profile change with no restart (2026-11-29): `core.md`
+  E-59 (the index and the queue keep the paths of the old local
+  folder), E-60 (a new cloud folder path asks before it is made),
+  P-23 (the trash of a cloud folder on a disk holds its room).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 
@@ -105,7 +110,7 @@ and did not build, by what a user loses:
 - Renames that still cost more than one step: `core.md` E-49 (a folder
   renamed on this device), P-21 (a folder that this device made, until
   a scan), P-15 and P-16 (the file-by-file path that stays).
-- The rest: `core.md` E-50, E-51, E-52, E-53, E-55.
+- The rest: `core.md` E-50, E-52, E-53, E-55.
 
 ### Wave 9: macOS app UX
 
@@ -121,7 +126,7 @@ Status: pending and unblocked.
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe
   disconnect; multi-provider fan-out. The commands underneath are in
-  place: `vapor profiles list|add|enable|disable|rename|remove`.
+  place: `vapor profiles list|add|enable|disable|rename|set|remove`.
 
 ### Wave 9.5: First run and onboarding
 
@@ -202,6 +207,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
 - `core.md` C3-11 (Linux part): display-server idle, PSI.
 - `core.md` PL-10: a check of the Secret Service store against a real
   locked keyring.
+- `core.md` PL-11: a mount that the device number does not show (a
+  bind mount), and a btrfs subvolume that it takes for one.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

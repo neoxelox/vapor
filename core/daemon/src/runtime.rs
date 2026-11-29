@@ -361,6 +361,12 @@ pub struct RuntimeTickReport {
 pub struct DaemonRuntime {
     app: DaemonApp,
     sync_scope: SyncScope,
+    /// Which paths are on the volume of the local root. What is on
+    /// another volume syncs in no direction.
+    volumes: Option<crate::volumes::VolumeBoundary>,
+    /// The folders on another volume that the log already named, so a
+    /// walk that meets one again says nothing.
+    other_volume_dirs_reported: std::collections::BTreeSet<PathBuf>,
     state_db: DurableStateDb,
     recorder: Option<Arc<BoundedFsEventRecorder>>,
     debounce: DebounceLoop,
@@ -401,6 +407,10 @@ pub struct DaemonRuntime {
     reconcile_wait_reason: Option<String>,
     startup_reconstruction_barrier: bool,
     startup_barrier_expires_inst: Option<Instant>,
+    /// The run before this one ended in order: what it held in memory
+    /// only is in the durable queue. The scan of this start then finds
+    /// nothing that other work has to wait for.
+    stopped_cleanly: bool,
     tick_interval: Duration,
     idle_tick_interval: Duration,
     throttle_sample_interval: Duration,
@@ -610,7 +620,7 @@ impl DaemonRuntime {
             clock.clone(),
             true,
         )?;
-        runtime.enqueue_startup_reconstruction_reconcile(clock.now_system())?;
+        runtime.schedule_startup_reconcile(clock.now_system())?;
         Ok(runtime)
     }
 
@@ -916,6 +926,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 remote_changes_pending,
                 path_filter: self.path_filter.as_deref(),
+                volumes: self.volumes.as_ref(),
             };
             self.staged_executor
                 .advance(&mut self.app, &mut self.state_db, &mut env, now)?
@@ -1014,6 +1025,14 @@ impl DaemonRuntime {
                         let unreadable_dirs = walker.take_unreadable_dirs();
                         self.walks_waiting_for_rules
                             .extend(walker.take_dirs_waiting_for_rules());
+                        for folder in walker.take_other_volume_dirs() {
+                            if self.other_volume_dirs_reported.insert(folder.clone()) {
+                                logging::info(
+                                    "Left out a folder on another volume than the sync root; a disk mounted inside the root does not sync",
+                                    &[("folder", folder.display().to_string())],
+                                );
+                            }
+                        }
                         // The root itself: nothing under it can sync,
                         // and status has to say why.
                         if let Some((root, kind)) = unreadable_dirs.iter().find(|(directory, _)| {
@@ -1226,6 +1245,7 @@ impl DaemonRuntime {
                     local_changes_pending,
                     remote_changes_pending,
                     path_filter: self.path_filter.as_deref(),
+                    volumes: self.volumes.as_ref(),
                 };
                 let mut admission_report = crate::executor::StagedExecutorReport::default();
                 self.staged_executor.advance_intents(
@@ -1368,7 +1388,7 @@ impl DaemonRuntime {
                 "The ignore rules changed; a whole-scope reconcile syncs what they freed",
                 &[],
             );
-            self.enqueue_startup_reconstruction_reconcile(now)?;
+            self.enqueue_whole_scope_reconcile(now)?;
         }
         Ok(())
     }
@@ -1647,10 +1667,22 @@ impl DaemonRuntime {
 
     /// Schedules the startup whole-scope reconcile (exposed for the
     /// multi-profile composition, which builds runtimes watcher-less).
+    ///
+    /// After a stop that was not in order (a crash, a kill, a first
+    /// start) the last run may have held changes in memory only, and
+    /// every other piece of work waits for the scan that finds them.
+    /// After a stop in order nothing waits.
     pub(crate) fn schedule_startup_reconcile(
         &mut self,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
+        if std::mem::take(&mut self.stopped_cleanly) {
+            logging::info(
+                "The last stop was in order; no work waits for the scan of this start",
+                &[],
+            );
+            return self.enqueue_whole_scope_reconcile(now);
+        }
         self.enqueue_startup_reconstruction_reconcile(now)
     }
 
@@ -1729,6 +1761,31 @@ impl DaemonRuntime {
         // The provider of this run starts with nothing in memory: it
         // gets the work that the last run stored and did not end.
         crate::follow_ups::resume(&mut state_db, app.provider())?;
+        // The mark of a stop in order is good for one start: this run
+        // may end in any way.
+        let stopped_cleanly = state_db.state(constants::state::CLEAN_STOP_KEY)?.is_some();
+        if stopped_cleanly {
+            state_db.delete_state(constants::state::CLEAN_STOP_KEY)?;
+        }
+        // A name that this device still owed the cloud as one move, from
+        // a run in another mode. This mode sends nothing to the cloud,
+        // so the move is never made, and the scan leaves the names of
+        // such a record out for as long as the record is there.
+        if !sync_scope.sync_mode.allows_local_to_remote() {
+            let dropped = state_db.clear_name_carries()?;
+            if dropped > 0 {
+                logging::info(
+                    "Dropped the renames that were owed to the cloud: this mode sends nothing to it",
+                    &[
+                        ("renames", dropped.to_string()),
+                        (
+                            "sync_mode",
+                            sync_scope.sync_mode.as_config_value().to_string(),
+                        ),
+                    ],
+                );
+            }
+        }
 
         let device_id = vapor_shared::device_id::for_process();
         let mut local_replacement: Option<Option<String>> = None;
@@ -1892,6 +1949,11 @@ impl DaemonRuntime {
         let tick_interval = debounce.tick_interval();
         let mut runtime = Self {
             app,
+            volumes: sync_scope
+                .local_root
+                .as_deref()
+                .map(crate::volumes::VolumeBoundary::new),
+            other_volume_dirs_reported: std::collections::BTreeSet::new(),
             sync_scope,
             state_db,
             recorder,
@@ -1915,6 +1977,7 @@ impl DaemonRuntime {
             reconcile_wait_reason: None,
             startup_reconstruction_barrier: false,
             startup_barrier_expires_inst: None,
+            stopped_cleanly,
             tick_interval,
             idle_tick_interval: Duration::from_millis(constants::engine::IDLE_TICK_MILLIS),
             throttle_sample_interval: Duration::from_millis(
@@ -2028,6 +2091,21 @@ impl DaemonRuntime {
     /// performs from then on goes through it.
     pub fn attach_trash(&mut self, trash: crate::trash::LocalTrash) {
         self.trash = Some(Arc::new(trash));
+        self.tell_the_provider_the_retention();
+    }
+
+    /// The `trash` settings cover both sides. A backend that keeps a
+    /// trash for Vapor (a cloud folder on a disk) keeps a deleted file
+    /// for as long as this device keeps one, and removes it for good
+    /// when the user turned the trash off.
+    fn tell_the_provider_the_retention(&self) {
+        let retention = self
+            .trash
+            .as_ref()
+            .map(|trash| trash.settings())
+            .filter(|settings| settings.enabled)
+            .map(|settings| settings.retention);
+        self.app.provider().set_deleted_retention(retention);
     }
 
     /// Applies the `trash` config group to the attached trash.
@@ -2037,6 +2115,7 @@ impl DaemonRuntime {
         if let Some(trash) = self.trash.take() {
             self.trash = Some(Arc::new(trash.with_settings(settings)));
         }
+        self.tell_the_provider_the_retention();
     }
 
     pub fn trash(&self) -> Option<&crate::trash::LocalTrash> {
@@ -2234,7 +2313,7 @@ impl DaemonRuntime {
             } else if retrying {
                 format!(
                     "retry backoff active (attempt {}); next try in {}",
-                    intent.attempt_count,
+                    intent.tries(),
                     vapor_shared::duration_text(
                         intent.available_at.duration_since(now).unwrap_or_default()
                     )
@@ -2256,7 +2335,7 @@ impl DaemonRuntime {
                 action: intent.kind.wire_action().to_string(),
                 stage: stage.to_string(),
                 elapsed_ms: elapsed_in_stage_ms,
-                attempts: intent.attempt_count,
+                attempts: intent.tries(),
                 error: intent.last_error.unwrap_or_default(),
                 reason: blocker_reason,
             });
@@ -3466,7 +3545,7 @@ impl DaemonRuntime {
             );
         }
         if reconcile_request {
-            self.enqueue_startup_reconstruction_reconcile(now)?;
+            self.enqueue_whole_scope_reconcile(now)?;
             self.try_uploads_that_wait_for_room(now)?;
             // What waits in a retry backoff is tried now: the user may
             // have fixed its cause, and asked for a sync to see.
@@ -3630,14 +3709,28 @@ impl DaemonRuntime {
         }
     }
 
-    fn enqueue_startup_reconstruction_reconcile(
-        &mut self,
-        now: SystemTime,
-    ) -> Result<(), DaemonRuntimeError> {
-        let Some(local_root) = self.sync_scope.local_root.as_ref() else {
+    /// Queues a scan of everything that other work does not wait for:
+    /// the user asked for one, or the ignore rules changed. The daemon
+    /// runs and holds its memory, so a file that changes meanwhile
+    /// syncs next to the scan. Only a scan that rebuilds what a run
+    /// lost holds the rest ([`Self::enqueue_startup_reconstruction_reconcile`]).
+    fn enqueue_whole_scope_reconcile(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(());
         };
+        self.queue_whole_scope_reconcile_intent(&local_root, now)?;
+        logging::info(
+            "Queued a whole-scope reconcile",
+            &[("root", local_root.display().to_string())],
+        );
+        Ok(())
+    }
 
+    fn queue_whole_scope_reconcile_intent(
+        &mut self,
+        local_root: &Path,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
         // The queue holds one whole-scope reconcile at a time, so a
         // request made while one walks joins it. The walk already
         // compared some folders, and the request is for a scan from
@@ -3652,6 +3745,23 @@ impl DaemonRuntime {
         }
         self.state_db
             .enqueue_startup_reconcile_intent(local_root, now)?;
+        Ok(())
+    }
+
+    /// Queues the scan of everything that every other piece of work
+    /// waits for, up to the deadline of the barrier. It is for a scan
+    /// that rebuilds what the profile cannot trust: at a start, where
+    /// the last run held changes in memory only, and after a root came
+    /// back or was attached again.
+    fn enqueue_startup_reconstruction_reconcile(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let Some(local_root) = self.sync_scope.local_root.clone() else {
+            return Ok(());
+        };
+        let local_root = &local_root;
+        self.queue_whole_scope_reconcile_intent(local_root, now)?;
         self.startup_reconstruction_barrier = true;
         // Monotonic deadline: a wall-clock rewind must not extend the
         // barrier (discipline, same as every other elapsed check).
@@ -3959,6 +4069,16 @@ impl DaemonRuntime {
     /// are reported when it is in. Returns the number of files
     /// reported now.
     fn synthesize_subtree_events(&mut self, directory: &Path, observed_at: SystemTime) -> usize {
+        // A disk that was just mounted inside the root arrives as a
+        // folder that appeared. Nothing on it syncs, so it is not
+        // walked: the walk of a whole disk would run on this thread.
+        if self
+            .volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.look().path_is_outside(directory))
+        {
+            return 0;
+        }
         if let Some(filter) = self.path_filter.clone()
             && may_hold_an_ignore_file(directory, &filter)
         {
@@ -3985,6 +4105,7 @@ impl DaemonRuntime {
                 .as_ref()
                 .is_some_and(|filter| filter.should_ignore(path))
         };
+        let volumes = self.volumes.as_ref().map(|volumes| volumes.look());
         let mut reported = 0usize;
         let mut pending = vec![directory.to_path_buf()];
         while let Some(current) = pending.pop() {
@@ -3996,7 +4117,11 @@ impl DaemonRuntime {
                 let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if ignored(&path) {
+                if ignored(&path)
+                    || volumes
+                        .as_ref()
+                        .is_some_and(|volumes| volumes.entry_is_outside(&path, &metadata))
+                {
                     continue;
                 }
                 if metadata.is_dir() {
@@ -4046,6 +4171,9 @@ impl DaemonRuntime {
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
         crate::follow_ups::save(&mut self.state_db, self.app.provider(), now)?;
+        // Nothing of this run is in memory only now.
+        self.state_db
+            .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;
         Ok(flushed)
     }
 
@@ -4910,16 +5038,18 @@ impl DaemonRuntime {
             }
             // A new walk starts its own list of the names it meets.
             self.unsyncable_seen_by_walk.clear();
-            self.reconcile_walker = Some(
-                crate::reconcile_walk::ReconcileWalker::new(
-                    &scope_root,
-                    &running_root,
-                    self.path_filter.clone(),
-                )
-                .with_merge_without_deletions(merge)
-                .with_device_id(&self.device_id)
-                .with_tags(self.tags.clone()),
-            );
+            let mut walker = crate::reconcile_walk::ReconcileWalker::new(
+                &scope_root,
+                &running_root,
+                self.path_filter.clone(),
+            )
+            .with_merge_without_deletions(merge)
+            .with_device_id(&self.device_id)
+            .with_tags(self.tags.clone());
+            if let Some(volumes) = &self.volumes {
+                walker = walker.with_volumes(volumes.clone());
+            }
+            self.reconcile_walker = Some(walker);
         }
         // Bound the chunk by a wall-clock slice so a slow provider's
         // enumerate cannot hold the tick thread for the whole directory
@@ -4954,6 +5084,17 @@ impl DaemonRuntime {
             now,
             &should_continue,
         )
+    }
+
+    /// The identities of the folders on the way to the cloud root of
+    /// this profile, the root last; empty until the provider confirmed
+    /// the root, and for a backend whose root is a path on a disk.
+    pub fn cloud_root_ancestry(&self) -> Vec<String> {
+        if self.cloud_root_ready {
+            self.app.provider().root_ancestry()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Forces this runtime into the blocking `Error` run state with a
@@ -9001,6 +9142,27 @@ mod tests {
             }
         }
 
+        /// A runtime on the shared DB as the daemon starts one, with
+        /// the scan of the start queued and no tick made.
+        fn start(&self) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
+            use crate::clock::Clock as _;
+            let clock = Arc::new(crate::clock::ManualClock::at_now());
+            let mut runtime = DaemonRuntime::build(
+                self.scope(),
+                EventPathFilterOptions::default(),
+                DurableStateDb::open(&self.database_path).expect("open state db"),
+                Box::new(vapor_providers::FilesystemProvider::new()),
+                Arc::new(StaticMetricsSampler::default()),
+                clock.clone(),
+                false,
+            )
+            .expect("runtime");
+            runtime
+                .schedule_startup_reconcile(clock.now_system())
+                .expect("queue the scan of the start");
+            (runtime, clock)
+        }
+
         /// Builds a runtime on the shared DB, schedules the startup
         /// reconcile, and drives it to quiescence.
         pub(super) fn run(&self, seed_uploads: &[&Path]) -> DaemonRuntime {
@@ -10460,6 +10622,47 @@ mod tests {
         assert!(
             drained,
             "queue must drain and the external file must download; leftovers: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_the_user_asks_for_holds_no_other_work() {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        // A tree that a scan needs many ticks for: far more than a
+        // file needs from its event to the cloud.
+        for folder in 0..2_000 {
+            std::fs::create_dir_all(fixture.watch_root.join(format!("tree/folder-{folder:04}")))
+                .expect("folder");
+        }
+        fixture.converge(96);
+        assert!(
+            fixture.runtime.running_reconcile_intent_id.is_none(),
+            "the scan of the start ended"
+        );
+
+        // The user asks for a scan, and saves a file while it walks.
+        control.request_reconcile();
+        fixture.tick(250);
+        assert!(
+            fixture.runtime.running_reconcile_intent_id.is_some(),
+            "the scan that was asked for walks"
+        );
+        let saved = fixture.watch_root.join("saved.txt");
+        std::fs::write(&saved, b"saved while the scan walks").expect("save");
+        fixture.record_local_event(&saved, FsEventKind::Created, fixture.now_ms);
+        let mut synced_next_to_the_scan = false;
+        for _ in 0..8 {
+            fixture.tick(250);
+            if fixture.cloud_root.join("saved.txt").is_file() {
+                synced_next_to_the_scan = fixture.runtime.running_reconcile_intent_id.is_some();
+                break;
+            }
+        }
+        assert!(
+            synced_next_to_the_scan,
+            "the file syncs while the scan still walks, and does not wait for its end"
         );
     }
 
@@ -12264,6 +12467,258 @@ mod tests {
             .filter_map(|decision| decision.path)
             .collect();
         assert_eq!(open, vec![folder]);
+    }
+
+    #[test]
+    fn a_disk_mounted_inside_the_root_syncs_nothing_and_deletes_nothing_when_it_leaves() {
+        let mut fixture = BidirectionalFixture::new();
+        let folder = fixture.watch_root.join("disk");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let kept = folder.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(24);
+        let cloud_kept = fixture.cloud_root.join("disk/kept.txt");
+        assert!(cloud_kept.is_file(), "synced before the disk came");
+
+        // A disk is mounted at the folder. The synced file is out of
+        // sight, and a file of the disk is there.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&folder);
+        std::fs::remove_file(&kept).expect("out of sight");
+        let of_the_disk = folder.join("of-the-disk.txt");
+        std::fs::write(&of_the_disk, b"disk").expect("a file of the disk");
+        assert_eq!(
+            fixture
+                .runtime
+                .synthesize_subtree_events(&folder, timestamp_ms(fixture.now_ms)),
+            0,
+            "a disk that appears as a new folder is not walked"
+        );
+        fixture.record_local_event(&kept, FsEventKind::Removed, fixture.now_ms);
+        fixture.record_local_event(&of_the_disk, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(24);
+        let cloud_of_the_disk = fixture.cloud_root.join("disk/of-the-disk.txt");
+        assert!(
+            cloud_kept.is_file(),
+            "an event under the disk deletes nothing"
+        );
+        assert!(
+            !cloud_of_the_disk.exists(),
+            "a file of the disk is not sent"
+        );
+
+        // A scan of everything leaves the folder out too, and a file
+        // that the cloud folder gets does not come down onto the disk.
+        std::fs::write(fixture.cloud_root.join("disk/from-the-cloud.txt"), b"cloud")
+            .expect("a cloud file");
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        assert!(cloud_kept.is_file());
+        assert!(!cloud_of_the_disk.exists());
+        assert!(!folder.join("from-the-cloud.txt").exists());
+
+        // The disk leaves and no event says so. The folder is empty, on
+        // the volume of the root again. Nothing is deleted in the cloud,
+        // and what the cloud folder holds comes down.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+        std::fs::remove_file(&of_the_disk).expect("gone with the disk");
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        assert!(cloud_kept.is_file(), "the absence of a disk is no deletion");
+        assert_eq!(std::fs::read(&kept).expect("back from the cloud"), b"kept");
+        assert!(folder.join("from-the-cloud.txt").is_file());
+    }
+
+    #[test]
+    fn only_a_start_after_a_stop_that_was_not_in_order_holds_work_behind_its_scan() {
+        use crate::clock::Clock as _;
+        let fixture = OfflineFixture::new();
+        // A tree that a scan needs many ticks for.
+        for folder in 0..640 {
+            std::fs::create_dir_all(fixture.watch_root.join(format!("tree/folder-{folder:03}")))
+                .expect("folder");
+        }
+        let tick = |runtime: &mut DaemonRuntime, clock: &crate::clock::ManualClock| {
+            clock.advance(Duration::from_millis(250));
+            clock.advance_system(Duration::from_millis(250));
+            runtime
+                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                .expect("tick")
+        };
+        let queue_upload = |name: &str| {
+            let path = fixture.watch_root.join(name);
+            std::fs::write(&path, name.as_bytes()).expect("a file to send");
+            DurableStateDb::open(&fixture.database_path)
+                .expect("state db")
+                .enqueue_intent(&path, PendingIntentKind::Upload, timestamp_ms(0))
+                .expect("queued while no daemon ran");
+        };
+        // Ticks until `name` is in the cloud, and says whether the scan
+        // of the start had not ended by then. The scan starts after the
+        // first poll of the feed, and it ends no sooner than every
+        // folder of the tree was compared.
+        let sent_before_the_scan_ended =
+            |runtime: &mut DaemonRuntime, clock: &crate::clock::ManualClock, name: &str| {
+                let mut scan_ended = false;
+                for _ in 0..400 {
+                    let report = tick(runtime, clock);
+                    scan_ended |= report.completed_reconcile_root.as_deref()
+                        == Some(fixture.watch_root.as_path());
+                    if fixture.cloud_root.join(name).is_file() {
+                        return !scan_ended;
+                    }
+                }
+                panic!("{name} never reached the cloud");
+            };
+
+        // The first start of a profile: nothing says how the run before
+        // it ended, so the scan holds the rest.
+        queue_upload("first.txt");
+        let (mut first, clock) = fixture.start();
+        assert!(!sent_before_the_scan_ended(&mut first, &clock, "first.txt"));
+        for _ in 0..40 {
+            tick(&mut first, &clock);
+        }
+        // A stop in order, then a start: the file that waits in the
+        // queue is sent while the scan still walks.
+        first
+            .flush_for_shutdown(clock.now_system())
+            .expect("the last flush");
+        drop(first);
+        queue_upload("after-a-stop.txt");
+        let (mut second, clock) = fixture.start();
+        assert!(sent_before_the_scan_ended(
+            &mut second,
+            &clock,
+            "after-a-stop.txt"
+        ));
+
+        // A crash: the mark of the stop before it was used up, so the
+        // scan of the next start holds the rest again.
+        drop(second);
+        queue_upload("after-a-crash.txt");
+        let (mut third, clock) = fixture.start();
+        assert!(!sent_before_the_scan_ended(
+            &mut third,
+            &clock,
+            "after-a-crash.txt"
+        ));
+    }
+
+    #[test]
+    fn a_file_deleted_here_waits_in_the_trash_of_a_cloud_folder_on_a_disk() {
+        let mut fixture = BidirectionalFixture::new();
+        let attach = |fixture: &mut BidirectionalFixture, enabled: bool| {
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings {
+                    enabled,
+                    ..crate::trash::TrashSettings::default()
+                },
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+        };
+        let trashed = |fixture: &BidirectionalFixture| -> Vec<Vec<u8>> {
+            let root = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+            local_tree_state(&root)
+                .into_iter()
+                .filter(|(_, (is_dir, _, _))| !is_dir)
+                .map(|(path, _)| std::fs::read(path).expect("a trashed file"))
+                .collect()
+        };
+        let sync_then_delete = |fixture: &mut BidirectionalFixture, name: &str| {
+            let local = fixture.watch_root.join(name);
+            std::fs::write(&local, name.as_bytes()).expect("seed");
+            fixture.record_local_event(&local, FsEventKind::Created, fixture.now_ms);
+            fixture.converge(24);
+            assert!(fixture.cloud_root.join(name).is_file());
+            std::fs::remove_file(&local).expect("deleted on this device");
+            fixture.record_local_event(&local, FsEventKind::Removed, fixture.now_ms);
+            fixture.converge(24);
+            assert!(
+                !fixture.cloud_root.join(name).exists(),
+                "the deletion synced"
+            );
+        };
+
+        attach(&mut fixture, true);
+        fixture.tick(6_000);
+        sync_then_delete(&mut fixture, "kept.txt");
+        assert_eq!(trashed(&fixture), vec![b"kept.txt".to_vec()]);
+
+        // The user turned the trash off: the next deletion is for good.
+        attach(&mut fixture, false);
+        sync_then_delete(&mut fixture, "gone.txt");
+        assert_eq!(trashed(&fixture), vec![b"kept.txt".to_vec()]);
+    }
+
+    #[test]
+    fn a_change_to_pull_only_drops_the_renames_that_were_owed_to_the_cloud() {
+        let fixture = OfflineFixture::new();
+        let synced = fixture.watch_root.join("Photos/a.txt");
+        std::fs::create_dir_all(synced.parent().expect("parent")).expect("folder");
+        std::fs::write(&synced, b"a").expect("seed");
+        drop(fixture.run(&[&synced]));
+        assert!(fixture.cloud_root.join("Photos/a.txt").is_file());
+
+        // Both sides gave the folder another name, and the two-way run
+        // ended before it carried the name of this device to the cloud.
+        std::fs::rename(
+            fixture.watch_root.join("Photos"),
+            fixture.watch_root.join("Pics"),
+        )
+        .expect("renamed here");
+        std::fs::rename(
+            fixture.cloud_root.join("Photos"),
+            fixture.cloud_root.join("Pictures"),
+        )
+        .expect("renamed in the cloud");
+        {
+            let mut state_db = DurableStateDb::open(&fixture.database_path).expect("state db");
+            state_db
+                .record_name_carry(
+                    &crate::state_db::NameCarry {
+                        new: fixture.watch_root.join("Pics"),
+                        rows_at: fixture.watch_root.join("Photos"),
+                        cloud_at: fixture.watch_root.join("Pictures"),
+                    },
+                    timestamp_ms(0),
+                )
+                .expect("the move that is owed");
+        }
+
+        // The profile is a mirror of the cloud now: the cloud's name
+        // stands, and nothing keeps the scan from the three names.
+        let runtime = fixture.run_in_mode(vapor_shared::SyncMode::PullOnly);
+        assert!(
+            runtime
+                .state_db()
+                .name_carries()
+                .expect("carries")
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("Pictures/a.txt")).expect("the cloud's name"),
+            b"a"
+        );
+        assert!(!fixture.watch_root.join("Pics").exists());
     }
 
     #[test]

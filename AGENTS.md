@@ -174,8 +174,10 @@ Do not move heavy compute into an app process or the fs-watch callback path.
   pair of roots; the warning is a decision, so every surface shows the same
   question and a hand-edited file cannot enable a mirror (owner,
   2026-11-14). The local trash keeps what a mirror removes on this device
-  for the retention window; overwrites and cloud-side removals on a
-  provider without a trash have no undo, so the warning is the safeguard.
+  for the retention window, and each provider keeps what a mirror
+  removes in the cloud in a trash (the one of Google Drive, the one of
+  a cloud folder on a disk); an overwrite has no undo, so the warning
+  is the safeguard.
   Full design: `docs/architecture/sync-modes.md`.
 
 ## 5) Data durability and migrations
@@ -667,7 +669,8 @@ of the following:
   monotonicity, retry backoff monotonicity, conflict-suffix determinism,
   durable-queue FIFO, ignore-rule precedence, IPC handshake skew
   matrix). `proptest` covers path normalization, scheduler superseding,
-  retry backoff, durable-queue FIFO, and conflict-suffix determinism
+  retry backoff, durable-queue FIFO, conflict-suffix determinism, and
+  throttle monotonicity
   (`core/daemon/tests/properties.rs`), 256 cases each in Tier 1 and
   4 000 in the release gate; explicit cases cover the rest until their
   properties land (`docs/tasks/core.md`).

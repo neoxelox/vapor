@@ -110,8 +110,8 @@ are opt-in per profile, and the daemon holds a one-way profile until its
 data-loss warning is acknowledged. Vapor's never-lose-data guarantee is
 scoped to `two-way`; one-way modes deliberately trade it for a faithful
 mirror with no conflict copy: the declared source of truth wins. The local
-trash keeps what a mirror removes on this device; an overwrite, and a
-removal in a cloud without a trash, have no undo. Keep-both stays the
+trash keeps what a mirror removes on this device, and the trash of the
+cloud keeps what it removes there; an overwrite has no undo. Keep-both stays the
 `two-way` default.
 
 Full design: `docs/architecture/sync-modes.md`. Pipeline mechanics:

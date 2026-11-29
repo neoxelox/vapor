@@ -50,8 +50,8 @@ Available now:
 - 🧠 **Crash-safe queue.** Every change is saved to disk before it moves, so a crash or a reboot loses nothing.
 - 🛡 **Keep-both conflicts.** When two devices edit the same file, every version is kept and you pick the one to keep.
 - ❓ **Decisions.** When Vapor is not sure, it holds only those files and asks you a plain question.
-- 🔌 **Unplug-safe.** An unplugged drive or a swapped sync folder never turns into deletions.
-- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from.
+- 🔌 **Unplug-safe.** An unplugged drive, a swapped sync folder, or a disk mounted inside it never turns into deletions.
+- 🗑️ **Trash.** Everything Vapor removes on your device waits in a trash you can restore from, and a cloud folder on a disk keeps what a deletion removes there too.
 - ✂️ **Move detection.** A file or a whole folder that you rename or move syncs as a move, never as a new upload.
 - 🔤 **Case-safe names.** Two files that differ only in capitals never overwrite each other.
 - 🔂 **Loop prevention.** Vapor's own writes never bounce back as new changes.
@@ -65,7 +65,7 @@ Available now:
 - ⚙️ **Resource ceilings.** You cap the share of CPU, memory, and bandwidth, and Vapor measures itself against it.
 - 🌩 **Storm control.** A burst of thousands of changes becomes one scan, not thousands of uploads.
 - 🧹 **Ignore rules.** Your `.gitignore` files work as they are, and `vapor ignored` shows what they hold back.
-- ♻️ **Live settings.** Ceilings, ignore rules, and which profiles run apply while Vapor runs, with no restart.
+- ♻️ **Live settings.** Ceilings, ignore rules, which profiles run, and the folders and direction of each one apply while Vapor runs, with no restart.
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
@@ -115,6 +115,7 @@ In flight and coming next:
 | `vapor profiles enable <id>` | `--json` | Starts a profile that was disabled, where it stopped. No restart. |
 | `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. |
 | `vapor profiles rename <id> <name>` | `--json` | Sets the name that `vapor status` and the app show. The id stays. |
+| `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--json` | Changes the folders, the cloud, or the direction of one profile. What you leave out stays. A running daemon starts that profile again within seconds, with no restart. |
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay. Needs the daemon stopped. |
 | `vapor ignored` | `--profile <id>`, `--json` | Lists what the ignore rules keep out of sync, with the rule that hides each path. |
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
@@ -140,7 +141,7 @@ In flight and coming next:
 | `vapor logs` | `--tail <lines>` | Prints the daemon log. |
 | `vapor doctor` | `--json` | Checks that this device can run Vapor and says what to fix. |
 | `vapor report` | `--output <dir>`, `--keep-paths`, `--json` | Writes a support report: settings, logs, and the daemon's live state, with file and folder names replaced by codes. `--keep-paths` keeps the names, for a report that stays with you. |
-| `vapor run` | | Runs the daemon in this terminal, for a server or for debugging. |
+| `vapor run` | | Runs the daemon in this terminal, for a server or for debugging. It is the same `vapord` that the service starts. |
 | `vapor version` | | Prints the version and the git commit. |
 
 ## Configuration
@@ -152,10 +153,10 @@ The Applies column says when a change takes effect: **live** within a few second
 | Key | Default | Applies | What it controls |
 | --- | --- | --- | --- |
 | `autoLaunch` | `true` | app | Start Vapor at login. `vapor service install` and `uninstall` set it. |
-| `provider` | `"filesystem"` | restart | The cloud: `filesystem` (a local folder) or `gdrive` (Google Drive). |
-| `syncMode` | `"two-way"` | restart | The direction: `two-way`, `pull-only` (a read-only local mirror), or `push-only` (a read-only cloud backup). A one-way mode waits for your confirmation (`vapor decisions`). |
-| `localRoot` | none: you choose it | restart | The folder on this device. Nothing syncs until both folders are set. |
-| `cloudRoot` | none: you choose it | restart | The folder in the cloud. |
+| `provider` | `"filesystem"` | live | The cloud: `filesystem` (a local folder) or `gdrive` (Google Drive). |
+| `syncMode` | `"two-way"` | live | The direction: `two-way`, `pull-only` (a read-only local mirror), or `push-only` (a read-only cloud backup). A one-way mode waits for your confirmation (`vapor decisions`). |
+| `localRoot` | none: you choose it | live | The folder on this device. Nothing syncs until both folders are set. |
+| `cloudRoot` | none: you choose it | live | The folder in the cloud. |
 | `useGitignore` | `true` | live | Honour `.gitignore` files under the local root. [Ignore rules](docs/product/ignore-rules.md). |
 | `useVaporignore` | `true` | live | Honour `.vaporignore` files under the local root. [Ignore rules](docs/product/ignore-rules.md). |
 | `preIgnoreRules` | a built-in list | live | Rules applied before the ignore files, one `.gitignore` rule per entry. [Ignore rules](docs/product/ignore-rules.md). |
@@ -176,7 +177,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `idleBoost.headroomCpuPercent` | `30` | live | Boost only while other processes use at most this share of the CPU. |
 | `idleBoost.rampUpSeconds` | `30` | live | Time to climb to the boosted ceilings. |
 | `idleBoost.rampDownSeconds` | `10` | live | Time to drop back when you return. |
-| `trash.enabled` | `true` | live | Keep what Vapor removes from this device; `false` deletes for good. |
+| `trash.enabled` | `true` | live | Keep what Vapor removes from this device, and from a cloud folder on a disk; `false` deletes for good. |
 | `trash.retentionDays` | `7` | live | Days an item stays in the trash. |
 | `trash.useSystem` | `false` | live | Try the system trash (the Finder's Trash) first. |
 

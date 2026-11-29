@@ -10,10 +10,14 @@ Tasks: `docs/tasks/cli.md`.
 ## Commands
 
 `init`, `status`, `pause`, `resume`, `reconcile`,
-`profiles list|add|enable|disable|rename|remove`, `decisions list|show|resolve`, `ignored`,
+`profiles list|add|enable|disable|rename|set|remove`, `decisions list|show|resolve`, `ignored`,
 `trash list|restore|empty`, `config get|set`,
 `auth login|logout|status`, `service bootstrap|install|uninstall|start|stop|restart|status|check|acknowledge`,
 `timeline`, `diagnostics`, `logs`, `doctor`, `report`, `run`, `version`.
+`run` becomes the `vapord` next to the CLI (its sibling in a build
+directory, `Contents/MacOS/vapord` in the app), so one binary is the
+daemon however it was started. A CLI with no `vapord` next to it runs
+the daemon in its own process.
 Every command that reports state takes `--json`: keys are camelCase and
 values kebab-case, the same shape the daemon's IPC status uses. The
 shapes are locked by assertion tests in each command module. `vapor

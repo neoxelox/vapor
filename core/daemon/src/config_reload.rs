@@ -78,17 +78,11 @@ pub fn diff(applied: &VaporConfig, fresh: &VaporConfig) -> ConfigChange {
     );
     live(applied.idle_boost != fresh.idle_boost, keys::KEY_IDLE_BOOST);
     live(applied.trash != fresh.trash, keys::KEY_TRASH);
-
-    let mut restart = |differs: bool, key: &'static str| {
-        if differs {
-            change.restart.push(key);
-        }
-    };
-    restart(applied.local_root != fresh.local_root, keys::KEY_LOCAL_ROOT);
-    restart(applied.cloud_root != fresh.cloud_root, keys::KEY_CLOUD_ROOT);
-    restart(applied.provider != fresh.provider, keys::KEY_PROVIDER);
-    restart(applied.sync_mode != fresh.sync_mode, keys::KEY_SYNC_MODE);
-    restart(applied.profiles != fresh.profiles, keys::KEY_PROFILES);
+    live(applied.local_root != fresh.local_root, keys::KEY_LOCAL_ROOT);
+    live(applied.cloud_root != fresh.cloud_root, keys::KEY_CLOUD_ROOT);
+    live(applied.provider != fresh.provider, keys::KEY_PROVIDER);
+    live(applied.sync_mode != fresh.sync_mode, keys::KEY_SYNC_MODE);
+    live(applied.profiles != fresh.profiles, keys::KEY_PROFILES);
     change
 }
 
@@ -213,9 +207,10 @@ mod tests {
                 constants::config::KEY_PRE_IGNORE_RULES,
                 constants::config::KEY_RESOURCE_LIMITS,
                 constants::config::KEY_TRASH,
+                constants::config::KEY_PROVIDER,
             ]
         );
-        assert_eq!(change.restart, vec![constants::config::KEY_PROVIDER]);
+        assert!(change.restart.is_empty());
         assert!(diff(&applied, &applied).is_empty());
     }
 
@@ -311,7 +306,7 @@ mod tests {
             .poll(start + Duration::from_secs(8))
             .expect("the second look acts on it");
         assert_eq!(
-            change.restart,
+            change.live,
             vec![
                 constants::config::KEY_LOCAL_ROOT,
                 constants::config::KEY_CLOUD_ROOT

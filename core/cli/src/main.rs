@@ -351,6 +351,29 @@ enum ProfilesAction {
         #[arg(long)]
         json: bool,
     },
+    /// Change the folders, the provider, or the mode of a profile.
+    /// What is not given stays. A running daemon starts the profile
+    /// again with the new values within a few seconds.
+    Set {
+        id: String,
+        /// The cloud provider: `filesystem` or `gdrive`.
+        #[arg(long, value_name = "PROVIDER")]
+        provider: Option<String>,
+        /// The folder on this device.
+        #[arg(long, value_name = "PATH")]
+        local: Option<String>,
+        /// The folder in the cloud.
+        #[arg(long, value_name = "PATH")]
+        cloud: Option<String>,
+        /// `two-way`, `pull-only`, or `push-only`. A one-way mode
+        /// overwrites and removes files on one side, and needs a
+        /// confirmation before it runs.
+        #[arg(long, value_name = "MODE")]
+        mode: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a profile: Vapor stops syncing its folders and forgets
     /// its sync state and its sign-in. The files on both sides stay.
     /// The daemon must be stopped.
@@ -547,6 +570,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     match value {
                         Some(v) => println!("{v}"),
                         None => println!(),
+                    }
+                    if let Some(hint) = config_cmd::get_hint(&path, &key) {
+                        eprintln!("vapor: {hint}");
                     }
                     Ok(ExitCode::SUCCESS)
                 }
@@ -979,6 +1005,24 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
         ProfilesAction::Rename { id, name, json } => {
             change_profile(&path, &id, profiles_cmd::Change::Rename(name), json)
         }
+        ProfilesAction::Set {
+            id,
+            provider,
+            local,
+            cloud,
+            mode,
+            json,
+        } => change_profile(
+            &path,
+            &id,
+            profiles_cmd::Change::Set(profiles_cmd::Settings {
+                provider,
+                local,
+                cloud,
+                mode,
+            }),
+            json,
+        ),
         ProfilesAction::Remove { id, yes, json } => {
             let interactive = !json && std::io::stdin().is_terminal();
             if !yes && !interactive {

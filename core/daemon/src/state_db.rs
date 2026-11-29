@@ -11,7 +11,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 10;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
 /// How long a database that was set aside (corrupt, or of another
 /// schema version) stays on disk for inspection.
 const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -132,7 +132,14 @@ pub struct DurableIntentRecord {
     pub enqueued_at: SystemTime,
     pub available_at: SystemTime,
     pub leased_at: Option<SystemTime>,
+    /// How many times the intent failed and was put back for a retry.
     pub attempt_count: u32,
+    /// How many times the planner put the intent back to wait for
+    /// something else (a rename that may still pair, the entries of a
+    /// folder that have to leave first). A wait is no failure: it has
+    /// its own count, so a wait that goes on for days uses none of the
+    /// retries of the intent.
+    pub wait_count: u32,
     pub last_error: Option<String>,
     /// For a download whose remote object does not live at the local
     /// path's mirror (a name that collides on this filesystem,
@@ -144,6 +151,14 @@ pub struct DurableIntentRecord {
     /// The user's answer named this path. For a deletion, the answer
     /// then stands in for the sync index row that it has not got.
     pub names_path: bool,
+}
+
+impl DurableIntentRecord {
+    /// How many times the intent was put back so far, for a failure or
+    /// for a wait.
+    pub fn tries(&self) -> u32 {
+        self.attempt_count.saturating_add(self.wait_count)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -724,8 +739,8 @@ impl DurableStateDb {
 
     /// Puts a leased intent back for `available_at` because the
     /// planner chose to wait (a deletion that may be half of a rename),
-    /// counting the deferral so it cannot repeat forever and recording
-    /// the reason where diagnostics show it.
+    /// counting the wait apart from the failed tries and recording the
+    /// reason where diagnostics show it.
     pub fn defer_leased(
         &mut self,
         id: i64,
@@ -736,7 +751,7 @@ impl DurableStateDb {
         let changed = self.connection.execute(
             "UPDATE queue_intents
              SET state = ?, available_at_ms = ?, leased_at_ms = NULL,
-                 attempt_count = attempt_count + 1, last_error = ?
+                 wait_count = wait_count + 1, last_error = ?
              WHERE id = ? AND state = ?",
             params![
                 STATE_PENDING,
@@ -1068,7 +1083,7 @@ impl DurableStateDb {
         let stale_lease_cutoff_ms = now_ms
             .saturating_sub(i64::try_from(constants::engine::LEASE_TIMEOUT_MILLIS).unwrap_or(0));
         let attempt_clause = if reset_attempt_count {
-            "attempt_count = 0,"
+            "attempt_count = 0, wait_count = 0,"
         } else {
             ""
         };
@@ -2227,6 +2242,13 @@ impl DurableStateDb {
         )? > 0)
     }
 
+    /// Removes every record of a move that is owed to the cloud. A
+    /// profile whose mode sends nothing to the cloud can make none of
+    /// them.
+    pub fn clear_name_carries(&mut self) -> Result<usize, StateDbError> {
+        Ok(self.connection.execute("DELETE FROM name_carries", [])?)
+    }
+
     /// Removes every intent of `kind` that waits at `path` or under it.
     /// A rename of the folder that a scan read as removals withdraws
     /// them this way. An intent that is in work stays: no rename is
@@ -2311,7 +2333,7 @@ impl DurableStateDb {
 /// that waits for room in the cloud (the status says that on its own).
 fn blocked_predicate() -> String {
     format!(
-        "state = '{STATE_PENDING}' AND attempt_count >= {} AND last_error IS NOT NULL
+        "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
          AND substr(last_error, 1, {}) <> '{}'",
         constants::state::BLOCKED_AFTER_ATTEMPTS,
         constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
@@ -2324,7 +2346,7 @@ fn blocked_predicate() -> String {
 /// wait has its own end).
 fn waiting_retry_predicate() -> String {
     format!(
-        "state = '{STATE_PENDING}' AND attempt_count > 0 AND available_at_ms > ?1
+        "state = '{STATE_PENDING}' AND attempt_count + wait_count > 0 AND available_at_ms > ?1
          AND (last_error IS NULL OR substr(last_error, 1, {}) <> '{}')",
         constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
         constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''")
@@ -3066,6 +3088,7 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
              available_at_ms INTEGER NOT NULL,
              leased_at_ms INTEGER,
              attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+             wait_count INTEGER NOT NULL DEFAULT 0 CHECK(wait_count >= 0),
              last_error TEXT,
              remote_path_text TEXT,
              approved INTEGER NOT NULL DEFAULT 0,
@@ -3284,10 +3307,12 @@ type RawIntentRow = (
     Option<String>,
     Option<String>,
     i64,
+    i64,
 );
 
 const INTENT_COLUMNS: &str = "id, path_text, kind, priority_rank, enqueued_at_ms, available_at_ms, \
-                              leased_at_ms, attempt_count, last_error, remote_path_text, approved";
+                              leased_at_ms, attempt_count, last_error, remote_path_text, approved, \
+                              wait_count";
 
 fn intent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawIntentRow> {
     Ok((
@@ -3302,6 +3327,7 @@ fn intent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawIntentRow> {
         row.get::<_, Option<String>>(8)?,
         row.get::<_, Option<String>>(9)?,
         row.get::<_, i64>(10)?,
+        row.get::<_, i64>(11)?,
     ))
 }
 
@@ -3318,6 +3344,7 @@ fn raw_intent_to_record(raw: RawIntentRow) -> Result<DurableIntentRecord, StateD
         last_error,
         remote_path_text,
         approved,
+        wait_count,
     ) = raw;
     Ok(DurableIntentRecord {
         id,
@@ -3328,6 +3355,7 @@ fn raw_intent_to_record(raw: RawIntentRow) -> Result<DurableIntentRecord, StateD
         available_at: millis_to_system_time(available_at_ms)?,
         leased_at: leased_at_ms.map(millis_to_system_time).transpose()?,
         attempt_count: validate_attempt_count(attempt_count)?,
+        wait_count: u32::try_from(wait_count).unwrap_or(u32::MAX),
         last_error: last_error.map(|value| sanitize_persisted_error(&value)),
         remote_path: remote_path_text,
         approved: approved != 0,
@@ -5449,6 +5477,87 @@ mod tests {
             .intent_record(queued.id)
             .expect_err("oversized attempt count should fail");
         assert!(matches!(error, StateDbError::InvalidAttemptCount(_)));
+    }
+
+    #[test]
+    fn a_wait_of_the_planner_counts_apart_from_the_failed_tries() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let database_path = temp_dir.path().join("state/vapor.sqlite");
+        let mut database = DurableStateDb::open(&database_path).expect("open durable state db");
+        let path = PathBuf::from("/tmp/vapor-root/project/folder");
+        let queued = database
+            .enqueue_intent(&path, PendingIntentKind::Delete, timestamp_ms(100))
+            .expect("enqueue");
+
+        for look in 0..6u64 {
+            let leased = database
+                .lease_next_ready(timestamp_ms(200 + look))
+                .expect("lease")
+                .expect("the intent is due");
+            assert_eq!(leased.wait_count, look as u32);
+            database
+                .defer_leased(
+                    leased.id,
+                    timestamp_ms(200 + look),
+                    "waiting for the entries under a deleted folder to leave",
+                )
+                .expect("wait");
+        }
+        let waiting = database
+            .intent_record(queued.id)
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            (waiting.attempt_count, waiting.wait_count, waiting.tries()),
+            (0, 6, 6)
+        );
+        assert_eq!(
+            database.blocked_depth().expect("blocked"),
+            1,
+            "a wait that goes on is shown with its reason"
+        );
+
+        // A failure after the waits is the first retry of the intent.
+        database
+            .lease_next_ready(timestamp_ms(300))
+            .expect("lease")
+            .expect("due");
+        database
+            .schedule_retry(
+                queued.id,
+                RetryFailureKind::Transient,
+                "the cloud did not answer",
+                timestamp_ms(300),
+            )
+            .expect("a retry is left")
+            .expect("scheduled");
+        let retried = database
+            .intent_record(queued.id)
+            .expect("read")
+            .expect("row");
+        assert_eq!((retried.attempt_count, retried.wait_count), (1, 6));
+        drop(database);
+
+        // A wait of days: more looks than any count holds. The row
+        // still reads, so the queue of the profile can still be leased.
+        let mut connection = Connection::open(&database_path).expect("open sqlite connection");
+        configure_connection(&mut connection).expect("configure connection");
+        connection
+            .execute(
+                "UPDATE queue_intents SET wait_count = ? WHERE id = ?",
+                params![i64::from(u32::MAX) + 10, queued.id],
+            )
+            .expect("a long wait");
+        drop(connection);
+        let reopened = DurableStateDb::open(&database_path).expect("reopen");
+        let long_wait = reopened
+            .intent_record(queued.id)
+            .expect("the row reads")
+            .expect("row");
+        assert_eq!(
+            (long_wait.attempt_count, long_wait.wait_count),
+            (1, u32::MAX)
+        );
     }
 
     #[test]

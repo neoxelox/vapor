@@ -839,10 +839,12 @@ fn live_config_reload(ctx: &mut Ctx) -> Result<(), Failure> {
                 .is_some_and(|resources| resources.cpu.limit_percent == 7)
         },
     )?;
-    let said = cli.config_set("syncMode", "push-only")?;
+    // The name of the device goes into conflict copies and operation
+    // ids, so a new one waits for a restart.
+    let said = cli.config_set("deviceId", "e2e-other-device")?;
     ensure!(
         said.contains("restart the daemon"),
-        "config set did not say syncMode needs a restart: {said}"
+        "config set did not say deviceId needs a restart: {said}"
     );
     wait::wait_until(
         Duration::from_secs(15),
@@ -850,7 +852,7 @@ fn live_config_reload(ctx: &mut Ctx) -> Result<(), Failure> {
         || {
             cli.status()
                 .and_then(|status| status.restart_required)
-                .is_some_and(|keys| keys.contains("syncMode"))
+                .is_some_and(|keys| keys.contains("deviceId"))
         },
     )?;
     ctx.allow_warning("Configuration keys changed that take effect on the next daemon start");
