@@ -282,8 +282,30 @@ struct Made {
 struct Merge {
     /// The folder that stays.
     into: String,
+    /// The folder that holds it. For a folder inside a merged folder,
+    /// that is the folder that the outer one is merged into.
+    into_parent: Option<String>,
     /// Whether the maps of this provider name that folder already.
     announced: bool,
+    /// The path of the two folders, when this provider knows it. No
+    /// write of this provider goes to it or under it while the merge
+    /// runs.
+    path: Option<String>,
+    /// Children that cannot go into the folder that stays: a pass does
+    /// not read their names again.
+    blocked: BTreeSet<String>,
+}
+
+impl Merge {
+    fn into(folder: &GdFile) -> Self {
+        Self {
+            into: folder.id.clone(),
+            into_parent: folder.parents.first().cloned(),
+            announced: false,
+            path: None,
+            blocked: BTreeSet::new(),
+        }
+    }
 }
 
 impl Made {
@@ -731,6 +753,11 @@ impl GoogleDriveProvider {
         let Some(parent_id) = bound.parents.first().cloned() else {
             return Ok(bound);
         };
+        let tried_again = |what: &str| {
+            Err(ProviderError::transient(format!(
+                "{what}; the upload is tried again"
+            )))
+        };
         {
             // One check of a name at a time: a poll that works on the
             // checks ends first.
@@ -738,6 +765,37 @@ impl GoogleDriveProvider {
                 .twins_running
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The folder of the object can be a folder of this
+            // provider that is not checked yet either. Its name is
+            // settled first: in the later one of two folders, the
+            // other object of this file is in the other folder.
+            let folder = self
+                .twin_state()
+                .made
+                .iter()
+                .find(|(_, made)| made.id.as_deref() == Some(parent_id.as_str()))
+                .map(|(place, made)| (place.clone(), made.merge.is_some()));
+            if let Some((folder, merged)) = folder {
+                if !merged {
+                    self.check_names(
+                        &folder.0,
+                        std::slice::from_ref(&folder.1),
+                        &mut Budget(1),
+                        true,
+                    )?;
+                }
+                let merged = self
+                    .twin_state()
+                    .made
+                    .get(&folder)
+                    .is_some_and(|made| made.merge.is_some());
+                if merged {
+                    return tried_again(
+                        "the folder of the upload target is the later one of two with one name \
+                         and is merged first",
+                    );
+                }
+            }
             // The read, the removal, and the read after it.
             self.check_names(
                 &parent_id,
@@ -751,7 +809,11 @@ impl GoogleDriveProvider {
                 self.cache_mapping(path.as_str(), &named.id);
                 Ok(named)
             }
-            _ => Ok(bound),
+            Some(_) => Ok(bound),
+            // A check that ran while this call waited took the object
+            // out, or it left its name in another way. The next try
+            // looks the path up again.
+            None => tried_again("the upload target left its name while the name was read"),
         }
     }
 
@@ -1216,10 +1278,7 @@ impl GoogleDriveProvider {
                             && made.text == text
                         {
                             made.id = Some(own.id.clone());
-                            made.merge = Some(Merge {
-                                into: first.id.clone(),
-                                announced: false,
-                            });
+                            made.merge = Some(Merge::into(&first));
                         }
                     }
                 },
@@ -1287,10 +1346,7 @@ impl GoogleDriveProvider {
             }
             // A folder went only when a listing showed it empty.
             (Some(first), TwinRecord::NewFolder(_)) => {
-                first.mime_type == FOLDER_MIME
-                    && self
-                        .list_children(&gone.id)?
-                        .is_some_and(|children| children.is_empty())
+                first.mime_type == FOLDER_MIME && !self.holds_something(&gone.id)?
             }
             (None, _) => false,
         };
@@ -1487,22 +1543,36 @@ impl GoogleDriveProvider {
             return Ok(Step::Ended);
         };
         let into_id = merge.into;
+        let into_parent = merge.into_parent;
+        let mut blocked = merge.blocked;
         // No new upload of this device goes into the folder from here
         // on: a session that asks for it is refused and tried again,
         // and a lookup of the path finds the folder that stays.
         self.twin_state().leaving.insert(own_id.clone());
         if !merge.announced {
-            self.the_name_is_the_other_object(&place.0, &place.1, &own_id, &into_id, true);
+            let path =
+                self.the_name_is_the_other_object(&place.0, &place.1, &own_id, &into_id, true);
             if let Some(made) = self.twin_state().made.get_mut(place)
                 && let Some(merge) = &mut made.merge
             {
                 merge.announced = true;
+                merge.path = path;
             }
         }
         // An upload that is on its way into the folder lands there
         // first, and the merge moves its file with the others.
         if self.twin_state().creates_in.contains_key(&own_id) {
             return Ok(Step::Later);
+        }
+        // The folder that stays is read again in each poll. A person
+        // can have removed it, renamed it, or moved it since the
+        // check: what moved into it then would go where it went.
+        if !budget.spend() {
+            return Ok(Step::Later);
+        }
+        if !self.still_has_the_name(&place.1, &into_id, into_parent.as_deref())? {
+            self.the_merge_is_off(place, &text);
+            return Ok(Step::Ended);
         }
         loop {
             if !budget.spend() {
@@ -1520,21 +1590,65 @@ impl GoogleDriveProvider {
                 return Ok(Step::Ended);
             };
             if children.is_empty() {
-                return self.take_the_empty_folder_out(place, &text, &own_id, &into_id);
+                // A file that this device put into the folder a moment
+                // ago can be missing from a listing that is behind.
+                if self.a_create_in_it_is_young(&own_id) {
+                    return Ok(Step::Later);
+                }
+                return self.take_the_empty_folder_out(
+                    place,
+                    &text,
+                    &own_id,
+                    &into_id,
+                    into_parent.as_deref(),
+                );
             }
-            // What the folder that stays holds under those names. The
-            // read belongs to the listing above: the budget of the
-            // poll does not stop it.
-            let names: Vec<String> = children.iter().map(|child| child.name.clone()).collect();
-            let there = self.read_names(&into_id, &names, &mut Budget(names.len() + 1))?;
+            // What the folder that stays holds: one listing when a
+            // page holds it, and one read for each name when not.
+            if !budget.spend() {
+                return Ok(Step::Later);
+            }
+            let there = self.list_children(&into_id)?;
             let mut progressed = false;
             let mut waits = false;
             let mut left = Vec::new();
             let mut failed = None;
             for child in &children {
-                let Some(Named::Read(named)) = there.get(&child.name) else {
+                if blocked.contains(&child.id) {
                     continue;
+                }
+                let named: Vec<GdFile> = match &there {
+                    Some(all) => all
+                        .iter()
+                        .filter(|object| object.name == child.name)
+                        .cloned()
+                        .collect(),
+                    None => {
+                        if !budget.spend() {
+                            waits = true;
+                            break;
+                        }
+                        match self.list_name(&into_id, &child.name) {
+                            Ok(Some(named)) => named,
+                            // More objects of that name than a page
+                            // holds: the child stays.
+                            Ok(None) => {
+                                blocked.insert(child.id.clone());
+                                continue;
+                            }
+                            Err(error) => {
+                                failed = Some(error);
+                                break;
+                            }
+                        }
+                    }
                 };
+                // The child is there already: it moved, and the
+                // listing of the own folder is behind.
+                if named.iter().any(|object| object.id == child.id) {
+                    waits = true;
+                    continue;
+                }
                 let child_place = (own_id.clone(), child.name.clone());
                 let record = self
                     .twin_state()
@@ -1564,9 +1678,11 @@ impl GoogleDriveProvider {
                     .filter(|object| !is_google_native_non_folder(&object.mime_type))
                     .min_by(|left, right| names_the_path_first(left, right));
                 let (Some(first), Some((record, record_text))) = (first, record) else {
+                    blocked.insert(child.id.clone());
                     continue;
                 };
                 if !stands_for(&record, first, child) {
+                    blocked.insert(child.id.clone());
                     continue;
                 }
                 match record {
@@ -1585,7 +1701,9 @@ impl GoogleDriveProvider {
                                 });
                                 progressed = true;
                             }
-                            Ok(TakenOut::No) => {}
+                            Ok(TakenOut::No) => {
+                                blocked.insert(child.id.clone());
+                            }
                             // That upload ends, and a later pass asks
                             // again.
                             Ok(TakenOut::Busy) => waits = true,
@@ -1603,14 +1721,16 @@ impl GoogleDriveProvider {
                             && made.text == record_text
                         {
                             made.id = Some(child.id.clone());
-                            made.merge.get_or_insert(Merge {
-                                into: first.id.clone(),
-                                announced: false,
-                            });
+                            made.merge.get_or_insert(Merge::into(first));
                             waits = true;
                         }
                     }
                 }
+            }
+            if let Some(made) = self.twin_state().made.get_mut(place)
+                && let Some(merge) = &mut made.merge
+            {
+                merge.blocked.clone_from(&blocked);
             }
             // The read after a removal is owed, whatever else failed.
             let confirmed = self.read_after_taking_out(&into_id, left).map(|stay| {
@@ -1642,6 +1762,111 @@ impl GoogleDriveProvider {
                 return Ok(Step::Ended);
             }
         }
+    }
+
+    /// Whether the folder `folder_id` still has the name `name` in the
+    /// folder `parent_id`: it is a folder, not in the trash, under
+    /// that name, in that folder.
+    fn still_has_the_name(
+        &self,
+        name: &str,
+        folder_id: &str,
+        parent_id: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        let folder: GdFile = match self.api_json(
+            "GET",
+            format!("{API_BASE}/files/{folder_id}?fields=id,name,mimeType,parents,trashed"),
+            None,
+        ) {
+            Ok(folder) => folder,
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(!folder.trashed
+            && folder.mime_type == FOLDER_MIME
+            && folder.name == name
+            && folder.parents.first().map(String::as_str) == parent_id)
+    }
+
+    /// Ends a merge whose other folder left the name: a person removed
+    /// it, renamed it, or moved it. The own folder is the one under
+    /// the name again, with what it still holds. Nothing more moves,
+    /// and the folder does not go to the trash.
+    fn the_merge_is_off(&self, place: &Place, text: &str) {
+        let path = self
+            .twin_state()
+            .made
+            .get(place)
+            .and_then(|made| made.merge.as_ref())
+            .and_then(|merge| merge.path.clone());
+        if let Some(path) = &path {
+            // The maps name the folder that left. The next lookup of
+            // the path asks Drive.
+            self.evict_path(path);
+            self.forget_under(path);
+        }
+        logging::info(
+            "Two devices made one new folder in Google Drive at the same moment; the first folder left the name, and the later one stays",
+            &[("folder", path.clone().unwrap_or_else(|| place.1.clone()))],
+        );
+        self.ask_for_a_walk(path, &GdFile::default());
+        self.twin_state().end(place, text);
+    }
+
+    /// Whether this provider made something in the folder `folder_id`
+    /// so short a time ago that its check is not due yet, or with a
+    /// request that is still on its way.
+    fn a_create_in_it_is_young(&self, folder_id: &str) -> bool {
+        let now = Instant::now();
+        self.twin_state()
+            .made
+            .iter()
+            .any(|(place, made)| place.0 == folder_id && made.due.is_none_or(|due| due > now))
+    }
+
+    /// Whether the folder `folder_id` holds anything that did not go
+    /// to the trash by a request of its own. The listing has no filter
+    /// for the trash: a folder in the trash can show what it holds as
+    /// in the trash too, and a child that came in must be seen all the
+    /// same.
+    fn holds_something(&self, folder_id: &str) -> Result<bool, ProviderError> {
+        let query = format!("'{}' in parents", escape_query(folder_id));
+        let url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,explicitlyTrashed)&pageSize=1000",
+            oauth::url_encode(&query)
+        );
+        let list: GdFileList = self.api_json("GET", url, None)?;
+        Ok(list.next_page_token.is_some()
+            || list.files.iter().any(|child| !child.explicitly_trashed))
+    }
+
+    /// Refuses a write to `path` while the folder at it, or a folder
+    /// above it, is merged. The maps of the provider name the folder
+    /// that stays from the start of a merge, and what the other folder
+    /// holds comes over step by step: a save, a deletion, or a move in
+    /// that time would act on the wrong one of two objects. The call
+    /// is tried again, and the merge has ended by then.
+    pub(super) fn no_merge_is_under_way_at(&self, path: &str) -> Result<(), ProviderError> {
+        let merged = self.twin_state().made.values().any(|made| {
+            made.merge
+                .as_ref()
+                .and_then(|merge| merge.path.as_deref())
+                .is_some_and(|folder| {
+                    path == folder
+                        || path
+                            .strip_prefix(folder)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        });
+        if merged {
+            return Err(ProviderError::transient(
+                "the folder is the later one of two with one name and is merged into the other one \
+                 now; the call is tried again",
+            ));
+        }
+        Ok(())
     }
 
     /// Moves `child` from the folder `from` into the folder `into`. A
@@ -1684,15 +1909,20 @@ impl GoogleDriveProvider {
         moved.id = Some(id.to_string());
         moved.due = Some(Instant::now() + state.wait());
         let new_place = moved.record.place();
+        // This provider has a create of its own under that name in the
+        // folder that stays. Its check reads the name, finds both
+        // objects, and settles them: the record of the one that moved
+        // ends here.
+        if state.made.contains_key(&new_place) {
+            state.end(place, &text);
+            return;
+        }
         // The new record first, then the end of the old one: a stop
         // between the two finds a record of the create.
         state
             .changes
             .push(FollowUpChange::Started(moved.text.clone()));
         state.end(place, &text);
-        if let Some(held) = state.made.get(&new_place).map(|held| held.text.clone()) {
-            state.end(&new_place, &held);
-        }
         state.made.insert(new_place, moved);
     }
 
@@ -1705,6 +1935,7 @@ impl GoogleDriveProvider {
         text: &str,
         own_id: &str,
         into_id: &str,
+        into_parent: Option<&str>,
     ) -> Result<Step, ProviderError> {
         let token = match self
             .twin_state()
@@ -1715,6 +1946,11 @@ impl GoogleDriveProvider {
             Some(TwinRecord::NewFolder(folder)) => folder.token,
             _ => return Ok(Step::Ended),
         };
+        // The path must keep a folder: the other one is read last.
+        if !self.still_has_the_name(&place.1, into_id, into_parent)? {
+            self.the_merge_is_off(place, text);
+            return Ok(Step::Ended);
+        }
         let gone: GdFile = match self.api_json(
             "PATCH",
             format!("{API_BASE}/files/{own_id}?fields={FILE_FIELDS}"),
@@ -1732,10 +1968,7 @@ impl GoogleDriveProvider {
         };
         let is_the_folder =
             gone.mime_type == FOLDER_MIME && property(&gone, MADE_PROPERTY) == Some(token.as_str());
-        let empty = is_the_folder
-            && self
-                .list_children(own_id)?
-                .is_some_and(|children| children.is_empty());
+        let empty = is_the_folder && !self.holds_something(own_id)?;
         if !empty {
             self.put_back(own_id)?;
             self.the_later_folder_stays(place, text, own_id, "something came into it")?;

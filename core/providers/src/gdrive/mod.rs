@@ -531,6 +531,10 @@ struct GdFile {
     parents: Vec<String>,
     #[serde(default)]
     trashed: bool,
+    /// In the trash by a request for this object, and not only because
+    /// a folder above it is there. Asked for where it is needed.
+    #[serde(default, rename = "explicitlyTrashed")]
+    explicitly_trashed: bool,
     #[serde(default, rename = "modifiedTime")]
     modified_time: Option<String>,
     #[serde(default, rename = "createdTime")]
@@ -2615,6 +2619,11 @@ impl GoogleDriveProvider {
         name: &str,
     ) -> Result<String, ProviderError> {
         let root_id = self.require_root_id()?;
+        // A folder that is merged into another one takes no new child:
+        // the call is tried again, and its lookup finds the folder
+        // that stays. While this request runs, the folder above is not
+        // taken out.
+        let _open = twins::OpenUpload::begin(&self.twins, None, Some(parent_id))?;
         let token = twins::new_token();
         let report =
             twins::NewObjectReport::of_a_folder(&self.twins, &root_id, parent_id, name, &token);
@@ -2977,6 +2986,8 @@ impl Provider for GoogleDriveProvider {
         to: &RemotePath,
         op_id: &str,
     ) -> Result<(), ProviderError> {
+        self.no_merge_is_under_way_at(from.as_str())?;
+        self.no_merge_is_under_way_at(to.as_str())?;
         let file = self.resolve(from)?.ok_or_else(|| {
             ProviderError::not_found(format!("move source {from} does not exist"))
         })?;
@@ -2986,6 +2997,9 @@ impl Provider for GoogleDriveProvider {
             )));
         }
         let new_parent = self.ensure_parent_id(to)?;
+        // The object and the folder it goes into are not taken out
+        // while this request runs.
+        let _open = twins::OpenUpload::begin(&self.twins, Some(&file.id), Some(&new_parent))?;
         let old_parent = file.parents.first().cloned().unwrap_or_default();
         let mut url = format!("{API_BASE}/files/{}?fields=id", file.id);
         if new_parent != old_parent {
@@ -3190,6 +3204,7 @@ impl Provider for GoogleDriveProvider {
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        self.no_merge_is_under_way_at(request.remote_path.as_str())?;
         let existing = self.resolve(&request.remote_path)?;
         // The object can be one that this provider made a moment ago,
         // whose name is not checked yet: the name is settled first,
@@ -3348,6 +3363,7 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+        self.no_merge_is_under_way_at(path.as_str())?;
         let file = self.resolve(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} was already gone"))
         })?;

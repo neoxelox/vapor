@@ -627,6 +627,17 @@ a task costs a user.
         and the object of the first try is the later one with nobody
         who takes it out. Both are of this device and hold the same
         bytes. Found by the review of the pull request.
+      - A scan of a folder in the seconds in which it is merged, or
+        after a start and before the merge goes on. The path names the
+        folder that stays, and the children that have not moved yet
+        read as gone from the cloud: their local copies go to the
+        trash of the device, and come back when the children moved.
+        Found by the review of the pull request.
+      - A daemon that stops in the tick of a removal, before the end
+        of its record is stored, reads the removal again at the next
+        start. When the user removed the file in between, the other
+        object is gone, and the own object comes back out of the
+        trash.
       - A deletion of the first object in the seconds before the
         device of the later one made its check. The later object then
         has the name alone, so it stays, and the file comes back on
