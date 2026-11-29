@@ -102,6 +102,9 @@ decides the order; this is the order by what a user loses.
   C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
   `provider` and `syncMode` after the first profile moved into the
   list).
+- Left by the Drive check for a replaced version (2026-11-29):
+  `core.md` E-77 (one writer gets a conflict copy when the daemon is
+  killed between an upload and its record), and what stays of P-12.
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 

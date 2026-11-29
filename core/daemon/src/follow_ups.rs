@@ -228,6 +228,35 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_takes_the_place_of_another_leaves_one_record_at_every_step() {
+        // A provider reports a record before a write and puts another
+        // one in its place when the write has an outcome: the new
+        // record first, then the end of the old one. Each change is a
+        // write of its own at a clean stop, so a stop between any two
+        // must find a record of that write.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let provider = OwingProvider::default();
+        provider.report(FollowUpChange::Started("before the write".to_string()));
+        save(&mut state_db, &provider, at(10)).expect("save");
+        assert_eq!(stored(&state_db), ["before the write"]);
+
+        provider.report(FollowUpChange::Started("with the outcome".to_string()));
+        save(&mut state_db, &provider, at(20)).expect("save");
+        assert_eq!(stored(&state_db), ["before the write", "with the outcome"]);
+        provider.report(FollowUpChange::Finished("before the write".to_string()));
+        save(&mut state_db, &provider, at(30)).expect("save");
+        assert_eq!(stored(&state_db), ["with the outcome"]);
+
+        // In one tick the three changes leave the same.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        provider.report(FollowUpChange::Started("before the write".to_string()));
+        provider.report(FollowUpChange::Started("with the outcome".to_string()));
+        provider.report(FollowUpChange::Finished("before the write".to_string()));
+        save(&mut state_db, &provider, at(40)).expect("save");
+        assert_eq!(stored(&state_db), ["with the outcome"]);
+    }
+
+    #[test]
     fn the_stored_records_go_back_to_the_provider_and_the_ones_it_refuses_are_forgotten() {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let earlier = OwingProvider::default();

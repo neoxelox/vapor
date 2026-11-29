@@ -2558,8 +2558,14 @@ fn revision(id: &str, md5: &str, modified: &str) -> GdRevision {
 /// one second to commit, when the file holds `head` at the time of the
 /// check and another device's upload put its tag on the file.
 fn replaced(revisions: &[GdRevision], head: &str) -> Vec<GdRevision> {
-    versions_of_the_same_moment(revisions, "base", "ours", Duration::from_secs(1), &[])
-        .into_kept(Some(head), false)
+    versions_of_the_same_moment(
+        revisions,
+        "base",
+        "ours",
+        CommitSpan::Took(Duration::from_secs(1)),
+        &[],
+    )
+    .into_kept(Some(head), false)
 }
 
 #[test]
@@ -2574,7 +2580,7 @@ fn a_version_written_at_the_moment_of_an_upload_was_replaced_unseen() {
             &[base.clone(), ours.clone()],
             "base",
             "ours",
-            Duration::from_secs(1),
+            CommitSpan::Took(Duration::from_secs(1)),
             &[]
         )
         .others
@@ -2636,21 +2642,30 @@ fn the_head_of_the_file_says_which_of_two_writes_was_replaced() {
     assert_eq!(replaced(&listed, "ours"), vec![theirs_first.clone()]);
 
     // The check came late, and a later edit holds the name by then.
-    // What was written at the moment of this upload is still kept,
-    // on whichever side of it Drive lists it.
+    // The list does not say which of the two writes that edit
+    // replaced, so both are kept, on whichever side Drive lists them:
+    // the one that lost the name at that moment is on no device.
     let later = revision("r3", "later", "2026-11-23T10:04:00.000Z");
     assert_eq!(
         replaced(
-            &[base.clone(), theirs_first.clone(), ours_last, later.clone()],
+            &[
+                base.clone(),
+                theirs_first.clone(),
+                ours_last.clone(),
+                later.clone()
+            ],
             "later"
         ),
-        vec![theirs_first]
+        vec![theirs_first, ours_last]
     );
     let ours_first = revision("r1", "ours", "2026-11-23T10:00:05.100Z");
     let theirs_last = revision("r2", "theirs", "2026-11-23T10:00:05.150Z");
     assert_eq!(
-        replaced(&[base, ours_first, theirs_last.clone(), later], "later"),
-        vec![theirs_last]
+        replaced(
+            &[base, ours_first.clone(), theirs_last.clone(), later],
+            "later"
+        ),
+        vec![theirs_last, ours_first]
     );
 }
 
@@ -2665,8 +2680,14 @@ fn an_upload_that_a_program_other_than_vapor_replaced_keeps_its_own_version() {
     let theirs = revision("r2", "theirs", "2026-11-23T10:00:05.400Z");
     let listed = [base.clone(), ours.clone(), theirs.clone()];
     let keep = |head: &str, own_tag: bool| {
-        versions_of_the_same_moment(&listed, "base", "ours", Duration::from_secs(1), &[])
-            .into_kept(Some(head), own_tag)
+        versions_of_the_same_moment(
+            &listed,
+            "base",
+            "ours",
+            CommitSpan::Took(Duration::from_secs(1)),
+            &[],
+        )
+        .into_kept(Some(head), own_tag)
     };
     assert_eq!(keep("theirs", true), vec![ours.clone()]);
     // The tag of another device: its check keeps this version.
@@ -2682,7 +2703,7 @@ fn an_upload_that_a_program_other_than_vapor_replaced_keeps_its_own_version() {
             &[base, ours, later],
             "base",
             "ours",
-            Duration::from_secs(1),
+            CommitSpan::Took(Duration::from_secs(1)),
             &[]
         )
         .into_kept(Some("later"), true)
@@ -2699,20 +2720,34 @@ fn the_next_saves_of_this_device_are_not_writes_of_another_one() {
     let first = revision("r1", "ours", "2026-11-23T10:00:05.000Z");
     let second = revision("r2", "second save", "2026-11-23T10:00:05.900Z");
     let third = revision("r3", "third save", "2026-11-23T10:00:07.800Z");
-    let listed = [base, first, second.clone(), third];
+    let listed = [base, first.clone(), second.clone(), third];
     let own_writes = ["second save".to_string(), "third save".to_string()];
     assert!(
-        versions_of_the_same_moment(&listed, "base", "ours", Duration::from_secs(1), &own_writes)
-            .into_kept(Some("third save"), false)
-            .is_empty(),
+        versions_of_the_same_moment(
+            &listed,
+            "base",
+            "ours",
+            CommitSpan::Took(Duration::from_secs(1)),
+            &own_writes
+        )
+        .into_kept(Some("third save"), false)
+        .is_empty(),
         "a save of this device is not kept as a replaced version"
     );
     // The same list from a provider that did not write those versions:
-    // the one inside the moment of the upload is another device's.
+    // the one inside the moment of the upload is another device's. A
+    // later write holds the name, so the upload's own version is kept
+    // next to it.
     assert_eq!(
-        versions_of_the_same_moment(&listed, "base", "ours", Duration::from_secs(1), &[])
-            .into_kept(Some("third save"), false),
-        vec![second]
+        versions_of_the_same_moment(
+            &listed,
+            "base",
+            "ours",
+            CommitSpan::Took(Duration::from_secs(1)),
+            &[]
+        )
+        .into_kept(Some("third save"), false),
+        vec![second, first]
     );
 }
 
@@ -2743,8 +2778,14 @@ fn a_version_of_another_moment_is_history_wherever_drive_lists_it() {
     let slow = [base.clone(), minutes_before.clone(), ours.clone()];
     assert!(replaced(&slow, "ours").is_empty());
     assert_eq!(
-        versions_of_the_same_moment(&slow, "base", "ours", Duration::from_secs(300), &[])
-            .into_kept(Some("ours"), false),
+        versions_of_the_same_moment(
+            &slow,
+            "base",
+            "ours",
+            CommitSpan::Took(Duration::from_secs(300)),
+            &[]
+        )
+        .into_kept(Some("ours"), false),
         vec![minutes_before]
     );
 
@@ -3167,7 +3208,9 @@ fn a_commit_whose_answer_is_lost_still_gets_its_check() {
     );
 
     // A commit that did not land leaves a check that finds no version
-    // of it and ends: one request.
+    // of it: one request. The list was read right after the write, so
+    // the check stays and asks again
+    // (`a_check_with_no_version_of_its_upload_in_the_list_asks_again`).
     let unsent = overwrite_again(
         &provider,
         &transport,
@@ -3437,17 +3480,27 @@ fn a_large_replaced_version_is_copied_one_chunk_for_each_poll() {
     assert_eq!(transport.recorded_requests().len(), before + 1);
 }
 
-/// The records that `provider` reported as started since the last
-/// call. A test that expects something else in the list fails here.
+/// The records that the daemon holds when it has stored what
+/// `provider` reported since the last call: each one that started and
+/// did not end. An upload reports one record before its commit and
+/// replaces it when the commit has an outcome. The end of a record
+/// that did not start in the same call fails the test.
 fn started_records(provider: &GoogleDriveProvider) -> Vec<String> {
-    provider
-        .take_follow_up_changes()
-        .into_iter()
-        .map(|change| match change {
-            FollowUpChange::Started(record) => record,
-            FollowUpChange::Finished(record) => panic!("a record ended early: {record}"),
-        })
-        .collect()
+    let mut stored: Vec<String> = Vec::new();
+    for change in provider.take_follow_up_changes() {
+        match change {
+            FollowUpChange::Started(record) => {
+                if !stored.contains(&record) {
+                    stored.push(record);
+                }
+            }
+            FollowUpChange::Finished(record) => {
+                assert!(stored.contains(&record), "a record ended early: {record}");
+                stored.retain(|held| held != &record);
+            }
+        }
+    }
+    stored
 }
 
 /// A provider as the daemon builds it after a stop: nothing in memory,
@@ -4256,7 +4309,17 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
         transport.push_response(200, folder);
         transport.push_response(200, file.clone());
         transport.push_response(200, versions_with_their_edit(&ours, 10));
-        transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+        transport.push_response(
+            200,
+            format!(
+                r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["notes-id"]}}"#
+            ),
+        );
+        // The folder of the file is read: it is under the cloud root.
+        transport.push_response(
+            200,
+            r#"{"id":"notes-id","name":"notes","parents":["root-folder"]}"#,
+        );
         transport.push_response(200, name_lookup);
     };
     script_the_check(&transport, r#"{"files":[]}"#.to_string());
@@ -4269,13 +4332,14 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
     let work = &requests[before..];
     assert_eq!(
         work.len(),
-        8,
+        9,
         "{:?}",
         work.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
     assert!(work[2].url.contains("/files/doc-id/revisions?"));
-    assert!(work[5].url.contains("/files/doc-id/revisions/r1?alt=media"));
-    let created = String::from_utf8_lossy(&work[6].body);
+    assert!(work[4].url.contains("/files/notes-id?fields="));
+    assert!(work[6].url.contains("/files/doc-id/revisions/r1?alt=media"));
+    let created = String::from_utf8_lossy(&work[7].body);
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
         "{created}"
@@ -4319,5 +4383,1772 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
     assert_eq!(
         provider.take_follow_up_changes(),
         vec![FollowUpChange::Finished(records[0].clone())]
+    );
+}
+
+// ---------------------------------------------------------------------
+// The check for a replaced version: a list with no version of the
+// upload, a base listed after the upload, a check that runs late, the
+// place of a copy, the order of the checks of one file, a tag from a
+// move, and the record from before the commit.
+// ---------------------------------------------------------------------
+
+/// A time of Drive in milliseconds since the Unix epoch.
+fn ms(time: &str) -> u64 {
+    parse_rfc3339_millis(time)
+        .expect("a time")
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_millis() as u64
+}
+
+fn check_of(record: &str) -> ReplacedCheck {
+    match serde_json::from_str(record).expect("a record") {
+        FollowUpRecord::ReplacedCheck(check) => check,
+        FollowUpRecord::ReplacedCheckAtPath(_) => panic!("a check that knows its file: {record}"),
+    }
+}
+
+/// `record` as the daemon holds it when its write is `age` older.
+fn older(record: &str, age: Duration) -> String {
+    let check = check_of(record);
+    serde_json::to_string(&FollowUpRecord::ReplacedCheck(ReplacedCheck {
+        landed_at_ms: check.landed_at_ms - age.as_millis() as u64,
+        ..check
+    }))
+    .expect("a record")
+}
+
+const FEED: &str = r#"{"changes":[],"newStartPageToken":"t2"}"#;
+
+/// Whether a request created a file or read the bytes of a version:
+/// the two requests that only a copy makes.
+fn made_a_copy(requests: &[HttpRequest]) -> bool {
+    requests
+        .iter()
+        .any(|request| request.method == "POST" || request.url.contains("alt=media"))
+}
+
+#[test]
+fn a_check_with_no_version_of_its_upload_in_the_list_asks_again() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+    let records = started_records(&provider);
+    assert_eq!(records.len(), 1);
+
+    // The list is behind the write: it holds what another device wrote
+    // in that moment, and nothing of this upload yet.
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"10"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        2,
+        "the versions and the feed"
+    );
+    assert!(
+        provider.take_follow_up_changes().is_empty(),
+        "the check did not end: the list was read right after the write"
+    );
+
+    // The next poll asks again, and the list holds the upload now.
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(records[0].clone())]
+    );
+}
+
+#[test]
+fn a_check_for_a_write_that_did_not_land_ends_when_the_list_had_its_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let mut provider = ensured_provider(transport.clone());
+    // The answer of the commit did not come, and the write did not
+    // land either.
+    let unsent = overwrite_with_a_dated_look(&provider, &transport, (503, String::new()));
+    assert!(unsent.is_err());
+    let records = started_records(&provider);
+    assert_eq!(records.len(), 1);
+    let only_the_base = r#"{"revisions":[
+        {"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}
+    ]}"#;
+
+    // Until the list had its time, each poll asks again with one
+    // request. The time runs from the first read, on the clock that
+    // does not jump, so no time of the host decides this test.
+    provider.own_version_listed_within = Duration::from_secs(3600);
+    for _ in 0..3 {
+        transport.push_response(200, only_the_base);
+        transport.push_response(200, FEED);
+        let before = transport.recorded_requests().len();
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+        assert_eq!(transport.recorded_requests().len() - before, 2);
+        assert!(provider.take_follow_up_changes().is_empty());
+    }
+
+    // A read that comes after that time is the answer: the write is
+    // not there. The check ends, and nothing is copied.
+    provider.own_version_listed_within = Duration::ZERO;
+    transport.push_response(200, only_the_base);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(transport.recorded_requests().len() - before, 2);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(records[0].clone())]
+    );
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t2"), 100).expect("poll");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+    assert!(!made_a_copy(&transport.recorded_requests()));
+}
+
+#[test]
+fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times_before_it_ends() {
+    // The record is from before a slow commit, and the daemon comes
+    // back long after it was made. The age of the record says nothing
+    // of when the commit landed, so the first read that finds no
+    // version of it never ends the check.
+    let record = older(&record_from_before_the_commit(), Duration::from_secs(3600));
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let mut provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    provider.own_version_listed_within = Duration::ZERO;
+    let only_the_base = r#"{"revisions":[
+        {"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}
+    ]}"#;
+    transport.push_response(200, only_the_base);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert!(
+        provider.take_follow_up_changes().is_empty(),
+        "one read is not the answer"
+    );
+
+    // The commit lands between the two reads, with a write of another
+    // device inside it: the second read finds both.
+    let ours = md5_hex_of_bytes(b"our edit");
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:01:05.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:03:05.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_base_that_its_writer_dated_after_the_upload_is_found_after_it_in_the_list() {
+    // The version that the upload replaced carries a time that its
+    // writer set, on a clock that is ahead. Drive lists by the times,
+    // so that version comes after the upload.
+    let theirs = revision("r1", "theirs", "2026-11-23T10:00:05.100Z");
+    let ours = revision("r2", "ours", "2026-11-23T10:00:05.300Z");
+    let base = revision("r0", "base", "2026-11-23T10:07:00.000Z");
+    assert_eq!(
+        replaced(&[theirs.clone(), ours.clone(), base.clone()], "ours"),
+        vec![theirs]
+    );
+    // One writer: the list holds the upload and its base, and nothing
+    // is kept.
+    assert!(replaced(&[ours.clone(), base.clone()], "ours").is_empty());
+    // The place of such a base says nothing, so the times alone bound
+    // the moment: the history of the file stays history.
+    let last_week = revision("r-2", "last week", "2026-11-16T09:00:00.000Z");
+    let a_minute_before = revision("r-1", "a minute before", "2026-11-23T09:59:00.000Z");
+    let dated_ahead = revision("r9", "dated ahead", "2027-11-16T09:00:00.000Z");
+    assert!(
+        replaced(
+            &[last_week, a_minute_before, ours, base, dated_ahead],
+            "ours"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_are() {
+    let base = revision("r0", "base", "2026-11-23T10:00:00.000Z");
+    let first = revision("r1", "ours", "2026-11-23T10:00:05.000Z");
+    let second = revision("r2", "second save", "2026-11-23T10:00:05.900Z");
+    let third = revision("r3", "third save", "2026-11-23T10:00:07.800Z");
+    let next_day = revision("r4", "next day", "2026-11-24T08:00:00.000Z");
+    let own_writes = [
+        "second save".to_string(),
+        "third save".to_string(),
+        "next day".to_string(),
+    ];
+    let took = CommitSpan::Took(Duration::from_secs(1));
+    let looked = CommitSpan::Since(ms("2026-11-23T10:00:03.000Z"));
+
+    // A check that runs after the later saves of the same device,
+    // whichever of them holds the name by then.
+    let saves = [
+        base.clone(),
+        first.clone(),
+        second.clone(),
+        third.clone(),
+        next_day,
+    ];
+    for commit in [took, looked] {
+        for head in ["ours", "second save", "third save", "next day"] {
+            for tag in [true, false] {
+                assert!(
+                    versions_of_the_same_moment(&saves, "base", "ours", commit, &own_writes)
+                        .into_kept(Some(head), tag)
+                        .is_empty(),
+                    "{commit:?}, the name holds {head}"
+                );
+            }
+        }
+    }
+
+    // A commit that nobody measured, with a body that took three
+    // minutes on the link.
+    let slow = revision("r1", "ours", "2026-11-23T10:03:03.000Z");
+    assert!(
+        versions_of_the_same_moment(&[base.clone(), slow], "base", "ours", looked, &[])
+            .into_kept(Some("ours"), true)
+            .is_empty()
+    );
+
+    // A base that is listed after the upload.
+    let base_dated_ahead = revision("r0", "base", "2026-11-23T10:30:00.000Z");
+    for commit in [took, looked] {
+        assert!(
+            versions_of_the_same_moment(
+                &[first.clone(), base_dated_ahead.clone()],
+                "base",
+                "ours",
+                commit,
+                &[]
+            )
+            .into_kept(Some("ours"), true)
+            .is_empty()
+        );
+    }
+
+    // Versions with times that are off: one that another program dated
+    // 2001 and one that it dated 2031, both long before this upload.
+    let dated_2001 = revision("r-2", "dated 2001", "2001-01-01T00:00:00.000Z");
+    let dated_2031 = revision("r-1", "dated 2031", "2031-01-01T00:00:00.000Z");
+    for commit in [took, looked] {
+        assert!(
+            versions_of_the_same_moment(
+                &[
+                    dated_2001.clone(),
+                    base.clone(),
+                    first.clone(),
+                    dated_2031.clone()
+                ],
+                "base",
+                "ours",
+                commit,
+                &[]
+            )
+            .into_kept(Some("ours"), true)
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
+    // The last look at the file was answered at 10:00:05. The body
+    // took three minutes on a slow link, and Drive gives a version
+    // its time when its bytes are in.
+    let looked = CommitSpan::Since(ms("2026-11-23T10:00:05.000Z"));
+    let base = revision("r0", "base", "2026-11-23T10:00:00.000Z");
+    let theirs = revision("r1", "theirs", "2026-11-23T10:01:05.000Z");
+    let ours = revision("r2", "ours", "2026-11-23T10:03:05.000Z");
+    let listed = [base, theirs.clone(), ours.clone()];
+    assert_eq!(
+        versions_of_the_same_moment(&listed, "base", "ours", looked, &[])
+            .into_kept(Some("ours"), false),
+        vec![theirs]
+    );
+    // The time that stands for a commit with no record at all does not
+    // reach two minutes back: that write had its bytes out in a tick.
+    assert!(
+        versions_of_the_same_moment(
+            &listed,
+            "base",
+            "ours",
+            CommitSpan::Took(UNRECORDED_COMMIT_TOOK),
+            &[]
+        )
+        .into_kept(Some("ours"), false)
+        .is_empty()
+    );
+
+    // The moment starts at the look, whatever the list holds before
+    // it: with a base that carries an old time, the history of the
+    // file is listed after it, and none of it is of this moment.
+    let old_base = revision("r0", "base", "2019-03-01T08:00:00.000Z");
+    let ten_minutes_before = revision("r-1", "history", "2026-11-23T09:50:00.000Z");
+    assert!(
+        versions_of_the_same_moment(
+            &[old_base.clone(), ten_minutes_before.clone(), ours],
+            "base",
+            "ours",
+            looked,
+            &[]
+        )
+        .into_kept(Some("ours"), false)
+        .is_empty()
+    );
+
+    // A look that is dated after the version: its answer carried no
+    // time, and the clock of this device is ahead. The time between
+    // the two is worth nothing then, and the commit counts as one that
+    // left no record: not shorter.
+    let looked_too_late = CommitSpan::Since(ms("2026-11-23T10:09:00.000Z"));
+    let ours_again = revision("r2", "ours", "2026-11-23T10:03:05.000Z");
+    let forty_seconds_before = revision("r1", "theirs", "2026-11-23T10:02:25.000Z");
+    assert_eq!(
+        versions_of_the_same_moment(
+            &[
+                revision("r0", "base", "2026-11-23T10:00:00.000Z"),
+                forty_seconds_before.clone(),
+                ours_again
+            ],
+            "base",
+            "ours",
+            looked_too_late,
+            &[]
+        )
+        .into_kept(Some("ours"), false),
+        vec![forty_seconds_before]
+    );
+
+    // A fast commit has a short moment: a version of the minute before
+    // the look is history there too.
+    let fast = revision("r2", "ours", "2026-11-23T10:00:06.200Z");
+    let at_the_look = revision("r1", "theirs", "2026-11-23T10:00:05.900Z");
+    let a_minute_before = revision("r-1", "history", "2026-11-23T09:59:00.000Z");
+    assert_eq!(
+        versions_of_the_same_moment(
+            &[old_base, a_minute_before, at_the_look.clone(), fast],
+            "base",
+            "ours",
+            looked,
+            &[]
+        )
+        .into_kept(Some("ours"), false),
+        vec![at_the_look]
+    );
+}
+
+#[test]
+fn a_late_check_keeps_the_own_version_only_when_another_writer_wrote_then() {
+    let base = revision("r0", "base", "2026-11-23T10:00:00.000Z");
+    let ours = revision("r1", "ours", "2026-11-23T10:00:05.100Z");
+    let theirs = revision("r2", "theirs", "2026-11-23T10:00:05.400Z");
+    let later = revision("r3", "later", "2026-11-23T11:00:00.000Z");
+    let took = CommitSpan::Took(Duration::from_secs(1));
+
+    // A later write holds the name, and the other write of the moment
+    // came from a program that leaves the tag as it is. The list does
+    // not say whether that write or this upload committed last. The
+    // one that did not is on no device, so both are kept.
+    let listed = [base.clone(), ours.clone(), theirs.clone(), later.clone()];
+    for tag in [true, false] {
+        assert_eq!(
+            versions_of_the_same_moment(&listed, "base", "ours", took, &[])
+                .into_kept(Some("later"), tag),
+            vec![theirs.clone(), ours.clone()]
+        );
+    }
+    // With no other writer in the moment, a later write replaced this
+    // upload knowingly, and nothing is kept.
+    assert!(
+        versions_of_the_same_moment(&[base, ours, later], "base", "ours", took, &[])
+            .into_kept(Some("later"), true)
+            .is_empty()
+    );
+}
+
+/// A guarded overwrite of `notes/doc.txt` (file `doc-id` in the folder
+/// `notes-id`) that lands, with the base `base-md5`.
+fn landed_overwrite_in_a_folder(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+) -> String {
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"notes-id","name":"notes","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}]}"#,
+    );
+    let file = r#"{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"base-md5","size":"4","parents":["notes-id"]}"#;
+    transport.push_response(200, format!(r#"{{"files":[{file}]}}"#));
+    transport.push_response(200, file);
+    let ours = md5_hex_of_bytes(b"our edit");
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("doc.txt");
+    std::fs::write(&source, b"our edit").expect("seed");
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("notes/doc.txt").expect("path"),
+            op_id: "dev-op-doc".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session");
+    assert!(matches!(
+        session.step(u64::MAX).expect("the upload lands"),
+        TransferStep::Completed(_)
+    ));
+    ours
+}
+
+/// The file that a copy was created as: the JSON part of the request.
+fn created_copy(requests: &[HttpRequest]) -> String {
+    requests
+        .iter()
+        .find(|request| request.method == "POST" && request.url.contains("uploadType=multipart"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .expect("a copy is created")
+}
+
+#[test]
+fn a_copy_goes_next_to_the_file_where_the_file_is_now() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+    let uploads_before = transport.recorded_requests().len();
+
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    // The file has another name and another folder now: somebody
+    // moved it after the upload.
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"report.txt","md5Checksum":"{ours}","parents":["archive-id"]}}"#
+        ),
+    );
+    // Each folder on the way to the cloud root is read.
+    transport.push_response(
+        200,
+        r#"{"id":"archive-id","name":"archive","parents":["year-id"]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"year-id","name":"2026","parents":["root-folder"]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let work = &requests[uploads_before..];
+    assert_eq!(
+        work.len(),
+        8,
+        "{:?}",
+        work.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    assert!(work[2].url.contains("/files/archive-id?fields="));
+    assert!(work[3].url.contains("/files/year-id?fields="));
+    assert!(
+        work[4].url.contains("archive-id"),
+        "the name is looked up in the folder of the file: {}",
+        work[4].url
+    );
+    let created = created_copy(work);
+    assert!(
+        created.contains(r#""name":"report~conflict-replaced-1795428005100.txt""#),
+        "{created}"
+    );
+    assert!(created.contains(r#""parents":["archive-id"]"#), "{created}");
+    assert!(created.contains("their edit"));
+}
+
+/// One file that has no place under the cloud root when its copy is
+/// made.
+struct NoPlace {
+    case: &'static str,
+    /// What the read of the file says of it.
+    file_now: &'static str,
+    /// The answers to the reads of folders that follow.
+    folders: Vec<(u16, &'static str)>,
+    /// The folder that the copy must go into.
+    copy_goes_into: &'static str,
+}
+
+#[test]
+fn a_copy_for_a_file_with_no_place_goes_to_the_folder_of_the_upload_or_to_the_root() {
+    let folder_under_the_root = r#"{"id":"notes-id","name":"notes","parents":["root-folder"]}"#;
+    let folder_in_the_trash =
+        r#"{"id":"notes-id","name":"notes","parents":["root-folder"],"trashed":true}"#;
+    let cases = [
+        NoPlace {
+            case: "the file is in the trash",
+            file_now: r#""name":"doc.txt","parents":["notes-id"],"trashed":true"#,
+            folders: vec![(200, folder_under_the_root)],
+            copy_goes_into: "notes-id",
+        },
+        NoPlace {
+            case: "the file is outside the cloud root, and the folder of the upload is in the trash",
+            file_now: r#""name":"doc.txt","parents":["elsewhere-id"]"#,
+            folders: vec![
+                (
+                    200,
+                    r#"{"id":"elsewhere-id","name":"elsewhere","parents":["my-drive-id"]}"#,
+                ),
+                (200, r#"{"id":"my-drive-id","name":"My Drive"}"#),
+                (200, folder_in_the_trash),
+            ],
+            copy_goes_into: "root-folder",
+        },
+        NoPlace {
+            case: "the folder of the file is in the trash, and Drive says that the file is not",
+            file_now: r#""name":"doc.txt","parents":["notes-id"]"#,
+            folders: vec![(200, folder_in_the_trash)],
+            copy_goes_into: "root-folder",
+        },
+        NoPlace {
+            case: "the file is outside the cloud root, and the folder of the upload is gone for good",
+            file_now: r#""name":"doc.txt","parents":["elsewhere-id"]"#,
+            folders: vec![(404, ""), (404, "")],
+            copy_goes_into: "root-folder",
+        },
+        NoPlace {
+            case: "a folder above the file has a name that no sync path can carry",
+            file_now: r#""name":"doc.txt","parents":["notes-id"]"#,
+            folders: vec![(
+                200,
+                r#"{"id":"notes-id","name":"a/b","parents":["root-folder"]}"#,
+            )],
+            copy_goes_into: "root-folder",
+        },
+        NoPlace {
+            case: "the file has a name that no sync path can carry",
+            file_now: r#""name":"a/b.txt","parents":["notes-id"]"#,
+            folders: vec![(200, folder_under_the_root)],
+            copy_goes_into: "notes-id",
+        },
+    ];
+    for NoPlace {
+        case,
+        file_now,
+        folders,
+        copy_goes_into,
+    } in cases
+    {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let ours = landed_overwrite_in_a_folder(&provider, &transport);
+        let uploads_before = transport.recorded_requests().len();
+
+        transport.push_response(200, versions_with_their_edit(&ours, 10));
+        transport.push_response(
+            200,
+            format!(r#"{{"id":"doc-id","md5Checksum":"{ours}",{file_now}}}"#),
+        );
+        let reads = folders.len();
+        for (status, folder) in folders {
+            transport.push_response(status, folder);
+        }
+        transport.push_response(200, r#"{"files":[]}"#);
+        transport.push_response(200, "their edit");
+        transport.push_response(200, r#"{"id":"copy-id"}"#);
+        transport.push_response(200, FEED);
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+
+        let requests = transport.recorded_requests();
+        let work = &requests[uploads_before..];
+        assert_eq!(
+            work.len(),
+            6 + reads,
+            "{case}: {:?}",
+            work.iter().map(|r| &r.url).collect::<Vec<_>>()
+        );
+        let created = created_copy(work);
+        // The copy has the name that the file had at the upload.
+        assert!(
+            created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
+            "{case}: {created}"
+        );
+        assert!(
+            created.contains(&format!(r#""parents":["{copy_goes_into}"]"#)),
+            "{case}: {created}"
+        );
+    }
+}
+
+#[test]
+fn a_copy_that_is_tried_again_reads_again_where_the_file_is() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+
+    // The first try reads the place from the check, and the bytes of
+    // the version do not come.
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["root-folder"]}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(503, "");
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    // Before the next try the file gets another folder.
+    let before = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["archive-id"]}}"#
+        ),
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"archive-id","name":"archive","parents":["root-folder"]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let work = &requests[before..];
+    assert!(
+        work[0].url.contains("/files/doc-id?fields="),
+        "the file is read again: {}",
+        work[0].url
+    );
+    let created = created_copy(work);
+    assert!(created.contains(r#""parents":["archive-id"]"#), "{created}");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+}
+
+/// Three saves of `doc.txt` by one provider inside one moment, and the
+/// versions that Drive lists for them. Returns the records of the
+/// three checks, in the order of the saves.
+fn three_saves(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+) -> (Vec<String>, String) {
+    let first = landed_overwrite(provider, transport);
+    let mut records = started_records(provider);
+    let second = md5_hex_of_bytes(b"second save");
+    let third = md5_hex_of_bytes(b"third save");
+    for (base, content, md5) in [
+        (&first, &b"second save"[..], &second),
+        (&second, &b"third save"[..], &third),
+    ] {
+        let step = overwrite_again(
+            provider,
+            transport,
+            base,
+            content,
+            "dev-op-next",
+            (200, format!(r#"{{"id":"doc-id","md5Checksum":"{md5}"}}"#)),
+        );
+        assert!(matches!(step, Ok(TransferStep::Completed(_))));
+        records.extend(started_records(provider));
+    }
+    assert_eq!(records.len(), 3);
+    let versions = format!(
+        r#"{{"revisions":[
+            {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+            {{"id":"r1","md5Checksum":"{first}","modifiedTime":"2026-11-23T10:00:05.000Z","size":"8"}},
+            {{"id":"r2","md5Checksum":"{second}","modifiedTime":"2026-11-23T10:00:05.900Z","size":"11"}},
+            {{"id":"r3","md5Checksum":"{third}","modifiedTime":"2026-11-23T10:00:06.700Z","size":"10"}}
+        ]}}"#
+    );
+    (records, versions)
+}
+
+#[test]
+fn the_checks_of_one_file_end_in_the_order_of_its_saves_when_one_of_them_fails() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (records, versions) = three_saves(&provider, &transport);
+    let refused = r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#;
+
+    // The check of the first save fails two polls in a row. The checks
+    // of the later saves wait behind it: none of them ends first.
+    for _ in 0..2 {
+        transport.push_response(403, refused);
+        transport.push_response(200, FEED);
+        let before = transport.recorded_requests().len();
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+        assert_eq!(
+            transport.recorded_requests().len() - before,
+            2,
+            "one check and the feed"
+        );
+        assert!(
+            provider.take_follow_up_changes().is_empty(),
+            "no check of a later save ended before the first"
+        );
+    }
+
+    // Then it can be made, and the three end in the order of the saves.
+    for _ in 0..3 {
+        transport.push_response(200, versions.clone());
+    }
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        records
+            .iter()
+            .cloned()
+            .map(FollowUpChange::Finished)
+            .collect::<Vec<_>>()
+    );
+    assert!(!made_a_copy(&transport.recorded_requests()));
+}
+
+#[test]
+fn a_stop_between_the_checks_of_three_saves_makes_no_copy_of_a_later_save() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (records, versions) = three_saves(&provider, &transport);
+    let refused = r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#;
+
+    // The check of the first save fails at one poll. At the next poll
+    // Drive answers two checks and refuses the third, and then the
+    // daemon stops. The checks that ended are the ones of the first
+    // two saves: a check never ends before the check of an earlier
+    // save of its file.
+    transport.push_response(403, refused);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert!(provider.take_follow_up_changes().is_empty());
+    transport.push_response(200, versions.clone());
+    transport.push_response(200, versions.clone());
+    transport.push_response(403, refused);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![
+            FollowUpChange::Finished(records[0].clone()),
+            FollowUpChange::Finished(records[1].clone()),
+        ]
+    );
+    drop(provider);
+
+    // The next provider knows the saves of this device by the records
+    // that come back. The check that is left reads nothing but its own
+    // save after its base: one request, and no copy of the save in the
+    // middle.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, &records[2..]);
+    transport.push_response(200, versions);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests();
+    assert_eq!(
+        requests.len() - before,
+        2,
+        "the versions and the feed: {:?}",
+        requests[before..]
+            .iter()
+            .map(|r| &r.url)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(records[2].clone())]
+    );
+}
+
+#[test]
+fn the_records_that_come_back_run_in_the_order_of_their_writes() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (records, versions) = three_saves(&provider, &transport);
+    drop(provider);
+    // The three writes are a second apart, and the daemon hands the
+    // records back in the order of their keys.
+    let records: Vec<String> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| older(record, Duration::from_secs(3 - index as u64)))
+        .collect();
+    let handed_back = vec![records[2].clone(), records[0].clone(), records[1].clone()];
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, &handed_back);
+    for _ in 0..3 {
+        transport.push_response(200, versions.clone());
+    }
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        records
+            .into_iter()
+            .map(FollowUpChange::Finished)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let content = md5_hex_of_bytes(b"written by another device");
+    let mark = md5_hex_of_bytes(b"dev-op-move");
+
+    // This device moves `draft.txt` to `doc.txt`.
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"files":[{{"id":"doc-id","name":"draft.txt","mimeType":"text/plain","md5Checksum":"{content}","size":"25","parents":["root-folder"]}}]}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"doc-id"}"#);
+    provider
+        .move_object(
+            &RemotePath::new("draft.txt").expect("path"),
+            &RemotePath::new("doc.txt").expect("path"),
+            "dev-op-move",
+        )
+        .expect("move");
+    let moved = transport.recorded_requests().pop().expect("the move");
+    let body = String::from_utf8_lossy(&moved.body).into_owned();
+    assert!(body.contains(r#""vaporOpId":"dev-op-move""#), "{body}");
+    assert!(
+        body.contains(&format!(r#""vaporMoved":"{mark}""#)),
+        "the move says that its tag wrote no content: {body}"
+    );
+
+    // The daemon stopped before it recorded the move. At its next
+    // start it finds its tag on content that the index does not know,
+    // and tells the provider. The content came from another device,
+    // in a moment in which a third writer wrote too.
+    let tagged_by_the_move = format!(
+        r#"{{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"{content}","size":"25","parents":["root-folder"],"appProperties":{{"vaporOpId":"dev-op-move","vaporMoved":"{mark}"}}}}"#
+    );
+    transport.push_response(200, tagged_by_the_move.clone());
+    let path = RemotePath::new("doc.txt").expect("path");
+    let seen = provider.stat(&path).expect("stat").expect("the file");
+    assert_eq!(
+        seen.op_id.as_deref(),
+        Some("dev-op-move"),
+        "the engine still reads the tag of the move"
+    );
+    provider.note_unrecorded_write(&path, "base-md5", &content, "dev-op-move");
+    let records = started_records(&provider);
+    assert_eq!(records.len(), 1);
+
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{content}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"25"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, tagged_by_the_move);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests();
+    assert_eq!(
+        requests.len() - before,
+        3,
+        "the versions, the file, the feed: {:?}",
+        requests[before..]
+            .iter()
+            .map(|r| &r.url)
+            .collect::<Vec<_>>()
+    );
+    assert!(!made_a_copy(&requests[before..]));
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(records[0].clone())]
+    );
+}
+
+#[test]
+fn a_mark_of_an_earlier_move_does_not_end_the_check_of_a_later_upload() {
+    // The file was moved by this device some time ago, and an upload
+    // of this device wrote it after that. An upload leaves the mark of
+    // the move on the file, and the mark names another op-id.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+    let mark = md5_hex_of_bytes(b"dev-op-an-earlier-move");
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["root-folder"],"appProperties":{{"vaporOpId":"dev-op-doc","vaporMoved":"{mark}"}}}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+}
+
+#[test]
+fn the_feed_reports_the_tag_of_a_move_and_not_its_mark() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let mark = md5_hex_of_bytes(b"dev-op-move");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"newStartPageToken":"t2","changes":[
+                {{"fileId":"f9","file":{{"id":"f9","name":"moved.txt","mimeType":"text/plain",
+                 "size":"3","md5Checksum":"h9","parents":["root-folder"],
+                 "appProperties":{{"vaporMoved":"{mark}","vaporOpId":"dev-op-move"}}}}}}
+            ]}}"#
+        ),
+    );
+    let ChangesPoll::Page(page) = provider.poll_changes(Some("t1"), 100).expect("poll") else {
+        panic!("a page");
+    };
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(
+        page.changes[0].op_id.as_deref(),
+        Some("dev-op-move"),
+        "loop prevention goes by the tag"
+    );
+}
+
+/// A transport that notes, at each request that writes content, what
+/// the provider has reported to the daemon by then.
+struct NotesWhatIsReported {
+    inner: Arc<ScriptedHttpTransport>,
+    replaced: Mutex<Option<Arc<Mutex<ReplacedState>>>>,
+    at_each_write: Mutex<Vec<Vec<FollowUpChange>>>,
+}
+
+impl HttpTransport for NotesWhatIsReported {
+    fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, crate::http::HttpTransportError> {
+        let writes_content = (request.method == "PATCH"
+            && request.url.contains("uploadType=multipart"))
+            || request.method == "PUT";
+        if writes_content && let Some(replaced) = &*self.replaced.lock().expect("lock") {
+            self.at_each_write
+                .lock()
+                .expect("lock")
+                .push(replaced.lock().expect("lock").changes.clone());
+        }
+        self.inner.execute(request)
+    }
+}
+
+/// A provider whose requests go to a scripted transport through
+/// [`NotesWhatIsReported`].
+fn provider_that_is_watched() -> (
+    GoogleDriveProvider,
+    Arc<ScriptedHttpTransport>,
+    Arc<NotesWhatIsReported>,
+) {
+    let inner = Arc::new(ScriptedHttpTransport::new());
+    let watch = Arc::new(NotesWhatIsReported {
+        inner: inner.clone(),
+        replaced: Mutex::new(None),
+        at_each_write: Mutex::new(Vec::new()),
+    });
+    let secrets = InMemorySecretStore::new();
+    secrets
+        .set(
+            "auth.default.gdrive.token",
+            &format!(
+                r#"{{"accessToken":"ya29.test","refreshToken":"1//rt","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("seed tokens");
+    let provider = GoogleDriveProvider::new(
+        GdriveConfig {
+            client_id: "client".to_string(),
+            client_secret: None,
+            profile_id: "default".to_string(),
+        },
+        Arc::new(secrets),
+        watch.clone(),
+    );
+    inner.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+    *watch.replaced.lock().expect("lock") = Some(provider.replaced.clone());
+    (provider, inner, watch)
+}
+
+const DOC_WITH_THE_BASE: &str = r#"{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"base-md5","size":"4","parents":["root-folder"]}"#;
+
+/// A guarded overwrite of `doc.txt` with `our edit`, up to its commit:
+/// the lookup, and the last look at the file, which Drive answers at
+/// 10:00:05 by its own clock. `commit` is the answer of the write.
+fn overwrite_with_a_dated_look(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    commit: (u16, String),
+) -> Result<TransferStep, ProviderError> {
+    transport.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
+    transport.push_response_with_headers(
+        200,
+        DOC_WITH_THE_BASE,
+        vec![(
+            "Date".to_string(),
+            "Mon, 23 Nov 2026 10:00:05 GMT".to_string(),
+        )],
+    );
+    transport.push_response(commit.0, commit.1);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("doc.txt");
+    std::fs::write(&source, b"our edit").expect("seed");
+    provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("doc.txt").expect("path"),
+            op_id: "dev-op-doc".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session")
+        .step(u64::MAX)
+}
+
+/// The record that an upload of `our edit` reports before its commit,
+/// as a daemon holds it that stopped while the commit was on its way.
+fn record_from_before_the_commit() -> String {
+    let (provider, transport, watch) = provider_that_is_watched();
+    let ours = md5_hex_of_bytes(b"our edit");
+    let step = overwrite_with_a_dated_look(
+        &provider,
+        &transport,
+        (200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#)),
+    );
+    assert!(matches!(step, Ok(TransferStep::Completed(_))));
+    let at_the_commit = watch.at_each_write.lock().expect("lock").clone();
+    let [FollowUpChange::Started(record)] = &at_the_commit[0][..] else {
+        panic!("one record is reported when the commit goes out: {at_the_commit:?}");
+    };
+    record.clone()
+}
+
+#[test]
+fn an_upload_reports_its_check_before_its_commit_goes_out() {
+    let (provider, transport, watch) = provider_that_is_watched();
+    let ours = md5_hex_of_bytes(b"our edit");
+    let step = overwrite_with_a_dated_look(
+        &provider,
+        &transport,
+        (200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#)),
+    );
+    assert!(matches!(step, Ok(TransferStep::Completed(_))));
+
+    // When the request that commits the write goes out, the daemon can
+    // already store the check: a stop from here on does not lose it.
+    let at_the_commit = watch.at_each_write.lock().expect("lock").clone();
+    assert_eq!(at_the_commit.len(), 1, "one request wrote content");
+    let [FollowUpChange::Started(before)] = &at_the_commit[0][..] else {
+        panic!("one record is reported by then: {at_the_commit:?}");
+    };
+    let check = check_of(before);
+    assert_eq!(
+        check.looked_at_ms,
+        Some(ms("2026-11-23T10:00:05.000Z")),
+        "the time of the last look, on the clock of Drive"
+    );
+    assert_eq!(
+        (check.base_md5.as_str(), check.own_md5.as_str()),
+        ("base-md5", ours.as_str())
+    );
+    assert!(
+        !before.contains("ya29") && !before.contains("1//rt"),
+        "no token in what the daemon stores: {before}"
+    );
+    // The commit does not wait for the daemon: it is the request right
+    // after the look.
+    let requests = transport.recorded_requests();
+    let commit = requests
+        .iter()
+        .position(|request| request.method == "PATCH")
+        .expect("the commit");
+    assert!(requests[commit - 1].url.contains("/files/doc-id?fields="));
+
+    // With the answer of the commit, the check with the measured time
+    // takes the place of that record. The daemon hears of the new
+    // record before the end of the old one: whenever it stops between
+    // two writes, it holds a record of this write.
+    let reported = provider.take_follow_up_changes();
+    let [
+        FollowUpChange::Started(first),
+        FollowUpChange::Started(after),
+        FollowUpChange::Finished(ended),
+    ] = &reported[..]
+    else {
+        panic!("{reported:?}");
+    };
+    assert_eq!((first, ended), (before, before));
+    assert_eq!(check_of(after).looked_at_ms, None);
+    assert_eq!(started_records_of(reported.clone()), vec![after.clone()]);
+}
+
+/// What the daemon holds after it stored `changes`.
+fn started_records_of(changes: Vec<FollowUpChange>) -> Vec<String> {
+    let mut stored: Vec<String> = Vec::new();
+    for change in changes {
+        match change {
+            FollowUpChange::Started(record) => stored.push(record),
+            FollowUpChange::Finished(record) => stored.retain(|held| held != &record),
+        }
+    }
+    stored
+}
+
+#[test]
+fn a_commit_that_drive_refuses_leaves_no_record_and_no_check() {
+    let (provider, transport, _watch) = provider_that_is_watched();
+    let step = overwrite_with_a_dated_look(
+        &provider,
+        &transport,
+        (
+            403,
+            r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#.to_string(),
+        ),
+    );
+    assert!(step.is_err());
+    let reported = provider.take_follow_up_changes();
+    let [
+        FollowUpChange::Started(before),
+        FollowUpChange::Finished(ended),
+    ] = &reported[..]
+    else {
+        panic!("the record from before the commit ends with the refusal: {reported:?}");
+    };
+    assert_eq!(before, ended);
+    // No poll works on it.
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+#[test]
+fn a_stop_while_a_slow_commit_is_on_its_way_still_finds_the_version_it_replaced() {
+    // The daemon stored the record from before the commit, and stopped
+    // before the commit had an answer. The body took three minutes,
+    // and another device wrote one minute after the last look.
+    let record = record_from_before_the_commit();
+    let ours = md5_hex_of_bytes(b"our edit");
+    let theirs = md5_hex_of_bytes(b"their edit");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:01:05.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:03:05.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_record_from_before_a_commit_that_never_landed_ends_with_no_copy() {
+    // The daemon stored the record and stopped, and the commit never
+    // reached Drive. Another device wrote the file some time later.
+    let record = record_from_before_the_commit();
+    let theirs = md5_hex_of_bytes(b"their edit");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let mut provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    provider.own_version_listed_within = Duration::ZERO;
+    let versions = format!(
+        r#"{{"revisions":[
+            {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+            {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:30.000Z","size":"10"}}
+        ]}}"#
+    );
+    let before = transport.recorded_requests().len();
+    for _ in 0..2 {
+        transport.push_response(200, versions.clone());
+        transport.push_response(200, FEED);
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+    }
+    let requests = transport.recorded_requests();
+    assert_eq!(
+        requests.len() - before,
+        4,
+        "the versions and the feed, two times"
+    );
+    assert!(!made_a_copy(&requests));
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_slow_commit_of_one_writer_with_a_stored_record_makes_no_copy() {
+    let record = record_from_before_the_commit();
+    let ours = md5_hex_of_bytes(b"our edit");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    // The history of the file, the base, and the upload, whose body
+    // took three minutes. Nobody else wrote.
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r-1","md5Checksum":"older-md5","modifiedTime":"2026-11-23T09:40:00.000Z","size":"6"}},
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:03:05.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests();
+    assert_eq!(requests.len() - before, 2, "the versions and the feed");
+    assert!(!made_a_copy(&requests));
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn the_last_chunk_of_a_resumable_upload_reports_its_check_before_it_goes_out() {
+    let (provider, transport, watch) = provider_that_is_watched();
+    let size = (SIMPLE_UPLOAD_MAX_BYTES + CHUNK_GRANULARITY) as usize;
+    let content = vec![7_u8; size];
+    let ours = md5_hex_of_bytes(&content);
+    let big = r#"{"id":"big-id","name":"big.bin","mimeType":"application/octet-stream","md5Checksum":"base-md5","size":"5","parents":["root-folder"]}"#;
+    transport.push_response(200, format!(r#"{{"files":[{big}]}}"#));
+    transport.push_response_with_headers(
+        200,
+        "",
+        vec![(
+            "Location".to_string(),
+            "https://upload.example/session".to_string(),
+        )],
+    );
+    transport.push_response(308, ""); // the first chunk
+    // The look before the last chunk, which Drive then takes in part
+    // and does not commit.
+    transport.push_response(200, big);
+    transport.push_response_with_headers(
+        308,
+        "",
+        vec![(
+            "Range".to_string(),
+            format!("bytes=0-{}", SIMPLE_UPLOAD_MAX_BYTES + 99),
+        )],
+    );
+    // The look before the rest, and the commit.
+    transport.push_response(200, big);
+    transport.push_response(200, format!(r#"{{"id":"big-id","md5Checksum":"{ours}"}}"#));
+
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("big.bin");
+    std::fs::write(&source, &content).expect("seed");
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("big.bin").expect("path"),
+            op_id: "dev-op-big".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session");
+    for _ in 0..3 {
+        assert!(matches!(
+            session.step(SIMPLE_UPLOAD_MAX_BYTES).expect("a chunk"),
+            TransferStep::Progressed { .. }
+        ));
+    }
+    assert!(matches!(
+        session.step(SIMPLE_UPLOAD_MAX_BYTES).expect("the rest"),
+        TransferStep::Completed(_)
+    ));
+
+    let at_each_write = watch.at_each_write.lock().expect("lock").clone();
+    assert_eq!(at_each_write.len(), 3, "three chunks went out");
+    assert!(
+        at_each_write[0].is_empty(),
+        "a chunk that does not end the upload reports nothing"
+    );
+    let [FollowUpChange::Started(first_try)] = &at_each_write[1][..] else {
+        panic!("{:?}", at_each_write[1]);
+    };
+    assert_eq!(check_of(first_try).own_md5, ours);
+    // The chunk that Drive did not commit ended its record, and the
+    // one that commits reports the check again.
+    let [
+        FollowUpChange::Started(_),
+        FollowUpChange::Finished(ended),
+        FollowUpChange::Started(second_try),
+    ] = &at_each_write[2][..]
+    else {
+        panic!("{:?}", at_each_write[2]);
+    };
+    assert_eq!(ended, first_try);
+    assert!(check_of(second_try).looked_at_ms.is_some());
+    // The daemon ends up with the one check that the commit left.
+    let held = started_records_of(provider.take_follow_up_changes());
+    assert_eq!(held.len(), 1);
+    assert_eq!(check_of(&held[0]).looked_at_ms, None);
+}
+
+#[test]
+fn the_time_of_an_answer_is_read_from_its_date() {
+    assert_eq!(
+        parse_http_date_millis("Mon, 23 Nov 2026 10:00:05 GMT"),
+        Some(ms("2026-11-23T10:00:05.000Z"))
+    );
+    assert_eq!(
+        parse_http_date_millis("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777_000)
+    );
+    assert_eq!(
+        parse_http_date_millis("Thu, 29 Feb 2024 00:00:00 GMT"),
+        Some(ms("2024-02-29T00:00:00.000Z"))
+    );
+    for no_date in [
+        "",
+        "yesterday",
+        "Mon, 23 Nov 2026 10:00:05",
+        "Mon, 23 Nov 2026 10:00:05 PST",
+        "Mon, 23 Foo 2026 10:00:05 GMT",
+        "Mon, 32 Nov 2026 10:00:05 GMT",
+        "Mon, 23 Nov 2026 25:00:05 GMT",
+        "Mon, 23 Nov 2026 10:00 GMT",
+        // A day that the month does not have, and years that no
+        // arithmetic of the parser may meet.
+        "Tue, 31 Feb 2026 10:00:05 GMT",
+        "Mon, 29 Feb 2027 10:00:05 GMT",
+        "Mon, 01 Jan 999999999 00:00:00 GMT",
+        "Mon, 01 Jan 584556020 00:00:00 GMT",
+        "Mon, 01 Jan -9223372036854775808 00:00:00 GMT",
+        "Thu, 31 Dec 1969 23:59:59 GMT",
+    ] {
+        assert_eq!(parse_http_date_millis(no_date), None, "{no_date:?}");
+    }
+}
+
+#[test]
+fn a_tag_from_a_move_does_not_hide_a_program_that_replaced_the_upload() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+
+    // A program that is not Vapor wrote at the same moment, and its
+    // write committed second. Then a device moved the file, and the
+    // move put its own tag on it. That tag does not say that a device
+    // that runs Vapor wrote the content, so nobody else is known to
+    // keep the version of this upload.
+    let theirs = md5_hex_of_bytes(b"their edit");
+    let mark = md5_hex_of_bytes(b"other-device-op-move");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"8"}},
+                {{"id":"r2","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.400Z","size":"10"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{theirs}","parents":["root-folder"],"appProperties":{{"vaporOpId":"other-device-op-move","vaporMoved":"{mark}"}}}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "our edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let created = created_copy(&transport.recorded_requests());
+    assert!(
+        created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
+        "{created}"
+    );
+    assert!(created.contains("our edit"), "{created}");
+}
+
+#[test]
+fn a_copy_whose_session_is_gone_starts_again() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+    let records = started_records(&provider);
+    let size = CHUNK_START + 1000;
+    let session = |transport: &ScriptedHttpTransport| {
+        transport.push_response_with_headers(
+            200,
+            "",
+            vec![(
+                "Location".to_string(),
+                "https://upload.example/copy-session".to_string(),
+            )],
+        );
+    };
+
+    // The check, and the session of the copy.
+    transport.push_response(200, versions_with_their_edit(&ours, size));
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    session(&transport);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    // Drive no longer knows the session: it answers 404 for the chunk.
+    // The version is still there, so the copy is not given up.
+    transport.push_response(206, vec![1_u8; CHUNK_START as usize]);
+    transport.push_response(404, "");
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert!(
+        provider.take_follow_up_changes().is_empty(),
+        "the copy is still owed"
+    );
+
+    // The next poll starts it again: where the file is, the name, a
+    // new session.
+    let before = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["root-folder"]}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    session(&transport);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests();
+    let work = &requests[before..];
+    assert!(
+        work[0].url.contains("/files/doc-id?fields="),
+        "{}",
+        work[0].url
+    );
+    assert!(
+        work.iter()
+            .any(|request| request.method == "POST" && request.url.contains("uploadType=resumable")),
+        "a new session is opened: {:?}",
+        work.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    assert!(provider.take_follow_up_changes().is_empty());
+    assert_eq!(records.len(), 1);
+}
+
+/// A guarded overwrite of `big.bin` that goes in two chunks, up to the
+/// answer of the last one, which is `commit`.
+fn resumable_overwrite(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    commit: (u16, String),
+) -> (Result<TransferStep, ProviderError>, String) {
+    let size = (SIMPLE_UPLOAD_MAX_BYTES + CHUNK_GRANULARITY) as usize;
+    let content = vec![7_u8; size];
+    let big = r#"{"id":"big-id","name":"big.bin","mimeType":"application/octet-stream","md5Checksum":"base-md5","size":"5","parents":["root-folder"]}"#;
+    transport.push_response(200, format!(r#"{{"files":[{big}]}}"#));
+    transport.push_response_with_headers(
+        200,
+        "",
+        vec![(
+            "Location".to_string(),
+            "https://upload.example/session".to_string(),
+        )],
+    );
+    transport.push_response(308, ""); // the first chunk
+    transport.push_response(200, big); // the look before the last chunk
+    transport.push_response(commit.0, commit.1);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("big.bin");
+    std::fs::write(&source, &content).expect("seed");
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("big.bin").expect("path"),
+            op_id: "dev-op-big".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session");
+    for _ in 0..2 {
+        assert!(matches!(
+            session.step(SIMPLE_UPLOAD_MAX_BYTES).expect("a step"),
+            TransferStep::Progressed { .. }
+        ));
+    }
+    (
+        session.step(SIMPLE_UPLOAD_MAX_BYTES),
+        md5_hex_of_bytes(&content),
+    )
+}
+
+#[test]
+fn the_last_chunk_of_a_resumable_upload_closes_its_record_on_every_outcome() {
+    // Drive refuses the last chunk: nothing landed, and no check is
+    // owed.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (step, _) = resumable_overwrite(
+        &provider,
+        &transport,
+        (
+            403,
+            r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#.to_string(),
+        ),
+    );
+    assert!(step.is_err());
+    assert!(started_records(&provider).is_empty());
+
+    // The answer of the last chunk does not come: the write can have
+    // landed, and the check with the measured time is left.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (step, sent) = resumable_overwrite(&provider, &transport, (503, String::new()));
+    assert_eq!(
+        step.expect_err("no answer").kind,
+        ProviderErrorKind::Transient
+    );
+    let held = started_records(&provider);
+    assert_eq!(held.len(), 1);
+    assert_eq!(check_of(&held[0]).own_md5, sent);
+    assert_eq!(check_of(&held[0]).looked_at_ms, None);
+
+    // Drive answers that it stored other bytes than the upload sent.
+    // The transfer fails and is sent again, and the write landed all
+    // the same: the check is owed for the bytes that Drive holds.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let (step, sent) = resumable_overwrite(
+        &provider,
+        &transport,
+        (
+            200,
+            r#"{"id":"big-id","md5Checksum":"other-bytes-md5"}"#.to_string(),
+        ),
+    );
+    assert_eq!(
+        step.expect_err("other bytes").kind,
+        ProviderErrorKind::Transient
+    );
+    let held = started_records(&provider);
+    assert_eq!(held.len(), 1, "the write landed: its check is owed");
+    assert_eq!(check_of(&held[0]).own_md5, "other-bytes-md5");
+    assert_ne!(check_of(&held[0]).own_md5, sent);
+}
+
+/// A transport that breaks, with a panic, at the request that commits
+/// an overwrite of a small file.
+struct BreaksAtTheCommit {
+    inner: Arc<ScriptedHttpTransport>,
+}
+
+impl HttpTransport for BreaksAtTheCommit {
+    fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, crate::http::HttpTransportError> {
+        if request.method == "PATCH" && request.url.contains("uploadType=multipart") {
+            panic!("the transport broke at the commit");
+        }
+        self.inner.execute(request)
+    }
+}
+
+#[test]
+fn a_step_that_never_came_to_an_outcome_hands_its_record_to_the_line() {
+    let inner = Arc::new(ScriptedHttpTransport::new());
+    let secrets = InMemorySecretStore::new();
+    secrets
+        .set(
+            "auth.default.gdrive.token",
+            &format!(
+                r#"{{"accessToken":"ya29.test","refreshToken":"1//rt","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("seed tokens");
+    let provider = GoogleDriveProvider::new(
+        GdriveConfig {
+            client_id: "client".to_string(),
+            client_secret: None,
+            profile_id: "default".to_string(),
+        },
+        Arc::new(secrets),
+        Arc::new(BreaksAtTheCommit {
+            inner: inner.clone(),
+        }),
+    );
+    inner.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+
+    // The request that commits the write panics. The worker that ran
+    // the step lets the session go, and the write can have landed.
+    inner.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
+    inner.push_response(200, DOC_WITH_THE_BASE);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("doc.txt");
+    std::fs::write(&source, b"our edit").expect("seed");
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("doc.txt").expect("path"),
+            op_id: "dev-op-doc".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session");
+    let broke = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = session.step(u64::MAX);
+    }));
+    assert!(broke.is_err(), "the step panics");
+
+    // The daemon holds the record from before the commit, and this run
+    // makes its check: the next poll reads the versions of the file.
+    let held = started_records(&provider);
+    assert_eq!(held.len(), 1);
+    assert!(check_of(&held[0]).looked_at_ms.is_some());
+    inner.push_response(
+        200,
+        r#"{"revisions":[
+            {"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}
+        ]}"#,
+    );
+    inner.push_response(200, FEED);
+    let before = inner.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = inner.recorded_requests();
+    assert_eq!(requests.len() - before, 2, "the versions and the feed");
+    assert!(requests[before].url.contains("/files/doc-id/revisions?"));
+}
+
+#[test]
+fn a_check_that_waits_goes_behind_the_checks_of_other_files() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite(&provider, &transport);
+    let doc = started_records(&provider);
+    // A guarded overwrite of a second file.
+    let other = r#"{"id":"other-id","name":"other.txt","mimeType":"text/plain","md5Checksum":"base-md5","size":"4","parents":["root-folder"]}"#;
+    transport.push_response(200, format!(r#"{{"files":[{other}]}}"#));
+    transport.push_response(200, other);
+    transport.push_response(
+        200,
+        format!(r#"{{"id":"other-id","md5Checksum":"{ours}"}}"#),
+    );
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("other.txt");
+    std::fs::write(&source, b"our edit").expect("seed");
+    let step = provider
+        .begin_upload(UploadRequest {
+            local_source: source,
+            remote_path: RemotePath::new("other.txt").expect("path"),
+            op_id: "dev-op-other".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session")
+        .step(u64::MAX);
+    assert!(matches!(step, Ok(TransferStep::Completed(_))));
+    let other_record = started_records(&provider);
+
+    // The check of the first file fails. The check of the other file
+    // is not held back by it: it is the first one of the next poll.
+    transport.push_response(403, r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert!(provider.take_follow_up_changes().is_empty());
+
+    let versions = format!(
+        r#"{{"revisions":[
+            {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+            {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}}
+        ]}}"#
+    );
+    transport.push_response(200, versions.clone());
+    transport.push_response(200, versions);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let requests = transport.recorded_requests();
+    assert!(requests[before].url.contains("/files/other-id/revisions?"));
+    assert!(
+        requests[before + 1]
+            .url
+            .contains("/files/doc-id/revisions?")
+    );
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![
+            FollowUpChange::Finished(other_record[0].clone()),
+            FollowUpChange::Finished(doc[0].clone()),
+        ]
     );
 }
