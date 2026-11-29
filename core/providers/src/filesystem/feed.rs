@@ -455,6 +455,11 @@ fn normalize_watch_event(
             if !metadata.file_type().is_file() {
                 return None;
             }
+            // A disk that was mounted over the path since the look at
+            // the start of this poll: the file is one of the disk.
+            if edge.entry_is_beyond(&event.path, &metadata) {
+                return None;
+            }
             let op_id = tags.read_op_id(&event.path);
             Some(RemoteChange {
                 path: remote_path,

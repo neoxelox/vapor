@@ -204,8 +204,11 @@ pub(crate) struct ProbeResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SubtreeListing {
     /// Every entry under the folder, parents before children, capped
-    /// at [`SUBTREE_LISTING_CAP`]. Empty only when the cloud listed
-    /// the folder itself as empty.
+    /// at [`SUBTREE_LISTING_CAP`]. A folder that cannot leave the
+    /// cloud is not in the list: the provider leaves something at or
+    /// under it out of sync (a disk is mounted there), so no removal
+    /// empties it. Its files are in the list. Empty only when the
+    /// cloud listed nothing else under the folder.
     Settled(Vec<RemoteEntry>),
     /// The folder changed under every pass of the walk, so what the
     /// walk saw says nothing sure about what the folder holds.
@@ -864,7 +867,20 @@ fn list_subtree(
     provider: &dyn vapor_providers::Provider,
     root: &RemotePath,
 ) -> Result<SubtreeListing, ProviderError> {
-    list_subtree_with(root, |directory| provider.enumerate(directory))
+    list_subtree_with(root, |directory| {
+        let (listing, left_out) = provider.enumerate_with_left_out(directory)?;
+        Ok(FolderListed {
+            entries: listing.entries,
+            holds_what_is_left_out: left_out.directory || !left_out.names.is_empty(),
+        })
+    })
+}
+
+/// What the cloud answered for one folder of the walk.
+struct FolderListed {
+    entries: Vec<RemoteEntry>,
+    /// The provider leaves the folder, or a name in it, out of sync.
+    holds_what_is_left_out: bool,
 }
 
 /// The walk of [`list_subtree`] over any listing of one directory.
@@ -879,7 +895,7 @@ fn list_subtree(
 /// is absent".
 fn list_subtree_with(
     root: &RemotePath,
-    mut enumerate: impl FnMut(&RemotePath) -> Result<Vec<RemoteEntry>, ProviderError>,
+    mut enumerate: impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
 ) -> Result<SubtreeListing, ProviderError> {
     for _ in 0..SUBTREE_LISTING_PASSES {
         if let Some(entries) = list_subtree_pass(root, &mut enumerate)? {
@@ -893,13 +909,15 @@ fn list_subtree_with(
 /// its turn.
 fn list_subtree_pass(
     root: &RemotePath,
-    enumerate: &mut impl FnMut(&RemotePath) -> Result<Vec<RemoteEntry>, ProviderError>,
+    enumerate: &mut impl FnMut(&RemotePath) -> Result<FolderListed, ProviderError>,
 ) -> Result<Option<Vec<RemoteEntry>>, ProviderError> {
     let mut collected = Vec::new();
+    // The folders that hold what the provider leaves out of sync.
+    let mut cannot_leave: Vec<RemotePath> = Vec::new();
     let mut pending = std::collections::VecDeque::from([root.clone()]);
-    while let Some(directory) = pending.pop_front() {
-        let entries = match enumerate(&directory) {
-            Ok(entries) => entries,
+    'walk: while let Some(directory) = pending.pop_front() {
+        let listed = match enumerate(&directory) {
+            Ok(listed) => listed,
             Err(error)
                 if error.kind == vapor_shared::ProviderErrorKind::NotFound
                     && directory != *root =>
@@ -908,17 +926,38 @@ fn list_subtree_pass(
             }
             Err(error) => return Err(error),
         };
-        for entry in entries {
+        if listed.holds_what_is_left_out {
+            cannot_leave.push(directory);
+        }
+        for entry in listed.entries {
             if entry.kind == vapor_providers::RemoteEntryKind::Directory {
                 pending.push_back(entry.path.clone());
             }
             collected.push(entry);
             if collected.len() >= SUBTREE_LISTING_CAP {
-                return Ok(Some(collected));
+                break 'walk;
             }
         }
     }
+    // A folder on the way to something that is left out stays in the
+    // cloud whatever is removed from it. Named here, it would be
+    // removed again at each look, without end.
+    if !cannot_leave.is_empty() {
+        collected.retain(|entry| {
+            entry.kind != vapor_providers::RemoteEntryKind::Directory
+                || !cannot_leave
+                    .iter()
+                    .any(|folder| is_at_or_under(folder, &entry.path))
+        });
+    }
     Ok(Some(collected))
+}
+
+/// Whether `path` is `folder` or a path inside it.
+fn is_at_or_under(path: &RemotePath, folder: &RemotePath) -> bool {
+    path.as_str()
+        .strip_prefix(folder.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// A transfer that waits for bandwidth resumes when the bucket holds
@@ -1511,11 +1550,12 @@ mod tests {
             answers
                 .iter()
                 .find(|(folder, _)| *folder == directory.as_str())
-                .map(|(_, entries)| {
-                    entries
+                .map(|(_, entries)| FolderListed {
+                    entries: entries
                         .iter()
                         .map(|(path, kind)| listed(path, *kind))
-                        .collect()
+                        .collect(),
+                    holds_what_is_left_out: false,
                 })
                 .ok_or_else(|| gone(directory))
         });
@@ -1571,6 +1611,51 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_on_the_way_to_what_is_left_out_is_not_listed_for_a_removal() {
+        use vapor_providers::RemoteEntryKind::{Directory, File};
+        // A disk is mounted at a folder inside `tree/sub/deep`. No
+        // removal empties `deep` or `sub`, so neither is named: named,
+        // each look would remove them again. Their files are named.
+        let root = RemotePath::new("tree").expect("root");
+        let listing = list_subtree_with(&root, |directory| {
+            let (entries, holds_what_is_left_out): (&[(&str, _)], bool) = match directory.as_str() {
+                "tree" => (
+                    &[
+                        ("tree/sub", Directory),
+                        ("tree/one.txt", File),
+                        ("tree/other", Directory),
+                    ],
+                    false,
+                ),
+                "tree/sub" => (
+                    &[("tree/sub/deep", Directory), ("tree/sub/two.txt", File)],
+                    false,
+                ),
+                "tree/sub/deep" => (&[("tree/sub/deep/three.txt", File)], true),
+                "tree/other" => (&[], false),
+                _ => return Err(gone(directory)),
+            };
+            Ok(FolderListed {
+                entries: entries
+                    .iter()
+                    .map(|(path, kind)| listed(path, *kind))
+                    .collect(),
+                holds_what_is_left_out,
+            })
+        })
+        .expect("the folder is there");
+        assert_eq!(
+            paths(&listing),
+            vec![
+                "tree/one.txt",
+                "tree/other",
+                "tree/sub/two.txt",
+                "tree/sub/deep/three.txt"
+            ]
+        );
+    }
+
+    #[test]
     fn a_folder_is_empty_only_when_the_cloud_lists_it_as_empty() {
         use vapor_providers::RemoteEntryKind::Directory;
         let (listing, walks) =
@@ -1612,7 +1697,10 @@ mod tests {
         use vapor_providers::RemoteEntryKind::Directory;
         let root = RemotePath::new("tree").expect("root");
         let error = list_subtree_with(&root, |directory| match directory.as_str() {
-            "tree" => Ok(vec![listed("tree/deeper", Directory)]),
+            "tree" => Ok(FolderListed {
+                entries: vec![listed("tree/deeper", Directory)],
+                holds_what_is_left_out: false,
+            }),
             _ => Err(ProviderError::transient("the listing timed out")),
         })
         .expect_err("a listing that failed says nothing about the entries");

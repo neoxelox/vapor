@@ -472,15 +472,24 @@ never left to tell the two apart from a name that is missing.
   it does for a disk on this device: nothing at or under it is
   compared. Its index rows stay as they are, with no mark. This device
   still sees its own files under the name, so a file that is gone from
-  here was removed here. An entry of this device is under such a name
-  by the rule of its folder for two spellings, or by the word of the
-  provider: the two volumes can tell names apart in two ways.
+  here was removed here. A name that this device hides on its own (an
+  ignore rule, a disk on this device) keeps the mark on its rows all
+  the same: what was removed under a rule was not removed from sync.
+  An entry of this device is under a left-out name by the rule of its
+  folder for two spellings, by the listing itself when the two names
+  differ in case only and the cloud lists no entry under the name, or
+  by the word of the provider. The two volumes can tell names apart in
+  two ways, and the disk can leave between the listing and the
+  comparison.
 - A listing of a folder that is itself on the disk says so. It is not
   an error, which would fail the scan, and not an empty folder, which
   would read as a folder that the cloud emptied: a deletion to apply
   in `two-way`, and content that a `pull-only` mirror removes. A disk
   that is mounted while a folder is listed gets the same answer: the
-  provider looks at the scope again after it read the folder.
+  provider looks at the scope again after it read the folder. So does
+  a folder that is reached through a link onto another device, whose
+  path every other call refuses for good: a listing that fails would
+  fail every scan.
 - The feed reports no event at or under the mount point, and does not
   walk into one. A file of the disk that goes is no removal of the
   synced file that the disk hides under the same name. An object that
@@ -517,10 +526,21 @@ never left to tell the two apart from a name that is missing.
   (`Provider::leaves_out_under`), as it waits for a disk on this
   device: the files of this device under the mount point's name are
   out of sync, not extra.
-- A cloud folder that this device removed, and that holds nothing but
-  a mounted disk, stays with the mount point in it, and its removal is
-  done. The trash of a cloud folder takes a file by a rename only: a
-  file on another volume is never copied into it.
+- A cloud folder that holds a mounted disk, at any depth, cannot
+  leave the cloud: no removal empties it. The walk never queues its
+  removal as a folder. It goes into the folder, and each file in it is
+  judged alone. The listing that the planner of a folder removal works
+  from does not name such a folder, only its files, and the provider
+  counts a folder as removed when all that is left in it is on the way
+  to a disk. A removal that named the folder again, or that failed,
+  would have no end. A file of this device does not take the name of
+  such a folder: `two-way` asks, and a `push-only` mirror waits for
+  the disk to leave.
+- An upload whose folder a disk covers while its bytes are sent fails
+  as transient. The object under the mount is out of sight, which is
+  no conflict, and nothing is written under the mount. The trash of a
+  cloud folder takes a file by a rename only: a file on another volume
+  is never copied into it.
 
 When the disk leaves, the next scan compares the folder again. The
 rows say what each side held. An edit made on this device meanwhile

@@ -587,6 +587,23 @@ Choices of this build that no decision fixed:
 21. **On Linux the look for a disk still walks the folder**, next to
     the list of mounts: a btrfs subvolume is in no list
     (`core.md` E-75).
+22. **A cloud folder that holds a disk, at any depth, is never removed
+    as a folder.** No removal empties it, so one that names it comes
+    again without end. The walk goes into such a folder and judges
+    each file alone, the listing for a folder removal does not name
+    it, and the provider counts a folder as removed when all that is
+    left in it is on the way to a disk. This widens choice 20 from a
+    disk one folder down to a disk at any depth. A file of this device
+    that has the name of such a folder is a question in `two-way`, and
+    a `push-only` mirror waits.
+23. **A name that this device hides on its own keeps the mark on its
+    rows**, also when the cloud leaves the same name out. The other
+    order let a file that was removed under an ignore rule leave the
+    cloud later.
+24. **A listing through a link onto another device says "left out"**,
+    where each other call refuses the path for good. A listing that
+    fails would fail every scan, which is the failure that this build
+    removes.
 
 Verification of this build:
 
@@ -634,8 +651,10 @@ Reviewers on another model family than the one that wrote the change
 (Gemini 4 Neon, at its highest thinking level) read pull request #33
 on 2026-11-29, one after the other: the rule that a folder which is
 left out is never read as removed, then the mount list and the look
-of the mirror. Each finding was checked against the code before it
-was acted on, and two against a real disk image.
+of the mirror, then the fixes of the first two, the quick check, and
+the tests. Each finding was checked against the code before it was
+acted on, and two against a real disk image. The third reviewer read
+the commit before the remote side of the quick check.
 
 | Area | Finding | Verdict |
 |---|---|---|
@@ -659,3 +678,12 @@ was acted on, and two against a real disk image.
 | Platform | The contract body took `/dev/null` for a path with no mount (a bind mount in some containers), compared two reads of a list that changes, and would pass a list with no root. | Fixed. The body makes up its own paths, compares no two reads, and wants the root in the list. |
 | Platform | The read loop of `getfsstat` had no end when mounts keep coming. | Fixed: 8 reads at most, then an error. |
 | CI | The contract test of the fake failed on Windows: `/sync/photos/disk` is no absolute path there. | Fixed. |
+| Engine | A disk two folders down in a cloud folder that this device removed: the folder on the way was removed "with success" and named again at each look, without end and with no pause. A file here over a synced cloud folder that holds a disk looped the same way through the scan. Opened by the fix "counts as removed" above. | Fixed (choice 22): `a_cloud_folder_that_holds_a_disk_is_never_removed_as_a_folder`, `a_file_here_does_not_take_the_name_of_a_cloud_folder_that_holds_a_disk`, `a_folder_on_the_way_to_what_is_left_out_is_not_listed_for_a_removal`, `a_folder_on_the_way_to_a_mounted_disk_is_as_removed_as_it_can_be`. |
+| Engine | A name that the cloud leaves out and that this device hides too (an ignore rule, a disk here) got no mark on its rows: the walk asked the cloud side first. A file removed under the rule then left the cloud when the rule and the disk were gone. | Fixed (choice 23): `a_name_that_this_device_hides_keeps_its_mark_when_the_cloud_leaves_it_out_too`. |
+| Engine | A cloud folder that folds names, a device that does not, and a disk that leaves between the listing and the comparison: the other spelling on this device was asked about with the mounts of that later moment, read as a folder that only this device has, and a `pull-only` mirror put it in the trash. | Fixed. The listing answers for a name that differs in case only (`a_disk_that_left_since_the_listing_does_not_make_another_spelling_local_only`). The test tells the two builds apart only on a volume that keeps cases apart (the Linux job). |
+| Engine | Three wrong "no disk in this folder" answers: a subfolder that cannot be read on a host whose mounts miss volumes, a folder that is itself a subvolume, and a list of mounts that cannot be read when the provider is asked. | Two fixed: a folder that refuses the look counts as holding a volume (`a_subfolder_that_cannot_be_read_can_hold_a_volume`), and the provider says yes when it cannot read the mounts (`a_list_of_mounts_that_cannot_be_read_holds_a_disk_under_every_folder`). One declined: a folder that is a volume of its own is outside by its device, and no intent for it reaches the removal (`VolumeLook::path_is_outside`). |
+| Provider | A disk that is mounted while an upload is in flight: the hidden target read as changed, so the file of this device became a conflict copy; a temp file could land on the disk; a removal under another spelling said "gone" with no second look; the feed reported a file of the disk as changed. | Fixed. The upload looks at the scope after it made its temp file and before its last step, and fails as transient (`an_upload_whose_folder_a_disk_covers_meanwhile_is_no_conflict_and_writes_nothing`, `an_upload_that_begins_as_a_disk_comes_leaves_no_file_on_the_disk`). The removal and the feed look again; no test of their own, each needs a second volume or a gap of microseconds. The staged file that stays behind is task P-26. |
+| Engine | A row with no remote time counted as "not touched", so an edit in the cloud that kept the byte count never came down. | Fixed for `two-way` and `pull-only` in the commit after the one that was reviewed. `push-only` is task E-91. |
+| Provider | A listing of a folder that is reached through a link onto another device says "left out", where the document said that the path is refused for good. | Declined as a code change (choice 24). The document now says what a listing answers. |
+| Tests | The disk image of a scenario was detached by its mount point. A scenario that fails because the daemon moved the folder left the image mounted. | Fixed: detached by its device. |
+| Tests | S97 runs with a provider that gives no ids, so it never reaches the volume check of the paired rename. The tests of a row with no time run no executor. The test of a cloud copy that also differs passes without the fix. No test at the executor or in Tier E2E for a mirror that waits for a disk in the cloud folder. | Accepted as stated, no change of code. The catalog now says what S97 covers; the volume check has `a_place_on_another_volume_takes_part_in_no_rename` and the Google Drive run. The step that records the time is covered where it lives (`a_touch_in_the_cloud_never_turns_a_waiting_local_edit_into_a_conflict`). The test that passes without the fix guards the keep-both case, as asked. The wait of the mirror is tested at the boundary (`a_folder_whose_cloud_folder_holds_a_disk_is_not_removed_as_a_whole`). |

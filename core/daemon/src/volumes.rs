@@ -177,8 +177,9 @@ impl VolumeLook<'_> {
 
     /// Whether the provider leaves out something at or under the place
     /// of `directory` in the cloud: a disk mounted inside that folder
-    /// of the cloud folder.
-    fn cloud_folder_holds_what_is_left_out(&self, directory: &Path) -> bool {
+    /// of the cloud folder. Such a folder cannot leave the cloud: what
+    /// is left out stays in it.
+    pub fn cloud_folder_holds_what_is_left_out(&self, directory: &Path) -> bool {
         let Some(provider) = &self.boundary.provider else {
             return false;
         };
@@ -225,21 +226,30 @@ impl VolumeLook<'_> {
     /// Whether a folder under `directory`, at any depth, is on another
     /// device than the root: one `readdir` for each folder and one
     /// `stat` for each subfolder. Only for a host whose list of mounts
-    /// does not hold every volume.
+    /// does not hold every volume. A folder or an entry that cannot be
+    /// read can hold such a folder, so the answer is yes then. Only an
+    /// entry that left since it was listed is passed over.
     fn folder_holds_another_device(&self, directory: &Path) -> bool {
         let mut pending = vec![directory.to_path_buf()];
         while let Some(current) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&current) else {
-                continue;
+            let entries = match std::fs::read_dir(&current) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
             };
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let path = entry.path();
+                let metadata = match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return true,
+                };
+                if !metadata.is_dir() {
                     continue;
                 }
-                let path = entry.path();
-                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
                 if self.entry_is_outside(&path, &metadata) {
                     return true;
                 }
@@ -464,6 +474,32 @@ mod tests {
         assert!(holds("parent"));
         assert!(holds("parent/between"));
         assert!(!holds("plain"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_subfolder_that_cannot_be_read_can_hold_a_volume() {
+        use std::os::unix::fs::PermissionsExt;
+        // Where the list of mounts can miss a volume, each folder is
+        // looked at. A folder that refuses the look can hold one.
+        let (_temp, root, boundary, mounts) = root_with_mounts(&["parent/locked/inner"]);
+        mounts.set_misses_volumes(true);
+        let holds = || {
+            boundary
+                .look()
+                .folder_holds_another_volume(&root.join("parent"))
+        };
+        assert!(!holds());
+
+        let locked = root.join("parent/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        let refuses_the_look = std::fs::read_dir(&locked).is_err();
+        let answer = holds();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        // A process that reads every folder has nothing to guess.
+        if refuses_the_look {
+            assert!(answer);
+        }
     }
 
     #[test]

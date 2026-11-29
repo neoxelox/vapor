@@ -33,6 +33,10 @@ impl ImageFs {
 pub struct DiskImage {
     pub image_path: PathBuf,
     pub mount_point: PathBuf,
+    /// The device of the image (`/dev/disk8`). The image is detached
+    /// by it: the mount point can have moved, when the folder above it
+    /// got another name or went to a trash.
+    device: Option<String>,
     attached: bool,
 }
 
@@ -99,14 +103,9 @@ impl DiskImage {
                 String::from_utf8_lossy(&create.stderr)
             )));
         }
+        // Not quiet: the output names the device of the image.
         let attach = Command::new("hdiutil")
-            .args([
-                "attach",
-                "-quiet",
-                "-nobrowse",
-                "-noautoopen",
-                "-mountpoint",
-            ])
+            .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
             .arg(&mount_point)
             .arg(&image_path)
             .output()?;
@@ -117,9 +116,15 @@ impl DiskImage {
                 String::from_utf8_lossy(&attach.stderr)
             )));
         }
+        let device = String::from_utf8_lossy(&attach.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .find(|word| word.starts_with("/dev/disk"))
+            .map(str::to_owned);
         Ok(Self {
             image_path,
             mount_point,
+            device,
             attached: true,
         })
     }
@@ -128,11 +133,18 @@ impl DiskImage {
         if !self.attached {
             return;
         }
+        // By the device when it is known: a scenario that fails can
+        // leave the mount point under another path, and the image must
+        // not stay mounted then.
+        let target = self
+            .device
+            .as_ref()
+            .map_or(self.mount_point.as_os_str(), |device| device.as_ref());
         // A daemon may still hold a file open for a moment; retry.
         for _ in 0..10 {
             let ok = Command::new("hdiutil")
                 .args(["detach", "-quiet"])
-                .arg(&self.mount_point)
+                .arg(target)
                 .status()
                 .map(|status| status.success())
                 .unwrap_or(false);
@@ -143,7 +155,7 @@ impl DiskImage {
         }
         let _ = Command::new("hdiutil")
             .args(["detach", "-quiet", "-force"])
-            .arg(&self.mount_point)
+            .arg(target)
             .status();
         self.attached = false;
         let _ = std::fs::remove_dir(&self.mount_point);

@@ -305,7 +305,9 @@ a task costs a user.
       device, but the provider does not name it for the planner
       (`leaves_out`, `leaves_out_under` read the mounts): an intent
       for a path in it is refused for good and not ended with no
-      action, and a mirror does not wait for it. To close both: a way
+      action, a mirror does not wait for it, and the removal of a
+      cloud folder that holds one is queued again at each scan (the
+      provider answers each one, so nothing loops). To close them: a way
       to find a subvolume with no walk (`STATX_MNT_ID` does not find
       one either, PL-11), or the look on a worker. Not checked on a
       real btrfs volume.
@@ -463,17 +465,14 @@ a task costs a user.
 
 ## Providers
 
-- [ ] P-26 A transfer that is in flight when a disk is mounted over
-      its folder in a cloud folder on a disk. The upload staged its
-      bytes in the folder before the disk came. Its last step cannot
-      tag the staged file, takes that for a volume with no extended
-      attributes, and writes the tag as a side-file next to the target
-      name, which is now on the disk. The rename then fails, and the
-      side-file is removed again in the same step, so nothing stays on
-      the disk and the upload is tried again. A look at the scope
-      before the last step would write nothing there. Read from the
-      code by the review of the pull request, 2026-11-29; no run
-      showed it.
+- [ ] P-26 An upload that is in flight when a disk is mounted over
+      its folder in a cloud folder on a disk leaves its staged file
+      behind. The upload fails as transient before its last step, and
+      writes nothing under the mount (2026-11-29). The staged file is
+      under the mount point, out of sight, and nothing removes it when
+      the disk leaves: no listing shows it, and only the removal of
+      its folder takes it away. Read from the code by the review of
+      the pull request, 2026-11-29; no run showed it.
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
       follow a proxy that an auto-configuration script names. The
       transport now trusts the system's root certificates next to the

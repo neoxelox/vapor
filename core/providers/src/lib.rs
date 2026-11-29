@@ -531,7 +531,10 @@ pub trait Provider: Send + Sync {
     /// asks before a mirror removes the folder of this device as a
     /// whole: the files under a name that the backend leaves out never
     /// synced, or have a copy that is out of sight, and the folder
-    /// waits for as long as the answer is yes.
+    /// waits for as long as the answer is yes. The walk asks before it
+    /// queues the removal of the cloud folder as a folder: a folder
+    /// that holds what the backend leaves out cannot leave the cloud.
+    /// A backend that cannot tell says yes.
     ///
     /// Called on the tick thread, as [`Self::leaves_out`] is: no
     /// request, no read of a file or of a folder. The answer is of

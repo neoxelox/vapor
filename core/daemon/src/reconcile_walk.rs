@@ -816,6 +816,15 @@ impl ReconcileWalker {
         Ok(())
     }
 
+    /// Whether the cloud folder of `local_path` cannot leave the
+    /// cloud: the provider leaves something at or under it out of sync
+    /// (a disk is mounted there).
+    fn cloud_folder_cannot_leave(&self, local_path: &Path) -> bool {
+        self.volumes
+            .look()
+            .cloud_folder_holds_what_is_left_out(local_path)
+    }
+
     /// The entries on this device that an ignore rule hid from this
     /// walk so far; the count starts again from zero.
     pub fn take_ignored_local_entries(&mut self) -> u64 {
@@ -1053,10 +1062,34 @@ impl ReconcileWalker {
         }
         // An entry of this device is under such a name by the rule of
         // this folder, or by the word of the provider: the two volumes
-        // can tell names apart in two ways.
+        // can tell names apart in two ways. A name that differs from a
+        // left-out one in case only, with no entry of its own in the
+        // listing, is under it by the listing itself: a cloud folder
+        // that folds names holds the two as one. The provider answers
+        // from the mounts of this moment, and the disk can have left
+        // since the listing, which says nothing of what it hid.
+        let (left_out_folded, listed_in_the_cloud): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ) = if left_out_in_the_cloud.is_empty() {
+            Default::default()
+        } else {
+            (
+                left_out_in_the_cloud
+                    .iter()
+                    .map(|name| crate::name_collision::fold(name))
+                    .collect(),
+                remote_entries
+                    .iter()
+                    .filter_map(|entry| entry.path.file_name().map(ToOwned::to_owned))
+                    .collect(),
+            )
+        };
         let is_left_out_in_the_cloud = |name: &str, path: &Path| {
             !left_out_as_read.is_empty()
                 && (left_out_as_read.contains(&as_this_folder_reads(name))
+                    || (left_out_folded.contains(&crate::name_collision::fold(name))
+                        && !listed_in_the_cloud.contains(name))
                     || volumes.place_in_the_cloud_is_left_out(path))
         };
 
@@ -1118,13 +1151,6 @@ impl ReconcileWalker {
                         self.dirs_waiting_for_rules.push(directory.to_path_buf());
                         return Ok(());
                     }
-                    // The provider left this name out of the cloud
-                    // listing: the entry of this device is out of
-                    // sight with it, whatever it is.
-                    if is_left_out_in_the_cloud(&name, &entry.path()) {
-                        left_out.insert(name);
-                        continue;
-                    }
                     // A link is not followed: it counts as what it is,
                     // never as the folder it points at.
                     let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
@@ -1170,6 +1196,15 @@ impl ReconcileWalker {
                         self.other_volume_dirs.push(entry.path());
                         on_another_volume.insert(as_this_folder_reads(&name));
                         hidden.insert(name);
+                        continue;
+                    }
+                    // The provider left this name out of the cloud
+                    // listing: the entry of this device is out of
+                    // sight with it, whatever it is. Asked after the
+                    // two checks above: a name that this device hides
+                    // on its own keeps the mark on its rows.
+                    if is_left_out_in_the_cloud(&name, &entry.path()) {
+                        left_out.insert(name);
                         continue;
                     }
                     // Regular files and directories only: symlinks,
@@ -1220,17 +1255,17 @@ impl ReconcileWalker {
             // Remote entries are judged by the local path they would
             // converge onto, so one rule set governs both directions.
             let is_folder = entry.kind == vapor_providers::RemoteEntryKind::Directory;
-            // Another spelling of a name that the provider left out,
-            // on a cloud folder that keeps the two apart.
-            if left_out_as_read.contains(&as_this_folder_reads(&name)) {
-                left_out.insert(name);
-                continue;
-            }
             if self.ignores(&directory.join(&name), is_folder)
                 || (!on_another_volume.is_empty()
                     && on_another_volume.contains(&as_this_folder_reads(&name)))
             {
                 hidden.insert(name);
+                continue;
+            }
+            // Another spelling of a name that the provider left out,
+            // on a cloud folder that keeps the two apart.
+            if left_out_as_read.contains(&as_this_folder_reads(&name)) {
+                left_out.insert(name);
                 continue;
             }
             pairs.entry(name).or_default().remote = Some(entry);
@@ -1244,10 +1279,18 @@ impl ReconcileWalker {
             let mut indexed = state_db.sync_index_names_in(directory)?;
             indexed.extend(state_db.synced_folder_names_in(directory)?);
             for name in indexed {
+                let path = directory.join(&name);
                 if on_another_volume.contains(&as_this_folder_reads(&name)) {
                     hidden.insert(name);
-                } else if is_left_out_in_the_cloud(&name, &directory.join(&name)) {
-                    left_out.insert(name);
+                } else if is_left_out_in_the_cloud(&name, &path) {
+                    // A name that a rule hides here and that this
+                    // device no longer has: what was removed under
+                    // the rule was not removed from sync.
+                    if self.ignores(&path, true) || self.ignores(&path, false) {
+                        hidden.insert(name);
+                    } else {
+                        left_out.insert(name);
+                    }
                 }
             }
         }
@@ -1383,6 +1426,17 @@ impl ReconcileWalker {
                                 }
                             }
                         }
+                        SyncMode::PushOnly
+                            if !local_is_dir && self.cloud_folder_cannot_leave(&local_path) =>
+                        {
+                            // The file cannot get the name while the
+                            // cloud folder holds a disk. The mirror
+                            // waits for the disk to leave.
+                            crate::logging::info(
+                                "A file here has the name of a cloud folder that holds a mounted disk; the mirror waits for the disk to leave",
+                                &[("path", local_path.display().to_string())],
+                            );
+                        }
                         SyncMode::PushOnly => {
                             batch.push((local_path.clone(), PendingIntentKind::Delete, now));
                             self.stats.mirror_deletes += 1;
@@ -1397,6 +1451,18 @@ impl ReconcileWalker {
                                 None
                             } else {
                                 swap_made_by_one_side(state_db, &local_path, &local, &remote)?
+                            };
+                            // A cloud folder that holds a mounted disk
+                            // stays whatever is removed from it, so
+                            // the file cannot take its name. That is a
+                            // question, not a removal to try again.
+                            let swap = match swap {
+                                Some(OneSidedSwap::FileHereOverSyncedFolder)
+                                    if self.cloud_folder_cannot_leave(&local_path) =>
+                                {
+                                    None
+                                }
+                                other => other,
                             };
                             match swap {
                                 // The index vouches for the side that
@@ -1518,9 +1584,17 @@ impl ReconcileWalker {
                         )?;
                         continue;
                     }
+                    // A cloud folder that holds a mounted disk cannot
+                    // leave the cloud, so it is never removed as a
+                    // folder: a removal would "succeed" with the
+                    // folder still there, at each scan. The walk goes
+                    // into it, and each file in it is judged alone.
+                    let cannot_leave = remote.kind == RemoteEntryKind::Directory
+                        && self.cloud_folder_cannot_leave(&local_path);
                     if sync_mode == SyncMode::TwoWay
                         && !self.merge_without_deletions
                         && remote.kind == RemoteEntryKind::Directory
+                        && !cannot_leave
                         && state_db.sync_index_has_unhidden_rows_under(&local_path)?
                     {
                         // A folder this device synced and no longer has:
@@ -1557,6 +1631,9 @@ impl ReconcileWalker {
                                 }
                             }
                         },
+                        SyncMode::PushOnly if cannot_leave => {
+                            self.pending_dirs.push_back(local_path);
+                        }
                         SyncMode::PushOnly => {
                             // Strict mirror: cloud-only content does not
                             // exist at the local source of truth: remove it.
@@ -1885,7 +1962,10 @@ mod tests {
         /// disk are there.
         fn mount_disk_in_the_cloud(&mut self, name: &str) {
             let folder = self.cloud_root.join(name);
-            let aside = self._temp.path().join(format!("under-the-disk-{name}"));
+            let aside = self
+                ._temp
+                .path()
+                .join(format!("under-the-disk-{}", name.replace('/', "-")));
             if folder.exists() {
                 std::fs::rename(&folder, &aside).expect("out of sight");
             }
@@ -1898,7 +1978,10 @@ mod tests {
         /// is back, as it was.
         fn unmount_disk_in_the_cloud(&mut self, name: &str) {
             let folder = self.cloud_root.join(name);
-            let aside = self._temp.path().join(format!("under-the-disk-{name}"));
+            let aside = self
+                ._temp
+                .path()
+                .join(format!("under-the-disk-{}", name.replace('/', "-")));
             std::fs::remove_dir_all(&folder).expect("the disk leaves");
             if aside.exists() {
                 std::fs::rename(&aside, &folder).expect("back in sight");
@@ -3526,6 +3609,156 @@ mod tests {
             assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
             assert_eq!(stats.mirror_deletes, 0, "{mode:?}");
             assert!(kept.is_file(), "{mode:?}");
+            assert!(
+                fixture.state_db.sync_index(&kept).expect("row").is_some(),
+                "{mode:?}: the row is forgotten"
+            );
+        }
+    }
+
+    /// One scan with a walker that the test keeps, to read what the
+    /// walk hands to the runtime.
+    fn walk_and_keep(
+        fixture: &mut Fixture,
+        mode: SyncMode,
+        filter: Option<Arc<crate::fs_events::SharedEventPathFilter>>,
+    ) -> ReconcileWalker {
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, filter)
+            .with_volumes(fixture.volumes());
+        for _ in 0..64 {
+            let done = walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    mode,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step");
+            if done {
+                break;
+            }
+        }
+        walker
+    }
+
+    #[test]
+    fn a_cloud_folder_that_holds_a_disk_is_never_removed_as_a_folder() {
+        // The disk is two folders down in the cloud folder. The folders
+        // on the way to it stay whatever is removed from them, so a
+        // removal of `parent` as a folder would come again at each
+        // scan. The walk goes into the folder, and the file leaves.
+        let mut fixture = Fixture::new();
+        let synced = seed_synced_on_both_sides(&mut fixture, "parent/sub/synced.txt", b"synced");
+        fixture.mount_disk_in_the_cloud("parent/sub/disk");
+        std::fs::remove_dir_all(fixture.local_root.join("parent")).expect("removed here");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(synced, PendingIntentKind::Delete)]
+        );
+
+        // A mirror of this device: the cloud-only file goes, and no
+        // removal names a folder that cannot leave.
+        let mut fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.cloud_root.join("extra/sub")).expect("cloud folders");
+        std::fs::write(fixture.cloud_root.join("extra/sub/only.txt"), b"cloud").expect("file");
+        fixture.mount_disk_in_the_cloud("extra/sub/disk");
+        fixture.run_walk(SyncMode::PushOnly);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(
+                fixture.local_root.join("extra/sub/only.txt"),
+                PendingIntentKind::Delete
+            )]
+        );
+    }
+
+    #[test]
+    fn a_file_here_does_not_take_the_name_of_a_cloud_folder_that_holds_a_disk() {
+        // `parent` was a synced folder, a disk is mounted inside it in
+        // the cloud folder, and this device put a file under the name.
+        // The cloud folder cannot leave: its removal would "succeed"
+        // with the folder still there, the upload of the file would
+        // meet the folder, and the scan would start again, without end.
+        for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+            let mut fixture = Fixture::new();
+            seed_synced_on_both_sides(&mut fixture, "parent/disk/old.txt", b"old");
+            fixture.mount_disk_in_the_cloud("parent/disk");
+            let name = fixture.local_root.join("parent");
+            std::fs::remove_dir_all(&name).expect("the folder goes");
+            std::fs::write(&name, b"a file now").expect("the file");
+
+            let mut walker = walk_and_keep(&mut fixture, mode, None);
+            assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
+            let asked = walker.take_type_mismatches();
+            if mode == SyncMode::TwoWay {
+                assert_eq!(asked, vec![name], "the user decides");
+            } else {
+                assert_eq!(asked, Vec::<PathBuf>::new(), "the mirror waits");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_this_device_hides_keeps_its_mark_when_the_cloud_leaves_it_out_too() {
+        // `node_modules` is under a rule on this device, and a disk is
+        // mounted at it in the cloud folder. A file removed under the
+        // rule was not removed from sync. With no mark on its row, the
+        // cloud copy would leave when the rule and the disk are gone.
+        for removed_under_the_rule in [false, true] {
+            let mut fixture = Fixture::new();
+            let kept = seed_synced_on_both_sides(&mut fixture, "node_modules/kept.txt", b"kept");
+            fixture.mount_disk_in_the_cloud("node_modules");
+            if removed_under_the_rule {
+                std::fs::remove_dir_all(fixture.local_root.join("node_modules")).expect("removed");
+            }
+            let filter = Arc::new(crate::fs_events::SharedEventPathFilter::new(
+                &fixture.local_root,
+                crate::path_filter::EventPathFilterOptions::default(),
+            ));
+            walk_and_keep(&mut fixture, SyncMode::TwoWay, Some(filter));
+            assert_eq!(fixture.queued_kinds(), vec![]);
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index_was_hidden(&kept)
+                    .expect("the row"),
+                "removed under the rule: {removed_under_the_rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_that_left_since_the_listing_does_not_make_another_spelling_local_only() {
+        // The cloud folder folds names, and its listing left `docs`
+        // out. The disk went before the folder was compared, so the
+        // provider now says that nothing is left out. The listing says
+        // nothing of what the disk hid: `Docs` of this device is not a
+        // folder that only this device has.
+        for mode in [SyncMode::PullOnly, SyncMode::TwoWay, SyncMode::PushOnly] {
+            let mut fixture = Fixture::with_cloud_names(CaseSensitivity::Insensitive);
+            let kept = seed_synced(&mut fixture, "Docs/kept.txt", b"kept", None);
+            let root = fixture.local_root.clone();
+            let mut walker =
+                ReconcileWalker::new(&root, &root, None).with_volumes(fixture.volumes());
+            walker
+                .compare_directory(
+                    mode,
+                    &mut fixture.state_db,
+                    &root,
+                    CloudFolder {
+                        entries: Vec::new(),
+                        left_out: vec!["docs".to_string()],
+                    },
+                    ts(0),
+                    ts(0),
+                )
+                .expect("compare");
+            assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
+            assert_eq!(walker.stats().mirror_deletes, 0, "{mode:?}");
             assert!(
                 fixture.state_db.sync_index(&kept).expect("row").is_some(),
                 "{mode:?}: the row is forgotten"
