@@ -210,7 +210,7 @@ of "works in tests, breaks in prod".
 Every trait but `ServiceInstaller` has one today: its native
 implementation registers a real job with the service manager of the
 host, so its round trip runs in Tier E2E with `--full` and in Tier VM
-(`docs/tasks/core.md`). `TrashBin`, `ProxySettings`,
+(`docs/tasks/core.md`). `TrashBin`, `ProxySettings`, `MountTable`,
 `FilesystemCapabilities` (the tags of a file), `IdleNotifier`,
 `PlatformMetricsSampler`, and `ProcessSupervisor` each have one body
 next to the trait that the fake and the native implementation run.

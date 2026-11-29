@@ -22,9 +22,9 @@ use std::time::SystemTime;
 use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
 use vapor_providers::filesystem::hash_hex_of_bytes;
 use vapor_providers::{
-    ChangesPoll, DownloadRequest, FilesystemProvider, Provider, ProviderCapabilities,
-    ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath, RemotePrecondition,
-    TransferOutcome, TransferSession, TransferStep, UploadRequest,
+    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, Provider, ProviderCapabilities,
+    ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemoteListing, RemotePath,
+    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -659,4 +659,147 @@ impl TransferSession for ImmediateSession {
     }
 
     fn abort(&mut self) {}
+}
+
+/// What a provider leaves out of sync is never an entry, and never a
+/// name that is gone: a listing names it apart, in the same answer.
+#[test]
+fn contract_a_listing_names_what_it_leaves_out_and_lists_nothing_of_it() {
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        upload(
+            provider,
+            scratch.path(),
+            "docs/listed.txt",
+            b"listed",
+            RemotePrecondition::None,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+
+        for directory in [RemotePath::root(), RemotePath::new("docs").expect("path")] {
+            let (listing, left_out) = provider
+                .enumerate_with_left_out(&directory)
+                .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
+            assert_eq!(
+                listing,
+                provider
+                    .enumerate_with_unsyncable(&directory)
+                    .unwrap_or_else(|error| panic!("{name}: listing failed: {error}")),
+                "{name}: the two listings are one answer"
+            );
+            assert!(!left_out.directory, "{name}: {directory} is in sync");
+            assert!(!listing.entries.is_empty(), "{name}: {directory}");
+            for entry in &listing.entries {
+                let entry_name = entry.path.file_name().expect("entry name");
+                assert!(
+                    !left_out.names.iter().any(|left| left == entry_name),
+                    "{name}: {entry_name} is an entry and is left out"
+                );
+                assert!(
+                    !provider.leaves_out(&entry.path),
+                    "{name}: {} is listed and is left out",
+                    entry.path
+                );
+            }
+            assert!(
+                !provider.leaves_out_under(&directory),
+                "{name}: {directory} holds nothing that is left out"
+            );
+        }
+    }
+}
+
+/// The filesystem provider leaves out a folder of the cloud folder
+/// that a disk is mounted at, with what the disk holds and hides.
+#[test]
+fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
+    let sandbox = tempfile::TempDir::new().expect("sandbox");
+    std::fs::create_dir_all(sandbox.path().join("cloud")).expect("cloud root");
+    let cloud = vapor_shared::paths::canonicalize(&sandbox.path().join("cloud")).expect("cloud");
+    let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([
+        std::path::PathBuf::from("/"),
+    ]));
+    let provider = FilesystemProvider::with_root(&cloud)
+        .expect("provider")
+        .with_mounts(mounts.clone(), std::time::Duration::ZERO);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    for path in ["disk/hidden.txt", "docs/listed.txt"] {
+        upload(
+            &provider,
+            scratch.path(),
+            path,
+            b"synced before the disk came",
+            RemotePrecondition::None,
+        )
+        .expect("upload");
+    }
+    let hidden = RemotePath::new("disk/hidden.txt").expect("path");
+    let disk = RemotePath::new("disk").expect("path");
+    let entry_names = |listing: &RemoteListing| -> Vec<String> {
+        listing
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str().to_string())
+            .collect()
+    };
+
+    mounts.mount(cloud.join("disk"));
+
+    let (listing, left_out) = provider
+        .enumerate_with_left_out(&RemotePath::root())
+        .expect("root listing");
+    assert_eq!(entry_names(&listing), ["docs"]);
+    // How the folder compares two spellings is the volume's own, so
+    // the test does not name it.
+    assert_eq!(left_out.names, ["disk"]);
+    assert!(!left_out.directory);
+    assert!(provider.leaves_out(&disk));
+    assert!(provider.leaves_out(&hidden));
+    assert!(!provider.leaves_out(&RemotePath::new("docs/listed.txt").expect("path")));
+    assert!(provider.leaves_out_under(&disk));
+    assert!(provider.leaves_out_under(&RemotePath::root()));
+    assert!(!provider.leaves_out_under(&RemotePath::new("docs").expect("path")));
+
+    // The folder itself: an answer that holds nothing and says why.
+    let (listing, left_out) = provider
+        .enumerate_with_left_out(&disk)
+        .expect("disk listing");
+    assert_eq!(listing, RemoteListing::default());
+    assert!(left_out.directory);
+
+    // No call says "no such object" about what the disk hides, and no
+    // call writes onto the disk.
+    let stat = provider.stat(&hidden).expect_err("stat is refused");
+    assert_eq!(stat.kind, ProviderErrorKind::Transient, "{stat}");
+    let delete = provider
+        .delete(&hidden, "op-delete")
+        .expect_err("delete is refused");
+    assert_eq!(delete.kind, ProviderErrorKind::Transient, "{delete}");
+    let written = upload(
+        &provider,
+        scratch.path(),
+        "disk/new.txt",
+        b"from this device",
+        RemotePrecondition::None,
+    )
+    .expect_err("upload is refused");
+    assert_eq!(written.kind, ProviderErrorKind::Transient, "{written}");
+    assert!(!cloud.join("disk/new.txt").exists());
+
+    // The disk leaves: what it hid is there, as it was.
+    mounts.unmount(&cloud.join("disk"));
+    let (listing, left_out) = provider
+        .enumerate_with_left_out(&RemotePath::root())
+        .expect("root listing");
+    assert_eq!(entry_names(&listing), ["disk", "docs"]);
+    assert_eq!(left_out, LeftOut::default());
+    assert!(!provider.leaves_out(&hidden));
+    assert!(!provider.leaves_out_under(&RemotePath::root()));
+    let entry = provider
+        .stat(&hidden)
+        .expect("stat")
+        .expect("the hidden file");
+    assert_eq!(entry.size_bytes, 27);
 }

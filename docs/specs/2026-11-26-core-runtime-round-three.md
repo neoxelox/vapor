@@ -501,3 +501,202 @@ file at the same moment (P-22), what is left of the small-file speed
 (CT-3, CT-4, CT-9 to CT-13, T-16, TR-8, PT-1, PT-2, D-1). This round
 added E-56 to E-62, P-23, P-24, PL-11, C6-14, and `cli.md` L1-12 and
 L1-13.
+
+## The cloud side of D1, 2026-11-29
+
+D1 says both directions and both folders. The first build covered the
+local root. This build covers the cloud folder of the `filesystem`
+provider, and moves the look for a disk inside a folder that a mirror
+removes off the directory walk.
+
+A check with a real disk image and the build of `de1be01` came first.
+The listing of the folder above listed the mount point as a folder,
+and the listing of the mount point failed for good. So the scan
+failed and was tried again each second, without end. An upload, a
+download, and a deletion under the mount each failed for good with an
+`ERROR` line. No file was removed: the refusal of a path on another
+device protected them.
+
+What was built, with the detail in `data-flow.md` §Directory and
+symlink semantics:
+
+- A listing names the folders that it leaves out, in the same answer
+  as its entries (`Provider::enumerate_with_left_out`). The walk takes
+  such a name out of sight on both sides and keeps its index rows as
+  they are. No schema version changed.
+- The provider says which paths it leaves out
+  (`Provider::leaves_out`), and the volume boundary of a root asks it.
+  Every check that ends an intent for a path on a local disk now ends
+  one for a path whose place in the cloud is on a disk.
+- The mounts of the host are a platform trait (`MountTable`). The
+  mirror asks it, for this device and for the cloud folder
+  (`Provider::leaves_out_under`), and walks no folder on the tick
+  thread on macOS.
+
+The same pull request fixes a bug that is not about disks, on the
+coordinator's request. A row of the sync index with no local time
+counted as "not touched" in the walk. An upload writes such a row
+when the file changed while it was sent. With equal byte counts the
+walk took the older version in the cloud for the file, and no later
+scan found it. A row with no local time now vouches for nothing, and
+the pair is compared by content one time. A row with no time for the
+cloud copy gets the same reading, so an edit in the cloud that kept
+the byte count comes down, and a `push-only` mirror sends its version
+again. The transfer records the time, so the pair is compared one
+time. The planner of a deletion still takes such a row as proof
+(`core.md` E-91).
+
+Choices of this build that no decision fixed:
+
+13. **An intent for a path under a disk in the cloud folder ends with
+    no action.** Built: as on the local side. The other way is to keep
+    the intent and try it again until the disk leaves. Then a disk
+    that stays (a share that is always mounted there) holds each file
+    of this device under that name as blocked, for good.
+14. **The index rows under a name that the provider leaves out get no
+    mark.** This device still sees its own files there. So a file that
+    the user removed while a disk covered its cloud copy leaves the
+    cloud when the disk is away, and an edit goes up, each on the
+    evidence of its row. A disk on this device is the other case: the
+    local files are out of sight, and their rows keep the mark of the
+    first build.
+15. **A change made under the disk syncs at the next scan after the
+    disk leaves**, not when it leaves: nothing asks for a scan then,
+    on either side (`core.md` E-74).
+16. **Left out is the path as it is written.** A path at or under a
+    mount point inside the cloud folder is on the disk, and a call for
+    it fails as `Transient`. A path that reaches another device with
+    no mount point of its own on the way (through a link, into a
+    subvolume) is refused for good, as before.
+17. **A "no disk here" answer for the planner can be 250 ms old, a
+    "disk here" answer never.** The first is caught by the call that
+    would touch the disk: a call of the provider reads the mounts of
+    its own moment. The second would end the upload of an edit just
+    after an unmount: scenario S95 found that with a 250 ms reading
+    for both.
+18. **A call that found no object looks at the scope a second time.**
+    A disk that is mounted while a call runs makes every object under
+    it look gone, and "no such object" is what a deletion is applied
+    on. The cost is one more read of the mounts for an answer of "no
+    such object".
+19. **A move whose source is on a disk is refused for good.** The
+    engine then uploads the new path as a new file, as it did before
+    this build.
+20. **A cloud folder that holds nothing but a mounted disk counts as
+    removed** when this device removed the folder. It stays with the
+    mount point in it.
+21. **On Linux the look for a disk still walks the folder**, next to
+    the list of mounts: a btrfs subvolume is in no list
+    (`core.md` E-75).
+22. **A cloud folder that holds a disk, at any depth, is never removed
+    as a folder.** No removal empties it, so one that names it comes
+    again without end. The walk goes into such a folder and judges
+    each file alone, the listing for a folder removal does not name
+    it, and the provider counts a folder as removed when all that is
+    left in it is on the way to a disk. This widens choice 20 from a
+    disk one folder down to a disk at any depth. A file of this device
+    that has the name of such a folder is a question in `two-way`, and
+    a `push-only` mirror waits.
+23. **A name that this device hides on its own keeps the mark on its
+    rows**, also when the cloud leaves the same name out. The other
+    order let a file that was removed under an ignore rule leave the
+    cloud later.
+24. **A listing through a link onto another device says "left out"**,
+    where each other call refuses the path for good. A listing that
+    fails would fail every scan, which is the failure that this build
+    removes.
+
+Verification of this build:
+
+- Tier 1: the provider contract suite has the rule of the listing.
+  The walk has one test for each sync mode of the first scan after a
+  start with a disk over a synced cloud folder. Eight of the walk's
+  tests fail with the fix taken out of the walk. The contract body of
+  `MountTable` runs against the fake and the native table: a mount at
+  a folder, below it, above it, and beside it. The test of a row with
+  no local time fails with that fix taken out.
+- Tier E2E, with real disk images: S95 (a disk at an empty folder of
+  the cloud folder and one over synced files, then the unmount) fails
+  with the binaries of `de1be01` and passes with this build. S96 (a
+  `pull-only` mirror and a disk two folders below a folder that the
+  cloud removed) and S97 (a folder under a disk on this device that
+  gets another name in the cloud) pass with both: S96 guards the
+  answer of the mount list, and S97 is the run that the rename task
+  asked for.
+- No Tier E2E scenario for the row with no local time. Three shapes
+  were tried against the binaries of `de1be01` and none failed there:
+  300 files written again twice a second for 15 seconds, and an
+  upload held in flight by the bandwidth ceiling with the file saved
+  again under it, with a burst in its folder and behind an ignore
+  rule. The row needs a save between the last read of the upload and
+  the tick that records the row, and each shape ended with the daemon
+  sending the saved version.
+- Google Drive with the test account, in a manual guest with the
+  Internet, for the paired rename: a folder with two files synced, a
+  disk image was mounted at that folder on the device, and the folder
+  got another name in Drive. The engine made no rename on the device
+  ("a place of the entry is on another volume") and worked file by
+  file: the two files came down under the new name next to the mount
+  point, the disk held its own file only, and the trash was empty.
+  After the unmount and a scan, the two copies under the old name were
+  in the trash, and both sides held the folder under the new name. The
+  daemon log held no `WARNING` and no `ERROR` line. The folder of the
+  session is in the trash of the account.
+- The soak, with the seed and the flags of the builds before: 12
+  phases, 794 operations, 19 faults, no violation.
+- Open: `core.md` E-73, E-74, E-75, E-76, E-91, C6-15, P-26, P-27.
+
+### The review of pull request #33
+
+Reviewers on another model family than the one that wrote the change
+(Gemini 4 Neon, at its highest thinking level) read pull request #33
+on 2026-11-29, one after the other: the rule that a folder which is
+left out is never read as removed, then the mount list and the look
+of the mirror, then the fixes of the first two, the quick check, and
+the tests. Each finding was checked against the code before it was
+acted on, and two against a real disk image. The third reviewer read
+the commit before the remote side of the quick check. A fourth
+reviewer (Claude Opus 5.5, at its highest effort) read the fixes of
+the third review: the Gemini quota was used up, and the model that
+wrote the change is Claude Fable.
+
+| Area | Finding | Verdict |
+|---|---|---|
+| Provider | A disk that is mounted while a call runs made the objects under it look gone: a listing with files missing, "no such folder", "no such object", a removal in the feed. A `pull-only` mirror removes on that word with no second look. | Fixed. A call that found nothing looks at the scope again, a listing looks again after it read the folder, and the feed looks again with the mounts of that moment (`a_disk_that_comes_while_a_call_runs_never_makes_an_object_look_gone`, `an_object_that_a_disk_just_covered_is_not_reported_as_removed`). |
+| Provider | A reading of the mounts up to 250 ms old let a call through a mount that the device does not show (a bind mount on Linux). | Fixed. Each call of the provider reads the mounts of its own moment. Only the planner's "no disk" can be 250 ms old. |
+| Provider | A file moved out of a folder under a disk: the move of its cloud object failed as transient, so the upload of the new path was tried again without end. | Fixed. A move whose source is on a disk is refused for good, and the engine uploads the new path (`a_move_of_an_object_under_a_disk_is_refused_for_good_so_the_new_path_uploads`). |
+| Engine | The look before a mirror removes a folder read the mounts of this device only. A disk inside the cloud folder of that name was not seen. | Fixed. The provider says whether a folder holds what it leaves out (`a_folder_whose_cloud_folder_holds_a_disk_is_not_removed_as_a_whole`). |
+| Provider | The removal of a cloud folder that holds a mounted disk failed without end: no listing shows the disk, so the folder never got empty. | Fixed. A folder that holds nothing but a mounted disk counts as removed and stays (`a_folder_that_holds_nothing_but_a_mounted_disk_is_as_removed_as_it_can_be`). |
+| Engine | The mark on the rows of a left-out name gave two answers for one case: a file removed on this device came back after a scan with the disk mounted, and left the cloud with no such scan. | Fixed. Those rows get no mark: this device sees its own files, so the row is the evidence in both cases (`a_file_removed_here_while_a_disk_hid_its_cloud_copy_leaves_the_cloud_afterwards`). The wait for the next scan after an unmount is task E-74. |
+| Engine | The walk matched a left-out name by the name rule of this device only. With a cloud folder that folds names and a local one that does not, the rows went and a mirror queued a removal. | Fixed. The provider's word counts too (`a_name_that_only_the_cloud_folder_folds_is_left_out_on_this_device_too`). |
+| Provider | The scope check looked at the resolved path only. A link on the disk led back into the cloud folder, a link onto the disk turned a refusal for good into a transient one, and a mount point whose volume does not answer failed the listing above it. | Fixed. The path as it is written decides, and the mounts are asked before anything on the way is touched (`a_link_does_not_change_which_side_of_a_mount_a_path_is_on`). The volume that does not answer has no test of its own. |
+| Provider | The provider held its root lock while it asked the volume for its name rule. The tick thread reads the root. | Fixed. No test of its own. |
+| Provider | The trash of the cloud folder copied a file across volumes and removed the original. With a disk mounted in that instant, that is a file of the disk. | Fixed. The trash takes a file by a rename only. No test of its own: it needs a second volume. |
+| Provider | An upload in flight when a disk is mounted over its folder writes a tag file onto the disk and removes it in the same step. | Not fixed: task P-26. Nothing stays on the disk. |
+| Platform | A folder that is asked for as `/System/Volumes/Data/Users/...` missed a mount that the list holds as `/Users/...`. | Fixed (`the_two_spellings_of_the_data_volume_are_one_folder`). Checked with a disk image: a mount made through the long spelling is listed under the short one. |
+| Platform | A btrfs subvolume is in no list of mounts, so a mirror would remove a folder with one in it. Before, the walk found it by its device. | Fixed. The mount table of Linux says that it does not cover every volume, and the look at each folder stays there (`a_host_whose_mounts_miss_volumes_still_looks_at_each_folder`). Task E-75 keeps the look with no walk. |
+| Platform | The path of a mount point in the list of macOS goes stale when a folder above it gets another name. | Not confirmed. Checked with a disk image on macOS 27: after the rename the list holds the new path. |
+| Engine | The name rule for the comparison was read from the folder, which can be a mount point with another rule. | Fixed: the rule of the volume of the root. No test of its own. |
+| Platform | A comparison by exact names misses two normal forms of one name on a volume that keeps cases apart, and the fold of the engine misses pairs that APFS folds. | Declined. Both paths are in the spelling that the volume stores: the canonical path of the folder and the path in the list. On Linux the look at each folder answers. |
+| Engine | A disk that is mounted between the look and the removal goes to the trash with the folder. | Not fixed: task E-76. Older than this change. |
+| Platform | The contract body took `/dev/null` for a path with no mount (a bind mount in some containers), compared two reads of a list that changes, and would pass a list with no root. | Fixed. The body makes up its own paths, compares no two reads, and wants the root in the list. |
+| Platform | The read loop of `getfsstat` had no end when mounts keep coming. | Fixed: 8 reads at most, then an error. |
+| CI | The contract test of the fake failed on Windows: `/sync/photos/disk` is no absolute path there. | Fixed. |
+| Engine | A disk two folders down in a cloud folder that this device removed: the folder on the way was removed "with success" and named again at each look, without end and with no pause. A file here over a synced cloud folder that holds a disk looped the same way through the scan. Opened by the fix "counts as removed" above. | Fixed (choice 22): `a_cloud_folder_that_holds_a_disk_is_never_removed_as_a_folder`, `a_file_here_does_not_take_the_name_of_a_cloud_folder_that_holds_a_disk`, `a_folder_on_the_way_to_what_is_left_out_is_not_listed_for_a_removal`, `a_folder_on_the_way_to_a_mounted_disk_is_as_removed_as_it_can_be`. |
+| Engine | A name that the cloud leaves out and that this device hides too (an ignore rule, a disk here) got no mark on its rows: the walk asked the cloud side first. A file removed under the rule then left the cloud when the rule and the disk were gone. | Fixed (choice 23): `a_name_that_this_device_hides_keeps_its_mark_when_the_cloud_leaves_it_out_too`. |
+| Engine | A cloud folder that folds names, a device that does not, and a disk that leaves between the listing and the comparison: the other spelling on this device was asked about with the mounts of that later moment, read as a folder that only this device has, and a `pull-only` mirror put it in the trash. | Fixed. The listing says whether its folder holds two spellings as one name (`LeftOut::folds_names`), and then answers for a name that differs in case only (`a_disk_that_left_since_the_listing_does_not_make_another_spelling_local_only`). The first form of the fix matched by case for every cloud folder, and the Linux job found it: a folder `Docs` next to a mount point `docs` kept its rows where the two are two folders. The test tells the builds apart only on a volume that keeps cases apart, and was run on one (a disk image) with and without the fix. |
+| Engine | Three wrong "no disk in this folder" answers: a subfolder that cannot be read on a host whose mounts miss volumes, a folder that is itself a subvolume, and a list of mounts that cannot be read when the provider is asked. | One fixed: the provider says yes when it cannot read the mounts (`a_list_of_mounts_that_cannot_be_read_holds_a_disk_under_every_folder`). Two declined. A folder that is a volume of its own is outside by its device, and no intent for it reaches the removal (`VolumeLook::path_is_outside`). A subfolder that cannot be read was first made to count as holding a volume; the fourth review showed that a mirror then waits for good with a false reason, so the look passes over it as before (task E-75 names it). |
+| Provider | A disk that is mounted while an upload is in flight: the hidden target read as changed, so the file of this device became a conflict copy; a temp file could land on the disk; a removal under another spelling said "gone" with no second look; the feed reported a file of the disk as changed. | Fixed. The upload looks at the scope after it made its temp file and before its last step, and fails as transient (`an_upload_whose_folder_a_disk_covers_meanwhile_is_no_conflict_and_writes_nothing`, `an_upload_that_begins_as_a_disk_comes_leaves_no_file_on_the_disk`). The removal and the feed look again; no test of their own, each needs a second volume or a gap of microseconds. The staged file that stays behind is task P-26. |
+| Engine | A row with no remote time counted as "not touched", so an edit in the cloud that kept the byte count never came down. | Fixed in every mode, in the commits after the one that was reviewed (`a_row_with_no_remote_time_does_not_vouch_for_the_cloud_copy`, `push_only_puts_its_version_back_over_a_row_with_no_remote_time`). The reviewer was right that each mode records the time again: a `push-only` upload has no guard, so it sends the file. The same reading in the planner of a deletion is task E-91. |
+| Provider | A listing of a folder that is reached through a link onto another device says "left out", where the document said that the path is refused for good. | Declined as a code change (choice 24). The document now says what a listing answers. |
+| Tests | The disk image of a scenario was detached by its mount point. A scenario that fails because the daemon moved the folder left the image mounted. | Fixed: detached by its device. |
+| Tests | S97 runs with a provider that gives no ids, so it never reaches the volume check of the paired rename. The tests of a row with no time run no executor. The test of a cloud copy that also differs passes without the fix. No test at the executor or in Tier E2E for a mirror that waits for a disk in the cloud folder. | Accepted as stated, no change of code. The catalog now says what S97 covers; the volume check has `a_place_on_another_volume_takes_part_in_no_rename` and the Google Drive run. The step that records the time is covered where it lives (`a_touch_in_the_cloud_never_turns_a_waiting_local_edit_into_a_conflict`). The test that passes without the fix guards the keep-both case, as asked. The wait of the mirror is tested at the boundary (`a_folder_whose_cloud_folder_holds_a_disk_is_not_removed_as_a_whole`). |
+| Tests (4th) | The helper of the disk images forced a detach by the device also after a detach that worked. The system gives a freed device number to the next disk, so another scenario's image, or a disk of the contributor, could be ejected. | Fixed: the forced detach runs only when every try failed. |
+| Provider (4th) | On Linux the provider says that a cloud folder holds no disk when a btrfs subvolume is in it: the answer comes from the list of mounts. The removal of such a folder is then asked for at each scan. | Not fixed: task E-75 holds it. Nothing loops, and the document of the trait now says "cannot read", not "cannot tell". |
+| Engine (4th) | The match of a name that differs in case only ran for every cloud folder. Where the cloud keeps two spellings apart, a folder `Docs` next to a mount point `docs` did not sync. | Fixed with the Linux job: the listing says whether its folder folds names. |
+| Engine (4th) | The look at each folder on a host whose mounts miss volumes read the metadata of every file, and a subfolder that cannot be read held a mirror for good with the reason "holds a disk". | Fixed: the look is what it was before the third review. |
+| Engine (4th) | The walk asked whether a cloud folder can leave for every cloud-only folder, in every mode, before the cheaper checks. Each question reads the mounts. | Fixed: asked last, and only for a folder that would be removed. |
+| Provider (4th) | The look for "all that is left is on the way to a disk" removed Vapor's own files in each folder before it knew its answer: the temp file of an upload in flight, or the tag file of a live object. | Fixed: the look removes nothing, and such a file does not count (`a_folder_on_the_way_to_a_mounted_disk_is_as_removed_as_it_can_be`). |
+| Provider (4th) | A failed read of the mounts reaches the user as a question in `two-way`. An upload can leave empty folders on a disk that is mounted in the instant before its temp file. | Not fixed: task P-27. |
+| Provider (4th) | The feed drops an event of a real file when the disk left during the poll. | Not confirmed as a change of these commits: the poll has dropped events by its reading of the mounts since the first commit. The wait for the next scan after a disk leaves is task E-74. |
+| Tests (4th) | The new step of S95 could not see a removal that comes again at each scan, and asserted nothing about the folders on the way. One test checks nothing when it runs as root. | Fixed: the disk of the step now covers a synced file, the step counts the removals in the daemon log before and after a scan, and it fails with the walk's guard taken out. The test that depended on the user is gone with its fix. |

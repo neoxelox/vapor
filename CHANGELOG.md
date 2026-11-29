@@ -63,6 +63,7 @@ in its pull request and in the documents under `docs/`.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A disk mounted inside a sync folder is left out, so unplugging it deletes nothing. `vapor profiles set` changes the folders, the cloud, or the direction of one profile with no restart. Two Drive profiles on one folder with nested cloud folders are refused. A scan you ask for holds no other work.
+- A disk mounted inside a cloud folder that is a folder on a disk is left out: its files do not come down, and the files that it hides stay on your devices and sync again when it leaves. A file saved again while it uploads no longer stays in the cloud as the older version.
 - A folder that had a burst of changes keeps syncing on battery and while you type.
 - A broken `vapor.json` no longer makes the daemon sync a default folder.
 - Google Drive: an upload over 5 MiB records its checksum, so the next edit of that file can upload (built from the API documents, not yet checked against a live account). Two files with one name no longer take turns. A full Drive holds uploads and lets downloads go on.

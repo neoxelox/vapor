@@ -204,6 +204,27 @@ pub struct RemoteListing {
     pub unsyncable: Vec<UnsyncableRemoteName>,
 }
 
+/// What a backend left out of one listing of a remote directory
+/// ([`Provider::enumerate_with_left_out`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The names in the directory that the backend leaves out of sync
+    /// at this moment ([`Provider::leaves_out`]). Such a name is no
+    /// entry, and it is not a name that is gone: the engine compares
+    /// nothing at or under it, on either side, and reads no removal
+    /// from its absence.
+    pub names: Vec<String>,
+    /// The backend leaves the directory itself out of sync. The
+    /// listing then holds no entry, and says nothing about what the
+    /// directory holds.
+    pub directory: bool,
+    /// The directory holds two names that differ in case only as one
+    /// name. A name of this device that differs from one of `names`
+    /// in case only is then under it too. `false` for a directory
+    /// that keeps the two apart, and when `names` is empty.
+    pub folds_names: bool,
+}
+
 /// Write guard for uploads (deterministic race resolution). A
 /// failed guard surfaces as [`ProviderErrorKind::PreconditionFailed`],
 /// which the engine treats as "re-plan against fresh remote state".
@@ -469,6 +490,65 @@ pub trait Provider: Send + Sync {
             entries: self.enumerate(directory)?,
             unsyncable: Vec::new(),
         })
+    }
+
+    /// The listing that a walk of the engine asks for: what
+    /// [`Self::enumerate_with_unsyncable`] gives, and with it what the
+    /// backend left out of that same listing. The two are one answer,
+    /// from one look at the directory, so a name that the backend
+    /// leaves out is never read as a name that is gone.
+    ///
+    /// The default is for a backend that leaves nothing out.
+    fn enumerate_with_left_out(
+        &self,
+        directory: &RemotePath,
+    ) -> Result<(RemoteListing, LeftOut), ProviderError> {
+        Ok((
+            self.enumerate_with_unsyncable(directory)?,
+            LeftOut::default(),
+        ))
+    }
+
+    /// Whether the backend leaves `path` out of sync at this moment:
+    /// the object at the path, and every object under it, is in no
+    /// listing and no change, and no call reads or writes it. The
+    /// filesystem provider says so for a path at or under a folder of
+    /// the cloud folder that a disk is mounted at. What the disk holds
+    /// does not sync, and what it hides is still there when the disk
+    /// leaves.
+    ///
+    /// The engine asks before it plans an intent for the path, and
+    /// ends the intent with no action. A listing names what it left
+    /// out ([`Self::enumerate_with_left_out`]). A call for such a path
+    /// that reaches the backend all the same fails as transient.
+    ///
+    /// The engine calls this on its tick thread: no request, no read
+    /// of a file or of a folder.
+    ///
+    /// The default is for a backend that leaves nothing out.
+    fn leaves_out(&self, path: &RemotePath) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Whether the backend leaves out `folder` or anything under it,
+    /// at any depth, at this moment ([`Self::leaves_out`]). The engine
+    /// asks before a mirror removes the folder of this device as a
+    /// whole: the files under a name that the backend leaves out never
+    /// synced, or have a copy that is out of sight, and the folder
+    /// waits for as long as the answer is yes. The walk asks before it
+    /// queues the removal of the cloud folder as a folder: a folder
+    /// that holds what the backend leaves out cannot leave the cloud.
+    /// A backend that cannot read what it answers from says yes.
+    ///
+    /// Called on the tick thread, as [`Self::leaves_out`] is: no
+    /// request, no read of a file or of a folder. The answer is of
+    /// this moment, never an older one.
+    ///
+    /// The default is for a backend that leaves nothing out.
+    fn leaves_out_under(&self, folder: &RemotePath) -> bool {
+        let _ = folder;
+        false
     }
 
     /// Metadata for a single remote path; `Ok(None)` when absent.

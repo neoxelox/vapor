@@ -33,6 +33,9 @@ Tasks: `docs/tasks/core.md`.
   `trash.useSystem` is on.
 - `fs_caps`: filesystem capabilities (xattr / ADS support, case
   sensitivity).
+- `mounts`: the folders that a volume is mounted at (`MountTable`:
+  `getfsstat` on macOS, `/proc/self/mountinfo` on Linux, none on
+  Windows), which says where a disk is with no folder read.
 - `process`: graceful-shutdown signal handler registration.
 
 Each module exports the trait, an `InMemory*` test fake that compiles on

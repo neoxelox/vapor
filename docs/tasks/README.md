@@ -87,15 +87,25 @@ decides the order; this is the order by what a user loses.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
   CT-12, CT-13, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
-  E-56 (the cloud side of the `filesystem` provider), E-57 (status
-  does not name a folder that is left out), E-58.
+  E-57 (status does not name a folder that is left out).
+- Left by the cloud side of that boundary (2026-11-29): `core.md`
+  E-73 (a scan fails each second without end when the listing of one
+  cloud folder keeps failing), E-74 (nothing asks for a scan when a
+  disk leaves), E-75 (on Linux the look for a disk still walks the
+  folder, for a btrfs subvolume), E-76 (a disk mounted between the
+  look and the removal), C6-15 (the mounts of a Windows host), P-26
+  (the staged file of an upload that a disk covered stays behind),
+  P-27 (two small gaps of the provider next to a disk in the cloud
+  folder).
+- Left by the quick check of a row with no time (2026-11-29):
+  `core.md` E-91 (the planner of a deletion still takes a row with no
+  remote time as proof that the cloud copy did not change).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
   known).
 - Left by the review of that pull request (2026-11-29): `core.md`
-  E-61 (the look for a disk inside a folder that a mirror removes
-  walks its folders on the tick thread), P-24 (the purge
+  P-24 (the purge
   of the trash of a cloud folder runs only with the changes poll),
   C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
   `provider` and `syncMode` after the first profile moved into the
@@ -232,7 +242,7 @@ implementations behind a stable trait surface, not a rewrite.
 
 ### Wave 12: Windows platform implementations (optional)
 
-- `core.md` C6-1 … C6-10, C6-12, C6-13: Windows native impls for every trait
+- `core.md` C6-1 … C6-10, C6-12, C6-13, C6-15: Windows native impls for every trait
   (ReadDirectoryChangesW, Task Scheduler, Credential Manager,
   power/thermal signals, `GetLastInputInfo`, NTFS ADS, console-ctrl),
   the Windows distribution trust chain doc, and the named-pipe IPC
@@ -259,6 +269,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   locked keyring.
 - `core.md` PL-11: a mount that the device number does not show (a
   bind mount), and a btrfs subvolume that it takes for one.
+- `core.md` E-75: a btrfs subvolume that the list of mounts does not
+  show, so the look for a disk still walks the folder on Linux.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

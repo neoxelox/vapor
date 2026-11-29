@@ -57,7 +57,7 @@ across platforms, start with `platform-abstractions.md`.
 - `platform-abstractions.md`: authoritative trait catalog for
   `core/platform`. `FsWatcher`, `ServiceInstaller`, `SecretStore`,
   `PlatformMetricsSampler`, `IdleNotifier`, `FilesystemCapabilities`,
-  `ProcessSupervisor`, `TrashBin`; per-OS native-API mapping; parity
+  `ProcessSupervisor`, `TrashBin`, `MountTable`; per-OS native-API mapping; parity
   matrix; how to add a new platform.
 - `testing-strategy.md`: authoritative test taxonomy and discipline.
   Unit / integration / property / platform-trait contract / shape-lock

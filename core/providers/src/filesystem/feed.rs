@@ -5,7 +5,7 @@
 //! monotonic sequence number that doubles as the feed cursor. The
 //! watcher callback keeps the fs-watch discipline (push-only, no
 //! hashing / tag reads); normalization, internal-file filtering, and
-//! op-id lookup run inside [`ChangesFeed::poll`] on the engine's
+//! op-id lookup run inside [`ChangesFeed::poll_within`] on the engine's
 //! runtime thread.
 //!
 //! The ring is in-memory by design: a daemon restart (or a ring
@@ -27,7 +27,7 @@ use vapor_platform::fs_watch::{
 };
 use vapor_shared::constants;
 
-use super::is_internal_file_name;
+use super::{VolumeEdge, is_internal_file_name};
 use crate::logging;
 use crate::tags::OpIdTagStore;
 use crate::{
@@ -198,14 +198,15 @@ impl ChangesFeed {
         Ok(())
     }
 
-    pub(crate) fn poll(
+    pub(crate) fn poll_within(
         &self,
         root: &Path,
         tags: &OpIdTagStore,
+        edge: &VolumeEdge,
         cursor: Option<&str>,
         max_changes: usize,
     ) -> Result<ChangesPoll, ProviderError> {
-        self.drain_watch_events(root, tags);
+        self.drain_watch_events(root, tags, edge);
 
         let mut ring = self.ring.lock().expect("changes feed ring mutex poisoned");
         let Some(cursor) = cursor else {
@@ -247,7 +248,7 @@ impl ChangesFeed {
         }))
     }
 
-    fn drain_watch_events(&self, root: &Path, tags: &OpIdTagStore) {
+    fn drain_watch_events(&self, root: &Path, tags: &OpIdTagStore, edge: &VolumeEdge) {
         let receiver = self
             .receiver
             .lock()
@@ -279,6 +280,14 @@ impl ChangesFeed {
                 ring.lost_events = true;
                 continue;
             }
+            if edge.path_is_beyond(&event.path) {
+                // A disk mounted at a folder of the cloud folder: the
+                // mount point itself, or a path of the disk. Nothing
+                // there is an object of the cloud folder. A path that
+                // is not on the disk says nothing either about the
+                // object that the disk hides under the same name.
+                continue;
+            }
             if directory_appeared(root, &event) {
                 // A directory that appeared (created, renamed in) may
                 // already hold files the watcher never reported: on
@@ -289,10 +298,17 @@ impl ChangesFeed {
                 // ring rolls the cursor over, which the engine answers
                 // with a reconcile.
                 let mut reported = 0usize;
-                report_directory_files(root, tags, &event.path, event.observed_at, &mut |change| {
-                    reported += 1;
-                    ring.push(change);
-                });
+                report_directory_files(
+                    root,
+                    tags,
+                    edge,
+                    &event.path,
+                    event.observed_at,
+                    &mut |change| {
+                        reported += 1;
+                        ring.push(change);
+                    },
+                );
                 logging::debug(
                     "Changes-feed directory appeared; reported its files",
                     &[
@@ -302,7 +318,7 @@ impl ChangesFeed {
                 );
                 continue;
             }
-            if let Some(change) = normalize_watch_event(root, tags, event, found_gone_at) {
+            if let Some(change) = normalize_watch_event(root, tags, edge, event, found_gone_at) {
                 ring.push(change);
             }
         }
@@ -329,10 +345,12 @@ fn directory_appeared(root: &Path, event: &WatchEvent) -> bool {
 }
 
 /// Walks `directory` and hands one `CreatedOrModified` change per
-/// regular file to `sink`, skipping symlinks and internal names.
+/// regular file to `sink`, skipping symlinks, internal names, and a
+/// folder that a disk is mounted at.
 fn report_directory_files(
     root: &Path,
     tags: &OpIdTagStore,
+    edge: &VolumeEdge,
     directory: &Path,
     observed_at: SystemTime,
     sink: &mut dyn FnMut(RemoteChange),
@@ -354,8 +372,11 @@ fn report_directory_files(
         if is_internal_file_name(name) {
             continue;
         }
+        if edge.entry_is_beyond(&path, &metadata) {
+            continue;
+        }
         if metadata.is_dir() {
-            report_directory_files(root, tags, &path, observed_at, sink);
+            report_directory_files(root, tags, edge, &path, observed_at, sink);
             continue;
         }
         if !metadata.is_file() {
@@ -387,6 +408,7 @@ fn report_directory_files(
 fn normalize_watch_event(
     root: &Path,
     tags: &OpIdTagStore,
+    edge: &VolumeEdge,
     event: WatchEvent,
     found_gone_at: SystemTime,
 ) -> Option<RemoteChange> {
@@ -433,6 +455,11 @@ fn normalize_watch_event(
             if !metadata.file_type().is_file() {
                 return None;
             }
+            // A disk that was mounted over the path since the look at
+            // the start of this poll: the file is one of the disk.
+            if edge.entry_is_beyond(&event.path, &metadata) {
+                return None;
+            }
             let op_id = tags.read_op_id(&event.path);
             Some(RemoteChange {
                 path: remote_path,
@@ -451,6 +478,12 @@ fn normalize_watch_event(
             if error.kind() == io::ErrorKind::NotFound
                 || error.kind() == io::ErrorKind::NotADirectory =>
         {
+            // A disk that was mounted over the path since the look at
+            // the start of this poll makes the object under it look
+            // gone. That is no removal.
+            if edge.path_is_beyond_now(&event.path) {
+                return None;
+            }
             // A removal event carries the time the removal was seen.
             // Any other event of an object that is gone now was read
             // too late: it says that the object was there at that time,
@@ -526,6 +559,35 @@ mod tests {
 
     fn ts(offset_ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(1_750_000_000_000 + offset_ms)
+    }
+
+    /// A poll of a root that has no disk mounted inside it.
+    trait PollWithNoDisk {
+        fn poll(
+            &self,
+            root: &Path,
+            tags: &OpIdTagStore,
+            cursor: Option<&str>,
+            max_changes: usize,
+        ) -> Result<ChangesPoll, ProviderError>;
+    }
+
+    impl PollWithNoDisk for ChangesFeed {
+        fn poll(
+            &self,
+            root: &Path,
+            tags: &OpIdTagStore,
+            cursor: Option<&str>,
+            max_changes: usize,
+        ) -> Result<ChangesPoll, ProviderError> {
+            self.poll_within(
+                root,
+                tags,
+                &VolumeEdge::with_no_mount(root),
+                cursor,
+                max_changes,
+            )
+        }
     }
 
     fn expect_page(poll: ChangesPoll) -> RemoteChangesPage {
@@ -917,5 +979,109 @@ mod tests {
                 .expect("page 3"),
         );
         assert_eq!(third.changes.len(), 1);
+    }
+
+    #[test]
+    fn an_event_at_or_under_a_mounted_disk_is_no_change() {
+        // A disk is mounted at `docs`, over a synced file. The watcher
+        // reports the mount point as a folder that appeared, and then
+        // what happens on the disk.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs/inner")).expect("folders");
+        std::fs::write(root.join("docs/of-the-disk.txt"), b"disk").expect("file");
+        std::fs::write(root.join("docs/inner/more.txt"), b"disk").expect("file");
+        std::fs::write(root.join("beside.txt"), b"synced").expect("file");
+        let edge = VolumeEdge::with_mounts_at(root, &[root.join("docs")]);
+        let baseline = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        );
+
+        handle.emit_created(root.join("docs"), ts(1));
+        handle.emit_created(root.join("docs/of-the-disk.txt"), ts(2));
+        handle.emit_modified(root.join("docs/of-the-disk.txt"), ts(3));
+        handle.emit_created(root.join("docs/inner"), ts(4));
+        // A file of the disk that is gone, with the name of a synced
+        // file that the disk hides: no removal of that file.
+        handle.emit_removed(root.join("docs/kept.txt"), ts(5));
+        handle.emit_modified(root.join("beside.txt"), ts(6));
+
+        let page = expect_page(
+            feed.poll_within(root, &tags, &edge, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        let paths: Vec<&str> = page
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(paths, ["beside.txt"]);
+
+        // The disk leaves, and the watcher says that the mount point
+        // was removed. The folder is there: nothing was removed.
+        let no_mount = VolumeEdge::with_no_mount(root);
+        handle.emit_removed(root.join("docs"), ts(7));
+        let page = expect_page(
+            feed.poll_within(root, &tags, &no_mount, Some(&page.next_cursor), 100)
+                .expect("poll"),
+        );
+        assert_eq!(page.changes, vec![]);
+    }
+
+    #[test]
+    fn a_folder_that_moves_in_reports_no_file_of_a_disk_mounted_in_it() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("project/disk")).expect("folders");
+        std::fs::write(root.join("project/notes.txt"), b"synced").expect("file");
+        std::fs::write(root.join("project/disk/of-the-disk.txt"), b"disk").expect("file");
+        let edge = VolumeEdge::with_mounts_at(root, &[root.join("project/disk")]);
+        let baseline = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        );
+
+        handle.emit_created(root.join("project"), ts(1));
+        let page = expect_page(
+            feed.poll_within(root, &tags, &edge, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        let paths: Vec<&str> = page
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(paths, ["project/notes.txt"]);
+    }
+
+    #[test]
+    fn an_object_that_a_disk_just_covered_is_not_reported_as_removed() {
+        // The poll looked at the mounts, and then a disk was mounted at
+        // `docs`. An event for a synced file under it finds no file.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).expect("folder");
+        let edge = VolumeEdge::with_a_reading(root, &[], &[root.join("docs")]);
+        let baseline = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        );
+
+        handle.emit_modified(root.join("docs/kept.txt"), ts(1));
+        handle.emit_removed(root.join("docs/kept.txt"), ts(2));
+        handle.emit_removed(root.join("gone.txt"), ts(3));
+        let page = expect_page(
+            feed.poll_within(root, &tags, &edge, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        let paths: Vec<&str> = page
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        // A file that is gone from a folder with no disk at it is a
+        // removal, as before.
+        assert_eq!(paths, ["gone.txt"]);
     }
 }

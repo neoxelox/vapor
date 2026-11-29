@@ -2005,12 +2005,13 @@ impl DaemonRuntime {
         let debounce =
             DebounceLoop::with_windows_and_clock(DebounceWindows::default(), clock.clone());
         let tick_interval = debounce.tick_interval();
+        let provider = app.provider_arc();
         let mut runtime = Self {
             app,
             volumes: sync_scope
                 .local_root
                 .as_deref()
-                .map(crate::volumes::VolumeBoundary::new),
+                .map(|root| crate::volumes::VolumeBoundary::new(root).with_provider(provider)),
             other_volume_dirs_reported: std::collections::BTreeSet::new(),
             sync_scope,
             state_db,

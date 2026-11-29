@@ -121,8 +121,8 @@ Full design: `docs/architecture/sync-modes.md`. Pipeline mechanics:
 
 All traits live under `core/platform/src/*`: `FsWatcher`,
 `ServiceInstaller`, `SecretStore`, `PlatformMetricsSampler`,
-`IdleNotifier`, `FilesystemCapabilities`, `ProcessSupervisor`, and
-`TrashBin`. Each has one native implementation per OS and an in-memory
+`IdleNotifier`, `FilesystemCapabilities`, `ProcessSupervisor`,
+`TrashBin`, and `MountTable`. Each has one native implementation per OS and an in-memory
 fake for tests.
 
 The contract of each trait, the native API behind it on each OS, and

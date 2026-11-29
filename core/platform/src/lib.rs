@@ -28,6 +28,7 @@ pub mod fs_ops;
 pub mod fs_watch;
 pub mod idle;
 pub mod metrics;
+pub mod mounts;
 pub mod process;
 pub mod proxy;
 pub mod secrets;
@@ -49,6 +50,7 @@ pub use metrics::{
     InMemoryPlatformMetricsSampler, NativePlatformMetricsSampler, PlatformMetricsSampler,
     StaticPlatformMetricsSampler, ThrottleInputs,
 };
+pub use mounts::{InMemoryMountTable, MountTable, NameRule, NativeMountTable};
 pub use process::{NativeProcessSupervisor, NoopProcessSupervisor, ProcessSupervisor};
 pub use proxy::{FixedProxySettings, NativeProxySettings, ProxySettings, SystemProxy};
 pub use secrets::{
