@@ -376,9 +376,9 @@ pipes. It is never an argument, never in a tracked file, and never in
 a file under `.vapor/e2e/`.
 
 - The harness reads `VAPOR_E2E_GDRIVE_TOKEN` itself, from the
-  environment or from `.env`. `scripts/e2e.sh` does not export it, and
-  the harness takes the variable out of the environment of every
-  process it starts.
+  environment or from `.env`. `scripts/e2e.sh` does not export it. For
+  a person who exported it, the harness takes the variable out of the
+  environment of every `vapor`, `vapord`, and `cargo` that it starts.
 - A sandbox gets a secret store of its own, in the memory of the
   harness (`tools/e2e/src/secret_agent.rs`). The product reaches it
   as an external program: the harness sets `VAPOR_SECRETS_COMMAND` for

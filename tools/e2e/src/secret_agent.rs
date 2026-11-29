@@ -23,11 +23,15 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use vapor_shared::constants::secrets::{
     COMMAND_VERB_DELETE, COMMAND_VERB_GET, COMMAND_VERB_LIST, COMMAND_VERB_SET,
 };
@@ -40,13 +44,20 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_NOT_FOUND: u8 = 1;
 pub const EXIT_FAILED: u8 = 2;
 
+// The store answers on a Unix socket, so what follows exists on Unix
+// only. Another host gets a store that refuses to start.
+
 /// The first line of an answer.
+#[cfg(unix)]
 const ANSWER_OK: &str = "ok";
+#[cfg(unix)]
 const ANSWER_NOT_FOUND: &str = "missing";
+#[cfg(unix)]
 const ANSWER_FAILED: &str = "failed";
 
 /// How long one side waits for the other. A request is a few bytes on
 /// a local socket.
+#[cfg(unix)]
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 
 type Values = Arc<Mutex<BTreeMap<String, String>>>;
@@ -230,6 +241,7 @@ pub const SECRETS_SUBCOMMAND: &str = "secrets";
 
 /// Answers one request: the verb on the first line, the name on the
 /// second, and for `set` the value in the rest.
+#[cfg(unix)]
 fn answer(values: &Values, request: &str) -> String {
     let mut parts = request.splitn(3, '\n');
     let verb = parts.next().unwrap_or_default();

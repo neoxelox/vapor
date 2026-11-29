@@ -45,8 +45,14 @@ verbatim=0
 drive_mode=0
 previous=""
 for arg in "$@"; do
-  # Everything after `--` belongs to the harness as written.
+  # Everything after `--` belongs to the harness as written. Google
+  # Drive mode is still seen there, because it needs the setup below.
   if [[ "$verbatim" -eq 1 ]]; then
+    case "$arg" in
+      --provider=gdrive | drive-check | drive-sign-in) drive_mode=1 ;;
+      gdrive) [[ "$previous" == "--provider" ]] && drive_mode=1 ;;
+    esac
+    previous="$arg"
     args+=("$arg")
     continue
   fi

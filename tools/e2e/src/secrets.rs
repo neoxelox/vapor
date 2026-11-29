@@ -247,15 +247,11 @@ mod tests {
         fs::write(root.join("primary-daemon.out"), b"nothing here\n").unwrap();
 
         let leaks = guard().scan_tree(root);
-        let found: Vec<(String, &str)> = leaks
+        let found: Vec<(PathBuf, &str)> = leaks
             .iter()
             .map(|leak| {
                 (
-                    leak.path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
+                    leak.path.strip_prefix(root).unwrap().to_path_buf(),
                     leak.what.as_str(),
                 )
             })
@@ -264,11 +260,11 @@ mod tests {
             found,
             vec![
                 (
-                    "home/logs/daemon.log".to_string(),
+                    Path::new("home").join("logs").join("daemon.log"),
                     "the access token of the test account"
                 ),
                 (
-                    "home/state/vapor.sqlite".to_string(),
+                    Path::new("home").join("state").join("vapor.sqlite"),
                     "the refresh token of the test account"
                 ),
             ]
