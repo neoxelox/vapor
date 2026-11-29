@@ -85,7 +85,7 @@ decides the order; this is the order by what a user loses.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
-  CT-12, CT-13, `cli.md` L1-12, `macos.md` O-5, MT-7, M3-20, M3-21.
+  CT-12, CT-13, `cli.md` L1-12, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-56 (the cloud side of the `filesystem` provider), E-57 (status
   does not name a folder that is left out), E-58.
@@ -115,6 +115,13 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
+- Left by the queue for the two guest places of Tier VM (2026-11-29):
+  `macos.md` MT-8 (a guest that takes whichever place is free), MT-9
+  (work with the lock of the tier that has no time limit), MT-10 (the
+  cause of Tart's internal error). Found while the pace of the daemon
+  was measured in a guest: `core.md` E-92 (a throttle state with the
+  reason of another state), E-93 (an upload that waited for room
+  stayed queued; seen one time).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 

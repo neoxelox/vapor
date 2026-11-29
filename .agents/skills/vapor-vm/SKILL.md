@@ -53,6 +53,10 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
   guest of this checkout (a manual guest, a guest that `--keep` left,
   a guest of a run that was killed). `./scripts/clean.sh` does the
   same with the rest of `.vapor`.
+- A Mac has two places for guests, and every checkout shares them. A
+  guest that you leave up holds a place that another checkout waits
+  for. Start a guest for a run that is ready, and stop it when the
+  run ends.
 
 ## Mode 1 and 2: the suite and one scenario
 
@@ -63,6 +67,7 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 ./scripts/vm.sh --keep             # leave the guest of a failure running
 ./scripts/vm.sh --only V11 --video # also record a video of each scenario
 ./scripts/vm.sh --json out.json    # the report somewhere else
+./scripts/vm.sh --wait 1800        # wait 30 minutes behind a manual guest, not 10
 ```
 
 Read the verdict line of each scenario: `PASS` or `FAIL` with the
@@ -73,7 +78,30 @@ With `--keep` the guest of a failed scenario stays up, as the tier
 started it: no window and no route to the Internet. The run prints its
 name; look at it with `tart exec <guest> ...` as in mode 3, and delete
 it with `./scripts/vm.sh --guest-stop`. Until then it holds its place,
-and the next run waits for it.
+and the next run waits for it. After a kept guest of a scenario of the
+install, the later scenarios of the install are not run.
+
+### A wait for a place
+
+A run or a `--guest` that finds its place taken prints one line that
+starts with `` `<guest>` waits: `` and names who has the place: the
+guest and the path of its checkout. That is a queue, not a fault. The
+process that asked first gets the place first, and the run goes on by
+itself. One guest starts or stops at a time on the Mac, so a start
+can also wait a few seconds for the start of another guest.
+
+- Behind a run of another checkout the wait has no limit: that run
+  ends.
+- Behind a manual guest, a kept guest, or a macOS VM of someone else
+  the wait ends after 10 minutes with a failure that names the guest
+  and its checkout. `--wait <seconds>` waits longer. Nobody stops a
+  guest of another checkout: ask the person or the agent that owns it.
+- `./scripts/vm.sh --clean` deletes the prepared guests only when no
+  other checkout needs them, so it is safe next to a run of another
+  checkout.
+
+The rules are in `docs/development/vm-verification.md`, "Places and
+the queue".
 
 Everything of a run is under `.vapor/vm/run-<id>/`. On a `FAIL` read,
 in this order: the reason in `report.json`, the `NN-failure.png`
@@ -98,7 +126,7 @@ hang.
 ./scripts/vm.sh --guest [--skip-build]
 ./scripts/vm.sh --guest --window     # only when a person asks to try it by hand
 ./scripts/vm.sh --guest --second     # in the place of the fresh guests, for a long session
-./scripts/vm.sh --guest --internet   # with a route to the Internet, for a real cloud provider
+./scripts/vm.sh --guest --internet   # with a route to the Internet, for a test that needs it
 ```
 
 With `--window` the screen of the guest shows in a window on the
@@ -131,19 +159,23 @@ gone. Finish with `./scripts/vm.sh --guest-stop`.
 With `--second` the guest takes the place of the fresh guests. Use it
 when the session is long or when another checkout works on the app:
 the scenarios of the installed app and another manual guest still
-run. A scenario of the install waits 10 minutes for the place and
-then fails, so stop the guest before another checkout runs the whole
-suite.
+run. A scenario of the install of another checkout waits 10 minutes
+for the place and then fails, so stop the guest as soon as its work is
+done.
 
 With `--internet` the guest has a route to the Internet. Use it only
-to test a real cloud provider, and only with the dedicated test
-account, never with the owner's own. Start one whenever a change to
+for a test that needs the Internet, such as a real cloud provider. A
+cloud provider gets the dedicated test account only, never the
+owner's own. Start one whenever a change to
 the Google Drive provider needs its check, with no question to the
 owner (`AGENTS.md` §10.1). The first sign-in of an account needs a person: start the guest
 with `--window` too, say that the window is up, and let the owner sign
 in. When the owner has stored the token of the test account, pipe it
 to `vapor auth login --token -` instead. Without the option a guest is
-offline, and a run of the suite is always offline.
+offline. That is a default and not a ban: a run that tests what needs
+the Internet starts its guest with it, as a manual guest or as a run
+of the harness (`AGENTS.md` §9.9). No scenario of the suite asks for
+the Internet yet, so today every run of the suite is offline.
 
 ## Reporting a UI change
 
@@ -196,13 +228,23 @@ Rules: bounded waits with named conditions, no bare sleeps (`hold_for`
 proves that something stays true); one behaviour per scenario; a
 shared scenario must not depend on the one before it.
 
+The daemon in a guest gives the pace of `Throttled` for causes that a
+scenario does not control: a click is input for 30 seconds, one busy
+core of the guest's four is above the default CPU ceiling, and macOS
+runs maintenance work after a resume. A scenario that must see the
+pace of an idle Mac calls `ctx.restart_daemon_on_neutral_inputs()`
+(`V22`). A scenario that tests a person at the Mac keeps the real
+inputs and clicks while the work lasts (`V26`). The process doc has
+the measurements, under "The pace of the daemon in a guest".
+
 ## Known limits (today)
 
 - The look is the owner's judgement, from the screenshots.
-- The daemon in a guest works at the pace of `Throttled` while a
-  scenario acts: the pointer events of the driver count as a user at
-  the device.
-- A guest of a run has no network: no Google sign-in in a scenario.
+- On real inputs the daemon in a guest is often at the pace of
+  `Throttled`, so the scenario of the idle pace gives it neutral
+  inputs.
+- No scenario of the suite asks for the Internet yet: no Google
+  sign-in in a scenario.
 - Gatekeeper and System Integrity Protection are off in the image, and
   a local build is signed ad hoc, so the trust chain is not tested.
 - One macOS: the newest that Tart has an image for.

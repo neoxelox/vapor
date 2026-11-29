@@ -325,26 +325,41 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       tool has no stable name for it. An AppKit menu, or the window
       style of the menu bar extra, keeps the identifiers. Both change
       how the menu is built, so the owner decides.
-- [ ] MT-4 `./scripts/vm.sh --clean` under a run of another checkout.
-      It keeps the prepared guests only while a guest of another
-      checkout runs. Between two scenarios of that run no guest runs,
-      and the clean deletes the prepared guest that the run clones
-      next. Take the store lock and look for guests of other checkouts
-      that exist, not only for ones that run.
-- [ ] MT-5 The daemon in a Tier VM guest works at the pace of
-      `Throttled`. The pointer events of the driver count as a user at
-      the device, so the scenario of the syncing state sees
-      "Throttled" where an idle Mac shows "Syncing". Find a way to
-      show the idle pace too, for example a wait until the daemon
-      counts the user as away before the scenario looks.
-- [ ] MT-7 A start that waits for a place holds the lock of Tart's
-      store for the whole wait, up to 10 minutes (`start_guest` in
-      `tools/vm/src/runner.rs`). While a run waits for the place of a
-      manual guest, every other run and every `--guest` on the machine
-      waits behind it, also for the place that is free. And a manual
-      guest that starts between two scenarios of a run takes the place
-      that the run's next guest needs. Take the lock only to look and
-      to clone, and let a run keep its place between its scenarios.
+- [ ] MT-8 A place that any guest can take. A guest asks for one of
+      the two places by name: the scenarios of the installed app and a
+      default manual guest for the place of the shared guest, the
+      scenarios of the install and `--guest --second` for the other
+      (`docs/development/vm-verification.md`, "Places and the queue").
+      So a run of app scenarios waits behind a default manual guest
+      while the other place is free. The two prepared guests are the
+      same, and a guest could take the place that is free. That
+      changes what `--second` means, so the owner decides.
+- [ ] MT-9 Work with the lock of Tier VM that has no time limit. The
+      harness calls `tart list`, `clone`, `stop`, and `delete` with no
+      limit, and it calls them with the lock that every checkout on
+      the Mac shares. One call that hangs stops every run and every
+      `--guest`, and only a line after a minute says that the lock
+      is slow. A guest that does not come up keeps the lock for the 3
+      minutes that its start waits. A run that has to make the
+      prepared guests keeps the lock for that whole time too, and it
+      boots a guest for each one, also when two guests of other
+      checkouts run, which is over Apple's limit. Give each call a
+      limit, as `tart exec` has, and make a prepared guest only when a
+      place is free.
+- [ ] MT-10 The cause of Tart's "Internal Virtualization error". A
+      start that meets it is tried one more time (`start_guest` in
+      `tools/vm/src/runner.rs`), and the harness starts and stops one
+      guest at a time for it. It was seen for a start in the moment
+      that a guest of another checkout stopped, and on 2026-11-29 for
+      the two guests of one run that started in the same moment: Tart
+      2.42 printed `restoring VM state from a snapshot...` and then
+      `VZErrorDomain Code=1 ... Internal Virtualization error`. The
+      cause inside Apple's framework is not known. Start two guests of
+      one checkout in the same moment many times, and find what the
+      framework cannot do at one time. Then the second try can go, or
+      the lock can be shorter than a whole start. `./scripts/clean.sh`
+      still stops the guests of its checkout with `tart` and with no
+      lock, and so does a run that ends in a panic.
 - [ ] MT-6 Tier VM scenarios against a real cloud provider. A manual
       guest can have the Internet (`./scripts/vm.sh --guest
       --internet`), and a run of the suite cannot. A Google Drive leg

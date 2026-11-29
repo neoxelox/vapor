@@ -17,15 +17,21 @@
 #   ./scripts/vm.sh --guest --second  the same, in the place of the
 #                                   fresh guests, for a long session
 #   ./scripts/vm.sh --guest --internet  the same, with a route to the
-#                                   Internet, for a real cloud provider
+#                                   Internet, for what needs it, such
+#                                   as a real cloud provider
 #   ./scripts/vm.sh --guest-stop    stop and delete every guest of this
 #                                   checkout: manual, kept, or left over
 #   ./scripts/vm.sh --list          list scenarios
-#   ./scripts/vm.sh --clean         delete this checkout's guests and the
-#                                   prepared guests; the image stays
+#   ./scripts/vm.sh --clean         delete this checkout's guests, and
+#                                   the prepared guests unless another
+#                                   checkout needs them; the image stays
 #
 # Run options (see `vapor-vm run --help`): --only V01,V10  --keep
-# --video  --skip-build  --json <path>
+# --video  --skip-build  --json <path>  --wait <seconds>
+#
+# A Mac has two places for guests, and every checkout shares them. A
+# run or a `--guest` that finds its place taken waits in a queue;
+# `--wait` says for how long behind a guest that no run owns.
 #
 # Needs a Mac with Apple silicon, macOS 27, and Tart, which the
 # contributor installs by hand. This script never runs Homebrew.

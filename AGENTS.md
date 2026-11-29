@@ -865,19 +865,22 @@ invariants:
 - Isolation is absolute (owner, 2026-11-21). The packaged app and the
   installer start only inside a guest. A guest sees two host
   directories (the staged build, read-only, and the run's directory),
-  has no window, no sound, no shared clipboard, and no route to the
-  Internet. A manual guest shows a window only when a person asked to
-  use it by hand (`./scripts/vm.sh --guest --window`). A manual guest
-  has a route to the Internet only when it is started to test a real
-  cloud provider (`./scripts/vm.sh --guest --internet`); a run of the
-  suite never has one (owner, 2026-11-22). Such a test uses the
-  dedicated test account of §9.8, never the owner's own, and an agent
-  starts it without asking (owner, 2026-11-25). The harness changes only
-  VMs named `vapor-vm-*`, and a checkout only its own.
+  and has no window, no sound, and no shared clipboard. A manual guest
+  shows a window only when a person asked to use it by hand
+  (`./scripts/vm.sh --guest --window`). A guest has no route to the
+  Internet by default, and that is a default, not a ban. A run that
+  tests what needs the Internet, such as sync with Google Drive,
+  starts its guest with it, as a manual guest (`./scripts/vm.sh
+  --guest --internet`) or as a run of the harness (owner, 2026-11-29).
+  Such a test uses the dedicated test account of §9.8, never the
+  owner's own, and an agent starts it without asking (owner,
+  2026-11-25). The harness changes only VMs named `vapor-vm-*`, and a
+  checkout only its own.
 - A run deletes every guest it made; only `--keep` leaves one, on
   request. What stays on the host is the evidence under the repo-local
   `.vapor/vm/` (removed by `./scripts/clean.sh`), one empty lock file
-  in the user's temporary directory, and in Tart's store the image and
+  and one list of who holds a place for a guest in the user's
+  temporary directory, and in Tart's store the image and
   the prepared guests that every run clones (removed by
   `./scripts/vm.sh --clean` and `tart delete`).
 - A run never downloads. `./scripts/vm.sh --setup` is the one command
@@ -998,8 +1001,9 @@ for what is already granted nor acts on what is not.
 - Without asking: run the wrapper scripts the validation ladder calls
   for (§8.4), the e2e manual sandbox, and the Tier VM manual guest;
   test with the dedicated Google Drive test account (e2e against
-  Google Drive, a Tier VM guest with the Internet by `./scripts/vm.sh
-  --guest --internet`, and anything in that account that a Drive check
+  Google Drive, a Tier VM guest with the Internet, as a manual guest
+  by `./scripts/vm.sh --guest --internet` or as a run of the harness
+  (owner, 2026-11-29), and anything in that account that a Drive check
   needs) (owner, 2026-11-25);
   read repository and PR state
   with `git` and read-only `gh` calls; write scratch files under
