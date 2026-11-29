@@ -30,9 +30,10 @@ fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
         Arc::new(secrets),
         transport,
     );
-    // The check of a new name runs seconds after its create. A test
-    // that makes a file and polls must not depend on how fast the host
-    // is: the check runs only where a test sets the wait to nothing.
+    // The check of a new name runs at the first poll after its create,
+    // and it sends requests. A test that makes a file and polls for
+    // another reason must not script them: the check runs only where a
+    // test sets this wait to nothing.
     provider.twins.lock().expect("lock").wait = Some(Duration::from_secs(3_600));
     provider
 }

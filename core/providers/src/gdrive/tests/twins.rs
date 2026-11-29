@@ -16,7 +16,8 @@ static LATER: LazyLock<String> = LazyLock::new(|| made_ago(60));
 static LONG_AGO: LazyLock<String> = LazyLock::new(|| made_ago(86_400));
 const ROOT: &str = "root-folder";
 
-/// A provider whose checks run at the first poll after a create.
+/// A provider whose checks run at the first poll after a create, as
+/// they do outside a test.
 fn checking_provider(transport: &Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
     let provider = ensured_provider(transport.clone());
     check_at_the_next_poll(&provider);
@@ -2388,66 +2389,6 @@ fn a_child_that_moved_and_is_still_listed_does_not_keep_the_folder() {
     assert_eq!(
         changes,
         vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
-    );
-}
-
-#[test]
-fn a_folder_with_a_file_of_a_moment_ago_does_not_go_on_the_word_of_one_listing() {
-    // This device put `w.txt` into the folder a moment ago. A listing
-    // that is behind shows the folder empty. The folder waits until
-    // the check of that file is due.
-    let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = checking_provider(&transport);
-    let before = transport.recorded_requests().len();
-    make_file(
-        &provider,
-        &transport,
-        "docs/a.txt",
-        b"content of a",
-        "dev-x-op1",
-        "xa",
-        &[
-            nothing_listed(),
-            nothing_listed(),
-            r#"{"id":"fx"}"#.to_string(),
-        ],
-    );
-    let token = body_of(&requests_from(&transport, before)[2])["appProperties"]["vaporMade"]
-        .as_str()
-        .expect("a token")
-        .to_string();
-    // The check of the next file is an hour away.
-    provider.twins.lock().expect("lock").wait = Some(Duration::from_secs(3_600));
-    make_file(
-        &provider,
-        &transport,
-        "docs/w.txt",
-        b"of a moment ago",
-        "dev-x-op2",
-        "xw",
-        &[
-            listed(&[folder("fx", "docs", ROOT, &token, &LATER)]),
-            nothing_listed(),
-        ],
-    );
-    let before = transport.recorded_requests().len();
-    let changes = poll(
-        &provider,
-        &transport,
-        &[
-            ok(two_folders(&token)),
-            ok(first_folder()),
-            ok(nothing_listed()),
-        ],
-        "",
-        &[],
-    );
-    assert!(changes.is_empty());
-    assert!(
-        requests_from(&transport, before)
-            .iter()
-            .all(|request| request.method == "GET"),
-        "the folder does not go to the trash"
     );
 }
 

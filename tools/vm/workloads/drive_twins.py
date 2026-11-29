@@ -36,8 +36,11 @@ content of the older object, and both objects must stay in Drive.
 figure: which time a new object gets (`created`: for one request, for a
 session whose bytes go later, and for a body that is sent slowly),
 whether a read of a name shows an object the moment its create is
-answered (`listed`), and whether the device of the later one of two
-objects sees the first one at its first read (`pair`).
+answered (`listed`), whether the device of the later one of two
+objects sees the first one at its first read (`pair`), what one
+request that puts an object in the trash and marks it answers
+(`trash`), and what a listing says of the children of a folder in the
+trash (`trash.folder`).
 
 `<cloud folder>` starts at the top of the Drive. The sign-in is the
 JSON document that `sign_in.py probe` prints. Only for the dedicated
@@ -384,6 +387,22 @@ def m_trash(root):
               back_out=back.get("trashed") is False, property_gone="vaporTwin" not in (back.get("appProperties") or {}))
 
 
+def m_trash_folder(root):
+    """What Drive says of the children of a folder in the trash: one
+    that was in it, and one that comes in after. The merge of two
+    folders lists a folder after it went to the trash, to see a child
+    that came in between."""
+    folder = probe.js("POST", f"{API}/files?fields=id", {"name": "goes-to-the-trash", "mimeType": FOLDER, "parents": [root]})
+    create_timed(folder["id"], "was-in-it.txt", b"content\n")
+    probe.js("PATCH", f"{API}/files/{folder['id']}?fields=id,trashed", {"trashed": True})
+    create_timed(folder["id"], "came-in-after.txt", b"content\n")
+    with_filter = sorted(f["name"] for f in children(folder["id"]))
+    q = urllib.parse.quote(f"'{folder['id']}' in parents")
+    every = probe.js("GET", f"{API}/files?q={q}&fields=files(id,name,trashed,explicitlyTrashed)&pageSize=1000").get("files", [])
+    probe.out("trash.folder", listed_with_trashed_false=with_filter,
+              listed_with_no_filter={f["name"]: {"trashed": f.get("trashed"), "explicitlyTrashed": f.get("explicitlyTrashed")} for f in every})
+
+
 def measure(rounds):
     root = probe.js("POST", f"{API}/files?fields=id,name", {"name": f"VaporProbe-twins-{int(time.time())}", "mimeType": FOLDER, "parents": ["root"]})
     print(f"probe folder: {root['name']}", flush=True)
@@ -392,6 +411,7 @@ def measure(rounds):
         m_listed(root["id"], rounds)
         m_pair(root["id"], rounds)
         m_trash(root["id"])
+        m_trash_folder(root["id"])
     finally:
         probe.js("PATCH", f"{API}/files/{root['id']}?fields=id,trashed", {"trashed": True})
         print("the probe folder is in the trash of the account", flush=True)

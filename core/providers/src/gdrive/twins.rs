@@ -30,8 +30,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, COMMIT_AFTER_ITS_BYTES, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_MIME, GdFile,
-    GdFileList, GoogleDriveProvider, OP_ID_PROPERTY, OP_MOVED_PROPERTY, REPLACED_CHECK_MAX_AGE,
+    API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_MIME, GdFile, GdFileList,
+    GoogleDriveProvider, OP_ID_PROPERTY, OP_MOVED_PROPERTY, REPLACED_CHECK_MAX_AGE,
     REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, bare_change, epoch_millis_now, escape_query,
     is_google_native_non_folder, moved_mark, names_the_path_first, oauth, parse_rfc3339_millis,
 };
@@ -47,12 +47,6 @@ pub(super) const MADE_PROPERTY: &str = "vaporMade";
 /// the name. The changes feed reads it: such an object in the trash is
 /// no removal of its path.
 pub(super) const TWIN_PROPERTY: &str = "vaporTwin";
-
-/// How long after the answer of a create its check waits. The object
-/// that Drive made first can still be on its way then: a commit
-/// answers up to a second after its bytes are in, as measured for the
-/// versions of a file ([`COMMIT_AFTER_ITS_BYTES`]).
-pub(super) const TWIN_CHECK_WAIT: Duration = COMMIT_AFTER_ITS_BYTES;
 
 /// How long two objects that two devices made under one name are no
 /// name to ask the user about: the device that made the later one
@@ -342,7 +336,13 @@ pub(super) struct TwinState {
     /// id of the object at a path from a listing, so each one is
     /// reported for a walk of the folder that holds it.
     walks: BTreeSet<String>,
-    /// The wait of a check after its create, which a test shortens.
+    /// A wait between the answer of a create and its check. Only a
+    /// test sets one, to keep a check from running. A check runs at
+    /// the first poll after its create: Drive gives an object its
+    /// time at the end of the request that makes it, and a read that
+    /// follows the answer of the later one of two creates shows the
+    /// first one (10 of 10 pairs with the test account, made 2 to
+    /// 132 ms apart).
     pub(super) wait: Option<Duration>,
     /// The time in the last record that this provider made.
     last_made_at_ms: u64,
@@ -357,7 +357,7 @@ pub(super) struct TwinState {
 
 impl TwinState {
     fn wait(&self) -> Duration {
-        self.wait.unwrap_or(TWIN_CHECK_WAIT)
+        self.wait.unwrap_or_default()
     }
 
     /// The time for a new record: the time of the clock, and later
@@ -1590,11 +1590,6 @@ impl GoogleDriveProvider {
                 return Ok(Step::Ended);
             };
             if children.is_empty() {
-                // A file that this device put into the folder a moment
-                // ago can be missing from a listing that is behind.
-                if self.a_create_in_it_is_young(&own_id) {
-                    return Ok(Step::Later);
-                }
                 return self.take_the_empty_folder_out(
                     place,
                     &text,
@@ -1815,22 +1810,12 @@ impl GoogleDriveProvider {
         self.twin_state().end(place, text);
     }
 
-    /// Whether this provider made something in the folder `folder_id`
-    /// so short a time ago that its check is not due yet, or with a
-    /// request that is still on its way.
-    fn a_create_in_it_is_young(&self, folder_id: &str) -> bool {
-        let now = Instant::now();
-        self.twin_state()
-            .made
-            .iter()
-            .any(|(place, made)| place.0 == folder_id && made.due.is_none_or(|due| due > now))
-    }
-
     /// Whether the folder `folder_id` holds anything that did not go
     /// to the trash by a request of its own. The listing has no filter
-    /// for the trash: a folder in the trash can show what it holds as
-    /// in the trash too, and a child that came in must be seen all the
-    /// same.
+    /// for the trash, and goes by `explicitlyTrashed`: Drive reads a
+    /// child of a folder in the trash as `trashed`, also one that came
+    /// in after the folder went, and a child that came in must be seen
+    /// all the same.
     fn holds_something(&self, folder_id: &str) -> Result<bool, ProviderError> {
         let query = format!("'{}' in parents", escape_query(folder_id));
         let url = format!(

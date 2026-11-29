@@ -198,6 +198,24 @@ Two limits follow, and no code can lift them with this API:
   last. The check reads the content that holds the name to know. When a
   third write holds the name by then, both are kept.
 
+## What Drive says of a new object
+
+The check after a create (`data-flow.md` §The check after a Google
+Drive create) goes by the time that Drive gives an object, and by
+reads that follow a create. Measured with the dedicated test account
+on 2026-11-29, with `tools/vm/workloads/drive_twins.py measure`:
+
+| Question | What Drive did | Samples |
+|---|---|---|
+| Which time does a new object carry (`createdTime`)? | The end of the request that makes it, never its start. For one request: within the second of the answer. For a body sent over 20 seconds: 0.8 seconds after the last byte, and 0.2 seconds before the answer. For a session that opened 30 seconds before its bytes: the commit, 0.3 seconds before the answer. | 10 creates, 1 slow body, 1 session |
+| Is an object in a read when the answer of its create is back? | Yes, in the read of its name and in the listing of its folder. A read takes 0.28 to 0.35 seconds. | 10 creates |
+| Two creates of one name in the same moment: does the device of the later object see the first one at its first read? | Yes, every time. The two times were 2 to 132 milliseconds apart, and never equal. | 10 pairs |
+| Can one request put an object in the trash and write a property on it? | Yes. Its answer holds the content hash, and the creation time stays. One request takes the object back out and removes the property (the value `null`). | 1 object |
+| What does a listing say of what a folder in the trash holds? | A listing with `trashed = false` shows the children, also one that was made in the folder after it went. A listing with no filter reads each of them as `trashed: true` and `explicitlyTrashed: false`. | 1 folder, 2 children |
+
+A program that makes an object can set `createdTime` itself. No
+request of Vapor does.
+
 ## What Google Drive cannot carry
 
 The Drive provider maps a Drive folder onto a file tree, and four
