@@ -351,9 +351,17 @@ enum ProfilesAction {
         #[arg(long)]
         json: bool,
     },
-    /// Change the folders, the provider, or the mode of a profile.
-    /// What is not given stays. A running daemon starts the profile
-    /// again with the new values within a few seconds.
+    /// Change the folders, the provider, the mode, or the limits of a
+    /// profile. What is not given stays. A running daemon takes the
+    /// change within a few seconds: it starts the profile again for
+    /// other folders, another provider, or another mode, and it applies
+    /// new limits while the profile runs.
+    ///
+    /// A limit has one option for each field of `resourceLimits` and
+    /// `idleBoost`, named as the key in kebab-case. The value `null`
+    /// takes a limit away, and the profile follows the global value
+    /// again. A profile can only make the limits of the daemon more
+    /// cautious.
     Set {
         id: String,
         /// The cloud provider: `filesystem` or `gdrive`.
@@ -373,6 +381,11 @@ enum ProfilesAction {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+        // Last, so that its help heading takes no other option. Boxed:
+        // twelve options would make this the one large variant of the
+        // command tree.
+        #[command(flatten)]
+        limits: Box<ProfileLimits>,
     },
     /// Remove a profile: Vapor stops syncing its folders and forgets
     /// its sync state and its sign-in. The files on both sides stay.
@@ -386,6 +399,91 @@ enum ProfilesAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The `resourceLimits` and `idleBoost` fields of one profile: one
+/// option for each field, named as its key in `vapor.json` in
+/// kebab-case (`resourceLimits.cpuPercent`).
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Limits of this profile")]
+struct ProfileLimits {
+    /// CPU ceiling, as a share of the whole device: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    resource_limits_cpu_percent: Option<String>,
+    /// Memory ceiling, as a share of physical memory: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    resource_limits_memory_percent: Option<String>,
+    /// Network ceiling, as a share of what the link carries: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    resource_limits_bandwidth_percent: Option<String>,
+    /// Parallel uploads and parallel downloads: 1 to 16.
+    #[arg(long, value_name = "N")]
+    resource_limits_concurrent_transfers: Option<String>,
+    /// Raise the ceilings while the device is idle. `off` in one
+    /// enabled profile turns the boost off for the whole daemon.
+    #[arg(long, value_name = "on|off")]
+    idle_boost_enabled: Option<String>,
+    /// Seconds without input before the boost: 0 or more.
+    #[arg(long, value_name = "SECONDS")]
+    idle_boost_min_idle_seconds: Option<String>,
+    /// CPU ceiling while boosted: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    idle_boost_cpu_percent: Option<String>,
+    /// Memory ceiling while boosted: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    idle_boost_memory_percent: Option<String>,
+    /// Network ceiling while boosted: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    idle_boost_bandwidth_percent: Option<String>,
+    /// Boost only while other processes use at most this share of the
+    /// CPU: 1 to 100.
+    #[arg(long, value_name = "PERCENT")]
+    idle_boost_headroom_cpu_percent: Option<String>,
+    /// Seconds to climb to the boosted ceilings: 1 or more.
+    #[arg(long, value_name = "SECONDS")]
+    idle_boost_ramp_up_seconds: Option<String>,
+    /// Seconds to drop back when you return: 1 or more.
+    #[arg(long, value_name = "SECONDS")]
+    idle_boost_ramp_down_seconds: Option<String>,
+}
+
+impl ProfileLimits {
+    /// The options that were given, each with the field it sets.
+    fn given(self) -> Vec<(profiles_cmd::LimitField, String)> {
+        use profiles_cmd::LimitField as Field;
+        [
+            (Field::CpuPercent, self.resource_limits_cpu_percent),
+            (Field::MemoryPercent, self.resource_limits_memory_percent),
+            (
+                Field::BandwidthPercent,
+                self.resource_limits_bandwidth_percent,
+            ),
+            (
+                Field::ConcurrentTransfers,
+                self.resource_limits_concurrent_transfers,
+            ),
+            (Field::BoostEnabled, self.idle_boost_enabled),
+            (Field::BoostMinIdleSeconds, self.idle_boost_min_idle_seconds),
+            (Field::BoostCpuPercent, self.idle_boost_cpu_percent),
+            (Field::BoostMemoryPercent, self.idle_boost_memory_percent),
+            (
+                Field::BoostBandwidthPercent,
+                self.idle_boost_bandwidth_percent,
+            ),
+            (
+                Field::BoostHeadroomCpuPercent,
+                self.idle_boost_headroom_cpu_percent,
+            ),
+            (Field::BoostRampUpSeconds, self.idle_boost_ramp_up_seconds),
+            (
+                Field::BoostRampDownSeconds,
+                self.idle_boost_ramp_down_seconds,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|value| (field, value)))
+        .collect()
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -1012,6 +1110,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
             cloud,
             mode,
             json,
+            limits,
         } => change_profile(
             &path,
             &id,
@@ -1020,6 +1119,7 @@ fn dispatch_profiles(action: ProfilesAction) -> Result<ExitCode, String> {
                 local,
                 cloud,
                 mode,
+                limits: limits.given(),
             }),
             json,
         ),
@@ -1754,4 +1854,62 @@ fn locate_daemon_binary() -> Option<PathBuf> {
         );
     }
     Some(daemon.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// The option of each limit is its key in kebab-case, so a user and
+    /// an app derive one from the other. The command module spells the
+    /// option in its messages, and `clap` spells it here.
+    #[test]
+    fn each_limit_of_a_profile_has_the_option_that_its_key_names() {
+        let cli = Cli::command();
+        let set = cli
+            .find_subcommand("profiles")
+            .and_then(|profiles| profiles.find_subcommand("set"))
+            .expect("vapor profiles set");
+        let options: Vec<String> = set
+            .get_arguments()
+            .filter_map(|argument| argument.get_long())
+            .map(|long| format!("--{long}"))
+            .collect();
+        for field in profiles_cmd::LimitField::ALL {
+            assert!(
+                options.contains(&field.flag()),
+                "no option {} in {options:?}",
+                field.flag()
+            );
+        }
+        // The four that `add` has, the limits, and `--json`: an option
+        // with no field behind it would be read and dropped.
+        assert_eq!(options.len(), 4 + profiles_cmd::LimitField::ALL.len() + 1);
+
+        let parsed = Cli::try_parse_from([
+            "vapor",
+            "profiles",
+            "set",
+            "work",
+            "--idle-boost-enabled",
+            "off",
+            "--resource-limits-cpu-percent",
+            "5",
+        ])
+        .expect("parse");
+        let Command::Profiles {
+            action: ProfilesAction::Set { limits, .. },
+        } = parsed.command
+        else {
+            panic!("not a set");
+        };
+        assert_eq!(
+            limits.given(),
+            vec![
+                (profiles_cmd::LimitField::CpuPercent, "5".to_string()),
+                (profiles_cmd::LimitField::BoostEnabled, "off".to_string()),
+            ]
+        );
+    }
 }

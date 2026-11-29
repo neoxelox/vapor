@@ -163,6 +163,8 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
 - **On a Linux server Vapor keeps running after you log out.** On a
   host with no desktop, the install of the background service turns
   lingering on for your account. `--linger off` leaves it alone.
+  `vapor doctor` says when lingering is off there, and gives the
+  command that turns it on.
 
 ## Google Drive
 

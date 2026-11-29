@@ -129,6 +129,16 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["profiles", "enable", "nope"], 1),
         (&["profiles", "rename", "nope", "Name"], 1),
         (&["profiles", "set", "nope", "--mode", "two-way"], 1),
+        (
+            &[
+                "profiles",
+                "set",
+                "nope",
+                "--resource-limits-cpu-percent",
+                "5",
+            ],
+            1,
+        ),
         (&["decisions", "show", "99"], 1),
         (&["decisions", "resolve", "99", "--choose", "skip"], 1),
         (&["trash", "restore", "99"], 1),
@@ -145,6 +155,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["status", "--nope"], 2),
         (&["profiles", "rename", "only-an-id"], 2),
         (&["profiles", "set", "default", "two-way"], 2),
+        (&["profiles", "set", "default", "--idle-boost-enabled"], 2),
         (&["config", "set", "provider"], 2),
     ];
     for (args, expected) in cases {
@@ -263,6 +274,80 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     let nothing = vapor(home.path(), &["profiles", "set", "default"]);
     assert_eq!(nothing.status.code(), Some(1));
     assert!(stderr(&nothing).contains("nothing to change"));
+
+    // The limits of one profile: the values on stdout, and a value
+    // outside its range on stderr with exit code 1 and nothing written.
+    let limited = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "5",
+            "--idle-boost-enabled",
+            "off",
+            "--json",
+        ],
+    );
+    assert!(limited.status.success(), "{}", stderr(&limited));
+    assert_eq!(json(&limited)["changed"], true);
+    assert_eq!(
+        json(&limited)["profile"]["resourceLimits"],
+        serde_json::json!({ "cpuPercent": 5 })
+    );
+    assert_eq!(
+        json(&limited)["profile"]["idleBoost"],
+        serde_json::json!({ "enabled": false })
+    );
+    let too_much = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "500",
+            "--json",
+        ],
+    );
+    assert_eq!(too_much.status.code(), Some(1));
+    assert!(stdout(&too_much).is_empty(), "{}", stdout(&too_much));
+    assert!(
+        stderr(&too_much).contains("from 1 to 100"),
+        "{}",
+        stderr(&too_much)
+    );
+    let listed = vapor(home.path(), &["profiles", "list", "--json"]);
+    assert_eq!(
+        json(&listed)["profiles"][0]["resourceLimits"],
+        serde_json::json!({ "cpuPercent": 5 }),
+        "a refused value changes nothing"
+    );
+    let followed = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--resource-limits-cpu-percent",
+            "null",
+            "--idle-boost-enabled",
+            "null",
+        ],
+    );
+    assert!(followed.status.success(), "{}", stderr(&followed));
+    assert!(
+        stdout(&followed).contains("follows the global values"),
+        "{}",
+        stdout(&followed)
+    );
+    let listed = vapor(home.path(), &["profiles", "list", "--json"]);
+    assert!(
+        json(&listed)["profiles"][0].get("resourceLimits").is_none(),
+        "{}",
+        stdout(&listed)
+    );
     let unknown = vapor(home.path(), &["profiles", "enable", "nope", "--json"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(stdout(&unknown).is_empty(), "{}", stdout(&unknown));
@@ -495,6 +580,17 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         assert!(check["status"].is_string(), "{check}");
     }
     assert!(report["worstStatus"].is_string(), "{report}");
+    // Lingering is a matter of systemd: no other platform has the row,
+    // and where it shows it says what to do and fails nothing.
+    let linger = checks.iter().find(|check| check["name"] == "linger");
+    if cfg!(target_os = "linux") {
+        assert!(
+            linger.is_none_or(|row| row["status"] != "failure"),
+            "{report}"
+        );
+    } else {
+        assert!(linger.is_none(), "{report}");
+    }
     // The exit code follows the worst check, never the JSON rendering.
     let expected = if report["worstStatus"] == "failure" {
         Some(1)

@@ -935,6 +935,18 @@ runners. What remains before Linux ships a surface:
       `scripts/perf.sh` release-gate suite; Tier-1 guard-rails (storm
       bounds, burst admission) already cover the regression-catching
       role on every PR.
+- [ ] E-89 Two tests of the `filesystem` provider fail when Tier 1
+      runs as root, which is how the Linux container of
+      `docs/development/runbook.md` runs it:
+      `a_move_whose_source_cannot_be_read_is_not_a_source_that_is_gone`
+      and
+      `a_file_that_cannot_leave_its_folder_gets_no_folder_of_its_own_in_the_trash`.
+      Each takes a permission away from a folder and expects a
+      refusal, and root is refused nothing. The Linux job of CI does
+      not run as root, so it is green. The tests need the check that
+      the doctor test of an unreadable root has (skip when the folder
+      still reads), or the container needs a user that is not root.
+      Found with the Linux check of the limit flags, 2026-11-29.
 
 ## Documents
 

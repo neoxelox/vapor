@@ -444,6 +444,8 @@ pub mod idle_boost {
     /// Must stay <= ramp-up so activity resumption is non-invasive
     /// (`data-flow.md §User resource budgets`).
     pub const DEFAULT_RAMP_DOWN_SECONDS: u64 = 10;
+    /// The shortest ramp, up or down: a ramp of no time has no slope.
+    pub const MIN_RAMP_SECONDS: u64 = 1;
 }
 
 pub mod trash {
@@ -710,6 +712,9 @@ pub mod doctor {
     pub const CHECK_THROTTLE_INPUTS: &str = "throttle-inputs";
     pub const CHECK_LAUNCH_AGENT: &str = "launch-agent";
     pub const CHECK_SYSTEMD_UNIT: &str = "systemd-unit";
+    /// Linux, on a host where no desktop keeps a session open: whether
+    /// the daemon keeps running after the last logout.
+    pub const CHECK_LINGER: &str = "linger";
     /// Which Google Drive OAuth client a sign-in would use: built in,
     /// from the environment, or none.
     pub const CHECK_GDRIVE_OAUTH_CLIENT: &str = "gdrive-oauth-client";
