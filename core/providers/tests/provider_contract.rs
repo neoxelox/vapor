@@ -751,13 +751,10 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
         .enumerate_with_left_out(&RemotePath::root())
         .expect("root listing");
     assert_eq!(entry_names(&listing), ["docs"]);
-    assert_eq!(
-        left_out,
-        LeftOut {
-            names: vec!["disk".to_string()],
-            directory: false,
-        }
-    );
+    // How the folder compares two spellings is the volume's own, so
+    // the test does not name it.
+    assert_eq!(left_out.names, ["disk"]);
+    assert!(!left_out.directory);
     assert!(provider.leaves_out(&disk));
     assert!(provider.leaves_out(&hidden));
     assert!(!provider.leaves_out(&RemotePath::new("docs/listed.txt").expect("path")));

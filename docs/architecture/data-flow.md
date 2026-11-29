@@ -476,11 +476,12 @@ never left to tell the two apart from a name that is missing.
   ignore rule, a disk on this device) keeps the mark on its rows all
   the same: what was removed under a rule was not removed from sync.
   An entry of this device is under a left-out name by the rule of its
-  folder for two spellings, by the listing itself when the two names
-  differ in case only and the cloud lists no entry under the name, or
-  by the word of the provider. The two volumes can tell names apart in
-  two ways, and the disk can leave between the listing and the
-  comparison.
+  folder for two spellings, or by the word of the provider. Where the
+  listing says that its folder holds two spellings as one name
+  (`LeftOut::folds_names`), a name that differs in case only, with no
+  entry of its own in the listing, is under the left-out name by the
+  listing itself. The two volumes can tell names apart in two ways,
+  and the disk can leave between the listing and the comparison.
 - A listing of a folder that is itself on the disk says so. It is not
   an error, which would fail the scan, and not an empty folder, which
   would read as a folder that the cloud emptied: a deletion to apply

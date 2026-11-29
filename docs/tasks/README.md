@@ -94,7 +94,9 @@ decides the order; this is the order by what a user loses.
   disk leaves), E-75 (on Linux the look for a disk still walks the
   folder, for a btrfs subvolume), E-76 (a disk mounted between the
   look and the removal), C6-15 (the mounts of a Windows host), P-26
-  (the staged file of an upload that a disk covered stays behind).
+  (the staged file of an upload that a disk covered stays behind),
+  P-27 (two small gaps of the provider next to a disk in the cloud
+  folder).
 - Left by the quick check of a row with no time (2026-11-29):
   `core.md` E-91 (the planner of a deletion still takes a row with no
   remote time as proof that the cloud copy did not change).

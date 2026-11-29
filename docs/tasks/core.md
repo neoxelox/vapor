@@ -307,7 +307,9 @@ a task costs a user.
       for a path in it is refused for good and not ended with no
       action, a mirror does not wait for it, and the removal of a
       cloud folder that holds one is queued again at each scan (the
-      provider answers each one, so nothing loops). To close them: a way
+      provider answers each one, so nothing loops). The look at each
+      folder also passes over a subfolder that it cannot read. To
+      close them: a way
       to find a subvolume with no walk (`STATX_MNT_ID` does not find
       one either, PL-11), or the look on a worker. Not checked on a
       real btrfs volume.
@@ -466,6 +468,19 @@ a task costs a user.
       the disk leaves: no listing shows it, and only the removal of
       its folder takes it away. Read from the code by the review of
       the pull request, 2026-11-29; no run showed it.
+- [ ] P-27 Two small gaps of the `filesystem` provider next to a disk
+      in the cloud folder, found by the review of the pull request,
+      2026-11-29. Read from the code; no run showed either.
+      (1) When the list of the mounts of the host cannot be read, the
+      provider says that every folder holds a disk
+      (`leaves_out_under`). That keeps a mirror from a removal, as
+      meant. In `two-way` it also turns a file that this device put
+      in the place of a synced folder into a question to the user,
+      for one failed read. The answer has no way to say "not known".
+      (2) An upload makes the folders on the way to its target before
+      its temp file. A disk that is mounted in that instant gets
+      those empty folders. The look at the scope that follows removes
+      the temp file and not the folders.
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
       follow a proxy that an auto-configuration script names. The
       transport now trusts the system's root certificates next to the

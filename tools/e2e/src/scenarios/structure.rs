@@ -82,7 +82,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S95",
             name: "disk-mounted-inside-the-cloud-folder",
-            proves: "a disk mounted at a folder of a cloud folder on a disk syncs in no direction: its files do not come down, no file of this device is written onto it, the synced files that it hides are not removed from this device, no scan fails, and when the disk leaves nothing is deleted, an edit made meanwhile goes up, and no conflict copy is made; a folder that this device removes while a disk is mounted two folders down in its cloud folder loses its files in the cloud, the folders on the way to the disk stay, and the removal ends",
+            proves: "a disk mounted at a folder of a cloud folder on a disk syncs in no direction: its files do not come down, no file of this device is written onto it, the synced files that it hides are not removed from this device, no scan fails, and when the disk leaves nothing is deleted, an edit made meanwhile goes up, and no conflict copy is made; a folder that this device removes while a disk is mounted two folders down in its cloud folder, over a synced file, loses its other files in the cloud, the folders on the way to the disk stay, the removal ends and no scan asks for it again, and the file that the disk hid leaves the cloud when the disk is away",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: disk_mounted_inside_the_cloud_folder,
@@ -1052,17 +1052,22 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     );
 
     // A folder of this device goes while a disk is mounted two folders
-    // down in its cloud folder. The file leaves the cloud, and the
-    // folders on the way to the disk stay. A removal that named those
-    // folders again would have no end, and the queue would not drain.
+    // down in its cloud folder, over a synced file. The file next to
+    // the mount point leaves the cloud, and the folders on the way to
+    // the disk stay. A removal that named those folders again would
+    // have no end, and the queue would not drain.
     let above_a_disk = home.local.join("parent/sub/synced.txt");
     let cloud_above_a_disk = home.cloud.join("parent/sub/synced.txt");
+    let deep = home.cloud.join("parent/sub/disk");
     let mark = ctx.mark();
     write_file(&above_a_disk, "in a folder above a disk\n")?;
-    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&cloud_above_a_disk, CONVERGE_TIMEOUT)?;
+    write_file(
+        &home.local.join("parent/sub/disk/hidden.txt"),
+        "synced, then under the disk\n",
+    )?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&deep.join("hidden.txt"), CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
-    let deep = home.cloud.join("parent/sub/disk");
     let mut two_folders_down = DiskImage::create_at(
         &ctx.sandbox.root.join("cloud-deep.dmg"),
         &deep,
@@ -1070,12 +1075,35 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         16,
         ImageFs::Apfs,
     )?;
+    ensure!(
+        !deep.join("hidden.txt").exists(),
+        "the mount two folders down did not cover the cloud folder"
+    );
     write_file(&deep.join("of-the-disk.txt"), "disk\n")?;
     fs::remove_dir_all(home.local.join("parent"))?;
     ctx.wait_absent(&cloud_above_a_disk, CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    // A scan after the removal asks for it no second time. The folders
+    // on the way to the disk are still in the cloud, and the index
+    // still holds the file that the disk hides: the walk must not read
+    // that as a folder to remove again.
+    let removals_of_the_folder = || -> Result<usize, Failure> {
+        Ok(fs::read_to_string(home.daemon_log())?
+            .lines()
+            .filter(|line| line.contains("Removed from the cloud") && line.contains("/parent"))
+            .count())
+    };
+    let before_the_scan = removals_of_the_folder()?;
     cli.ok(&["reconcile"])?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        removals_of_the_folder()? == before_the_scan,
+        "a scan removed the cloud folder above the disk again"
+    );
+    ensure!(
+        home.cloud.join("parent/sub").is_dir(),
+        "a folder on the way to the disk left the cloud"
+    );
     ensure!(
         deep.join("of-the-disk.txt").is_file(),
         "a file of the disk two folders down was removed"
@@ -1084,7 +1112,12 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         !home.local.join("parent/sub/disk").exists(),
         "the disk two folders down came to this device"
     );
+    // The disk leaves. The file that it hid is in sight again, and the
+    // removal of the folder on this device reaches it now.
     two_folders_down.detach();
+    cli.ok(&["reconcile"])?;
+    ctx.wait_absent(&deep.join("hidden.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
 
     // The trees are compared with no disk in them.
     at_empty_folder.detach();

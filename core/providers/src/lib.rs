@@ -218,6 +218,11 @@ pub struct LeftOut {
     /// listing then holds no entry, and says nothing about what the
     /// directory holds.
     pub directory: bool,
+    /// The directory holds two names that differ in case only as one
+    /// name. A name of this device that differs from one of `names`
+    /// in case only is then under it too. `false` for a directory
+    /// that keeps the two apart, and when `names` is empty.
+    pub folds_names: bool,
 }
 
 /// Write guard for uploads (deterministic race resolution). A
@@ -534,7 +539,7 @@ pub trait Provider: Send + Sync {
     /// waits for as long as the answer is yes. The walk asks before it
     /// queues the removal of the cloud folder as a folder: a folder
     /// that holds what the backend leaves out cannot leave the cloud.
-    /// A backend that cannot tell says yes.
+    /// A backend that cannot read what it answers from says yes.
     ///
     /// Called on the tick thread, as [`Self::leaves_out`] is: no
     /// request, no read of a file or of a folder. The answer is of

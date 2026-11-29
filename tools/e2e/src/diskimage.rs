@@ -141,22 +141,28 @@ impl DiskImage {
             .as_ref()
             .map_or(self.mount_point.as_os_str(), |device| device.as_ref());
         // A daemon may still hold a file open for a moment; retry.
+        let mut detached = false;
         for _ in 0..10 {
-            let ok = Command::new("hdiutil")
+            detached = Command::new("hdiutil")
                 .args(["detach", "-quiet"])
                 .arg(target)
                 .status()
                 .map(|status| status.success())
                 .unwrap_or(false);
-            if ok {
+            if detached {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        let _ = Command::new("hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(target)
-            .status();
+        // Only for an image that is still attached. After a detach the
+        // system gives the number of the device to the next disk, and
+        // a forced detach would then eject that one.
+        if !detached {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(target)
+                .status();
+        }
         self.attached = false;
         let _ = std::fs::remove_dir(&self.mount_point);
         let _ = std::fs::remove_file(&self.image_path);

@@ -725,6 +725,7 @@ impl FilesystemProvider {
                 unsyncable,
             },
             LeftOut {
+                folds_names: !left_out.is_empty() && edge.mounts.names == NameRule::Folded,
                 names: left_out,
                 directory: false,
             },
@@ -1066,6 +1067,7 @@ impl Provider for FilesystemProvider {
                 LeftOut {
                     names: Vec::new(),
                     directory: true,
+                    folds_names: false,
                 },
             )
         };
@@ -1494,9 +1496,10 @@ fn stored_under_another_spelling(resolved: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The walk of [`FilesystemProvider::holds_only_mount_points`]. A
-/// folder on the way gives up the files of Vapor's own bookkeeping, as
-/// the folder that is removed does: no listing shows them.
+/// The walk of [`FilesystemProvider::holds_only_mount_points`]. It
+/// removes nothing. A file of Vapor's own bookkeeping in a folder on
+/// the way does not count: no listing shows it, and the folder stays
+/// in any case.
 fn holds_only_what_is_beyond(edge: &VolumeEdge, directory: &Path) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
@@ -1514,11 +1517,15 @@ fn holds_only_what_is_beyond(edge: &VolumeEdge, directory: &Path) -> bool {
                 return false;
             };
             if !edge.entry_is_beyond(&path, &metadata) {
-                if !metadata.is_dir() {
-                    return false;
+                if metadata.is_file()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(is_internal_file_name)
+                {
+                    continue;
                 }
-                reap_internal_files(&path);
-                if !holds_only_what_is_beyond(edge, &path) {
+                if !metadata.is_dir() || !holds_only_what_is_beyond(edge, &path) {
                     return false;
                 }
             }
@@ -3952,6 +3959,14 @@ mod tests {
                 "{sensitivity:?}"
             );
             assert!(provider.leaves_out(&remote("Photos/2026/a.jpg")));
+            // The listing says how its folder compares names: the
+            // engine then knows whether `photos` of a device is the
+            // folder that is left out.
+            let (_, left_out) = provider
+                .enumerate_with_left_out(&RemotePath::root())
+                .expect("listing");
+            assert_eq!(left_out.names, ["Photos"], "{sensitivity:?}");
+            assert_eq!(left_out.folds_names, found, "{sensitivity:?}");
         }
     }
 
@@ -4271,6 +4286,13 @@ mod tests {
         mounts.mount(cloud.join("parent/sub/disk"));
         mounts.mount(cloud.join("parent/other/deep/disk"));
         provider.set_deleted_retention(None);
+        // The temp file of an upload in flight, in a folder on the
+        // way. No listing shows it, and the folder stays in any case.
+        let in_flight = cloud.join(format!(
+            "parent/other/{}op-in-flight",
+            constants::provider::TEMP_FILE_PREFIX
+        ));
+        fs::write(&in_flight, b"partly sent").expect("temp file");
         let refused = |why: &str| {
             let refusal = provider
                 .delete(&remote("parent"), "op-delete")
@@ -4296,6 +4318,7 @@ mod tests {
             .expect("all that is left is on the way to a disk");
         assert!(cloud.join("parent/sub/disk").is_dir());
         assert!(cloud.join("parent/other/deep/disk").is_dir());
+        assert!(in_flight.is_file(), "the look removes nothing");
     }
 
     #[test]

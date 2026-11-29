@@ -105,6 +105,9 @@ struct CloudFolder {
     /// disk mounted at that folder of the cloud folder). Not an entry,
     /// and not a name that is gone.
     left_out: Vec<String>,
+    /// The cloud folder holds two names that differ in case only as
+    /// one name (`LeftOut::folds_names`).
+    left_out_folds_names: bool,
 }
 
 /// A remote listing that was asked for and is not compared yet: its
@@ -931,6 +934,7 @@ impl ReconcileWalker {
                 &directory,
                 CloudFolder {
                     entries: listing.entries,
+                    left_out_folds_names: left_out.folds_names,
                     left_out: left_out.names,
                 },
                 requested_at,
@@ -1019,6 +1023,7 @@ impl ReconcileWalker {
         let CloudFolder {
             entries: remote_entries,
             left_out: left_out_in_the_cloud,
+            left_out_folds_names,
         } = cloud;
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
@@ -1062,16 +1067,17 @@ impl ReconcileWalker {
         }
         // An entry of this device is under such a name by the rule of
         // this folder, or by the word of the provider: the two volumes
-        // can tell names apart in two ways. A name that differs from a
-        // left-out one in case only, with no entry of its own in the
-        // listing, is under it by the listing itself: a cloud folder
-        // that folds names holds the two as one. The provider answers
-        // from the mounts of this moment, and the disk can have left
-        // since the listing, which says nothing of what it hid.
+        // can tell names apart in two ways. Where the listing says
+        // that its folder holds two spellings as one name, a name that
+        // differs from a left-out one in case only, with no entry of
+        // its own in the listing, is under it by the listing itself.
+        // The provider answers from the mounts of this moment, and the
+        // disk can have left since the listing, which says nothing of
+        // what it hid.
         let (left_out_folded, listed_in_the_cloud): (
             std::collections::BTreeSet<String>,
             std::collections::BTreeSet<String>,
-        ) = if left_out_in_the_cloud.is_empty() {
+        ) = if !left_out_folds_names {
             Default::default()
         } else {
             (
@@ -1584,13 +1590,13 @@ impl ReconcileWalker {
                     // folder: a removal would "succeed" with the
                     // folder still there, at each scan. The walk goes
                     // into it, and each file in it is judged alone.
-                    let cannot_leave = remote.kind == RemoteEntryKind::Directory
-                        && self.cloud_folder_cannot_leave(&local_path);
+                    // The question is asked last, and only for a folder
+                    // that would be removed: it reads the mounts.
                     if sync_mode == SyncMode::TwoWay
                         && !self.merge_without_deletions
                         && remote.kind == RemoteEntryKind::Directory
-                        && !cannot_leave
                         && state_db.sync_index_has_unhidden_rows_under(&local_path)?
+                        && !self.cloud_folder_cannot_leave(&local_path)
                     {
                         // A folder this device synced and no longer has:
                         // it was removed here. One deletion of the
@@ -1626,7 +1632,10 @@ impl ReconcileWalker {
                                 }
                             }
                         },
-                        SyncMode::PushOnly if cannot_leave => {
+                        SyncMode::PushOnly
+                            if remote.kind == RemoteEntryKind::Directory
+                                && self.cloud_folder_cannot_leave(&local_path) =>
+                        {
                             self.pending_dirs.push_back(local_path);
                         }
                         SyncMode::PushOnly => {
@@ -3741,6 +3750,7 @@ mod tests {
                     CloudFolder {
                         entries: Vec::new(),
                         left_out: vec!["docs".to_string()],
+                        left_out_folds_names: true,
                     },
                     ts(0),
                     ts(0),
@@ -3872,6 +3882,7 @@ mod tests {
                 vapor_providers::LeftOut {
                     names: Vec::new(),
                     directory: !directory.is_root(),
+                    folds_names: false,
                 },
             ))
         }
