@@ -619,16 +619,19 @@ a task costs a user.
         longer than those 10 minutes. The other devices get the
         question, and it stays open until a scan of everything that
         comes after the removal.
-      - A daemon that stops between the removal of its own object and
-        the read after it does not make that read. When the other
-        object left in that moment, both are in the trash of Google
-        Drive, and the deletion reaches every device.
       - An object that a move makes under a name (`move_object`), and
         the copy of a replaced version, leave no record.
       - A deletion of the first object in the seconds before the
         device of the later one made its check. The later object then
         has the name alone, so it stays, and the file comes back on
         the device that deleted it.
+      - A save of this device into its own new object, when Google
+        Drive shows the first object only after the commit of that
+        save. An upload reads the name before it starts and before it
+        commits, so this takes an object that Drive shows later than
+        a second after its create. The name then stands for the first
+        object, the device takes its content, and the newer save is
+        in the other object, which the listing asks about.
       - The check goes by the time that Google Drive gives an object.
         Whether a file that goes up in chunks gets that time when its
         last chunk lands, or when its session opens, is not measured
@@ -636,20 +639,6 @@ a task costs a user.
         time of the session, a large file can be the first one by its
         time and land last, after the check of the other device ended.
       Found while the check was built, 2026-11-29.
-- [ ] P-43 An upload can still write into the later one of two objects
-      of one name. A device binds a path to the object that a lookup
-      finds. When its own new object is the only one that Google Drive
-      shows at that moment, and the user saves the file again before
-      the check ran, that save goes into the own object. The check
-      then finds the object written again and leaves it, and the two
-      objects hold other content: the name stands for the first one,
-      the newer save is in the other one, and the user is asked about
-      the name. The device then takes the content of the first one.
-      The newer save stays in Google Drive under the second object. To
-      close it: let an upload that finds its target bound by a lookup
-      that is younger than its create look at the name again before
-      its commit. Reasoned from the code, 2026-11-29; no run showed
-      it.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check

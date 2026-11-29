@@ -168,9 +168,10 @@ impl TwinRecord {
         apart > REPLACED_CHECK_MAX_AGE
     }
 
-    /// Whether `object` is the object of this create, as the create
-    /// left it.
-    fn is_the_object(&self, object: &GdFile) -> bool {
+    /// Whether this create made `object`: it carries the tag of the
+    /// upload, or the token of the folder. The content is not looked
+    /// at.
+    fn made(&self, object: &GdFile) -> bool {
         match self {
             Self::NewFile(file) => {
                 object.mime_type != FOLDER_MIME
@@ -178,16 +179,25 @@ impl TwinRecord {
                     && property(object, OP_ID_PROPERTY) == Some(file.op_id.as_str())
                     // A move tags an object and writes no content: a
                     // file that a move tagged since is no longer where
-                    // or what the create left.
+                    // the create left it.
                     && property(object, OP_MOVED_PROPERTY)
                         != Some(moved_mark(&file.op_id).as_str())
-                    && object.md5_checksum.as_deref() == Some(file.md5.as_str())
             }
             Self::NewFolder(folder) => {
                 object.mime_type == FOLDER_MIME
                     && property(object, MADE_PROPERTY) == Some(folder.token.as_str())
             }
         }
+    }
+
+    /// Whether `object` is the object of this create, as the create
+    /// left it: a file still holds the bytes of the upload.
+    fn is_the_object(&self, object: &GdFile) -> bool {
+        self.made(object)
+            && match self {
+                Self::NewFile(file) => object.md5_checksum.as_deref() == Some(file.md5.as_str()),
+                Self::NewFolder(_) => true,
+            }
     }
 }
 
@@ -265,10 +275,6 @@ struct Made {
     /// Set for a folder that is merged into the folder that Drive
     /// made first under its name.
     merge: Option<Merge>,
-    /// The object went to the trash in a poll that could not read the
-    /// name again afterwards: the id of the object, and the id of the
-    /// one that keeps the name.
-    unverified: Option<(String, String)>,
     attempts: u32,
 }
 
@@ -289,7 +295,6 @@ impl Made {
             id: None,
             due: None,
             merge: None,
-            unverified: None,
             attempts: 0,
         }
     }
@@ -321,6 +326,11 @@ pub(super) struct TwinState {
     last_made_at_ms: u64,
     /// Whether the last poll stopped at its budget with work left.
     more_work_waits: bool,
+    /// Set when an object left that a listing can have asked the user
+    /// about by then ([`TWIN_GRACE`]). A walk of everything withdraws
+    /// a question whose name holds one object again, so the next walk
+    /// that is asked for is one of everything.
+    walk_everything: bool,
 }
 
 impl TwinState {
@@ -676,6 +686,54 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether the check of the create that made the object `id` is
+    /// still owed.
+    pub(super) fn owes_the_check_of(&self, id: &str) -> bool {
+        self.twin_state()
+            .made
+            .values()
+            .any(|made| made.id.as_deref() == Some(id))
+    }
+
+    /// An upload is about to write over `bound`, an object that this
+    /// provider made a moment ago and has not checked yet. Another
+    /// device can have made the name first. The name then stands for
+    /// that object, and a save that went into the own one would be in
+    /// an object that no device syncs. So the name is read now: a
+    /// later twin leaves first, and the answer is the object that the
+    /// name stands for, which the upload writes over.
+    pub(super) fn settle_the_name_before_a_save(
+        &self,
+        path: &RemotePath,
+        bound: GdFile,
+    ) -> Result<GdFile, ProviderError> {
+        let Some(parent_id) = bound.parents.first().cloned() else {
+            return Ok(bound);
+        };
+        {
+            // One check of a name at a time: a poll that works on the
+            // checks ends first.
+            let _running = self
+                .twins_running
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The read, the removal, and the read after it.
+            self.check_names(
+                &parent_id,
+                std::slice::from_ref(&bound.name),
+                &mut Budget(2),
+                true,
+            )?;
+        }
+        match self.find_child(&parent_id, &bound.name)? {
+            Some(named) if named.id != bound.id => {
+                self.cache_mapping(path.as_str(), &named.id);
+                Ok(named)
+            }
+            _ => Ok(bound),
+        }
+    }
+
     /// Takes back the record of a create that an earlier run left.
     /// `Err` with the record when it is none of these, or too old.
     pub(super) fn resume_twin_record(&self, record: String) -> Result<(), String> {
@@ -718,18 +776,22 @@ impl GoogleDriveProvider {
     ///
     /// The engine walks everything under that folder, so the walks
     /// wait until the work of a burst is done: while a poll stopped at
-    /// its budget, a folder is merged, or a read after a removal is
-    /// owed, nothing is asked for. One change stands for every path
-    /// in one folder.
+    /// its budget, or a folder is merged, nothing is asked for. One
+    /// change stands for every path in one folder, and one for the
+    /// root when everything is to be walked.
     pub(super) fn take_twin_walks(&self, now: SystemTime) -> Vec<RemoteChange> {
         let mut state = self.twin_state();
-        if state.more_work_waits
-            || state
-                .made
-                .values()
-                .any(|made| made.merge.is_some() || made.unverified.is_some())
-        {
+        if state.more_work_waits || state.made.values().any(|made| made.merge.is_some()) {
             return Vec::new();
+        }
+        if std::mem::take(&mut state.walk_everything) {
+            state.walks.clear();
+            return vec![bare_change(
+                RemotePath::root(),
+                RemoteChangeKind::FolderMoved,
+                now,
+                "",
+            )];
         }
         let mut by_folder: BTreeMap<String, String> = BTreeMap::new();
         for path in std::mem::take(&mut state.walks) {
@@ -811,10 +873,42 @@ impl GoogleDriveProvider {
 
     /// Asks the engine for a walk of the folder that holds `path`: a
     /// listing tells it the id of the object that the path names now.
-    fn ask_for_a_walk(&self, path: Option<String>) {
+    /// `left` is the object that left the path. When it is old enough
+    /// for a listing to have asked the user about its name, the walk
+    /// is one of everything: that is the walk that withdraws the
+    /// question.
+    fn ask_for_a_walk(&self, path: Option<String>, left: &GdFile) {
+        let made = left.created_time.as_deref().and_then(parse_rfc3339_millis);
+        let asked_about = made.is_some_and(|made| {
+            SystemTime::now()
+                .duration_since(made)
+                .is_ok_and(|age| age > TWIN_GRACE)
+        });
+        let mut state = self.twin_state();
+        state.walk_everything |= asked_about;
         if let Some(path) = path {
-            self.twin_state().walks.insert(path);
+            state.walks.insert(path);
         }
+    }
+
+    /// The objects under `name` in the folder `parent_id` that are in
+    /// the trash.
+    fn list_name_in_the_trash(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<Vec<GdFile>, ProviderError> {
+        let query = format!(
+            "'{}' in parents and name = '{}' and trashed = true",
+            escape_query(parent_id),
+            escape_query(name)
+        );
+        Ok(self
+            .list_whole(&query, DUPLICATE_NAME_PAGE)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|file| file.name == name)
+            .collect())
     }
 
     /// Every object in the folder `parent_id` that is not in the
@@ -913,7 +1007,7 @@ impl GoogleDriveProvider {
             if budget.0 == 0 {
                 break;
             }
-            if let Err(error) = self.check_names(&parent_id, &names, &mut budget) {
+            if let Err(error) = self.check_names(&parent_id, &names, &mut budget, false) {
                 self.a_twin_check_failed(&parent_id, &names, &error);
             }
         }
@@ -1010,24 +1104,30 @@ impl GoogleDriveProvider {
 
     /// Reads `names` in the folder `parent_id` and acts on what the
     /// read says about the create of each.
+    ///
+    /// `before_its_time` is for a read that an upload asks for before
+    /// the check is due ([`Self::settle_the_name_before_a_save`]). Such
+    /// a read can come before Drive shows the object that it made
+    /// first, so it acts only when it finds that object, and leaves
+    /// the record for the check in every other case.
     fn check_names(
         &self,
         parent_id: &str,
         names: &[String],
         budget: &mut Budget,
+        before_its_time: bool,
     ) -> Result<(), ProviderError> {
         let read = self.read_names(parent_id, names, budget)?;
         let mut left: Vec<Left> = Vec::new();
         let mut failed = None;
         for (name, named) in read {
             let place = (parent_id.to_string(), name);
-            let Some((record, text, unverified)) = self.twin_state().made.get(&place).map(|made| {
-                (
-                    made.record.clone(),
-                    made.text.clone(),
-                    made.unverified.clone(),
-                )
-            }) else {
+            let Some((record, text)) = self
+                .twin_state()
+                .made
+                .get(&place)
+                .map(|made| (made.record.clone(), made.text.clone()))
+            else {
                 continue;
             };
             let named = match named {
@@ -1046,24 +1146,29 @@ impl GoogleDriveProvider {
                 .iter()
                 .filter(|object| !is_google_native_non_folder(&object.mime_type))
                 .collect();
-            if let Some((own_id, first_id)) = unverified {
-                // An earlier poll put the object in the trash and
-                // could not read the name again.
-                if shown.iter().any(|object| object.id == first_id) {
-                    let path = self.the_name_is_the_other_object(
-                        parent_id, &place.1, &own_id, &first_id, false,
-                    );
-                    self.ask_for_a_walk(path);
-                } else if let Err(error) = self.put_back(&own_id) {
-                    failed = Some(error);
-                    break;
-                }
-                self.twin_state().end(&place, &text);
+            let verdict = verdict(&record, &shown);
+            if before_its_time && !matches!(verdict, Verdict::IsTheLater { .. }) {
                 continue;
             }
-            match verdict(&record, &shown) {
-                Verdict::Gone | Verdict::KeepsTheName | Verdict::Differs => {
+            match verdict {
+                Verdict::KeepsTheName | Verdict::Differs => {
                     self.twin_state().end(&place, &text);
+                }
+                Verdict::Gone => {
+                    // Not under the name. A removal that did not come
+                    // to its end can have put it in the trash: the
+                    // answer of the request did not come, the read
+                    // after it failed, or the daemon stopped.
+                    if !budget.spend() {
+                        continue;
+                    }
+                    match self.finish_a_removal(&place, &record) {
+                        Ok(()) => self.twin_state().end(&place, &text),
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
                 }
                 Verdict::IsTheLater { own, first } => match record {
                     TwinRecord::NewFile(_) => {
@@ -1107,10 +1212,74 @@ impl GoogleDriveProvider {
         }
     }
 
+    /// The object of the create of `record` is not under its name. When
+    /// it is in the trash with the mark of a later twin, a removal of
+    /// this device put it there and did not come to its end. This is
+    /// that end, with a read of each object: the object stays in the
+    /// trash when it is what the create left and the object that keeps
+    /// the name is there with the same content, and it comes back in
+    /// every other case. An object that left in another way (a person
+    /// removed it, renamed it, or moved it) carries no such mark and
+    /// is left alone.
+    ///
+    /// The record of the check is not ended before this ran, so no
+    /// object stays in the trash on the word of an answer that did not
+    /// come.
+    fn finish_a_removal(&self, place: &Place, record: &TwinRecord) -> Result<(), ProviderError> {
+        let in_the_trash = self.list_name_in_the_trash(&place.0, &place.1)?;
+        let Some(gone) = in_the_trash
+            .iter()
+            .find(|object| record.made(object) && property(object, TWIN_PROPERTY).is_some())
+        else {
+            return Ok(());
+        };
+        // A file that went with other bytes than the create left was
+        // never compared: it comes back, whatever the other object is.
+        if !record.is_the_object(gone) {
+            return self.put_back(&gone.id);
+        }
+        let first_id = property(gone, TWIN_PROPERTY).unwrap_or_default();
+        let first: Option<GdFile> = match self.api_json(
+            "GET",
+            format!("{API_BASE}/files/{first_id}?fields={FILE_FIELDS}"),
+            None,
+        ) {
+            Ok(first) => Some(first),
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let first = first.filter(|first| !first.trashed && first.name == place.1);
+        let stays_out = match (&first, record) {
+            (Some(first), TwinRecord::NewFile(_)) => stands_for(record, first, gone),
+            // A folder went only when a listing showed it empty.
+            (Some(first), TwinRecord::NewFolder(_)) => {
+                first.mime_type == FOLDER_MIME
+                    && self
+                        .list_children(&gone.id)?
+                        .is_some_and(|children| children.is_empty())
+            }
+            (None, _) => false,
+        };
+        if !stays_out {
+            return self.put_back(&gone.id);
+        }
+        let is_a_folder = matches!(record, TwinRecord::NewFolder(_));
+        let path =
+            self.the_name_is_the_other_object(&place.0, &place.1, &gone.id, first_id, is_a_folder);
+        self.ask_for_a_walk(path, gone);
+        Ok(())
+    }
+
     /// Reads the folder `folder_id` again after objects went to the
-    /// trash whose other objects are in it. An object whose other one
-    /// is not there any more comes back: the name would stand for
-    /// nothing. The answer holds the objects that stay in the trash.
+    /// trash whose other objects are in it. An object comes back when
+    /// its other one is not there any more, is in the trash, or holds
+    /// other bytes by now: the name would stand for nothing, or for
+    /// content that was not compared. The answer holds the objects
+    /// that stay in the trash.
+    ///
+    /// A read or a way back that fails leaves the record of the check
+    /// as it is, and the next poll finishes the removal
+    /// ([`Self::finish_a_removal`]).
     fn read_after_taking_out(
         &self,
         folder_id: &str,
@@ -1119,41 +1288,22 @@ impl GoogleDriveProvider {
         if left.is_empty() {
             return Ok(left);
         }
-        let unverified = |provider: &Self, left: &[Left]| {
-            let mut state = provider.twin_state();
-            for one in left {
-                if let Some(made) = state.made.get_mut(&one.place)
-                    && made.text == one.text
-                {
-                    made.unverified = Some((one.own.id.clone(), one.first.id.clone()));
-                }
-            }
-        };
         let names: Vec<String> = left.iter().map(|one| one.place.1.clone()).collect();
         // This read is owed: the budget of the poll does not stop it.
-        let read = match self.read_names(folder_id, &names, &mut Budget(names.len() + 1)) {
-            Ok(read) => read,
-            Err(error) => {
-                unverified(self, &left);
-                return Err(error);
-            }
-        };
+        let read = self.read_names(folder_id, &names, &mut Budget(names.len() + 1))?;
         let mut stay = Vec::new();
-        let mut left = left.into_iter();
-        while let Some(one) = left.next() {
+        for one in left {
             let still_there = matches!(
                 read.get(&one.place.1),
-                Some(Named::Read(named)) if named.iter().any(|object| object.id == one.first.id)
+                Some(Named::Read(named)) if named.iter().any(|object| {
+                    object.id == one.first.id && object.md5_checksum == one.first.md5_checksum
+                })
             );
             if still_there {
                 stay.push(one);
                 continue;
             }
-            if let Err(error) = self.put_back(&one.own.id) {
-                let rest: Vec<Left> = std::iter::once(one).chain(left).collect();
-                unverified(self, &rest);
-                return Err(error);
-            }
+            self.put_back(&one.own.id)?;
             self.twin_state().end(&one.place, &one.text);
         }
         Ok(stay)
@@ -1174,7 +1324,7 @@ impl GoogleDriveProvider {
                 "Two devices made one new file in Google Drive at the same moment, with the same content; the later object went to the trash of Google Drive",
                 &[("file", path.clone().unwrap_or_else(|| one.own.name.clone()))],
             );
-            self.ask_for_a_walk(path);
+            self.ask_for_a_walk(path, &one.own);
             self.twin_state().end(&one.place, &one.text);
         }
         Ok(())
@@ -1184,7 +1334,10 @@ impl GoogleDriveProvider {
     /// into the trash of Drive, with the id of the object that keeps
     /// the name. `own` and `first` are what a list of this poll
     /// showed. The answer of the request is the object as it went: an
-    /// object that was no longer what the list showed comes back.
+    /// object that was no longer what the list showed comes back. An
+    /// answer that does not come, and a way back that fails, leave the
+    /// record of the check as it is: the next poll reads the object
+    /// again ([`Self::finish_a_removal`]).
     fn take_out(&self, own: &GdFile, first: &GdFile) -> Result<TakenOut, ProviderError> {
         {
             let mut state = self.twin_state();
@@ -1514,7 +1667,7 @@ impl GoogleDriveProvider {
             "Two devices made one new folder in Google Drive at the same moment; what the later folder held is in the first one, and the later folder went to the trash of Google Drive",
             &[("folder", path.clone().unwrap_or_else(|| place.1.clone()))],
         );
-        self.ask_for_a_walk(path);
+        self.ask_for_a_walk(path, &gone);
         self.twin_state().end(place, text);
         Ok(Step::Ended)
     }
@@ -1532,7 +1685,8 @@ impl GoogleDriveProvider {
             ],
         );
         // What moved before the merge ended is under the path now.
-        self.ask_for_a_walk(path);
+        // The folder itself stays, so no question about it goes.
+        self.ask_for_a_walk(path, &GdFile::default());
         self.twin_state().end(place, text);
     }
 }

@@ -818,7 +818,9 @@ A move of this device tags the object too, and it writes no content. The provide
 
 Drive lets two objects in one folder have one name, and a create is a lookup of the name followed by the request that makes the object. Two devices that send the same new file, or make the same new folder, in the same moment both find the name free, and both create.
 
-**Which object a name stands for.** The one that Drive made first, by the time that Drive gives an object when it makes it (`createdTime`), and the one with the lower id when both carry one time. Every lookup, every listing, and the changes feed bind a path that way on every device, so the later object reaches no device, and taking it out changes nothing that a device syncs. No request of Vapor sets that time, so the order of two objects never depends on the clock of a device.
+**Which object a name stands for.** The one that Drive made first, by the time that Drive gives an object when it makes it (`createdTime`), and the one with the lower id when both carry one time. One function gives that order to the lookup, the listing, the changes feed, the cloud root, and the check below, on every device. So the later object reaches no device, and taking it out changes nothing that a device syncs. No request of Vapor sets that time, so the order of two objects that Vapor made never depends on the clock of a device.
+
+The program that makes an object can set that time itself, and a desktop client can send the time of the local file. The rule takes the time as the object carries it. An equal object that carries an earlier time keeps the name, and the object of this device leaves. An object that carries a later time leaves the name to the object of this device. No device of Vapor made it, so nobody takes it out, and the listing asks about the name at once.
 
 **The record.** A create leaves a follow-up record with the engine, like the check after an overwrite: the id of the folder, the name, and the hash and the tag of the upload for a file, or a random token for a folder that an upload makes on its way. A folder carries its token as a property (`vaporMade`). The record holds no token of the sign-in. The provider reports it before the request goes out, and ends it at once when Drive refuses the request. A request whose answer did not come can have made the object, so its record stays.
 
@@ -829,7 +831,16 @@ Drive lets two objects in one folder have one name, and a create is a lookup of 
 - Another object keeps the name with other content, or a file meets a folder: both stay, and the listing asks the user about the name, as for any two objects of one name.
 - The own object is not under the name as the create left it (another name, another folder, another tag, other bytes): the check ends.
 
-**What protects the removal.** The device takes out only the object of its own create, and only after a read of the same poll showed both objects with one hash. The answer of the request is the object as it went: when it was no longer what the read showed, it comes back out of the trash. After the removal the name is read again, and the own object comes back when the other one is not there any more. A read that fails removes nothing, and the check runs again at a later poll. An object that an upload of this device writes into is not taken out, and an upload does not start into an object that is taken out at that moment: it is tried again, and its lookup finds the object that keeps the name. Nothing is deleted for good.
+**What protects the removal.** The device takes out only the object of its own create, and only after a read of the same poll showed both objects with one hash. Nothing is deleted for good.
+
+- The answer of the request is the object as it went. When it was no longer what the read showed (other bytes, another name, another folder, another tag), it comes back out of the trash.
+- After the removals of a folder the names are read again. The own object comes back when the other one is gone, is in the trash, or holds other bytes by then.
+- The way back is one request: out of the trash, and the `vaporTwin` property off.
+- A read that fails removes nothing, and the check runs again at a later poll.
+- The record of the check ends only when both reads were made. When the answer of the request did not come, the read after it failed, the way back failed, or the daemon stopped, the record stays. The next poll, or the next start, finds the own object in the trash by its tag and its `vaporTwin` property, reads the object that the property names, and finishes: the own object stays in the trash when it is what the create left and the other object is there with the same content, and it comes back in every other case.
+- An object that an upload of this device writes into is not taken out. An upload does not start into an object that is taken out at that moment: it is tried again, and its lookup finds the object that keeps the name.
+
+**A save before the check.** The user can save a new file again before its check ran. A lookup can have bound the path to the own object before Drive showed the other one, and a save into the own object would be in an object that no device syncs. So an upload whose target is an object of this provider with a check still owed reads the name first. A later twin leaves at once, and the save goes into the object that keeps the name, guarded by the hash of the index row. When Drive shows the own object alone, the upload takes it, and looks at the name one more time before its commit. If another object has the name by then, the upload ends with no write and is tried again.
 
 **Two folders.** The device whose folder Drive made later merges it into the first one. A child whose name is free there moves, with no content written. A file that this device made, with a file of the same hash under its name there, goes to the trash as above. A folder that this device made, against a folder there, is merged the same way. Inside a merge the folder decides, not the time of each file: what is in the folder that stays, stays, and only one device acts. A child with other content there, and a child with a twin there that this device did not make, stay where they are. The own folder goes to the trash when a listing shows it empty, and a listing after that request brings it back when a child came in between. An upload of this device that is on its way into the folder lands there first, and the merge moves its file. A child that another device adds during the merge moves like any other. A folder that keeps a child stays, and the user is asked about its name.
 
@@ -838,19 +849,24 @@ The record of a file waits for the record of the folder that holds it: a merge t
 **What the device itself learns.** After its own object left, the path is the other object:
 
 - The maps of the provider bind the path to the other object at once, and forget the id that left.
-- The changes feed reports the own object in the trash. An object in the trash with the `vaporTwin` property is no removal of its path, on this device and on every other one, also after a restart with the old id restored: the provider drops the binding and asks for a walk.
+- The changes feed reports the own object in the trash. The request that put it there wrote the `vaporTwin` property in the same step, so the entry carries it. An object in the trash with that property is no removal of its path, on this device and on every other one, also after a restart with the old id restored: the provider drops the binding and asks for a walk.
 - The engine learns the id of the object at a path from a listing. The provider reports the path for a walk of the folder that holds it (`FolderMoved`), one change for each folder, when the removals of a burst are done.
+
+An object that carries the property and is not in the trash (a person took it back out by hand) is an object like any other: it is listed, and it syncs. When a person removes it later, the feed entry still carries the property and does not say who removed it. The provider reports the path for a walk, and the walk finds no object under the name: the deletion goes on from there, by the evidence of the sync index.
+
+Drive empties its trash after 30 days, and the feed then gives the id of the object and nothing else. A device whose index row still holds that id gets the removal of the path. The engine asks Drive for the path before it removes a local file, and only a lookup that answers "no object" confirms a deletion: it finds the object that keeps the name, and removes nothing.
 
 **A listing while the pair is young.** Two files with one hash that both carry the tag of an upload, or two folders that both carry a token, give no question and no warning for 10 minutes after Drive made the later one: its device still takes it out. The check runs at the first poll after the create, and 10 minutes are ten polls at the slowest cadence. After that, and for every other pair at once, the listing asks.
 
+A burst that takes longer, or a device that was away, leaves pairs that are older than that when their turn comes, and a listing can have asked about them. A question about a name goes when a walk of everything finds one object under the name. So when an object leaves that was older than the 10 minutes, the walk that the provider asks for is one of everything, and the question goes with it.
+
 **Cost.** A create costs what it cost before: the lookups of its path and the request that makes the object. The check adds one listing for all the creates of one folder that one poll finds due, and nothing more when the name has one object. A removal is one request, and the removals of one folder in one poll share the listing after them. A poll starts 8 requests here at most, the number that the check after an overwrite has, and the listing that a removal owes comes on top. A burst is worked off over several polls.
 
-**A stop of the daemon.** The engine stores the record with the tick, and the next start hands it back. The check runs from its start: an object that left before the stop is not under the name, and the check ends with no request that writes. A merge lists its folder again and goes on.
+**A stop of the daemon.** The engine stores the record with the tick, and the next start hands it back. The check runs from its start. An object that a removal of the earlier run put in the trash is found there and read again, as above, so a stop between the request and its reads leaves no object in the trash that was not compared. A merge lists its folder again and goes on.
 
 **What the check cannot do.**
 
 - A daemon that is killed in the tick of the create has stored no record. A pair that this create made stays, and the listing asks about the name after the 10 minutes.
-- A daemon that stops between the removal and the read after it does not make that read. When the other object left in that same moment, both are in the trash of Drive.
 - The cloud root itself is made with no record: two devices that make it at the same moment make two.
 - What stays open is in `docs/tasks/core.md`.
 

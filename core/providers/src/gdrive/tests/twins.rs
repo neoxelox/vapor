@@ -1,12 +1,19 @@
 //! One object for a name that two devices made at the same moment
 //! (`gdrive::twins`), over the scripted transport.
 
+use std::sync::LazyLock;
+
 use super::*;
 use crate::http::HttpRequest;
 
-/// Two times that Drive gives two objects, one second apart.
-const FIRST: &str = "2026-11-29T10:00:00.000Z";
-const LATER: &str = "2026-11-29T10:00:01.000Z";
+/// Two times that Drive gives two objects, a minute apart and both
+/// of the last minutes: such a pair is young, whatever the day of the
+/// run.
+static FIRST: LazyLock<String> = LazyLock::new(|| made_ago(120));
+static LATER: LazyLock<String> = LazyLock::new(|| made_ago(60));
+/// A time long before those: an object of that time is one that a
+/// listing can have asked the user about.
+static LONG_AGO: LazyLock<String> = LazyLock::new(|| made_ago(86_400));
 const ROOT: &str = "root-folder";
 
 /// A provider whose checks run at the first poll after a create.
@@ -209,9 +216,9 @@ fn two_devices_that_make_one_new_file_end_with_one_object() {
     // The object that Drive made first keeps the name, whatever the
     // ids are. With one time for both, the lower id keeps it.
     for (own_id, their_id, own_made, their_made) in [
-        ("x-own", "a-theirs", LATER, FIRST),
-        ("a-own", "x-theirs", LATER, FIRST),
-        ("x-own", "a-theirs", FIRST, FIRST),
+        ("x-own", "a-theirs", &LATER, &FIRST),
+        ("a-own", "x-theirs", &LATER, &FIRST),
+        ("x-own", "a-theirs", &FIRST, &FIRST),
     ] {
         let transport = Arc::new(ScriptedHttpTransport::new());
         let (provider, stored) = after_a_create(&transport, own_id);
@@ -292,8 +299,8 @@ fn two_devices_that_make_one_new_file_end_with_one_object() {
 #[test]
 fn the_device_of_the_object_that_drive_made_first_removes_nothing() {
     for (own_id, their_id, own_made, their_made) in [
-        ("x-own", "a-theirs", FIRST, LATER),
-        ("a-own", "x-theirs", FIRST, FIRST),
+        ("x-own", "a-theirs", &FIRST, &LATER),
+        ("a-own", "x-theirs", &FIRST, &FIRST),
     ] {
         let transport = Arc::new(ScriptedHttpTransport::new());
         let (provider, stored) = after_a_create(&transport, own_id);
@@ -325,9 +332,9 @@ fn two_objects_with_other_content_stay_and_the_user_is_asked() {
         ROOT,
         b"other bytes",
         "dev-y-op7",
-        FIRST,
+        &FIRST,
     );
-    let both = listed(&[own("x-own", LATER), other]);
+    let both = listed(&[own("x-own", &LATER), other]);
 
     // One read, and no request after it.
     let changes = poll(&provider, &transport, &[ok(both.clone())], "", &[]);
@@ -357,8 +364,8 @@ fn a_file_against_a_folder_of_its_name_is_not_taken_out() {
         &provider,
         &transport,
         &[ok(listed(&[
-            own("x-own", LATER),
-            folder("a-theirs", "n.txt", ROOT, "token-y", FIRST),
+            own("x-own", &LATER),
+            folder("a-theirs", "n.txt", ROOT, "token-y", &FIRST),
         ]))],
         "",
         &[],
@@ -372,26 +379,36 @@ fn an_object_that_changed_since_its_create_is_not_taken_out() {
     // A later upload of this device wrote the object again (another
     // tag), a move tagged it, or it holds other bytes: it is not the
     // object of the create any more.
-    let written_again = file("x-own", "n.txt", ROOT, b"same bytes", "dev-x-op2", LATER);
-    let other_bytes = file("x-own", "n.txt", ROOT, b"edited", "dev-x-op1", LATER);
+    let written_again = file("x-own", "n.txt", ROOT, b"same bytes", "dev-x-op2", &LATER);
+    let other_bytes = file("x-own", "n.txt", ROOT, b"edited", "dev-x-op1", &LATER);
     let moved = format!(
         r#"{{"id":"x-own","name":"n.txt","mimeType":"text/plain","size":"10","md5Checksum":"{}",
-            "parents":["{ROOT}"],"createdTime":"{LATER}",
+            "parents":["{ROOT}"],"createdTime":"{}",
             "appProperties":{{"vaporOpId":"dev-x-op1","vaporMoved":"{}"}}}}"#,
         md5_hex_of_bytes(b"same bytes"),
+        *LATER,
         moved_mark("dev-x-op1")
     );
     for own_now in [written_again, other_bytes, moved] {
         let transport = Arc::new(ScriptedHttpTransport::new());
         let (provider, stored) = after_a_create(&transport, "x-own");
+        let before = transport.recorded_requests().len();
         let changes = poll(
             &provider,
             &transport,
-            &[ok(listed(&[own_now, theirs("a-theirs", FIRST)]))],
+            &[
+                ok(listed(&[own_now, theirs("a-theirs", &FIRST)])),
+                // The object of the create is not under the name, and
+                // not in the trash by a removal of this device either.
+                ok(nothing_listed()),
+            ],
             "",
             &[],
         );
         assert!(changes.is_empty());
+        let sent = requests_from(&transport, before);
+        assert!(sent[1].url.contains("trashed%20%3D%20true"));
+        assert!(sent.iter().all(|request| request.method == "GET"));
         assert!(stored_after(&provider, stored).is_empty());
     }
 }
@@ -417,7 +434,7 @@ fn one_writer_pays_one_listing_for_the_creates_of_one_folder() {
 
     // Its check: one read of the name, and the read of the feed.
     let before = transport.recorded_requests().len();
-    let alone = file("id-one", "one.txt", ROOT, b"1", "dev-x-op1", FIRST);
+    let alone = file("id-one", "one.txt", ROOT, b"1", "dev-x-op1", &FIRST);
     assert!(poll(&provider, &transport, &[ok(listed(&[alone]))], "", &[]).is_empty());
     let sent = requests_from(&transport, before);
     assert!(sent[0].url.contains("name%20%3D%20%27one.txt%27"));
@@ -439,7 +456,7 @@ fn one_writer_pays_one_listing_for_the_creates_of_one_folder() {
             &id,
             &[nothing_listed()],
         );
-        objects.push(file(&id, name, ROOT, name.as_bytes(), &op_id, FIRST));
+        objects.push(file(&id, name, ROOT, name.as_bytes(), &op_id, &FIRST));
     }
     let stored = stored_after(&provider, Vec::new());
     let before = transport.recorded_requests().len();
@@ -472,7 +489,7 @@ fn a_folder_that_no_page_holds_is_read_name_by_name() {
             name,
             &[nothing_listed()],
         );
-        objects.push(file(name, name, ROOT, name.as_bytes(), &op_id, FIRST));
+        objects.push(file(name, name, ROOT, name.as_bytes(), &op_id, &FIRST));
     }
     let stored = stored_after(&provider, Vec::new());
     let first_page = format!(
@@ -498,7 +515,7 @@ fn a_folder_that_no_page_holds_is_read_name_by_name() {
 fn a_read_that_fails_takes_nothing_out_and_the_check_runs_again() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, stored) = after_a_create(&transport, "x-own");
-    let both = listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)]);
+    let both = listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)]);
 
     // The read of the name fails.
     let before = transport.recorded_requests().len();
@@ -533,7 +550,7 @@ fn a_read_that_fails_takes_nothing_out_and_the_check_runs_again() {
         &[
             ok(both),
             ok(own_in_the_trash("x-own", "a-theirs")),
-            ok(listed(&[theirs("a-theirs", FIRST)])),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
         ],
         "",
         &[],
@@ -558,7 +575,7 @@ fn an_object_that_changed_between_the_read_and_the_removal_comes_back() {
         &provider,
         &transport,
         &[
-            ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(went_with_other_bytes),
             ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
         ],
@@ -585,7 +602,7 @@ fn an_object_whose_other_one_is_gone_after_the_removal_comes_back() {
         &provider,
         &transport,
         &[
-            ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(own_in_the_trash("x-own", "a-theirs")),
             // The name again: the other object went to the trash in
             // that moment.
@@ -611,7 +628,7 @@ fn a_read_after_the_removal_that_fails_is_made_at_the_next_poll() {
             &provider,
             &transport,
             &[
-                ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+                ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
                 ok(own_in_the_trash("x-own", "a-theirs")),
                 (500, String::new()),
             ],
@@ -622,12 +639,18 @@ fn a_read_after_the_removal_that_fails_is_made_at_the_next_poll() {
         let stored = stored_after(&provider, stored);
         assert_eq!(stored.len(), 1, "the read is still owed");
 
+        // The next poll finds the own object in the trash with its
+        // mark, and reads the object that the mark names.
         let before = transport.recorded_requests().len();
         if other_is_there {
             let changes = poll(
                 &provider,
                 &transport,
-                &[ok(listed(&[theirs("a-theirs", FIRST)]))],
+                &[
+                    ok(listed(&[theirs("a-theirs", &FIRST)])),
+                    ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+                    ok(theirs("a-theirs", &FIRST)),
+                ],
                 "",
                 &[],
             );
@@ -635,12 +658,16 @@ fn a_read_after_the_removal_that_fails_is_made_at_the_next_poll() {
                 changes,
                 vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
             );
+            let sent = requests_from(&transport, before);
+            assert!(sent[2].url.contains("/files/a-theirs?"));
         } else {
             let changes = poll(
                 &provider,
                 &transport,
                 &[
                     ok(nothing_listed()),
+                    ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+                    (404, String::new()),
                     ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
                 ],
                 "",
@@ -648,40 +675,218 @@ fn a_read_after_the_removal_that_fails_is_made_at_the_next_poll() {
             );
             assert!(changes.is_empty());
             let sent = requests_from(&transport, before);
-            assert_eq!(body_of(&sent[1])["trashed"], false);
+            assert!(sent[3].url.contains("/files/x-own?"));
+            assert_eq!(body_of(&sent[3])["trashed"], false);
         }
         assert!(stored_after(&provider, stored).is_empty());
     }
 }
 
 #[test]
-fn an_upload_into_the_later_object_and_its_removal_never_run_at_the_same_time() {
+fn a_removal_whose_answer_did_not_come_is_finished_by_a_read_of_the_object() {
+    // The request that puts the own object in the trash can land with
+    // no answer. Its answer is the check of the object as it went, so
+    // the record of the check stays, and the next poll reads the
+    // object in the trash.
+    for went_as_listed in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, stored) = after_a_create(&transport, "x-own");
+        transport.push_response(
+            200,
+            listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)]),
+        );
+        transport.push_transport_error("the connection broke");
+        transport.push_response(200, r#"{"newStartPageToken":"next","changes":[]}"#);
+        provider.poll_changes(Some("token"), 100).expect("poll");
+        let stored = stored_after(&provider, stored);
+        assert_eq!(stored.len(), 1, "no answer was compared: the check stays");
+
+        let before = transport.recorded_requests().len();
+        if went_as_listed {
+            let changes = poll(
+                &provider,
+                &transport,
+                &[
+                    ok(listed(&[theirs("a-theirs", &FIRST)])),
+                    ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+                    ok(theirs("a-theirs", &FIRST)),
+                ],
+                "",
+                &[],
+            );
+            assert_eq!(
+                changes,
+                vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+            );
+            assert!(
+                requests_from(&transport, before)
+                    .iter()
+                    .all(|request| request.method == "GET"),
+                "the object stays in the trash, and nothing more is written"
+            );
+        } else {
+            // Another program wrote the object before the request
+            // landed. It went with bytes that nobody compared, and the
+            // mark hides it from every device: it comes back.
+            let went_with_other_bytes =
+                file_in_the_trash("x-own", "n.txt", ROOT, b"an edit", "dev-x-op1", "a-theirs");
+            let changes = poll(
+                &provider,
+                &transport,
+                &[
+                    ok(listed(&[theirs("a-theirs", &FIRST)])),
+                    ok(listed(&[went_with_other_bytes])),
+                    ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+                ],
+                "",
+                &[],
+            );
+            assert!(changes.is_empty());
+            let sent = requests_from(&transport, before);
+            assert!(sent[2].url.contains("/files/x-own?"));
+            assert_eq!(
+                body_of(&sent[2]),
+                serde_json::json!({"trashed": false, "appProperties": {"vaporTwin": null}}),
+                "out of the trash and the mark off, in one request"
+            );
+        }
+        assert!(stored_after(&provider, stored).is_empty());
+    }
+}
+
+#[test]
+fn a_way_back_that_fails_one_time_is_tried_again() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, stored) = after_a_create(&transport, "x-own");
-    let both = listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)]);
+    let went_with_other_bytes =
+        file_in_the_trash("x-own", "n.txt", ROOT, b"an edit", "dev-x-op1", "a-theirs");
+    // The object went with other bytes than the list showed, and the
+    // request that takes it back out of the trash fails.
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
+            ok(went_with_other_bytes.clone()),
+            (500, String::new()),
+        ],
+        "",
+        &[],
+    );
+    assert!(changes.is_empty());
+    let stored = stored_after(&provider, stored);
+    assert_eq!(
+        stored.len(),
+        1,
+        "the object is in the trash: the check stays"
+    );
 
-    // The maps of the provider hold the own object for the path: a
-    // lookup bound it before Drive showed the other one.
-    transport.push_response(200, listed(&[own("x-own", LATER)]));
+    // The next poll finds it there and takes it back.
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+            ok(listed(&[went_with_other_bytes])),
+            ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+        ],
+        "",
+        &[],
+    );
+    assert!(changes.is_empty());
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent[2].method, "PATCH");
+    assert_eq!(body_of(&sent[2])["trashed"], false);
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn an_object_whose_other_one_holds_other_bytes_after_the_removal_comes_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    let written_since = file(
+        "a-theirs",
+        "n.txt",
+        ROOT,
+        b"a newer save",
+        "dev-y-op8",
+        &FIRST,
+    );
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            // The name again: the other object was written in that
+            // moment. What it holds now was not compared.
+            ok(listed(&[written_since])),
+            ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+        ],
+        "",
+        &[],
+    );
+    assert!(changes.is_empty());
+    let sent = requests_from(&transport, before);
+    assert!(sent[3].url.contains("/files/x-own?"));
+    assert_eq!(body_of(&sent[3])["trashed"], false);
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+/// The next save of this device over the object `x-own`, which the
+/// maps of the provider hold for `n.txt`. `name_now` is what Drive
+/// shows under the name when the upload asks.
+fn save_again(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    answers: &[String],
+) -> Result<Box<dyn TransferSession>, ProviderError> {
+    for answer in answers {
+        transport.push_response(200, answer.clone());
+    }
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"a newer save").expect("seed");
+    provider.begin_upload(UploadRequest {
+        local_source: source,
+        remote_path: RemotePath::new("n.txt").expect("path"),
+        op_id: "dev-x-op2".to_string(),
+        precondition: RemotePrecondition::HashEquals(md5_hex_of_bytes(b"same bytes")),
+    })
+}
+
+/// A provider whose maps hold its own new object for `n.txt`: a lookup
+/// bound it before Drive showed any other one.
+fn after_a_create_and_a_lookup(
+    transport: &Arc<ScriptedHttpTransport>,
+) -> (GoogleDriveProvider, Vec<String>) {
+    let (provider, stored) = after_a_create(transport, "x-own");
+    transport.push_response(200, listed(&[own("x-own", &LATER)]));
     provider
         .stat(&RemotePath::new("n.txt").expect("path"))
         .expect("stat")
         .expect("present");
-    // The next save of this device writes over that object.
-    transport.push_response(200, own("x-own", LATER));
-    let scratch = tempfile::TempDir::new().expect("scratch");
-    let source = scratch.path().join("source");
-    std::fs::write(&source, b"a newer save").expect("seed");
-    let session = provider
-        .begin_upload(UploadRequest {
-            local_source: source,
-            remote_path: RemotePath::new("n.txt").expect("path"),
-            op_id: "dev-x-op2".to_string(),
-            precondition: RemotePrecondition::HashEquals(md5_hex_of_bytes(b"same bytes")),
-        })
-        .expect("session");
+    (provider, stored)
+}
+
+#[test]
+fn an_upload_into_the_later_object_and_its_removal_never_run_at_the_same_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create_and_a_lookup(&transport);
+    // The next save of this device writes over that object: Drive
+    // shows it alone under the name when the upload asks.
+    let alone = listed(&[own("x-own", &LATER)]);
+    let session = save_again(
+        &provider,
+        &transport,
+        &[own("x-own", &LATER), alone.clone(), alone],
+    )
+    .expect("session");
 
     // While that upload is on its way, the object stays.
+    let both = listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)]);
     let before = transport.recorded_requests().len();
     assert!(poll(&provider, &transport, &[ok(both)], "", &[]).is_empty());
     assert!(
@@ -699,9 +904,9 @@ fn an_upload_into_the_later_object_and_its_removal_never_run_at_the_same_time() 
         &provider,
         &transport,
         &[
-            ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(own_in_the_trash("x-own", "a-theirs")),
-            ok(listed(&[theirs("a-theirs", FIRST)])),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
         ],
         "",
         &[],
@@ -711,6 +916,101 @@ fn an_upload_into_the_later_object_and_its_removal_never_run_at_the_same_time() 
         vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn a_save_before_the_check_writes_over_the_object_that_keeps_the_name() {
+    // The user saves the file again before the check of its create
+    // ran, and another device made the name first. A save into the own
+    // object would be in an object that no device syncs. The upload
+    // settles the name first: the own object leaves, and the save goes
+    // into the one that keeps the name.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create_and_a_lookup(&transport);
+    let before = transport.recorded_requests().len();
+    let mut session = save_again(
+        &provider,
+        &transport,
+        &[
+            // The lookup of the path: the object that the maps hold.
+            own("x-own", &LATER),
+            // The name: two objects with one content.
+            listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)]),
+            own_in_the_trash("x-own", "a-theirs"),
+            listed(&[theirs("a-theirs", &FIRST)]),
+            // The object that the name stands for now.
+            listed(&[theirs("a-theirs", &FIRST)]),
+        ],
+    )
+    .expect("session");
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent[2].method, "PATCH");
+    assert_eq!(body_of(&sent[2])["trashed"], true);
+    assert!(
+        stored_after(&provider, stored).is_empty(),
+        "the check of the create ended with the removal"
+    );
+
+    // The save: the look before the commit, then the commit, both at
+    // the object that keeps the name.
+    transport.push_response(200, theirs("a-theirs", &FIRST));
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"a-theirs","md5Checksum":"{}"}}"#,
+            md5_hex_of_bytes(b"a newer save")
+        ),
+    );
+    let before = transport.recorded_requests().len();
+    match session.step(u64::MAX).expect("step") {
+        TransferStep::Completed(outcome) => {
+            assert_eq!(outcome.remote_id.as_deref(), Some("a-theirs"))
+        }
+        other => panic!("a small upload ends in one step, got {other:?}"),
+    }
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].url.contains("/files/a-theirs?uploadType=multipart"));
+}
+
+#[test]
+fn a_save_into_a_new_object_looks_at_its_name_again_before_the_commit() {
+    // Drive shows the own object alone when the upload begins, so the
+    // upload takes it as its target. Before the commit it looks again:
+    // by then Drive shows the object that another device made first.
+    // The upload ends with no write, and the next try settles the
+    // name.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create_and_a_lookup(&transport);
+    let alone = listed(&[own("x-own", &LATER)]);
+    let mut session = save_again(
+        &provider,
+        &transport,
+        &[own("x-own", &LATER), alone.clone(), alone],
+    )
+    .expect("session");
+    transport.push_response(
+        200,
+        listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)]),
+    );
+    let before = transport.recorded_requests().len();
+    let error = session
+        .step(u64::MAX)
+        .expect_err("the name is another object");
+    assert_eq!(
+        error.kind,
+        ProviderErrorKind::Transient,
+        "the upload is tried again, and no conflict copy is made"
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 1, "no byte was written");
+    assert_eq!(sent[0].method, "GET");
+    drop(session);
+    assert_eq!(
+        stored_after(&provider, stored).len(),
+        1,
+        "the check of the create is still owed"
+    );
 }
 
 #[test]
@@ -726,7 +1026,7 @@ fn a_burst_is_worked_off_poll_by_poll_and_the_engine_walks_the_folder_one_time()
             ROOT,
             name.as_bytes(),
             &op_id(name),
-            LATER,
+            &LATER,
         )
     };
     let theirs = |name: &str| {
@@ -736,7 +1036,7 @@ fn a_burst_is_worked_off_poll_by_poll_and_the_engine_walks_the_folder_one_time()
             ROOT,
             name.as_bytes(),
             "dev-y-op",
-            FIRST,
+            &FIRST,
         )
     };
     let gone = |name: &str| {
@@ -860,9 +1160,9 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
         &provider,
         &transport,
         &[
-            ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(own_in_the_trash("x-own", "a-theirs")),
-            ok(listed(&[theirs("a-theirs", FIRST)])),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
         ],
         "",
         &[],
@@ -892,9 +1192,9 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start() {
         &provider,
         &transport,
         &[
-            ok(listed(&[own("x-own", LATER), theirs("a-theirs", FIRST)])),
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(own_in_the_trash("x-own", "a-theirs")),
-            ok(listed(&[theirs("a-theirs", FIRST)])),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
         ],
         "",
         &[],
@@ -907,24 +1207,56 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start() {
     assert!(stored_after(&provider, stored.clone()).is_empty());
     drop(provider);
 
-    // A daemon that stopped after the removal and before it stored the
-    // end of the record does the check again: the own object is not
-    // under the name any more, and nothing is written.
+    // A daemon that stopped after the removal, before it compared the
+    // answer or stored the end of the record, finishes the removal:
+    // it reads the own object in the trash and the object that keeps
+    // the name, and writes nothing.
     let provider = provider_after_a_stop(&transport, &stored);
     let before = transport.recorded_requests().len();
     let changes = poll(
         &provider,
         &transport,
-        &[ok(listed(&[theirs("a-theirs", FIRST)]))],
+        &[
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+            ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+            ok(theirs("a-theirs", &FIRST)),
+        ],
         "",
         &[],
     );
-    assert!(changes.is_empty());
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
     assert!(
         requests_from(&transport, before)
             .iter()
             .all(|request| request.method == "GET")
     );
+    assert!(stored_after(&provider, stored.clone()).is_empty());
+    drop(provider);
+
+    // The same stop, and the other object left in that moment: the
+    // own object comes back.
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    let other_in_the_trash =
+        theirs("a-theirs", &FIRST).replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(nothing_listed()),
+            ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+            ok(other_in_the_trash),
+            ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+        ],
+        "",
+        &[],
+    );
+    assert!(changes.is_empty());
+    let sent = requests_from(&transport, before);
+    assert_eq!(body_of(&sent[3])["trashed"], false);
     assert!(stored_after(&provider, stored).is_empty());
 }
 
@@ -984,7 +1316,7 @@ fn after_a_restart_the_object_in_the_trash_is_no_removal_of_its_path() {
         "a walk of the folder, and never the removal of the path"
     );
     // The next lookup of the path finds the object that keeps the name.
-    transport.push_response(200, listed(&[theirs("a-theirs", FIRST)]));
+    transport.push_response(200, listed(&[theirs("a-theirs", &FIRST)]));
     let stat = provider
         .stat(&RemotePath::new("n.txt").expect("path"))
         .expect("stat")
@@ -1009,8 +1341,8 @@ fn after_a_restart_the_object_in_the_trash_is_no_removal_of_its_path() {
 fn the_name_stands_for_the_object_that_drive_made_first() {
     // The later object has the lower id: the time decides, in a
     // lookup, in a listing, and in the feed.
-    let first = file("z-first", "n.txt", ROOT, b"one", "dev-y-op1", FIRST);
-    let later = file("a-later", "n.txt", ROOT, b"two", "dev-x-op1", LATER);
+    let first = file("z-first", "n.txt", ROOT, b"one", "dev-y-op1", &FIRST);
+    let later = file("a-later", "n.txt", ROOT, b"two", "dev-x-op1", &LATER);
     for both in [
         listed(&[first.clone(), later.clone()]),
         listed(&[later.clone(), first.clone()]),
@@ -1250,7 +1582,7 @@ fn after_a_new_folder(
         "dev-x-op2",
         "xz",
         &[
-            listed(&[folder("fx", "docs", ROOT, &token, LATER)]),
+            listed(&[folder("fx", "docs", ROOT, &token, &LATER)]),
             nothing_listed(),
         ],
     );
@@ -1260,21 +1592,21 @@ fn after_a_new_folder(
 }
 
 fn own_a() -> String {
-    file("xa", "a.txt", "fx", b"content of a", "dev-x-op1", LATER)
+    file("xa", "a.txt", "fx", b"content of a", "dev-x-op1", &LATER)
 }
 
 fn own_z() -> String {
-    file("xz", "z.txt", "fx", b"content of z", "dev-x-op2", LATER)
+    file("xz", "z.txt", "fx", b"content of z", "dev-x-op2", &LATER)
 }
 
 fn their_a() -> String {
-    file("ya", "a.txt", "fy", b"content of a", "dev-y-op1", FIRST)
+    file("ya", "a.txt", "fy", b"content of a", "dev-y-op1", &FIRST)
 }
 
 fn two_folders(token: &str) -> String {
     listed(&[
-        folder("fx", "docs", ROOT, token, LATER),
-        folder("fy", "docs", ROOT, "token-y", FIRST),
+        folder("fx", "docs", ROOT, token, &LATER),
+        folder("fy", "docs", ROOT, "token-y", &FIRST),
     ])
 }
 
@@ -1370,10 +1702,10 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
         "dev-x-op3",
         "xn",
         &[
-            listed(&[folder("fy", "docs", ROOT, "token-y", FIRST)]),
+            listed(&[folder("fy", "docs", ROOT, "token-y", &FIRST)]),
             nothing_listed(),
             // The folder is confirmed before the upload goes into it.
-            listed(&[folder("fy", "docs", ROOT, "token-y", FIRST)]),
+            listed(&[folder("fy", "docs", ROOT, "token-y", &FIRST)]),
         ],
     );
     let sent = requests_from(&transport, before);
@@ -1387,8 +1719,8 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
         &provider,
         &transport,
         &[ok(listed(&[
-            file("xz", "z.txt", "fy", b"content of z", "dev-x-op2", LATER),
-            file("xn", "new.txt", "fy", b"new", "dev-x-op3", LATER),
+            file("xz", "z.txt", "fy", b"content of z", "dev-x-op2", &LATER),
+            file("xn", "new.txt", "fy", b"new", "dev-x-op3", &LATER),
         ]))],
         &format!(
             r#"{{"fileId":"fx","file":{}}},{{"fileId":"xa","file":{}}}"#,
@@ -1408,7 +1740,7 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
 fn a_child_with_other_content_stays_and_its_folder_with_it() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, token, stored) = after_a_new_folder(&transport);
-    let their_other_a = file("ya", "a.txt", "fy", b"other content", "dev-y-op1", FIRST);
+    let their_other_a = file("ya", "a.txt", "fy", b"other content", "dev-y-op1", &FIRST);
     let before = transport.recorded_requests().len();
     let changes = poll(
         &provider,
@@ -1456,7 +1788,7 @@ fn a_child_with_other_content_stays_and_its_folder_with_it() {
                 "fy",
                 b"content of z",
                 "dev-x-op2",
-                LATER,
+                &LATER,
             )])),
         ],
         "",
@@ -1472,8 +1804,8 @@ fn a_child_that_this_device_did_not_make_is_never_put_in_the_trash() {
     let (provider, token, _stored) = after_a_new_folder(&transport);
     // Another device put `b.txt` into the own folder, and the folder
     // that stays holds a `b.txt` with the same content.
-    let foreign = file("zb", "b.txt", "fx", b"content of b", "dev-z-op1", LATER);
-    let there = file("yb", "b.txt", "fy", b"content of b", "dev-y-op2", FIRST);
+    let foreign = file("zb", "b.txt", "fx", b"content of b", "dev-z-op1", &LATER);
+    let there = file("yb", "b.txt", "fy", b"content of b", "dev-y-op2", &FIRST);
     let before = transport.recorded_requests().len();
     poll(
         &provider,
@@ -1500,7 +1832,7 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
     // is listed, and it moves like any other.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, token, _stored) = after_a_new_folder(&transport);
-    let late = file("yl", "late.txt", "fx", b"late", "dev-y-op9", LATER);
+    let late = file("yl", "late.txt", "fx", b"late", "dev-y-op9", &LATER);
     let before = transport.recorded_requests().len();
     let changes = poll(
         &provider,
@@ -1571,7 +1903,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     let (provider, token, _stored) = after_a_new_folder(&transport);
     // An upload of this device took the id of the own folder for its
     // new file, and has not sent the file yet.
-    transport.push_response(200, listed(&[folder("fx", "docs", ROOT, &token, LATER)]));
+    transport.push_response(200, listed(&[folder("fx", "docs", ROOT, &token, &LATER)]));
     transport.push_response(200, nothing_listed());
     let scratch = tempfile::TempDir::new().expect("scratch");
     let source = scratch.path().join("source");
@@ -1611,7 +1943,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
 
     // Now the merge runs, and the file of that upload moves with the
     // others.
-    let own_w = file("xw", "w.txt", "fx", b"on its way", "dev-x-op5", LATER);
+    let own_w = file("xw", "w.txt", "fx", b"on its way", "dev-x-op5", &LATER);
     let before = transport.recorded_requests().len();
     let changes = poll(
         &provider,
@@ -1670,10 +2002,10 @@ fn a_folder_inside_the_later_folder_is_merged_the_same_way() {
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 3);
 
-    let own_sub = folder("sx", "sub", "fx", &sub_token, LATER);
-    let their_sub = folder("sy", "sub", "fy", "token-sy", FIRST);
-    let own_a = file("xa", "a.txt", "sx", b"content of a", "dev-x-op1", LATER);
-    let their_a = file("ya", "a.txt", "sy", b"content of a", "dev-y-op1", FIRST);
+    let own_sub = folder("sx", "sub", "fx", &sub_token, &LATER);
+    let their_sub = folder("sy", "sub", "fy", "token-sy", &FIRST);
+    let own_a = file("xa", "a.txt", "sx", b"content of a", "dev-x-op1", &LATER);
+    let their_a = file("ya", "a.txt", "sy", b"content of a", "dev-y-op1", &FIRST);
     let trashed = |id: &str, name: &str, parent: &str, token: &str, twin: &str| {
         format!(
             r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder",
@@ -1772,4 +2104,337 @@ fn a_merge_that_a_stopped_daemon_left_goes_on_after_the_start() {
     );
     let stored = stored_after(&provider, stored);
     assert_eq!(stored.len(), 1, "the file that moved: {stored:?}");
+}
+
+#[test]
+fn a_removal_that_a_stopped_daemon_left_for_a_folder_is_finished_after_the_start() {
+    for came_in in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let (provider, token, stored) = after_a_new_folder(&transport);
+        drop(provider);
+        // The daemon stopped after the own folder went to the trash,
+        // before the listing after that request.
+        let provider = provider_after_a_stop(&transport, &stored);
+        check_at_the_next_poll(&provider);
+        let first_folder = folder("fy", "docs", ROOT, "token-y", &FIRST);
+        let before = transport.recorded_requests().len();
+        if came_in {
+            let late = file("yl", "late.txt", "fx", b"late", "dev-y-op9", &LATER);
+            poll(
+                &provider,
+                &transport,
+                &[
+                    ok(listed(std::slice::from_ref(&first_folder))),
+                    ok(listed(&[folder_in_the_trash(&token)])),
+                    ok(first_folder),
+                    // Something came into the folder: it comes back.
+                    ok(listed(&[late])),
+                    ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+                ],
+                "",
+                &[],
+            );
+            let sent = requests_from(&transport, before);
+            assert!(sent[4].url.contains("/files/fx?"));
+            assert_eq!(body_of(&sent[4])["trashed"], false);
+        } else {
+            let changes = poll(
+                &provider,
+                &transport,
+                &[
+                    ok(listed(std::slice::from_ref(&first_folder))),
+                    ok(listed(&[folder_in_the_trash(&token)])),
+                    ok(first_folder),
+                    ok(nothing_listed()),
+                ],
+                "",
+                &[],
+            );
+            assert!(
+                requests_from(&transport, before)
+                    .iter()
+                    .all(|request| request.method == "GET")
+            );
+            // The checks of the two files run in a later poll, so the
+            // walk is asked for at once.
+            assert_eq!(
+                changes,
+                vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+            );
+        }
+    }
+}
+
+#[test]
+fn an_object_that_the_user_was_asked_about_leaves_and_the_engine_walks_everything() {
+    // The device of the later object was away for a day. A listing on
+    // another device asked the user about the name by then. A walk of
+    // everything is the one that withdraws such a question, so that is
+    // the walk the provider asks for.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    let older = made_ago(86_400 + 60);
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[
+                own("x-own", &LONG_AGO),
+                theirs("a-theirs", &older),
+            ])),
+            ok(own_in_the_trash("x-own", "a-theirs").replace(
+                r#""trashed":true"#,
+                &format!(r#""trashed":true,"createdTime":"{}""#, *LONG_AGO),
+            )),
+            ok(listed(&[theirs("a-theirs", &older)])),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
+        "the root as the path: the engine walks everything"
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn an_object_with_the_mark_that_is_not_in_the_trash_is_an_object_like_any_other() {
+    // The owner took the object back out of the trash of Drive by
+    // hand. It still carries the mark, and it is alone under its name.
+    let marked = own_in_the_trash("x-own", "a-theirs").replace(r#""trashed":true,"#, "");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, listed(std::slice::from_ref(&marked)));
+    let entries = provider.enumerate(&RemotePath::root()).expect("enumerate");
+    assert_eq!(entries.len(), 1, "it is listed and syncs");
+    assert_eq!(entries[0].id.as_deref(), Some("x-own"));
+    let changes = poll(
+        &provider,
+        &transport,
+        &[],
+        &format!(r#"{{"fileId":"x-own","file":{marked}}}"#),
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::CreatedOrModified)],
+        "a change of it is a change of its path"
+    );
+
+    // A person removes it later. The mark is still on it, so the feed
+    // entry does not say who removed it. The path is not reported as
+    // removed, and it is not passed over either: the engine walks the
+    // folder, finds no object under the name, and the deletion goes on
+    // from there.
+    let changes = poll(
+        &provider,
+        &transport,
+        &[],
+        &format!(
+            r#"{{"fileId":"x-own","file":{}}}"#,
+            own_in_the_trash("x-own", "a-theirs")
+        ),
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_removal_with_no_metadata_is_reported_for_the_engine_to_confirm() {
+    // Drive empties its trash after 30 days, and the feed then gives
+    // an id and nothing else: no mark. A device that was away, with a
+    // row that still holds that id, gets the removal of the path. The
+    // engine asks Drive for the path before it removes the local file
+    // (only a lookup that answers "no object" confirms a deletion),
+    // finds the object that keeps the name, and removes nothing.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    provider.restore_remote_ids(vec![identity("n.txt", RemoteEntryKind::File, "x-own")]);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+    assert_eq!(
+        poll(
+            &provider,
+            &transport,
+            &[],
+            r#"{"fileId":"x-own","removed":true}"#,
+            &[]
+        ),
+        vec![("n.txt".to_string(), RemoteChangeKind::Removed)]
+    );
+    // That lookup finds the object that the name stands for.
+    transport.push_response(200, listed(&[theirs("a-theirs", &FIRST)]));
+    let stat = provider
+        .stat(&RemotePath::new("n.txt").expect("path"))
+        .expect("stat")
+        .expect("the path has an object");
+    assert_eq!(stat.id.as_deref(), Some("a-theirs"));
+}
+
+#[test]
+fn two_objects_that_are_in_drive_from_before_follow_the_new_rule_and_nothing_is_written() {
+    // A pair from before this rule, with other content: the name stood
+    // for the lower id, and stands for the older object now.
+    let older = file(
+        "z-older",
+        "n.txt",
+        ROOT,
+        b"the older bytes",
+        "dev-y-op1",
+        &LONG_AGO,
+    );
+    let newer = file(
+        "a-newer",
+        "n.txt",
+        ROOT,
+        b"the newer bytes",
+        "dev-x-op1",
+        &FIRST,
+    );
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    // The index of this device holds the lower id for the path.
+    provider.restore_remote_ids(vec![identity("n.txt", RemoteEntryKind::File, "a-newer")]);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+    let before = transport.recorded_requests().len();
+
+    // The scan lists one entry for the name, the older object, and
+    // asks the user about the name: the other object stays in the
+    // cloud. The engine compares the entry with its row. A local file
+    // that equals the row takes the content of the entry, and one that
+    // changed is kept next to it as a conflict copy.
+    transport.push_response(200, listed(&[newer.clone(), older.clone()]));
+    let listing = provider
+        .enumerate_with_unsyncable(&RemotePath::root())
+        .expect("listing");
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].id.as_deref(), Some("z-older"));
+    assert_eq!(
+        listing.entries[0].content_hash.as_deref(),
+        Some(md5_hex_of_bytes(b"the older bytes").as_str())
+    );
+    assert_eq!(listing.unsyncable.len(), 1, "the question stays open");
+
+    // A lookup of the path gives the same object from now on.
+    transport.push_response(200, older);
+    let stat = provider
+        .stat(&RemotePath::new("n.txt").expect("path"))
+        .expect("stat")
+        .expect("present");
+    assert_eq!(stat.id.as_deref(), Some("z-older"));
+    // A change of the object that lost the name is no change of the
+    // path, and costs no request.
+    let changes = poll(
+        &provider,
+        &transport,
+        &[],
+        &format!(r#"{{"fileId":"a-newer","file":{newer}}}"#),
+        &[listed(&[
+            file(
+                "z-older",
+                "n.txt",
+                ROOT,
+                b"the older bytes",
+                "dev-y-op1",
+                &LONG_AGO,
+            ),
+            file(
+                "a-newer",
+                "n.txt",
+                ROOT,
+                b"the newer bytes",
+                "dev-x-op1",
+                &FIRST,
+            ),
+        ])],
+    );
+    assert!(changes.is_empty(), "{changes:?}");
+    assert!(
+        requests_from(&transport, before)
+            .iter()
+            .all(|request| request.method == "GET"),
+        "no object of a pair that is there from before is changed"
+    );
+}
+
+#[test]
+fn of_two_cloud_root_folders_with_one_name_the_older_one_is_the_root() {
+    // A device that adopted the newer one finds another identity at
+    // its path. The engine then holds the profile and asks
+    // (`root-replaced`), and mirrors nothing.
+    let two_roots = format!(
+        r#"{{"files":[
+            {{"id":"a-newer-root","name":"Vapor","mimeType":"application/vnd.google-apps.folder","createdTime":"{}"}},
+            {{"id":"z-older-root","name":"Vapor","mimeType":"application/vnd.google-apps.folder","createdTime":"{}"}}
+        ]}}"#,
+        *FIRST, *LONG_AGO
+    );
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    transport.push_response(200, two_roots.clone());
+    assert_eq!(
+        provider.root_identity("/Vapor").expect("identity"),
+        Some("z-older-root".to_string())
+    );
+    transport.push_response(200, two_roots);
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+    assert_eq!(provider.root_ancestry(), ["z-older-root"]);
+    assert!(
+        transport
+            .recorded_requests()
+            .iter()
+            .all(|request| request.method == "GET"),
+        "neither folder is changed"
+    );
+}
+
+#[test]
+fn a_time_that_another_program_set_orders_the_two_objects_as_it_says() {
+    // `createdTime` can be set by the program that makes an object. A
+    // desktop client can send the time of the local file. The rule
+    // takes the time as the object carries it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    // An earlier time on an equal object: the own object leaves.
+    let dated_back =
+        theirs("a-theirs", &LONG_AGO).replace(r#""appProperties":{"vaporOpId":"dev-y-op7"},"#, "");
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), dated_back.clone()])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            ok(listed(&[dated_back])),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+
+    // A later time on an equal object that no upload of Vapor made:
+    // the own object keeps the name, nobody takes the other one out,
+    // and the listing asks about the name at once.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    let dated_ahead = theirs("a-theirs", &made_ago(1))
+        .replace(r#""appProperties":{"vaporOpId":"dev-y-op7"},"#, "");
+    let both = listed(&[own("x-own", &LATER), dated_ahead]);
+    assert!(poll(&provider, &transport, &[ok(both.clone())], "", &[]).is_empty());
+    assert!(stored_after(&provider, stored).is_empty());
+    transport.push_response(200, both);
+    let listing = provider
+        .enumerate_with_unsyncable(&RemotePath::root())
+        .expect("listing");
+    assert_eq!(listing.entries[0].id.as_deref(), Some("x-own"));
+    assert_eq!(listing.unsyncable.len(), 1);
 }

@@ -129,7 +129,7 @@ decides the order; this is the order by what a user loses.
   tests fail when Tier 1 runs as root in the Linux container).
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-41 (the cloud root made twice), P-42 (what that check does not
-  reach), P-43 (a save that goes into the later one of two objects).
+  reach).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):

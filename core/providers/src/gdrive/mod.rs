@@ -1168,6 +1168,38 @@ fn versions_of_the_same_moment(
     }
 }
 
+/// The address of the lookup of `name` in the folder `parent_id`.
+/// Drive allows many children with one name in one folder, and the
+/// page is large enough to hold every file of that name: with a page
+/// of two, a third file made the choice depend on the order Drive
+/// answered in.
+fn named_children_url(parent_id: &str, name: &str) -> String {
+    let query = format!(
+        "'{}' in parents and name = '{}' and trashed = false",
+        escape_query(parent_id),
+        escape_query(name)
+    );
+    format!(
+        "{API_BASE}/files?q={}&fields=files({FILE_FIELDS})&pageSize={DUPLICATE_NAME_PAGE}",
+        oauth::url_encode(&query)
+    )
+}
+
+/// The object that `name` stands for among what a lookup of it
+/// answered ([`names_the_path_first`]).
+///
+/// Only what the listing would show under this name counts. The query
+/// may answer for another spelling of the name, and for a Google Doc,
+/// which has no bytes and which the listing skips: a lookup that bound
+/// a path to either one would act on a file the engine never saw under
+/// that path.
+fn the_one_the_name_stands_for(found: Vec<GdFile>, name: &str) -> Option<GdFile> {
+    found
+        .into_iter()
+        .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
+        .min_by(names_the_path_first)
+}
+
 // ---------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------
@@ -2377,32 +2409,8 @@ impl GoogleDriveProvider {
     }
 
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
-        let query = format!(
-            "'{}' in parents and name = '{}' and trashed = false",
-            escape_query(parent_id),
-            escape_query(name)
-        );
-        let url = format!(
-            "{API_BASE}/files?q={}&fields=files({FILE_FIELDS})&pageSize={DUPLICATE_NAME_PAGE}",
-            oauth::url_encode(&query)
-        );
-        let list: GdFileList = self.api_json("GET", url, None)?;
-        // Drive allows multiple children with the same name in one
-        // folder, and the name stands for one of them. The page is
-        // large enough to hold every file of that name: with a page of
-        // two, a third file made the choice depend on the order Drive
-        // answered in.
-        //
-        // Only what the listing would show under this name counts. The
-        // query may answer for another spelling of the name, and for a
-        // Google Doc, which has no bytes and which the listing skips: a
-        // lookup that bound a path to either one would act on a file
-        // the engine never saw under that path.
-        Ok(list
-            .files
-            .into_iter()
-            .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
-            .min_by(names_the_path_first))
+        let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
+        Ok(the_one_the_name_stands_for(list.files, name))
     }
 
     /// Whether a cache-hit file still names `path`: identical leaf name and
@@ -3115,6 +3123,26 @@ impl Provider for GoogleDriveProvider {
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let existing = self.resolve(&request.remote_path)?;
+        // The object can be one that this provider made a moment ago,
+        // whose name is not checked yet: the name is settled first,
+        // and the upload writes over the object that it stands for.
+        let mut name_to_check = None;
+        let existing = match existing {
+            Some(file) if self.owes_the_check_of(&file.id) => {
+                let named = self.settle_the_name_before_a_save(&request.remote_path, file)?;
+                if self.owes_the_check_of(&named.id) {
+                    // Still the own object, alone under the name as
+                    // far as Drive shows. The session looks again
+                    // before it commits.
+                    name_to_check = named
+                        .parents
+                        .first()
+                        .map(|parent_id| (parent_id.clone(), named.name.clone()));
+                }
+                Some(named)
+            }
+            other => other,
+        };
         match &request.precondition {
             RemotePrecondition::None => {}
             RemotePrecondition::Absent => {
@@ -3188,6 +3216,7 @@ impl Provider for GoogleDriveProvider {
             twins: self.twins.clone(),
             new_in,
             made: None,
+            name_to_check,
             _open: open,
             overwritten,
             file_id: existing.map(|file| file.id),
@@ -3949,6 +3978,10 @@ struct GdriveUploadSession {
     /// What this upload writes into, noted for as long as the session
     /// lives.
     _open: twins::OpenUpload,
+    /// The folder and the name of the target, when the target is an
+    /// object that this provider made and has not checked yet
+    /// ([`Self::the_name_still_stands_for_the_target`]).
+    name_to_check: Option<(String, String)>,
 }
 
 impl GdriveUploadSession {
@@ -4160,6 +4193,38 @@ impl GdriveUploadSession {
         }
     }
 
+    /// Looks at the name of the target one more time before the
+    /// commit, for a target that this provider made a moment ago and
+    /// has not checked yet. When Drive shows by now that another
+    /// device made the name first, the upload ends here and is tried
+    /// again: the next try takes the later object out and writes over
+    /// the one that keeps the name. A save that went into the later
+    /// object would be in an object that no device syncs.
+    fn the_name_still_stands_for_the_target(&self) -> Result<(), ProviderError> {
+        let (Some((parent_id, name)), Some(file_id)) = (&self.name_to_check, &self.file_id) else {
+            return Ok(());
+        };
+        let response = self.handle().execute_authed(
+            "GET",
+            named_children_url(parent_id, name),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        if response.status >= 300 {
+            return Err(classify_api_failure(&response));
+        }
+        let list: GdFileList = serde_json::from_slice(&response.body).map_err(|error| {
+            ProviderError::transient(format!("unparsable Drive API response: {error}"))
+        })?;
+        match the_one_the_name_stands_for(list.files, name) {
+            Some(named) if &named.id != file_id => Err(ProviderError::transient(
+                "another device made the name of the upload target first; the upload is tried \
+                 again and writes over that object",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Reports the create of a new file before its request goes out.
     /// The lookup of this upload found the name free, and another
     /// device can make the same name in the same moment: the check of
@@ -4251,6 +4316,7 @@ impl GdriveUploadSession {
                 format!("{UPLOAD_BASE}/files?uploadType=multipart&fields={FILE_FIELDS}"),
             ),
         };
+        self.the_name_still_stands_for_the_target()?;
         self.reverify_precondition_before_commit()?;
         self.report_the_check_before_the_commit(&content_md5);
         self.report_the_new_file(&content_md5);
@@ -4418,6 +4484,7 @@ impl TransferSession for GdriveUploadSession {
                 // begin_upload's check could be arbitrarily stale by now.
                 let commits = range_end + 1 == self.total_bytes;
                 if commits {
+                    self.the_name_still_stands_for_the_target()?;
                     self.reverify_precondition_before_commit()?;
                     if let Some(sent) = self.hash_of_every_byte() {
                         self.report_the_check_before_the_commit(&sent);

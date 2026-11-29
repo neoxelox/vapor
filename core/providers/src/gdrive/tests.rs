@@ -457,7 +457,7 @@ fn two_files_with_one_name_give_one_entry_and_the_choice_never_depends_on_the_or
         assert_eq!(
             report.content_hash.as_deref(),
             Some("m-id-a"),
-            "the file with the lowest id, whatever order Drive answers in"
+            "with no time to go by, the file with the lower id, whatever order Drive answers in"
         );
         // The files that lost the name are no entries, and the listing
         // says so: one name to ask about, however many files share it.
