@@ -80,12 +80,19 @@ pub struct RunReport {
     pub host: HostSummary,
     pub sandbox_root: String,
     pub scenarios: Vec<ScenarioResult>,
+    /// What went wrong with the run itself, outside any scenario: a
+    /// cloud folder of the run that could not be removed, a secret in a
+    /// file the run left. Any entry makes the run red.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_findings: Vec<String>,
     pub summary: Summary,
 }
 
 impl RunReport {
     pub fn is_green(&self) -> bool {
-        self.summary.failed == 0 && self.summary.unexpected_passes == 0
+        self.summary.failed == 0
+            && self.summary.unexpected_passes == 0
+            && self.run_findings.is_empty()
     }
 
     /// Tallies the verdicts; `seconds` is the run's wall time, which
@@ -197,6 +204,7 @@ mod tests {
                 notes: Vec::new(),
             })
             .collect(),
+            run_findings: Vec::new(),
             summary: Summary::default(),
         };
         report.recompute_summary(12.5);
@@ -211,5 +219,18 @@ mod tests {
         );
         assert!(Verdict::Fail.is_red());
         assert!(!Verdict::KnownGap.is_red());
+
+        report
+            .scenarios
+            .retain(|result| result.verdict == Verdict::Pass);
+        report.recompute_summary(1.0);
+        assert!(report.is_green());
+        report
+            .run_findings
+            .push("the folder of the run stayed in the account".into());
+        assert!(
+            !report.is_green(),
+            "a finding about the run itself must make the run red"
+        );
     }
 }

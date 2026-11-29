@@ -355,10 +355,10 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       needs the dedicated test account and a folder of its own for
       each run. The sign-in no longer needs a person each time: the
       token of the account is in the gitignored `.env` as
-      `VAPOR_E2E_GDRIVE_TOKEN` (`core.md` TR-8), and `vapor auth login
+      `VAPOR_E2E_GDRIVE_TOKEN` (`docs/development/e2e-verification.md`), and `vapor auth login
       --token -` takes it inside a guest. Decide with the
       owner whether it is a leg of `./scripts/release.sh` next to the
-      Drive leg of Tier E2E (`core.md` TR-8).
+      Drive leg of Tier E2E (`./scripts/e2e.sh --provider gdrive`).
 
 ## Backlog
 

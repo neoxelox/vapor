@@ -1,0 +1,338 @@
+//! The cloud side of a scenario: "the other device".
+//!
+//! A scenario of the `filesystem` provider writes into the cloud folder
+//! with `std::fs`, because that folder is a directory. A cloud that is
+//! a service has no directory, so the harness acts on it the way
+//! another device does: through the provider crate. [`CloudSide`] takes
+//! any [`Provider`], which keeps it free of what one backend needs, and
+//! lets Tier 1 test it against the `filesystem` provider with no
+//! network.
+//!
+//! Every write carries an op-id of a device id that no daemon under
+//! test has, so a daemon never takes a change of the cloud side for an
+//! echo of its own write.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use vapor_providers::{
+    DownloadRequest, HashAlgorithm, Provider, ProviderError, RemoteEntry, RemoteEntryKind,
+    RemotePath, RemotePrecondition, TransferOutcome, TransferStep, UploadRequest,
+};
+use vapor_shared::ProviderErrorKind;
+
+use crate::Failure;
+
+/// How often a call of the cloud side is tried when the cloud says
+/// that it is busy, and how long it waits between two tries. A real
+/// device tries again too; a scenario must not fail on one slow answer.
+const BUSY_TRIES: u32 = 4;
+const BUSY_PAUSE: Duration = Duration::from_secs(3);
+
+/// One file of the cloud folder, as a listing reports it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloudFile {
+    pub size: u64,
+    /// In the algorithm of the provider ([`CloudSide::hash_algorithm`]).
+    pub hash: Option<String>,
+    /// The id that the backend has for the object, when it has ids.
+    pub id: Option<String>,
+}
+
+/// Everything under the cloud folder.
+#[derive(Clone, Debug, Default)]
+pub struct CloudListing {
+    /// Files by their path under the cloud folder.
+    pub files: BTreeMap<String, CloudFile>,
+    /// Folders by their path, each with its id when the backend has ids.
+    pub folders: BTreeMap<String, Option<String>>,
+    /// Names that the provider reports as not syncable, with the
+    /// reason: two files with one name in one folder, a name that no
+    /// path can hold.
+    pub unsyncable: Vec<String>,
+}
+
+pub struct CloudSide {
+    provider: Box<dyn Provider>,
+    /// A folder of the sandbox for the bytes on their way up or down.
+    scratch: PathBuf,
+    device_id: String,
+    next_op: AtomicU64,
+}
+
+impl CloudSide {
+    /// `provider` is rooted at the cloud folder of the scenario
+    /// already. `device_id` names the other device in every op-id.
+    pub fn new(provider: Box<dyn Provider>, device_id: &str, scratch: &Path) -> Self {
+        Self {
+            provider,
+            scratch: scratch.to_path_buf(),
+            device_id: device_id.to_string(),
+            next_op: AtomicU64::new(1),
+        }
+    }
+
+    pub fn hash_algorithm(&self) -> HashAlgorithm {
+        self.provider.content_hash_algorithm()
+    }
+
+    fn op_id(&self) -> String {
+        format!(
+            "{}-other-op{}",
+            self.device_id,
+            self.next_op.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn path(raw: &str) -> Result<RemotePath, Failure> {
+        RemotePath::new(raw)
+            .map_err(|error| Failure::new(format!("{raw:?} is no path in the cloud: {error}")))
+    }
+
+    fn scratch_file(&self, purpose: &str) -> Result<PathBuf, Failure> {
+        fs::create_dir_all(&self.scratch)?;
+        Ok(self.scratch.join(format!(
+            "{purpose}-{}",
+            self.next_op.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    /// Makes a file, or gives a file that is there new content. The
+    /// folders above it are made as a device makes them. No guard: the
+    /// other device writes what it has.
+    pub fn write(&self, path: &str, bytes: &[u8]) -> Result<TransferOutcome, Failure> {
+        let remote_path = Self::path(path)?;
+        let source = self.scratch_file("up")?;
+        fs::write(&source, bytes)?;
+        let outcome = self.patiently(&format!("write {path} in the cloud"), || {
+            let mut session = self.provider.begin_upload(UploadRequest {
+                local_source: source.clone(),
+                remote_path: remote_path.clone(),
+                op_id: self.op_id(),
+                precondition: RemotePrecondition::None,
+            })?;
+            loop {
+                let budget = session.step_bytes();
+                if let TransferStep::Completed(outcome) = session.step(budget)? {
+                    return Ok(outcome);
+                }
+            }
+        });
+        let _ = fs::remove_file(&source);
+        outcome
+    }
+
+    /// The content of a file, or `None` when the cloud has none there.
+    pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, Failure> {
+        let remote_path = Self::path(path)?;
+        let destination = self.scratch_file("down")?;
+        let fetched = self.patiently(&format!("read {path} from the cloud"), || {
+            let mut session = match self.provider.begin_download(DownloadRequest {
+                remote_path: remote_path.clone(),
+                destination: destination.clone(),
+            }) {
+                Ok(session) => session,
+                Err(error) if error.kind == ProviderErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            loop {
+                let budget = session.step_bytes();
+                match session.step(budget) {
+                    Ok(TransferStep::Completed(_)) => return Ok(true),
+                    Ok(TransferStep::Progressed { .. }) => {}
+                    Err(error) if error.kind == ProviderErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+            }
+        });
+        let bytes = match fetched {
+            Ok(true) => fs::read(&destination).map(Some).map_err(Failure::from),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let _ = fs::remove_file(&destination);
+        bytes
+    }
+
+    /// Removes a file or a folder with everything in it, the way the
+    /// provider removes: into the trash of the cloud where it has one.
+    pub fn remove(&self, path: &str) -> Result<(), Failure> {
+        let remote_path = Self::path(path)?;
+        self.patiently(&format!("remove {path} in the cloud"), || {
+            self.provider.delete(&remote_path, &self.op_id())
+        })
+    }
+
+    /// Gives a file or a folder another name or another place, in one
+    /// step: the object stays the same object.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), Failure> {
+        let (source, target) = (Self::path(from)?, Self::path(to)?);
+        self.patiently(&format!("rename {from} to {to} in the cloud"), || {
+            self.provider.move_object(&source, &target, &self.op_id())
+        })
+    }
+
+    /// What the cloud has at `path`: a file, a folder, or nothing.
+    pub fn entry(&self, path: &str) -> Result<Option<RemoteEntry>, Failure> {
+        let remote_path = Self::path(path)?;
+        self.patiently(&format!("look at {path} in the cloud"), || {
+            self.provider.stat(&remote_path)
+        })
+    }
+
+    /// The id of the object at `path`, when the backend has ids and
+    /// something is there.
+    pub fn id_of(&self, path: &str) -> Result<Option<String>, Failure> {
+        Ok(self.entry(path)?.and_then(|entry| entry.id))
+    }
+
+    /// Everything under the cloud folder, one request for each folder.
+    pub fn listing(&self) -> Result<CloudListing, Failure> {
+        let mut listing = CloudListing::default();
+        let mut pending = vec![RemotePath::root()];
+        while let Some(directory) = pending.pop() {
+            let page = self.patiently("list a folder of the cloud", || {
+                self.provider.enumerate_with_unsyncable(&directory)
+            })?;
+            for name in page.unsyncable {
+                listing.unsyncable.push(format!(
+                    "{}{}: {}",
+                    if directory.is_root() {
+                        String::new()
+                    } else {
+                        format!("{directory}/")
+                    },
+                    name.name,
+                    name.reason
+                ));
+            }
+            for entry in page.entries {
+                match entry.kind {
+                    RemoteEntryKind::Directory => {
+                        listing
+                            .folders
+                            .insert(entry.path.as_str().to_string(), entry.id.clone());
+                        pending.push(entry.path);
+                    }
+                    RemoteEntryKind::File => {
+                        listing.files.insert(
+                            entry.path.as_str().to_string(),
+                            CloudFile {
+                                size: entry.size_bytes,
+                                hash: entry.content_hash,
+                                id: entry.id,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        listing.unsyncable.sort();
+        Ok(listing)
+    }
+
+    /// Runs one call, and runs it again when the cloud says that it is
+    /// busy. Every call of the cloud side is safe to make twice.
+    fn patiently<T>(
+        &self,
+        what: &str,
+        mut call: impl FnMut() -> Result<T, ProviderError>,
+    ) -> Result<T, Failure> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match call() {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if tries < BUSY_TRIES
+                        && matches!(
+                            error.kind,
+                            ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+                        ) =>
+                {
+                    std::thread::sleep(BUSY_PAUSE);
+                }
+                Err(error) => return Err(Failure::new(format!("could not {what}: {error}"))),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use vapor_providers::FilesystemProvider;
+
+    fn cloud_side(temp: &TempDir) -> CloudSide {
+        let root = temp.path().join("cloud");
+        fs::create_dir_all(&root).unwrap();
+        let provider = FilesystemProvider::with_root(&root).expect("provider");
+        CloudSide::new(
+            Box::new(provider),
+            "other-device",
+            &temp.path().join("scratch"),
+        )
+    }
+
+    #[test]
+    fn the_cloud_side_makes_edits_renames_moves_and_removes_files_and_folders() {
+        let temp = TempDir::new().expect("temp");
+        let cloud = cloud_side(&temp);
+
+        cloud.write("notes/a.txt", b"first").expect("a new file");
+        assert_eq!(
+            cloud.read("notes/a.txt").unwrap().as_deref(),
+            Some(&b"first"[..])
+        );
+        cloud
+            .write("notes/a.txt", b"second, longer")
+            .expect("an edit");
+        assert_eq!(
+            cloud.read("notes/a.txt").unwrap().as_deref(),
+            Some(&b"second, longer"[..])
+        );
+        assert_eq!(cloud.read("notes/none.txt").unwrap(), None);
+
+        cloud
+            .rename("notes/a.txt", "notes/b.txt")
+            .expect("a rename");
+        cloud
+            .rename("notes/b.txt", "archive/b.txt")
+            .expect("a move");
+        cloud.rename("archive", "old").expect("a folder rename");
+        let listing = cloud.listing().expect("listing");
+        assert_eq!(
+            listing.files.keys().collect::<Vec<_>>(),
+            vec!["old/b.txt"],
+            "{listing:?}"
+        );
+        assert_eq!(listing.files["old/b.txt"].size, 14);
+        assert!(listing.folders.contains_key("old"));
+        assert!(listing.unsyncable.is_empty());
+        assert!(cloud.entry("old").unwrap().is_some());
+
+        cloud.remove("old/b.txt").expect("a removal");
+        assert!(cloud.entry("old/b.txt").unwrap().is_none());
+        assert!(cloud.listing().unwrap().files.is_empty());
+        assert!(
+            fs::read_dir(temp.path().join("scratch"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "the bytes on their way stay in no file"
+        );
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_cloud_folder_is_refused() {
+        let temp = TempDir::new().expect("temp");
+        let cloud = cloud_side(&temp);
+        let error = cloud.write("../outside.txt", b"x").expect_err("refused");
+        assert!(error.message.contains("is no path in the cloud"), "{error}");
+        assert!(!temp.path().join("outside.txt").exists());
+    }
+}

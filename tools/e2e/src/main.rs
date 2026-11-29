@@ -63,9 +63,10 @@ enum Cmd {
         /// Write the JSON report here (default: inside the run root).
         #[arg(long)]
         json: Option<PathBuf>,
-        /// Scenarios to run at once (default: one per core). Each has
-        /// its own sandbox; deadlines grow with the count so a loaded
-        /// host does not read as a failure.
+        /// Scenarios to run at once (default: one per core, and three
+        /// for Google Drive, where every scenario talks to one
+        /// account). Each has its own sandbox; deadlines grow with the
+        /// count so a loaded host does not read as a failure.
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -89,6 +90,31 @@ enum Cmd {
         /// A sandbox directory; default: every `sbx-*` under .vapor/e2e.
         path: Option<PathBuf>,
     },
+    /// Check that a Google Drive run can work here: the sign-in of the
+    /// test account is there and Google accepts it, and the harness
+    /// can make, change, and remove files in a folder of its own. No
+    /// daemon starts.
+    DriveCheck,
+    /// Renew the sign-in of the Google Drive test account. A browser
+    /// opens the Google page; the new sign-in goes into the `.env` of
+    /// this checkout, and the check of `drive-check` runs after it.
+    DriveSignIn {
+        /// Reuse target/debug/vapor instead of building.
+        #[arg(long)]
+        skip_build: bool,
+    },
+    /// The command that the product calls for the secret store of a
+    /// sandbox (`VAPOR_SECRETS_COMMAND`). It carries one request to the
+    /// store, which lives in the harness process that runs the
+    /// scenario. Not for a person.
+    #[command(hide = true)]
+    Secrets {
+        /// The socket of the store.
+        socket: PathBuf,
+        /// `get`, `set`, `delete`, or `list`.
+        verb: String,
+        name: Option<String>,
+    },
     /// Compare two roots with the tree oracle.
     VerifyTrees {
         local: PathBuf,
@@ -101,6 +127,22 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    // Needs no repository: the product runs it from anywhere.
+    if let Cmd::Secrets { socket, verb, name } = &args.command {
+        return match vapor_e2e::secret_agent::carry_request(
+            socket,
+            verb,
+            name.as_deref(),
+            &mut std::io::stdin(),
+            &mut std::io::stdout(),
+        ) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("[e2e] {error}");
+                ExitCode::from(vapor_e2e::secret_agent::EXIT_FAILED)
+            }
+        };
+    }
     let repo_root = match args
         .repo_root
         .clone()
@@ -139,7 +181,12 @@ fn main() -> ExitCode {
                     DaemonArg::Vapord => DaemonKind::Vapord,
                 },
                 json_path: json,
-                jobs: jobs.unwrap_or_else(runner::default_jobs),
+                jobs: jobs.unwrap_or_else(|| {
+                    runner::default_jobs_for(match provider {
+                        ProviderArg::Filesystem => Provider::Filesystem,
+                        ProviderArg::Gdrive => Provider::Gdrive,
+                    })
+                }),
             };
             match runner::run(&options) {
                 Ok(report) if report.is_green() => ExitCode::SUCCESS,
@@ -218,6 +265,23 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Cmd::DriveCheck => match vapor_e2e::drive::check(&repo_root) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("[e2e] {error}");
+                ExitCode::from(2)
+            }
+        },
+        Cmd::DriveSignIn { skip_build } => {
+            match vapor_e2e::drive::sign_in(&repo_root, skip_build) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("[e2e] {error}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Cmd::Secrets { .. } => unreachable!("answered before the repository was looked for"),
         Cmd::VerifyTrees {
             local,
             cloud,

@@ -17,6 +17,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-ipc = { path = "../../core/ipc" }
+# The cloud side of a Google Drive scenario acts through the provider
+# crate, with its tokens in an in-memory store of the platform crate.
+vapor-platform = { path = "../../core/platform" }
+vapor-providers = { path = "../../core/providers" }
 vapor-shared = { path = "../../core/shared" }
 
 [dev-dependencies]

@@ -3,7 +3,7 @@
 //! what never happened. This is not a timing assertion; the in-process
 //! no-sleep rule of Tier 1 does not apply to watching a real daemon.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,26 @@ pub fn deadline_scale_percent() -> u32 {
     DEADLINE_SCALE_PERCENT.load(Ordering::Relaxed)
 }
 
+/// Set when the person who runs the harness asked it to stop (a signal).
+/// Every wait then ends at its next poll, so each scenario stops its
+/// daemons the usual way and the run can clean up what it made outside
+/// this machine.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::SeqCst)
+}
+
+fn stopped(description: &str) -> Failure {
+    Failure::new(format!(
+        "the run was stopped while it waited for: {description}"
+    ))
+}
+
 fn scaled(timeout: Duration) -> Duration {
     timeout.mul_f64(f64::from(deadline_scale_percent()) / 100.0)
 }
@@ -44,6 +64,9 @@ pub fn wait_until(
     loop {
         if probe() {
             return Ok(());
+        }
+        if stop_requested() {
+            return Err(stopped(description));
         }
         if Instant::now() >= deadline {
             return Err(Failure::new(format!(
@@ -67,6 +90,9 @@ pub fn wait_for<T>(
     loop {
         if let Some(value) = probe() {
             return Ok(value);
+        }
+        if stop_requested() {
+            return Err(stopped(description));
         }
         if Instant::now() >= deadline {
             return Err(Failure::new(format!(
@@ -96,6 +122,9 @@ pub fn hold_for(
         }
         if Instant::now() >= deadline {
             return Ok(());
+        }
+        if stop_requested() {
+            return Err(stopped(description));
         }
         thread::sleep(POLL_INTERVAL);
     }

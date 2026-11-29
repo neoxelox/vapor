@@ -1,0 +1,911 @@
+//! Google Drive: the real `vapor` and `vapord` against the dedicated
+//! test account. These scenarios run only with `--provider gdrive`,
+//! which the default run and CI never pass.
+//!
+//! Each one syncs a folder of its own under the folder of the run. The
+//! other device is the harness, which acts on that folder through the
+//! provider crate ([`CloudSide`]). A scenario watches the daemon on
+//! this machine (its queue, its status, the local folder) and asks the
+//! cloud only for what it asserts, so a run costs the account few
+//! requests.
+//!
+//! Every wait notes how long it took (`measured: ...` in the report).
+//! The budgets below come from those figures; the process document
+//! lists them.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use vapor_shared::constants;
+
+use crate::cloud::CloudSide;
+use crate::drive::SignIn;
+use crate::host::Need;
+use crate::sandbox::Home;
+use crate::scenario::{Ctx, Expect, Scenario, conflict_copies, conflict_copy_exists, write_file};
+use crate::wait;
+use crate::{Failure, ensure};
+
+// The wait budgets. Each is three times the slowest sample of its
+// kind of wait, from full runs on a Mac with three scenarios at a
+// time, rounded up to 5 seconds. The harness doubles a budget at that
+// width, as it does for every scenario that shares a host. The samples
+// are in the process document, and every wait notes its time in the
+// report, so a budget is checked against new figures at each run.
+
+/// From the start of a daemon to a profile that syncs, or that says
+/// that it needs a sign-in: the sign-in is read, the cloud folder is
+/// found, and the place of the changes feed is read.
+const STARTUP: Duration = Duration::from_secs(10);
+/// A change on this device, from the write to the cloud: the quiet
+/// window of the watcher, the hash, and the requests. The slowest kind
+/// is five new files in two new folders.
+const TO_THE_CLOUD: Duration = Duration::from_secs(35);
+/// A change in the cloud, from the request of the other device to this
+/// device: Google reports the change, the next poll of the feed reads
+/// it, and one download or one rename follows.
+const FROM_THE_CLOUD: Duration = Duration::from_secs(55);
+/// The upload of [`LARGE_FILE_BYTES`] after a restart, from the start
+/// of the daemon to the whole file in the cloud.
+const LARGE_UPLOAD: Duration = Duration::from_secs(55);
+/// From a new sign-in to a profile that syncs again: the daemon looks
+/// at its cloud folder each 15 seconds.
+const SIGN_IN_TAKES_EFFECT: Duration = Duration::from_secs(35);
+/// How often a wait asks the cloud. Each question is a request or two
+/// to an account that other runs use too, so it is slower than the
+/// polls of this machine.
+const CLOUD_POLL: Duration = Duration::from_secs(2);
+/// Larger than what Google Drive takes in one request (5 MiB), so the
+/// upload is a session of several requests that a kill can land in.
+const LARGE_FILE_BYTES: usize = 24 * 1024 * 1024;
+const _: () = assert!(LARGE_FILE_BYTES > 5 * 1024 * 1024);
+
+/// What the daemon logs at each start about where its sign-ins are.
+const STORE_LINE: &str = "Sign-ins are kept in this store";
+
+const NEEDS: &[Need] = &[Need::NativeWatcher, Need::Gdrive];
+const NEEDS_UNIX: &[Need] = &[Need::NativeWatcher, Need::Gdrive, Need::Unix];
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            id: "S99",
+            name: "drive-changes-here-reach-the-cloud",
+            proves: "with Google Drive, a new file, an edit of it, and its deletion on this device each reach the cloud folder",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(changes_here_reach_the_cloud(ctx)),
+        },
+        Scenario {
+            id: "S100",
+            name: "drive-changes-in-the-cloud-reach-this-device",
+            proves: "with Google Drive, a new file, an edit of it, and its deletion in the cloud each reach this device through the changes feed, and the deleted file waits in the trash",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(changes_in_the_cloud_reach_this_device(ctx)),
+        },
+        Scenario {
+            id: "S101",
+            name: "drive-file-renamed-in-the-cloud",
+            proves: "with Google Drive, a file that gets another name in the cloud is the same file under the new name on this device (same inode), with no download and nothing in the trash",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(file_renamed_in_the_cloud(ctx)),
+        },
+        Scenario {
+            id: "S102",
+            name: "drive-folder-renamed-in-the-cloud",
+            proves: "with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_renamed_in_the_cloud(ctx)),
+        },
+        Scenario {
+            id: "S103",
+            name: "drive-conflict-keeps-both",
+            proves: "with Google Drive, a file that changed on this device and in the cloud while Vapor did not run keeps both versions on both sides, and the timeline names the file",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(conflict_keeps_both(ctx)),
+        },
+        Scenario {
+            id: "S104",
+            name: "drive-kill-during-an-upload",
+            proves: "with Google Drive, a daemon that is killed while a large upload is on its way sends the file again after the restart: the cloud holds it one time, byte for byte",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(kill_during_an_upload(ctx)),
+        },
+        Scenario {
+            id: "S105",
+            name: "drive-refused-sign-in-holds-the-profile",
+            proves: "a sign-in that Google refuses holds the profile with its queue intact and names the command; a new sign-in ends the hold with no restart, and the file that waited reaches the cloud",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(refused_sign_in_holds_the_profile(ctx)),
+        },
+        Scenario {
+            id: "S106",
+            name: "drive-expired-access-token-is-refreshed",
+            proves: "a daemon whose access token is past its time gets a new one from Google before its first request and syncs, with no question to the user",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(expired_access_token_is_refreshed(ctx)),
+        },
+        Scenario {
+            id: "S107",
+            name: "drive-refused-access-token-is-refreshed",
+            proves: "a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(refused_access_token_is_refreshed(ctx)),
+        },
+        Scenario {
+            id: "S108",
+            name: "drive-folder-renamed-here-is-one-move",
+            proves: "with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
+        },
+    ]
+}
+
+// ----- helpers -----
+
+/// What a reader of a wait that ran out must know first. Every wait of
+/// these scenarios ends with an answer of Google Drive, which this
+/// machine does not control.
+const A_SLOW_CLOUD: &str = "This wait depends on how fast Google Drive answers and reports a \
+     change, on an account that other runs use at the same time. Its budget is three times the \
+     slowest of the measured runs (docs/development/e2e-verification.md). Run the scenario \
+     again by itself (--only <id> --jobs 1) before this is read as a fault of the build";
+
+/// Adds [`A_SLOW_CLOUD`] to the failure of a scenario whose wait ran
+/// out. Every other failure stays as it is.
+fn with_the_cloud_in_mind(outcome: Result<(), Failure>) -> Result<(), Failure> {
+    outcome.map_err(|failure| {
+        if failure.message.contains("timed out after")
+            || failure.message.contains("did not settle within")
+        {
+            Failure::new(format!("{}. {A_SLOW_CLOUD}", failure.message))
+        } else {
+            failure
+        }
+    })
+}
+
+/// Makes the primary home a Google Drive profile on a folder of its
+/// own and writes its configuration. No daemon starts.
+fn drive_profile(ctx: &mut Ctx) -> Result<(Home, Arc<CloudSide>), Failure> {
+    let primary = ctx.primary.clone();
+    let (home, cloud) = ctx.drive_home(&primary)?;
+    ctx.configure_scope(&home)?;
+    Ok((home, cloud))
+}
+
+/// Starts the daemon of `home` and waits until its profile syncs.
+fn start(ctx: &mut Ctx, home: &Home) -> Result<usize, Failure> {
+    let started = Instant::now();
+    let daemon = ctx.start_daemon_in(home, ctx.paths.daemon_kind, false)?;
+    ctx.cli_for(home)
+        .wait_run_state(constants::run_state::RUNNING, STARTUP)?;
+    measured(ctx, "start to running", started);
+    Ok(daemon)
+}
+
+/// A signed-in profile with a running daemon: what most scenarios
+/// begin with.
+fn signed_in_device(ctx: &mut Ctx) -> Result<(Home, Arc<CloudSide>, usize), Failure> {
+    let (home, cloud) = drive_profile(ctx)?;
+    let sign_in = ctx.drive()?.sign_in()?;
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    let daemon = start(ctx, &home)?;
+    // The daemon says at each start which store keeps its sign-ins:
+    // here the program that the harness named, by its file name.
+    let store = crate::logs::last_line_containing(&home.daemon_log(), STORE_LINE);
+    ensure!(
+        store.as_deref().is_some_and(|line| line.contains("[INFO]")
+            && line.contains("external command")
+            && line.contains("vapor-e2e")
+            && !line.contains("secrets ")),
+        "the daemon log does not name the secret store in use, or shows more than its name: \
+         {store:?}"
+    );
+    Ok((home, cloud, daemon))
+}
+
+fn measured(ctx: &mut Ctx, what: &str, started: Instant) {
+    ctx.note(format!(
+        "measured: {what} {:.1}s",
+        started.elapsed().as_secs_f64()
+    ));
+}
+
+/// Polls the cloud until `probe` holds. Slower than a local wait: each
+/// poll is a request.
+fn wait_for_the_cloud(
+    timeout: Duration,
+    description: &str,
+    mut probe: impl FnMut() -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    let timeout = timeout.mul_f64(f64::from(wait::deadline_scale_percent()) / 100.0);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if probe()? {
+            return Ok(());
+        }
+        ensure!(
+            !wait::stop_requested(),
+            "the run was stopped while it waited for: {description}"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "timed out after {}s waiting for: {description}",
+            timeout.as_secs()
+        );
+        std::thread::sleep(CLOUD_POLL);
+    }
+}
+
+/// Waits until the daemon has taken up a local change and emptied its
+/// queue, then until the cloud holds `expected` at `path` (`None`: no
+/// file there). The first wait costs no request.
+fn local_change_reaches_the_cloud(
+    ctx: &mut Ctx,
+    cloud: &CloudSide,
+    mark: &crate::scenario::Mark,
+    path: &str,
+    expected: Option<&[u8]>,
+    what: &str,
+) -> Result<(), Failure> {
+    let started = Instant::now();
+    ctx.converge_from(mark, 1, TO_THE_CLOUD)?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        &format!("the cloud to hold {what} at {path}"),
+        || Ok(cloud.read(path)?.as_deref() == expected),
+    )?;
+    measured(ctx, what, started);
+    Ok(())
+}
+
+fn file_holds(path: &Path, expected: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes == expected)
+}
+
+fn trash_entries(ctx: &Ctx, home: &Home) -> Result<usize, Failure> {
+    let trash = ctx.cli_for(home).json(&["trash", "list", "--json"])?;
+    trash["entries"]
+        .as_array()
+        .map(Vec::len)
+        .ok_or_else(|| Failure::new(format!("vapor trash list --json has no entries: {trash}")))
+}
+
+#[cfg(unix)]
+fn inode_of(path: &Path) -> Result<u64, Failure> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(path)
+        .map_err(|error| Failure::new(format!("cannot stat {}: {error}", path.display())))?
+        .ino())
+}
+
+#[cfg(not(unix))]
+fn inode_of(_path: &Path) -> Result<u64, Failure> {
+    Err(Failure::new("inode comparison needs unix"))
+}
+
+/// Text that no other scenario writes, a few kilobytes: one request up
+/// and one down.
+fn document(label: &str) -> Vec<u8> {
+    let line = format!("{label}: a line of a document that Vapor syncs\n");
+    line.repeat(60).into_bytes()
+}
+
+// ----- scenarios -----
+
+fn changes_here_reach_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let local = home.local.join("notes/first.txt");
+
+    let mark = ctx.mark();
+    write_file(&local, document("first"))?;
+    // A second file that stays to the end, for the oracle of the
+    // epilogue to compare.
+    write_file(&home.local.join("notes/stays.txt"), document("stays"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "notes/first.txt",
+        Some(&document("first")),
+        "a new file",
+    )?;
+
+    let mark = ctx.mark();
+    write_file(&local, document("second, after an edit"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "notes/first.txt",
+        Some(&document("second, after an edit")),
+        "an edit",
+    )?;
+
+    let mark = ctx.mark();
+    fs::remove_file(&local)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "notes/first.txt", None, "a deletion")?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ensure!(
+        cloud.read("notes/stays.txt")?.as_deref() == Some(&document("stays")[..]),
+        "the file that nothing touched is not in the cloud as it was written"
+    );
+    Ok(())
+}
+
+fn changes_in_the_cloud_reach_this_device(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // The scan of the start is over: what follows comes from the feed.
+    ctx.settle(FROM_THE_CLOUD)?;
+    let local = home.local.join("inbox/note.txt");
+
+    let started = Instant::now();
+    cloud.write("inbox/note.txt", &document("from the other device"))?;
+    ctx.wait_until(FROM_THE_CLOUD, "the new cloud file on this device", || {
+        file_holds(&local, &document("from the other device"))
+    })?;
+    measured(ctx, "a new cloud file", started);
+    // A second file that stays to the end, for the oracle of the
+    // epilogue to compare.
+    cloud.write("inbox/stays.txt", &document("stays"))?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the second cloud file on this device",
+        || file_holds(&home.local.join("inbox/stays.txt"), &document("stays")),
+    )?;
+
+    let started = Instant::now();
+    cloud.write("inbox/note.txt", &document("edited on the other device"))?;
+    ctx.wait_until(FROM_THE_CLOUD, "the cloud edit on this device", || {
+        file_holds(&local, &document("edited on the other device"))
+    })?;
+    measured(ctx, "a cloud edit", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        !conflict_copy_exists(&home.local.join("inbox"), "note"),
+        "an edit made in the cloud alone became a conflict copy"
+    );
+
+    let started = Instant::now();
+    cloud.remove("inbox/note.txt")?;
+    ctx.wait_absent(&local, FROM_THE_CLOUD)?;
+    measured(ctx, "a cloud deletion", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        trash_entries(ctx, &home)? == 1,
+        "the file that the cloud deleted is not in the trash of this device"
+    );
+    Ok(())
+}
+
+fn file_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let before = home.local.join("report.txt");
+    let after = home.local.join("report-final.txt");
+    let mark = ctx.mark();
+    write_file(&before, document("report"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "report.txt",
+        Some(&document("report")),
+        "a new file",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let inode = inode_of(&before)?;
+    let id = cloud.id_of("report.txt")?;
+
+    let started = Instant::now();
+    cloud.rename("report.txt", "report-final.txt")?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the file under its new name on this device, and its old name gone",
+        || after.exists() && !before.exists(),
+    )?;
+    measured(ctx, "a cloud rename of a file", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    ensure!(
+        inode_of(&after)? == inode,
+        "the file under the new name is another file: it was sent again, not renamed"
+    );
+    ensure!(
+        file_holds(&after, &document("report")),
+        "the renamed file lost its content"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a rename left something in the trash of this device"
+    );
+    ensure!(
+        id.is_some() && cloud.id_of("report-final.txt")? == id,
+        "the cloud file is another object after the rename"
+    );
+    ensure_one_rename_on_this_device(&home)
+}
+
+/// The daemon says one time that it renamed an entry of this device
+/// as the cloud did. Two lines would be a rename file by file.
+fn ensure_one_rename_on_this_device(home: &Home) -> Result<(), Failure> {
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    let renames = log
+        .matches("Renamed on this device what got another name or place in the cloud")
+        .count();
+    ensure!(
+        renames == 1,
+        "the daemon log records {renames} renames on this device, and the cloud made one"
+    );
+    Ok(())
+}
+
+fn folder_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let before = home.local.join("album");
+    let after = home.local.join("album-2026");
+    let mark = ctx.mark();
+    write_file(&before.join("one.txt"), document("one"))?;
+    write_file(&before.join("two.txt"), document("two"))?;
+    // A file that an ignore rule keeps out of sync. It has to move
+    // with its folder.
+    write_file(&before.join(".DS_Store"), b"written by the OS")?;
+    ctx.converge_from(&mark, 2, TO_THE_CLOUD)?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the two files in the cloud folder", || {
+        let listing = cloud.listing()?;
+        Ok(listing.files.keys().map(String::as_str).collect::<Vec<_>>()
+            == ["album/one.txt", "album/two.txt"])
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_inode = inode_of(&before)?;
+    let file_inode = inode_of(&before.join("one.txt"))?;
+
+    let started = Instant::now();
+    cloud.rename("album", "album-2026")?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the folder under its new name on this device, and its old name gone",
+        || after.join("two.txt").exists() && !before.exists(),
+    )?;
+    measured(ctx, "a cloud rename of a folder", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    ensure!(
+        inode_of(&after)? == folder_inode,
+        "the folder under the new name is another folder: this device worked file by file"
+    );
+    ensure!(
+        inode_of(&after.join("one.txt"))? == file_inode,
+        "a file of the renamed folder is another file: it was sent again"
+    );
+    ensure!(
+        file_holds(&after.join(".DS_Store"), b"written by the OS"),
+        "the ignored file did not move with its folder"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a rename of a folder left something in the trash of this device"
+    );
+    ensure_one_rename_on_this_device(&home)
+}
+
+fn conflict_keeps_both(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, first) = signed_in_device(ctx)?;
+    let local = home.local.join("doc.txt");
+    let mark = ctx.mark();
+    write_file(&local, document("the version both sides had"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "doc.txt",
+        Some(&document("the version both sides had")),
+        "a new file",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.stop_daemon(first)?;
+
+    let here = document("edited on this device while Vapor did not run");
+    let there = document("edited on the other device meanwhile");
+    write_file(&local, &here)?;
+    cloud.write("doc.txt", &there)?;
+
+    let started = Instant::now();
+    start(ctx, &home)?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "a keep-both copy of doc.txt on this device",
+        || conflict_copy_exists(&home.local, "doc"),
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    measured(
+        ctx,
+        "a conflict found at the start, both versions kept",
+        started,
+    );
+
+    let copy = conflict_copies(&home.local, "doc")
+        .next()
+        .ok_or_else(|| Failure::new("no conflict copy on this device"))?;
+    let kept = [fs::read(&local)?, fs::read(&copy)?];
+    ensure!(
+        kept.contains(&here),
+        "the edit of this device is in neither file"
+    );
+    ensure!(
+        kept.contains(&there),
+        "the edit of the other device is in neither file"
+    );
+    // The oracle of the epilogue compares both files with the cloud;
+    // this says that the cloud has two.
+    wait_for_the_cloud(TO_THE_CLOUD, "both versions in the cloud folder", || {
+        Ok(cloud.listing()?.files.len() == 2)
+    })?;
+    let timeline = ctx.cli_for(&home).json(&["timeline", "--json"])?;
+    let named = timeline["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry["kind"] == constants::timeline::KIND_CONFLICT
+                && entry["message"]
+                    .as_str()
+                    .is_some_and(|message| message.ends_with("doc.txt"))
+        });
+    ensure!(
+        named,
+        "no conflict entry on the timeline names doc.txt: {timeline}"
+    );
+    ctx.allow_warning("Resolved concurrent divergence by keeping both versions");
+    ctx.allow_warning("Kept both versions on download-apply");
+    Ok(())
+}
+
+fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, daemon) = signed_in_device(ctx)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let local = home.local.join("footage.bin");
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(7))
+        .collect();
+    let started = Instant::now();
+    write_file(&local, &payload)?;
+
+    // The daemon says that bytes of this file are on their way.
+    let cli = ctx.cli_for(&home);
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of footage.bin to be on its way",
+        || {
+            cli.json(&["diagnostics", "--json"]).is_ok_and(|report| {
+                report["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["path"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("footage.bin"))
+                            && item["stage"] == constants::intent::STAGE_UPLOADING
+                    })
+                })
+            })
+        },
+    )?;
+    measured(ctx, "a large file to its upload on its way", started);
+    ctx.kill_daemon(daemon)?;
+    ensure!(
+        cloud.entry("footage.bin")?.is_none(),
+        "the cloud held the whole file when the daemon was killed: the kill came too late to \
+         land in the upload"
+    );
+
+    let started = Instant::now();
+    start(ctx, &home)?;
+    // The start after the kill says that it took back the work that
+    // the dead daemon held.
+    let recovered =
+        crate::logs::last_line_containing(&home.daemon_log(), "Durable queue/state DB is ready");
+    ensure!(
+        recovered
+            .as_deref()
+            .is_some_and(|line| line.contains("recovered_leased_intents=1")),
+        "the daemon that started after the kill did not take back the upload in work"
+    );
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    wait_for_the_cloud(
+        LARGE_UPLOAD,
+        "the whole file in the cloud after the restart",
+        || {
+            Ok(cloud
+                .entry("footage.bin")?
+                .is_some_and(|entry| entry.content_hash.as_deref() == Some(expected.as_str())))
+        },
+    )?;
+    measured(ctx, "a 24 MiB upload again after a kill", started);
+    ctx.settle(LARGE_UPLOAD)?;
+    ensure!(
+        fs::read(&local)? == payload,
+        "the local file changed during the recovery"
+    );
+    // Two files of one name would show in the oracle of the epilogue;
+    // this names the case.
+    let listing = cloud.listing()?;
+    ensure!(
+        listing.files.len() == 1 && listing.unsyncable.is_empty(),
+        "the cloud folder holds more than the one upload: {:?} {:?}",
+        listing.files.keys().collect::<Vec<_>>(),
+        listing.unsyncable
+    );
+    Ok(())
+}
+
+fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud) = drive_profile(ctx)?;
+    ctx.drive_sign_in(&home, &SignIn::that_the_cloud_refuses())?;
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    let cli = ctx.cli_for(&home);
+
+    let command = format!(
+        "vapor auth login --profile {}",
+        constants::profile::DEFAULT_PROFILE_ID
+    );
+    let started = Instant::now();
+    ctx.wait_until(
+        STARTUP,
+        "the profile to say that it needs a sign-in",
+        || {
+            cli.status().is_some_and(|status| {
+                status.profiles.iter().any(|profile| {
+                    profile.sign_in_required
+                        && profile.run.state == constants::run_state::ERROR
+                        && profile.run.reason.contains(&command)
+                })
+            })
+        },
+    )?;
+    measured(ctx, "start to the sign-in hold", started);
+
+    // A change made during the hold waits. Nothing fails.
+    write_file(
+        &home.local.join("held.txt"),
+        document("written during the hold"),
+    )?;
+    let db = ctx.db_for(&home);
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the change to reach the durable queue",
+        || db.pending_intents().is_some_and(|pending| pending >= 1),
+    )?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the change stays queued and nothing fails",
+        || {
+            db.failed_intents() == Some(0)
+                && db.pending_intents().is_some_and(|pending| pending >= 1)
+        },
+    )?;
+    ensure!(
+        cloud.listing()?.files.is_empty(),
+        "a profile with a refused sign-in wrote to the cloud"
+    );
+
+    // The user signs in again. No restart.
+    let sign_in = ctx.drive()?.sign_in()?;
+    let started = Instant::now();
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    cli.wait_run_state(constants::run_state::RUNNING, SIGN_IN_TAKES_EFFECT)?;
+    measured(ctx, "a new sign-in to running", started);
+    wait_for_the_cloud(TO_THE_CLOUD, "the file that waited in the cloud", || {
+        Ok(cloud.read("held.txt")?.as_deref() == Some(&document("written during the hold")[..]))
+    })?;
+    measured(ctx, "a new sign-in to the held file in the cloud", started);
+    ctx.settle(TO_THE_CLOUD)?;
+    ensure!(
+        cli.status().is_some_and(|status| status
+            .profiles
+            .iter()
+            .all(|profile| !profile.sign_in_required)),
+        "the profile still asks for a sign-in after one was given"
+    );
+    ctx.allow_warning("OAuth token request rejected");
+    ctx.allow_warning(
+        "The provider refused the sign-in; sync is on hold until the user signs in again",
+    );
+    Ok(())
+}
+
+fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let files = [
+        "library/a.txt",
+        "library/b.txt",
+        "library/c.txt",
+        "library/photos/p1.txt",
+        "library/photos/p2.txt",
+    ];
+    let mark = ctx.mark();
+    let started = Instant::now();
+    for file in files {
+        write_file(&home.local.join(file), document(file))?;
+    }
+    ctx.converge_from(&mark, files.len() as i64, TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "every file of the folder in the cloud",
+        || {
+            before = cloud.listing()?;
+            Ok(before.files.keys().map(String::as_str).collect::<Vec<_>>() == files)
+        },
+    )?;
+    measured(ctx, "five new files in two folders", started);
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_id = before.folders.get("library").cloned().flatten();
+    ensure!(
+        folder_id.is_some(),
+        "the cloud gives the folder no id to compare"
+    );
+
+    let started = Instant::now();
+    fs::rename(home.local.join("library"), home.local.join("archive"))?;
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the folder under its new name in the cloud, and its old name gone",
+        || {
+            after = cloud.listing()?;
+            Ok(after.files.len() == files.len()
+                && after.files.keys().all(|path| path.starts_with("archive/"))
+                && !after.folders.contains_key("library"))
+        },
+    )?;
+    measured(ctx, "a folder renamed on this device", started);
+    ctx.settle(TO_THE_CLOUD)?;
+
+    ensure!(
+        after.folders.get("archive").cloned().flatten() == folder_id,
+        "the cloud folder under the new name is another folder: it was made again, not moved"
+    );
+    for file in files {
+        let moved = file.replacen("library/", "archive/", 1);
+        ensure!(
+            after.files.get(&moved).map(|entry| &entry.id)
+                == before.files.get(file).map(|entry| &entry.id),
+            "{moved} is another object than {file} was: the file was sent again"
+        );
+    }
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.matches("Moved the cloud object to the name that this device has for it")
+            .count()
+            == 1,
+        "the daemon log does not record one move of the folder"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a rename of a folder put something in the trash of this device"
+    );
+    Ok(())
+}
+
+/// Starts a daemon whose stored access token is no token, and proves
+/// that it syncs: only a refresh gives it one that Google takes.
+fn syncs_after_a_refresh(ctx: &mut Ctx, stored: &str, what: &str) -> Result<(), Failure> {
+    let (home, cloud) = drive_profile(ctx)?;
+    ctx.drive_sign_in(&home, stored)?;
+    ensure!(
+        ctx.stored_sign_in(&home).as_deref() == Some(stored),
+        "the store of the sandbox does not hold the sign-in that was given"
+    );
+    start(ctx, &home)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("after-refresh.txt"), document(what))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "after-refresh.txt",
+        Some(&document(what)),
+        what,
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let status = ctx
+        .cli_for(&home)
+        .status()
+        .ok_or_else(|| Failure::new("the daemon does not answer status"))?;
+    ensure!(
+        status
+            .profiles
+            .iter()
+            .all(|profile| !profile.sign_in_required),
+        "the profile asks the user for a sign-in, and a refresh was enough"
+    );
+    // The daemon wrote what the refresh gave into the store: the same
+    // refresh token, and an access token that is no longer the made-up
+    // one.
+    let now = ctx
+        .stored_sign_in(&home)
+        .ok_or_else(|| Failure::new("the store of the sandbox lost the sign-in"))?;
+    ensure!(
+        now != stored && SignIn::parse(&now)?.is_a_refresh_of(&SignIn::parse(stored)?),
+        "the store of the sandbox does not hold a refreshed sign-in"
+    );
+    Ok(())
+}
+
+fn expired_access_token_is_refreshed(ctx: &mut Ctx) -> Result<(), Failure> {
+    let stored = ctx.drive()?.sign_in()?.with_an_expired_access_token();
+    syncs_after_a_refresh(ctx, &stored, "a new file after the token expired")
+}
+
+fn refused_access_token_is_refreshed(ctx: &mut Ctx) -> Result<(), Failure> {
+    let stored = ctx
+        .drive()?
+        .sign_in()?
+        .with_an_access_token_the_cloud_refuses();
+    syncs_after_a_refresh(ctx, &stored, "a new file after Drive refused the token")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_that_ran_out_says_that_it_depends_on_google_and_no_other_failure_does() {
+        let slow = with_the_cloud_in_mind(Err(Failure::new(
+            "timed out after 120s waiting for: the new cloud file on this device",
+        )))
+        .expect_err("still a failure");
+        assert!(slow.message.starts_with("timed out after 120s"), "{slow}");
+        assert!(
+            slow.message
+                .contains("depends on how fast Google Drive answers")
+        );
+        assert!(slow.message.contains("--only <id> --jobs 1"));
+        let quiet = with_the_cloud_in_mind(Err(Failure::new(
+            "home 'primary' did not settle within 40s (queue Some(1), enqueued Some(3))",
+        )))
+        .expect_err("still a failure");
+        assert!(
+            quiet
+                .message
+                .contains("depends on how fast Google Drive answers")
+        );
+
+        let wrong = with_the_cloud_in_mind(Err(Failure::new(
+            "the folder under the new name is another folder",
+        )))
+        .expect_err("still a failure");
+        assert_eq!(
+            wrong.message,
+            "the folder under the new name is another folder"
+        );
+        assert!(with_the_cloud_in_mind(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn every_drive_scenario_runs_only_with_the_drive_provider() {
+        for scenario in scenarios() {
+            assert!(
+                scenario.needs.contains(&Need::Gdrive),
+                "{} would run in the default mode and reach the network",
+                scenario.id
+            );
+            assert!(
+                !scenario.needs.contains(&Need::Filesystem),
+                "{} can never run: it needs both providers",
+                scenario.id
+            );
+        }
+    }
+}

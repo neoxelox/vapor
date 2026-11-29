@@ -122,6 +122,21 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
         logging::error("Configuration problem", &[("problem", problem.clone())]);
     }
 
+    // Where the sign-ins are kept: the store of the OS, or the program
+    // that `VAPOR_SECRETS_COMMAND` names. Said at every start, so a
+    // store that somebody set is never hidden. The line names the
+    // store and nothing of what it holds.
+    match vapor_platform::open_store(vapor_platform::SecretAccess::Background) {
+        Ok(store) => logging::info(
+            "Sign-ins are kept in this store",
+            &[("store", store.describe())],
+        ),
+        Err(error) => logging::info(
+            "This host has no store for a sign-in; a profile that needs one cannot keep it",
+            &[("reason", error.to_string())],
+        ),
+    }
+
     // Stable device identifier: persisted at first run, never
     // silently regenerated. A write failure degrades to an ephemeral id
     // for this run rather than blocking the daemon.

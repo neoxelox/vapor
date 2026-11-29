@@ -202,7 +202,7 @@ vapor profiles set work --resource-limits-cpu-percent null
 | `VAPOR_LOG_LEVEL` | `info` (`debug` with `VAPOR_ENV=dev`) | `debug`, `info`, `warning`, or `error`. |
 | `VAPOR_GDRIVE_CLIENT_ID` | the client built in | The Google OAuth client id. Read when `vapor` and `vapord` are built (the build scripts load it from `.env`); set at run time, it overrides the built-in one. `vapor doctor` names the client in use. |
 | `VAPOR_GDRIVE_CLIENT_SECRET` | the secret built in | The matching client secret, read the same two ways. |
-| `VAPOR_SECRETS_COMMAND` | unset | Linux only: a program that stores Vapor's secrets (`pass`, a vault CLI), used instead of the desktop Secret Service. |
+| `VAPOR_SECRETS_COMMAND` | unset | macOS and Linux: a program that keeps Vapor's secrets (`pass`, a vault CLI), used in place of the login keychain or the desktop Secret Service. `vapor doctor` names the store in use. |
 | `VAPOR_THROTTLE_INPUTS` | `host` | Test harnesses only: `static` or `file:<path>` replace the device's real load readings. Never set it on a real install. |
 | `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | unset | The standard proxy variables, for a server or a container, for a proxy reached as `http://host:port`. With none set, Vapor uses the proxy of the system's network settings (macOS). |
 

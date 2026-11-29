@@ -25,8 +25,10 @@ form; the runbook wins on any disagreement.
    guest image on this Mac: check `./scripts/vm.sh --list` and
    `tart list` before the gate starts (`vapor-vm`). The
    Google Drive leg of the e2e suite runs here, with the dedicated
-   test account and `VAPOR_GDRIVE_CLIENT_ID` set (exported or in
-   `.env`); it never runs in CI and never against a personal account.
+   test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
+   client, exported or in `.env`. The gate asks Google first, and
+   `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
+   It never runs in CI and never against a personal account.
    Outside a release an agent uses that account for a Drive check with
    no question (`AGENTS.md` §9.8).
    A red gate stops the release: the fix goes through a pull request

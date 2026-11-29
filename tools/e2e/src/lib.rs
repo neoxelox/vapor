@@ -14,18 +14,23 @@
 //! Process doc: `docs/development/e2e-verification.md`.
 
 pub mod cli;
+pub mod cloud;
 pub mod daemon;
 pub mod db;
 pub mod diskimage;
+pub mod drive;
 pub mod failure;
 pub mod host;
 pub mod logs;
 pub mod oracle;
+pub mod process;
 pub mod report;
 pub mod runner;
 pub mod sandbox;
 pub mod scenario;
 pub mod scenarios;
+pub mod secret_agent;
+pub mod secrets;
 pub mod wait;
 
 pub use failure::Failure;

@@ -87,6 +87,9 @@ impl Home {
         for name in &self.removed_env {
             command.env_remove(name);
         }
+        // The sign-in of the test account is for the harness alone. A
+        // person who exported it gives it to no process under test.
+        command.env_remove(crate::drive::SIGN_IN_VARIABLE);
         if let Some(user_home) = &self.user_home {
             pin_home(command, user_home);
         }
@@ -133,6 +136,9 @@ pub fn pin_home(command: &mut Command, home: &Path) {
     }
 }
 
+/// The name of the home directory of a sandbox, under its root.
+pub const USER_HOME_DIRECTORY: &str = "user";
+
 /// One scenario's sandbox: a directory holding one or more homes.
 #[derive(Clone, Debug)]
 pub struct Sandbox {
@@ -144,7 +150,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn create(root: &Path) -> Result<Self, Failure> {
-        let user_home = root.join("user");
+        let user_home = root.join(USER_HOME_DIRECTORY);
         fs::create_dir_all(&user_home)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -153,8 +159,7 @@ impl Sandbox {
     }
 
     /// Leaves the user's home directory in place for the child
-    /// processes. Two kinds of run need it: a Google Drive run reads its
-    /// tokens from the login keychain, and a launchd run installs a
+    /// processes. Only the launchd run needs it: it installs a
     /// LaunchAgent the way a real install does.
     pub fn keeping_user_home(mut self) -> Self {
         self.user_home = None;

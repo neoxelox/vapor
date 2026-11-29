@@ -160,6 +160,14 @@ impl Host {
                     .clone()
                     .unwrap_or_else(|| "launchd unavailable".to_string()),
                 Need::Full => "run with --full to include it".to_string(),
+                Need::Gdrive => {
+                    "run with --provider gdrive, which uses the dedicated test account".to_string()
+                }
+                Need::Filesystem => {
+                    "the scenario writes into a cloud folder on this disk; run without \
+                     --provider gdrive"
+                        .to_string()
+                }
                 Need::NativeWatcher => format!("no native fs-watch on {}", self.os),
                 _ => format!("host lacks {}", need.label()),
             };

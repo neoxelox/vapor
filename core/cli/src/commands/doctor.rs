@@ -123,7 +123,9 @@ pub fn run() -> DoctorReport {
         check_vapor_directory(&vapor_shared::runtime_paths::vapor_directory()),
         check_ipc_socket_path(&vapor_shared::runtime_paths::ipc_socket_location()),
         check_daemon_binary(daemon_binary::locate()),
-        check_secret_store(),
+        check_secret_store(vapor_platform::open_store(
+            vapor_platform::SecretAccess::Interactive,
+        )),
         check_gdrive_oauth_client(vapor_providers::gdrive::oauth::client_credentials()),
         check_throttle_inputs(std::env::var(constants::env::VAPOR_THROTTLE_INPUTS).ok()),
     ];
@@ -400,11 +402,16 @@ fn folder_can_be_written(folder: &Path) -> Result<(), String> {
     written
 }
 
-/// Whether `vapor auth login` tokens outlive the process on this OS.
-/// Constructing the store touches nothing, so this never prompts.
-fn check_secret_store() -> DoctorCheck {
+/// Which store keeps the sign-ins, and whether a sign-in outlives the
+/// process: the store of the OS, or the program that
+/// `VAPOR_SECRETS_COMMAND` names. The row names the store, so one that
+/// somebody set is never hidden. Opening the store touches nothing, so
+/// this never prompts.
+fn check_secret_store(
+    store: Result<Box<dyn vapor_platform::SecretStore>, vapor_platform::SecretStoreError>,
+) -> DoctorCheck {
     let name = constants::doctor::CHECK_SECRET_STORE.to_string();
-    match vapor_platform::open_store(vapor_platform::SecretAccess::Interactive) {
+    match store {
         Ok(store) if store.is_persistent() => DoctorCheck {
             name,
             status: DoctorCheckStatus::Ok,
@@ -923,6 +930,68 @@ mod tests {
                 .render_text()
                 .starts_with("[WARN] linger: off, and no desktop")
         );
+    }
+
+    #[test]
+    fn the_secret_store_row_names_the_store_in_use() {
+        // The store of the OS, by the name it gives itself.
+        let row = check_secret_store(Ok(Box::new(Persistent("login keychain"))));
+        assert_eq!(row.name, "secret-store");
+        assert_eq!(row.status, DoctorCheckStatus::Ok);
+        assert_eq!(row.detail, "login keychain; tokens persist across restarts");
+
+        // A program that the user named: its file name and the variable,
+        // never its arguments.
+        let named = vapor_platform::CommandSecretStore::named_by(Some(
+            "/opt/tools/vault-wrapper --token hvs.fixture",
+        ));
+        if let Some(command) = named {
+            let row = check_secret_store(Ok(Box::new(command)));
+            assert_eq!(row.status, DoctorCheckStatus::Ok);
+            assert_eq!(
+                row.detail,
+                "external command `vault-wrapper` (VAPOR_SECRETS_COMMAND); tokens persist \
+                 across restarts"
+            );
+            let rendered = serde_json::to_value(&row).expect("serialize");
+            assert_eq!(rendered["name"], "secret-store");
+            assert_eq!(rendered["status"], "ok");
+            assert_eq!(rendered["detail"], row.detail);
+            assert!(!rendered.to_string().contains("hvs.fixture"));
+        }
+
+        // A store that keeps nothing past the process, and no store.
+        let memory = check_secret_store(Ok(Box::new(vapor_platform::InMemorySecretStore::new())));
+        assert_eq!(memory.status, DoctorCheckStatus::Warning);
+        let none = check_secret_store(Err(vapor_platform::SecretStoreError::Unsupported(
+            "no store on this host",
+        )));
+        assert_eq!(none.status, DoctorCheckStatus::Warning);
+        assert!(none.detail.contains("no store on this host"));
+    }
+
+    /// A store that only says what it is.
+    struct Persistent(&'static str);
+
+    impl vapor_platform::SecretStore for Persistent {
+        fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
+            Err(vapor_platform::SecretStoreError::NotFound(name.to_string()))
+        }
+        fn set(&self, _name: &str, _value: &str) -> Result<(), vapor_platform::SecretStoreError> {
+            Ok(())
+        }
+        fn delete(&self, _name: &str) -> Result<(), vapor_platform::SecretStoreError> {
+            Ok(())
+        }
+        fn list(&self) -> Result<Vec<String>, vapor_platform::SecretStoreError> {
+            Ok(Vec::new())
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            self.0.to_string()
+        }
     }
 
     #[test]

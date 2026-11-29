@@ -7,14 +7,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use vapor_shared::constants;
+
 use crate::cli::Cli;
+use crate::cloud::CloudSide;
 use crate::daemon::{Daemon, DaemonKind};
 use crate::db::StateDb;
+use crate::drive::DriveRun;
 use crate::host::{Host, Need};
 use crate::logs;
-use crate::oracle::{OracleOptions, TreeOracle};
+use crate::oracle::{ListedFile, OracleOptions, TreeOracle};
 use crate::sandbox::{Home, Sandbox};
 use crate::wait;
 use crate::{Failure, ensure};
@@ -32,6 +37,10 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 pub const SETTLE_QUIET: Duration = Duration::from_millis(3_000);
 /// Concurrent transfers per direction a sandbox daemon gets.
 pub const SANDBOX_CONCURRENT_TRANSFERS: usize = 2;
+/// How long `vapor auth login --token -` may take. It stores one value
+/// and makes no request; a call that takes longer waits on something
+/// that nobody answers.
+pub const SIGN_IN_LIMIT: Duration = Duration::from_secs(30);
 
 /// Enqueue-counter snapshot; see `Ctx::mark`.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +113,14 @@ pub struct Ctx {
     /// Resources (disk images) that must outlive the daemons and are
     /// released after the epilogue.
     keep_alive: Vec<Box<dyn std::any::Any>>,
+    /// The Google Drive side of the run, in a run with that provider.
+    drive: Option<Arc<DriveRun>>,
+    /// The other device of each home whose cloud folder is no directory
+    /// on this machine, by the label of the home.
+    cloud_sides: BTreeMap<String, Arc<CloudSide>>,
+    /// The secret store of each home that signs in, by the label of
+    /// the home. It lives in this process and ends with the scenario.
+    secret_stores: BTreeMap<String, crate::secret_agent::SandboxSecrets>,
 }
 
 impl Ctx {
@@ -128,7 +145,116 @@ impl Ctx {
             },
             notes: Vec::new(),
             keep_alive: Vec::new(),
+            drive: None,
+            cloud_sides: BTreeMap::new(),
+            secret_stores: BTreeMap::new(),
         })
+    }
+
+    /// Gives the scenario the Google Drive side of the run.
+    pub fn with_drive(mut self, drive: Arc<DriveRun>) -> Self {
+        self.drive = Some(drive);
+        self
+    }
+
+    /// The Google Drive side of the run. A scenario that calls this
+    /// declares [`Need::Gdrive`].
+    pub fn drive(&self) -> Result<Arc<DriveRun>, Failure> {
+        self.drive
+            .clone()
+            .ok_or_else(|| Failure::new("this scenario needs a run with --provider gdrive"))
+    }
+
+    /// Makes the cloud folder of `home` a folder in Google Drive: one
+    /// of its own under the folder of the run. Returns the home with
+    /// that folder as its cloud root, and the other device that acts on
+    /// the folder. The folder is there when this returns, so the daemon
+    /// finds it and makes none.
+    pub fn drive_home(&mut self, home: &Home) -> Result<(Home, Arc<CloudSide>), Failure> {
+        let drive = self.drive()?;
+        let scenario = self
+            .sandbox
+            .root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = if home.label == "primary" {
+            scenario
+        } else {
+            format!("{scenario}-{}", home.label)
+        };
+        let cloud_root = drive.scenario_root(&name);
+        let side = Arc::new(
+            drive.cloud_side(
+                &cloud_root,
+                &self
+                    .sandbox
+                    .root
+                    .join(format!("{}-other-device", home.label)),
+            )?,
+        );
+        let mut home = home.clone();
+        home.cloud = PathBuf::from(&cloud_root);
+        // The sign-in of this home goes to a store of its own in the
+        // memory of this process, which the product reaches through
+        // the external-command store. No keychain and no file.
+        let secrets = crate::secret_agent::SandboxSecrets::start()?;
+        home.extra_env.insert(
+            constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+            secrets.command()?,
+        );
+        self.secret_stores.insert(home.label.clone(), secrets);
+        self.cloud_sides.insert(home.label.clone(), side.clone());
+        self.register_home(home.clone());
+        if home.label == self.primary.label {
+            self.primary = home.clone();
+        }
+        Ok((home, side))
+    }
+
+    /// The sign-in that the store of `home` holds now, as the product
+    /// wrote it. For a comparison only: a scenario never prints it.
+    pub fn stored_sign_in(&self, home: &Home) -> Option<String> {
+        self.secret_stores.get(&home.label)?.the_one_value()
+    }
+
+    /// Signs the profile of `home` in with `document`, the JSON that
+    /// `vapor auth login --token -` reads. The document goes to the
+    /// command on its standard input and nowhere else.
+    pub fn drive_sign_in(&self, home: &Home, document: &str) -> Result<(), Failure> {
+        crate::secret_agent::ensure_in_use(&self.cli_for(home))?;
+        let mut command = std::process::Command::new(&self.paths.cli_bin);
+        command.args(["auth", "login", "--token", "-"]);
+        home.apply_env(&mut command);
+        let finished = crate::process::run_bounded(
+            command,
+            Some(format!("{document}\n").as_bytes()),
+            SIGN_IN_LIMIT,
+            "vapor auth login --token -",
+        )?;
+        let said = format!("{}{}", finished.stdout, finished.stderr);
+        ensure!(
+            finished.status.success(),
+            "vapor auth login --token - exited {}: {}",
+            finished.status,
+            said.trim()
+        );
+        // The command says so when the store keeps nothing past the
+        // process: the daemon would then find no sign-in.
+        ensure!(
+            !said.contains("in this process only"),
+            "the sandbox has no secret store that keeps the sign-in: {}",
+            said.trim()
+        );
+        // The sign-in is in the store of this sandbox and in no other
+        // place: the product named the store that the harness gave it.
+        ensure!(
+            self.secret_stores
+                .get(&home.label)
+                .is_some_and(|store| store.names().len() == 1),
+            "vapor auth login did not put the sign-in into the store of the sandbox"
+        );
+        Ok(())
     }
 
     // ----- homes and processes -----
@@ -173,6 +299,9 @@ impl Ctx {
     /// way a user would.
     pub fn configure_scope(&self, home: &Home) -> Result<(), Failure> {
         let cli = self.cli_for(home);
+        if self.cloud_sides.contains_key(&home.label) {
+            cli.config_set(constants::config::KEY_PROVIDER, constants::provider::GDRIVE)?;
+        }
         cli.config_set("localRoot", &home.local.to_string_lossy())?;
         cli.config_set("cloudRoot", &home.cloud.to_string_lossy())?;
         // A sandbox is a small computer: two transfers at a time, so
@@ -257,8 +386,7 @@ impl Ctx {
                             decisions
                                 .iter()
                                 .find(|decision| {
-                                    decision["kind"]
-                                        == vapor_shared::constants::decision::KIND_ONE_WAY_MODE
+                                    decision["kind"] == constants::decision::KIND_ONE_WAY_MODE
                                         && decision["choice"].is_null()
                                 })
                                 .and_then(|decision| decision["id"].as_i64())
@@ -273,7 +401,7 @@ impl Ctx {
             "resolve",
             &id,
             "--choose",
-            vapor_shared::constants::decision::OPTION_ENABLE,
+            constants::decision::OPTION_ENABLE,
         ])?;
         // The daemon says once that the profile waits for the answer.
         self.allow_warning("A one-way mode needs the user's confirmation");
@@ -496,6 +624,8 @@ impl Ctx {
     pub fn release(&mut self) {
         self.daemons.clear();
         self.keep_alive.clear();
+        // After the daemons: the sign-ins of the scenario end here.
+        self.secret_stores.clear();
     }
 
     // ----- epilogue -----
@@ -538,7 +668,11 @@ impl Ctx {
                             let Some(home) = self.homes.get(&label).cloned() else {
                                 continue;
                             };
-                            match oracle.compare(&home.local, &home.cloud) {
+                            let compared = match self.cloud_sides.get(&label) {
+                                None => oracle.compare(&home.local, &home.cloud),
+                                Some(side) => compare_with_the_cloud(&oracle, &home.local, side),
+                            };
+                            match compared {
                                 Err(error) => findings.push(Failure::new(format!(
                                     "oracle on home '{label}': {error}"
                                 ))),
@@ -630,6 +764,31 @@ impl Ctx {
                     out.extend(failed.into_iter().map(|row| format!("  {row}")));
                 }
             }
+            if let Some(side) = self.cloud_sides.get(&label) {
+                match side.listing() {
+                    Ok(listing) => {
+                        out.push(format!(
+                            "cloud folder {} ({} files):",
+                            home.cloud.display(),
+                            listing.files.len()
+                        ));
+                        out.extend(
+                            listing
+                                .files
+                                .iter()
+                                .take(40)
+                                .map(|(path, file)| format!("  {path} ({} bytes)", file.size)),
+                        );
+                        out.extend(
+                            listing
+                                .unsyncable
+                                .iter()
+                                .map(|name| format!("  cannot sync: {name}")),
+                        );
+                    }
+                    Err(error) => out.push(format!("cloud folder: {error}")),
+                }
+            }
             let log_path = home.daemon_log();
             if log_path.exists() {
                 out.push("last 60 daemon log lines (polling chatter left out):".to_string());
@@ -648,6 +807,48 @@ impl Ctx {
         }
         out.join("\n")
     }
+}
+
+/// The tree oracle for a cloud folder that only a provider reaches:
+/// the local root against a listing of the cloud. A name that the
+/// provider reports as not syncable (two files with one name in one
+/// folder) is a difference too.
+fn compare_with_the_cloud(
+    oracle: &TreeOracle,
+    local: &Path,
+    side: &CloudSide,
+) -> Result<crate::oracle::OracleReport, Failure> {
+    let listing = side.listing()?;
+    let cloud: BTreeMap<String, ListedFile> = listing
+        .files
+        .into_iter()
+        .map(|(path, file)| {
+            (
+                path,
+                ListedFile {
+                    size: file.size,
+                    hash: file.hash,
+                },
+            )
+        })
+        .collect();
+    let algorithm = side.hash_algorithm();
+    let mut report = oracle.compare_with_listing(local, &cloud, &|path| {
+        vapor_providers::filesystem::hash_hex_of_file_with(path, algorithm)
+            .map_err(|error| Failure::new(format!("cannot hash {}: {error}", path.display())))
+    })?;
+    report
+        .differences
+        .extend(
+            listing
+                .unsyncable
+                .into_iter()
+                .map(|name| crate::oracle::Difference {
+                    relative: name,
+                    detail: "the cloud holds a name that cannot sync".to_string(),
+                }),
+        );
+    Ok(report)
 }
 
 /// Writes `bytes` to `path`, creating parent directories.

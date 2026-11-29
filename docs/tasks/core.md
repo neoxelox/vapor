@@ -641,6 +641,32 @@ and did not build:
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
+- [ ] P-34 The service that `vapor service install` registers does
+      not carry `VAPOR_SECRETS_COMMAND`. Its definition holds
+      `VAPOR_DIR`, `VAPOR_ENV`, and `VAPOR_THROTTLE_INPUTS`
+      (`service_environment` in `core/cli/src/commands/service.rs`).
+      So a daemon that launchd or systemd starts keeps the store of
+      the OS, while `vapor auth login` in a shell with the variable
+      writes to the program: the profile asks for a sign-in that the
+      daemon never finds. Decide with the owner: the install carries
+      the variable (its value, arguments included, then stands in the
+      plist or the unit), or the store becomes a key of `vapor.json`.
+      Until then the environment of the service manager has to hold
+      it (`launchctl setenv`, a systemd environment file). Linux had
+      this gap before; macOS has it since the variable works there.
+      Found on 2026-11-29.
+- [ ] P-35 On macOS, `vapor auth login` waits for ever when the home
+      directory of the process has no keychain. The write goes to
+      `vapord secret set`, which may ask the user, and macOS answers a
+      write with no default keychain with a dialog, not with an error.
+      A real user has a login keychain, so this needs a home directory
+      that is not the real one: a test, a tool, a service account. The
+      fix is a keychain store that never shows a dialog: a write that
+      would need one fails with a reason, as a read of the daemon does.
+      Build it and test it in a Mac guest only, never on a host: the
+      failure it removes is a dialog on the screen. Found on
+      2026-11-29, when a test with a home directory of its own reached
+      that write.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -892,6 +918,13 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       is mounted at: Windows metadata carries no volume either
       (`fs_ops::volume_of_metadata`), so the two checks of the volume
       boundary are both off there.
+- [ ] C6-16 `VAPOR_SECRETS_COMMAND` on Windows. The external program
+      as the secret store (`core/platform/src/secrets/command.rs`) is
+      chosen on macOS and Linux. Windows does not read the variable,
+      and the contract test of the store runs a shell script, which
+      Windows cannot run. With it, a Windows host has a store before
+      the Credential Manager one lands. Found when the store came to
+      macOS, 2026-11-29.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -982,28 +1015,58 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] TR-8 Google Drive mode of the harness: a `CloudSide` the harness
-      performs through the provider crate, a per-run `VaporE2E-<run-id>`
-      folder created and deleted by the harness, the test account's
-      token put into each sandbox (a sandbox has its own secret scope),
-      longer wait budgets, `gdrive-provider` scenarios for token
-      refresh and rate limits, and the Drive leg of the soak. Runs only
-      as a leg of `./scripts/release.sh` on the maintainer's machine,
-      never in CI. The dedicated test account exists since 2026-11-22.
-      Its sign-in is in the maintainer's gitignored `.env` as
-      `VAPOR_E2E_GDRIVE_TOKEN`: the JSON document that `vapor auth
-      login --token -` reads. The harness has to read that variable,
-      and `.env.example` has to name it.
+- [ ] TR-8 The Google Drive leg of the soak: the soak driver against
+      the dedicated test account, in a folder of its own for each run,
+      with the cloud side that the e2e harness has
+      (`tools/e2e/src/cloud.rs`) as its second device. The e2e half is
+      done: `./scripts/e2e.sh --provider gdrive`
+      (`docs/development/e2e-verification.md`, "Google Drive mode").
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
       `perf.yml`, and the Google Drive soak mode once TR-8 lands.
-- [ ] TR-12 The Google Drive leg of the release gate has not run yet:
-      the first release after the dedicated test account exists runs
-      `./scripts/release.sh` with the Drive leg for real, and TR-8's
-      Drive-side scenarios land before or with it. Until then the leg
-      is empty (every scenario declares the filesystem provider) and
-      the gate refuses without credentials.
+- [ ] TR-12 The Google Drive leg of the release gate has not run
+      inside the gate yet. Its scenarios are there and ran by
+      themselves (`./scripts/e2e.sh --provider gdrive`); the first
+      release after 2026-11-29 runs `./scripts/release.sh` with the
+      leg for real. The gate stops at its start when the sign-in of
+      the test account is missing or over.
+- [ ] TR-18 Run the Google Drive mode of the e2e harness on Linux.
+      The sandbox store of the harness reaches the product through
+      `VAPOR_SECRETS_COMMAND` on macOS and on Linux, so nothing is
+      known to be missing there. No Linux host has run the mode: it
+      was built and measured on a Mac. Run `./scripts/e2e.sh --provider
+      gdrive` on Linux one time, fix what it shows, and take "not run
+      on Linux yet" out of `docs/development/e2e-verification.md`.
+- [ ] TR-19 A scenario for the answer to a rate limit, through the
+      real binaries. Google gives a rate limit only after a flood of
+      requests, which the shared test account cannot take, and the
+      transport checks the certificate of Google, so a proxy cannot
+      make one. It needs a stand-in for the Drive API that a daemon
+      can be sent to, and the product has no setting for that. The
+      answer is tested on the scripted transport
+      (`core/providers/src/gdrive/tests.rs`).
+- [ ] TR-20 Run on Google Drive the scenarios that hold for every
+      provider. The scenarios from before the Drive mode write into
+      the cloud folder with `std::fs` and declare the `filesystem`
+      provider. `CloudSide` (`tools/e2e/src/cloud.rs`) takes any
+      provider, so a scenario that uses it runs in both modes. Each
+      one costs requests of the shared account and seconds of a run,
+      so choose by what the Drive provider does in its own way: ids,
+      the changes feed, the trash of the account. First candidates:
+      S25 (renames and moves made on this device), S26 (a tree
+      removed), S36 (nested folders), S47 (a local rename is a move),
+      S73 (a folder renamed in the cloud while Vapor does not run).
+- [ ] TR-24 Count the requests that a daemon sends to a cloud. The
+      e2e harness counts its own requests to Google Drive and prints
+      the sum at the end of a run. It cannot say what the daemons under
+      test sent, because the product counts none and logs no line for
+      a request. A count for each kind of request (a feed poll, a root
+      check, a listing, a transfer, a token request), kept on the
+      device only and shown by `vapor diagnostics --json`, gives that
+      figure to the suite, to the perf gate, and to the tasks about
+      the cost of a root check and of a poll. Found on 2026-11-29: the
+      first Drive run could give its cost only as an estimate.
 - [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
       build fails the gate. `scripts/perf.sh` checks CPU and memory of
       a soak cell today and no latency. `tools/vm/workloads/latency.py`

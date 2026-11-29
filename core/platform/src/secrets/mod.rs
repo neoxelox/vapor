@@ -2,18 +2,24 @@
 //!
 //! See `docs/architecture/platform-abstractions.md` §`SecretStore`.
 //!
-//! macOS stores secrets in the login keychain through Keychain Services
-//! (`macos.rs`). Linux uses the program named by `VAPOR_SECRETS_COMMAND`
-//! or, on a desktop, the Secret Service through `secret-tool`
-//! (`linux.rs`); a host with neither gets [`SecretStoreError::Unsupported`]
-//! naming the way out. Windows (Credential Manager) is not a shipping
-//! surface yet, so its constructor returns `Unsupported` and callers fall
-//! back to the process-local fake with a visible warning.
+//! On macOS and Linux, `VAPOR_SECRETS_COMMAND` names an external program
+//! that keeps the secrets (`command.rs`). When it is set, that program
+//! is the store and the store of the OS is not read. With no such
+//! variable, macOS stores secrets in the login keychain through Keychain
+//! Services (`macos.rs`), and a Linux desktop uses the Secret Service
+//! through `secret-tool` (`linux.rs`); a Linux host with neither gets
+//! [`SecretStoreError::Unsupported`] naming the way out. Windows
+//! (Credential Manager) is not a shipping surface yet, so its constructor
+//! returns `Unsupported` and callers fall back to the process-local fake
+//! with a visible warning.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::sync::Mutex;
+
+mod command;
+pub use command::CommandSecretStore;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -157,19 +163,47 @@ pub enum SecretAccess {
     Background,
 }
 
-/// The secret store of this runtime directory: the native store of the
-/// OS, with the directory's scope on every name when the directory is
-/// not the default one ([`vapor_shared::runtime_paths::secrets_scope`]).
+/// The secret store of this runtime directory: the program that
+/// `VAPOR_SECRETS_COMMAND` names when it names one, else the native
+/// store of the OS. Either has the directory's scope on every name when
+/// the directory is not the default one
+/// ([`vapor_shared::runtime_paths::secrets_scope`]).
 pub fn open_store(access: SecretAccess) -> Result<Box<dyn SecretStore>, SecretStoreError> {
+    open_store_from(
+        CommandSecretStore::from_environment(),
+        access,
+        vapor_shared::runtime_paths::secrets_scope(),
+    )
+}
+
+/// [`open_store`] with what it reads from the process in hand.
+///
+/// A command that the user named is the store, and the store of the OS
+/// is then never built: a sign-in that the keychain holds is not read,
+/// and nothing is written there. A command that does not work is not a
+/// reason to use the keychain after all. The user chose where the
+/// secrets are, and a store that changes with no word would put a token
+/// where they did not look for it.
+fn open_store_from(
+    command: Option<CommandSecretStore>,
+    access: SecretAccess,
+    scope: Option<String>,
+) -> Result<Box<dyn SecretStore>, SecretStoreError> {
+    fn scoped<S: SecretStore + 'static>(store: S, scope: Option<String>) -> Box<dyn SecretStore> {
+        match scope {
+            Some(scope) => Box::new(ScopedSecretStore::new(store, &scope)),
+            None => Box::new(store),
+        }
+    }
+    if let Some(command) = command {
+        return Ok(scoped(command, scope));
+    }
     let native = NativeSecretStore::for_current_user()?;
     let native = match access {
         SecretAccess::Interactive => native.writing_through_the_daemon(),
         SecretAccess::Background => native.without_prompts(),
     };
-    Ok(match vapor_shared::runtime_paths::secrets_scope() {
-        Some(scope) => Box::new(ScopedSecretStore::new(native, &scope)),
-        None => Box::new(native),
-    })
+    Ok(scoped(native, scope))
 }
 
 /// A store that keeps its secrets under a prefix of a shared store, and
@@ -391,6 +425,81 @@ mod tests {
         fn list(&self) -> Result<Vec<String>, SecretStoreError> {
             self.0.list()
         }
+    }
+
+    /// The command store runs the same contract through a shell
+    /// stand-in that keeps each secret as a file of a temporary folder.
+    #[cfg(unix)]
+    #[test]
+    fn command_store_satisfies_the_contract() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let store =
+            CommandSecretStore::with_command(&command::tests::file_backed_command(temp.path()));
+        assert!(store.is_persistent());
+        exercise_contract(&store, "contract");
+        store.set("k", "tökén ✓ {\"json\":true}").expect("set");
+        assert_eq!(store.get("k").expect("get"), "tökén ✓ {\"json\":true}");
+    }
+
+    /// With a command, the store of this runtime directory is the
+    /// command, for the daemon and for a person at a terminal alike,
+    /// and the store of the OS is never built: every secret is in the
+    /// folder of the stand-in, under the scope of the directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_command_is_the_store_and_the_store_of_the_os_is_not_used() {
+        for access in [SecretAccess::Background, SecretAccess::Interactive] {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let command = command::tests::file_backed_command(temp.path());
+            let store = open_store_from(
+                CommandSecretStore::named_by(Some(&command)),
+                access,
+                Some("dir-0123456789abcdef".to_string()),
+            )
+            .expect("a store");
+            assert_eq!(
+                store.describe(),
+                "external command `keeper.sh` (VAPOR_SECRETS_COMMAND)"
+            );
+            assert!(store.is_persistent());
+            exercise_contract(store.as_ref(), "contract");
+
+            store
+                .set("auth.default.gdrive.token", "the sign-in")
+                .expect("set");
+            let kept = temp
+                .path()
+                .join("secrets")
+                .join("dir-0123456789abcdef.auth.default.gdrive.token");
+            assert_eq!(
+                std::fs::read_to_string(kept).expect("the command has it"),
+                "the sign-in"
+            );
+        }
+    }
+
+    /// A command that does not work never sends the store back to the
+    /// keychain: it stays the store, and a read says that it could not
+    /// ask.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_does_not_work_stays_the_store() {
+        let store = open_store_from(
+            CommandSecretStore::named_by(Some("/nonexistent/vapor-keeper")),
+            SecretAccess::Background,
+            None,
+        )
+        .expect("the store is the command, working or not");
+        assert_eq!(
+            store.describe(),
+            "external command `vapor-keeper` (VAPOR_SECRETS_COMMAND)"
+        );
+        assert!(matches!(
+            store
+                .get("auth.default.gdrive.token")
+                .expect_err("no program"),
+            SecretStoreError::Unavailable(_)
+        ));
     }
 
     /// The native store runs the same contract against the real login

@@ -1,27 +1,25 @@
 //! Linux `SecretStore`.
 //!
 //! Two backends, picked at construction. `VAPOR_SECRETS_COMMAND` names
-//! an external secret manager (`pass`, a vault CLI, an `age` wrapper)
-//! that is called with `get <name>`, `set <name>` (secret on stdin),
-//! `delete <name>`, and `list`; it wins when set, so a headless host
-//! keeps its tokens wherever it already keeps secrets. Otherwise a
-//! desktop with a session bus and `secret-tool` (libsecret's CLI) uses
-//! the Secret Service, filed under the `sh.arn.vapor` service
-//! attribute so the keyring UI lists every Vapor item together. A host
-//! with neither refuses at construction and names the variable to set;
-//! a token is never written to a plain file.
+//! an external secret manager ([`CommandSecretStore`]); it wins when
+//! set, so a headless host keeps its tokens wherever it already keeps
+//! secrets. Otherwise a desktop with a session bus and `secret-tool`
+//! (libsecret's CLI) uses the Secret Service, filed under the
+//! `sh.arn.vapor` service attribute so the keyring UI lists every Vapor
+//! item together. A host with neither refuses at construction and names
+//! the variable to set; a token is never written to a plain file.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 use vapor_shared::constants;
 
-use super::{SecretStore, SecretStoreError};
+use super::{CommandSecretStore, SecretStore, SecretStoreError};
 
 #[derive(Debug)]
 enum Backend {
     /// `VAPOR_SECRETS_COMMAND`.
-    Command(String),
+    Command(CommandSecretStore),
     /// libsecret's `secret-tool`, under `service = <namespace>`.
     /// `program` is `secret-tool`; a test names a stand-in.
     SecretTool { program: String, namespace: String },
@@ -38,10 +36,7 @@ impl NativeSecretStore {
     }
 
     pub fn with_namespace(namespace: &str) -> Result<Self, SecretStoreError> {
-        if let Some(command) = std::env::var_os(constants::env::VAPOR_SECRETS_COMMAND)
-            .map(|value| value.to_string_lossy().into_owned())
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(command) = CommandSecretStore::from_environment() {
             return Ok(Self {
                 backend: Backend::Command(command),
             });
@@ -81,33 +76,14 @@ impl NativeSecretStore {
         Self::for_current_user()
     }
 
-    /// The command shim, for tests and for a caller that has the
-    /// program in hand.
-    pub fn with_command(command: &str) -> Self {
-        Self {
-            backend: Backend::Command(command.to_string()),
-        }
-    }
-
+    /// Runs `secret-tool` (`program`) with `args`, and `stdin` on its
+    /// standard input.
     fn run(
-        &self,
+        program: &str,
         args: &[&str],
         stdin: Option<&str>,
     ) -> Result<std::process::Output, SecretStoreError> {
-        let mut command = match &self.backend {
-            Backend::Command(program) => {
-                let mut parts = program.split_whitespace();
-                let Some(executable) = parts.next() else {
-                    return Err(SecretStoreError::Unsupported(
-                        "VAPOR_SECRETS_COMMAND is empty",
-                    ));
-                };
-                let mut command = Command::new(executable);
-                command.args(parts);
-                command
-            }
-            Backend::SecretTool { program, .. } => Command::new(program),
-        };
+        let mut command = Command::new(program);
         command
             .args(args)
             .stdin(if stdin.is_some() {
@@ -134,13 +110,17 @@ impl NativeSecretStore {
     /// Whether the Secret Service has an item for `name`, locked or
     /// not. No `--unlock`: the question is whether the item is there,
     /// and a dialog must not open for it.
-    fn secret_tool_lists(&self, namespace: &str, name: &str) -> Result<bool, SecretStoreError> {
-        let output = self
-            .run(
-                &["search", "--all", "service", namespace, "name", name],
-                None,
-            )
-            .map_err(|error| SecretStoreError::Unavailable(error.to_string()))?;
+    fn secret_tool_lists(
+        program: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<bool, SecretStoreError> {
+        let output = Self::run(
+            program,
+            &["search", "--all", "service", namespace, "name", name],
+            None,
+        )
+        .map_err(|error| SecretStoreError::Unavailable(error.to_string()))?;
         if !output.status.success() && output.status.code() != Some(1) {
             return Err(SecretStoreError::Unavailable(
                 Self::failure(&["search", name], &output).to_string(),
@@ -176,28 +156,28 @@ fn secret_tool_available() -> bool {
 
 impl SecretStore for NativeSecretStore {
     fn get(&self, name: &str) -> Result<String, SecretStoreError> {
+        let (program, namespace) = match &self.backend {
+            Backend::Command(command) => return command.get(name),
+            Backend::SecretTool { program, namespace } => (program, namespace),
+        };
         // A read that could not be made says nothing of the secret: the
         // program did not start, the keyring service gave no answer.
         let could_not_ask = |error: SecretStoreError| match error {
             SecretStoreError::Backend(error) => SecretStoreError::Unavailable(error.to_string()),
             other => other,
         };
-        let output = match &self.backend {
-            Backend::Command(_) => self
-                .run(&[constants::secrets::COMMAND_VERB_GET, name], None)
-                .map_err(could_not_ask)?,
-            Backend::SecretTool { namespace, .. } => self
-                .run(&["lookup", "service", namespace, "name", name], None)
-                .map_err(could_not_ask)?,
-        };
+        let output = Self::run(
+            program,
+            &["lookup", "service", namespace, "name", name],
+            None,
+        )
+        .map_err(could_not_ask)?;
         if output.status.code() == Some(1) && output.stdout.is_empty() {
             // `secret-tool lookup` ends this way for a secret that is
             // not there, and also for one in a keyring that is locked
             // and that nothing unlocked. A search lists a locked item
             // with no secret, so it tells the two apart.
-            if let Backend::SecretTool { namespace, .. } = &self.backend
-                && self.secret_tool_lists(namespace, name)?
-            {
+            if Self::secret_tool_lists(program, namespace, name)? {
                 return Err(SecretStoreError::Unavailable(format!(
                     "the keyring holds '{name}' and did not give it; it is locked"
                 )));
@@ -218,23 +198,23 @@ impl SecretStore for NativeSecretStore {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), SecretStoreError> {
-        let output = match &self.backend {
-            Backend::Command(_) => {
-                self.run(&[constants::secrets::COMMAND_VERB_SET, name], Some(value))?
-            }
-            Backend::SecretTool { namespace, .. } => self.run(
-                &[
-                    "store",
-                    "--label",
-                    &format!("Vapor {name}"),
-                    "service",
-                    namespace,
-                    "name",
-                    name,
-                ],
-                Some(value),
-            )?,
+        let (program, namespace) = match &self.backend {
+            Backend::Command(command) => return command.set(name, value),
+            Backend::SecretTool { program, namespace } => (program, namespace),
         };
+        let output = Self::run(
+            program,
+            &[
+                "store",
+                "--label",
+                &format!("Vapor {name}"),
+                "service",
+                namespace,
+                "name",
+                name,
+            ],
+            Some(value),
+        )?;
         if output.status.success() {
             Ok(())
         } else {
@@ -243,14 +223,15 @@ impl SecretStore for NativeSecretStore {
     }
 
     fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
-        let output = match &self.backend {
-            Backend::Command(_) => {
-                self.run(&[constants::secrets::COMMAND_VERB_DELETE, name], None)?
-            }
-            Backend::SecretTool { namespace, .. } => {
-                self.run(&["clear", "service", namespace, "name", name], None)?
-            }
+        let (program, namespace) = match &self.backend {
+            Backend::Command(command) => return command.delete(name),
+            Backend::SecretTool { program, namespace } => (program, namespace),
         };
+        let output = Self::run(
+            program,
+            &["clear", "service", namespace, "name", name],
+            None,
+        )?;
         // Deleting a missing secret is not an error.
         if output.status.success() || output.status.code() == Some(1) {
             Ok(())
@@ -260,32 +241,25 @@ impl SecretStore for NativeSecretStore {
     }
 
     fn list(&self) -> Result<Vec<String>, SecretStoreError> {
-        let output = match &self.backend {
-            Backend::Command(_) => self.run(&[constants::secrets::COMMAND_VERB_LIST], None)?,
-            Backend::SecretTool { namespace, .. } => {
-                self.run(&["search", "--all", "--unlock", "service", namespace], None)?
-            }
+        let (program, namespace) = match &self.backend {
+            Backend::Command(command) => return command.list(),
+            Backend::SecretTool { program, namespace } => (program, namespace),
         };
+        let output = Self::run(
+            program,
+            &["search", "--all", "--unlock", "service", namespace],
+            None,
+        )?;
         if !output.status.success() && output.status.code() != Some(1) {
             return Err(Self::failure(&["list"], &output));
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let names = match &self.backend {
-            Backend::Command(_) => text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect(),
-            // `secret-tool search` prints one block per item with an
-            // `attribute.name = <value>` line.
-            Backend::SecretTool { .. } => text
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("attribute.name = "))
-                .map(ToOwned::to_owned)
-                .collect(),
-        };
-        Ok(names)
+        // `secret-tool search` prints one block per item with an
+        // `attribute.name = <value>` line.
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("attribute.name = "))
+            .map(ToOwned::to_owned)
+            .collect())
     }
 
     fn is_persistent(&self) -> bool {
@@ -294,10 +268,7 @@ impl SecretStore for NativeSecretStore {
 
     fn describe(&self) -> String {
         match &self.backend {
-            Backend::Command(program) => format!(
-                "external command `{program}` ({})",
-                constants::env::VAPOR_SECRETS_COMMAND
-            ),
+            Backend::Command(command) => command.describe(),
             Backend::SecretTool { .. } => "desktop Secret Service via secret-tool".to_string(),
         }
     }
@@ -306,64 +277,7 @@ impl SecretStore for NativeSecretStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Puts a shell script at `script`, with `text` after its first
-    /// line, and gives its path. Another process writes it. A file that
-    /// this process has open for writing can reach the child of another
-    /// test thread, and a program that anything has open for writing
-    /// does not start.
-    fn shell_script(script: &std::path::Path, text: &str) -> String {
-        let made = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#)
-            .arg("sh")
-            .arg(script)
-            .arg(text)
-            .status()
-            .expect("make the script");
-        assert!(made.success(), "the script is in place");
-        script.display().to_string()
-    }
-
-    /// A shell script that keeps secrets as files in a directory: the
-    /// smallest program that speaks the shim's verbs.
-    fn file_backed_shim(dir: &std::path::Path) -> String {
-        shell_script(
-            &dir.join("shim.sh"),
-            &format!(
-                "store=\"{}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac",
-                dir.join("secrets").display()
-            ),
-        )
-    }
-
-    #[test]
-    fn the_command_shim_satisfies_the_contract() {
-        let temp = tempfile::TempDir::new().expect("temp");
-        let store = NativeSecretStore::with_command(&file_backed_shim(temp.path()));
-        assert!(store.is_persistent());
-        let a = "contract.alpha";
-        let b = "contract.beta";
-        assert!(matches!(
-            store.get(a).expect_err("missing before set"),
-            SecretStoreError::NotFound(_)
-        ));
-        store.delete(a).expect("deleting a missing secret is fine");
-        store.set(a, "one").expect("set a");
-        store.set(b, "tökén ✓ {\"json\":true}").expect("set b");
-        assert_eq!(store.get(a).expect("get a"), "one");
-        assert_eq!(store.get(b).expect("get b"), "tökén ✓ {\"json\":true}");
-        store.set(a, "one-updated").expect("overwrite");
-        assert_eq!(store.get(a).expect("get"), "one-updated");
-        let mut listed = store.list().expect("list");
-        listed.sort();
-        assert_eq!(listed, vec![a.to_string(), b.to_string()]);
-        store.delete(a).expect("delete");
-        assert!(matches!(
-            store.get(a).expect_err("gone"),
-            SecretStoreError::NotFound(_)
-        ));
-    }
+    use crate::secrets::command::tests::shell_script;
 
     /// A stand-in for `secret-tool` that runs `body` with the
     /// arguments of the call.

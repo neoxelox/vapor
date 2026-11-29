@@ -9,14 +9,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::daemon::DaemonKind;
+use crate::drive::DriveRun;
 use crate::host::{Host, Need, Provider};
 use crate::report::{HostSummary, RunReport, ScenarioResult, Summary, Verdict, console_line};
 use crate::sandbox::{self, Sandbox};
 pub use crate::scenario::RunPaths;
+use crate::secrets::SecretGuard;
 
 use crate::scenario::{Ctx, Expect, Scenario};
 use crate::{Failure, scenarios};
@@ -51,6 +53,21 @@ pub fn default_jobs() -> usize {
         .map(|cores| cores.get())
         .unwrap_or(1)
         .max(1)
+}
+
+/// How many Google Drive scenarios run at a time. Every one of them
+/// talks to one account, which other runs and other people use at the
+/// same moment, and Google limits the requests of an account as a
+/// whole. Three keeps a run to a few requests a second and still ends
+/// the suite in about the time of its two longest scenarios.
+pub const DRIVE_JOBS: usize = 3;
+
+/// The number of scenarios at a time when the run did not say.
+pub fn default_jobs_for(provider: Provider) -> usize {
+    match provider {
+        Provider::Filesystem => default_jobs(),
+        Provider::Gdrive => DRIVE_JOBS.min(default_jobs()),
+    }
 }
 
 /// Deadlines grow by half per extra sandbox sharing the host.
@@ -100,6 +117,7 @@ pub fn build_product_profile(repo_root: &Path, release: bool) -> Result<(), Fail
     for name in GDRIVE_CLIENT_ENV {
         command.env_remove(name);
     }
+    command.env_remove(crate::drive::SIGN_IN_VARIABLE);
     let status = command
         .arg("--manifest-path")
         .arg(repo_root.join("Cargo.toml"))
@@ -132,6 +150,7 @@ pub fn refuse_built_in_oauth_client(cli_bin: &Path, scratch: &Path) -> Result<()
     for name in GDRIVE_CLIENT_ENV {
         command.env_remove(name);
     }
+    command.env_remove(crate::drive::SIGN_IN_VARIABLE);
     let output = command
         .output()
         .map_err(|error| Failure::new(format!("cannot run vapor doctor: {error}")))?;
@@ -242,6 +261,21 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
     {
         return Err(Failure::new(format!("--full refused: {reason}")));
     }
+    // After the build, so a build that fails makes no folder in the
+    // account.
+    let drive = match options.provider {
+        Provider::Filesystem => None,
+        Provider::Gdrive => {
+            stop_on_a_signal();
+            match DriveRun::start(&options.repo_root, &run_root, &run_id) {
+                Ok(drive) => Some(drive),
+                Err(error) => {
+                    let _ = sandbox::remove_tree(&run_root);
+                    return Err(error);
+                }
+            }
+        }
+    };
 
     let scenarios = select(&scenarios::all(), &options.only)?;
     let mut report = RunReport {
@@ -261,6 +295,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         },
         sandbox_root: run_root.display().to_string(),
         scenarios: Vec::new(),
+        run_findings: Vec::new(),
         summary: Summary::default(),
     };
 
@@ -279,13 +314,32 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         &scenarios,
         jobs,
         &last_durations,
-        &host,
-        &paths,
-        &run_root,
-        options.keep,
+        &Run {
+            host: &host,
+            paths: &paths,
+            root: &run_root,
+            keep: options.keep,
+            drive: drive.as_ref(),
+        },
     );
     let any_preserved = results.iter().any(|result| result.sandbox.is_some());
     report.scenarios = results;
+    if let Some(drive) = &drive {
+        // The folder of the run leaves the account whatever the
+        // verdict. Then everything the run leaves on this machine is
+        // searched for the sign-in.
+        if let Err(error) = drive.finish() {
+            report.run_findings.push(error.message);
+        }
+        for place in [
+            run_root.clone(),
+            vapor_shared::runtime_paths::vapor_directory(),
+        ] {
+            report
+                .run_findings
+                .extend(remove_leaks(&place, &place, &drive.guard));
+        }
+    }
     report.recompute_summary(started.elapsed().as_secs_f64());
 
     let json_path = options
@@ -300,6 +354,19 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         json_path
     };
     report.write(&json_path)?;
+    if let Some(drive) = &drive {
+        let leaks = remove_leaks(&json_path, &json_path, &drive.guard);
+        if !leaks.is_empty() {
+            report.run_findings.extend(leaks);
+            println!(
+                "[e2e] the report held a secret and was removed: {}",
+                json_path.display()
+            );
+        }
+    }
+    for finding in &report.run_findings {
+        println!("[e2e]   run: {finding}");
+    }
 
     let summary = &report.summary;
     println!(
@@ -334,10 +401,7 @@ fn run_all(
     scenarios: &[Scenario],
     jobs: usize,
     last_durations: &std::collections::BTreeMap<String, f64>,
-    host: &Host,
-    paths: &RunPaths,
-    run_root: &Path,
-    keep: bool,
+    run: &Run,
 ) -> Vec<ScenarioResult> {
     let mut ordered: Vec<(usize, Scenario)> = scenarios
         .iter()
@@ -379,7 +443,7 @@ fn run_all(
                         .needs
                         .contains(&Need::DiskImage)
                         .then(|| disk_images.lock().expect("disk image lock"));
-                    let result = run_one(&scenario, host, paths, run_root, keep);
+                    let result = run_one(&scenario, run);
                     drop(guard);
                     results.lock().expect("results").push((index, result));
                 }
@@ -394,13 +458,25 @@ fn run_all(
 /// Failures, notes, and diagnostics of one scenario run.
 type Outcome = (Vec<Failure>, Vec<String>, Option<String>);
 
-fn run_one(
-    scenario: &Scenario,
-    host: &Host,
-    paths: &RunPaths,
-    run_root: &Path,
+/// What every scenario of one run shares.
+struct Run<'a> {
+    host: &'a Host,
+    paths: &'a RunPaths,
+    /// The directory of the run; each scenario gets a sandbox in it.
+    root: &'a Path,
     keep: bool,
-) -> ScenarioResult {
+    /// The Google Drive side, in a run with that provider.
+    drive: Option<&'a Arc<DriveRun>>,
+}
+
+fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
+    let Run {
+        host,
+        paths,
+        root: run_root,
+        keep,
+        drive,
+    } = *run;
     let mut result = ScenarioResult {
         id: scenario.id.to_string(),
         name: scenario.name.to_string(),
@@ -411,25 +487,32 @@ fn run_one(
         sandbox: None,
         notes: Vec::new(),
     };
-    for need in scenario.needs {
-        if let Err(reason) = host.check(*need) {
-            result.reasons.push(reason);
-            return result;
-        }
+    let skip_reason = scenario
+        .needs
+        .iter()
+        .find_map(|need| host.check(*need).err())
+        .or_else(|| crate::wait::stop_requested().then(|| "the run was stopped".to_string()));
+    if let Some(reason) = skip_reason {
+        result.reasons.push(reason);
+        // A skip is never silent: the line names the scenario and
+        // the need that the host or the run does not meet.
+        println!("{}", console_line(&result));
+        return result;
     }
 
     let started = Instant::now();
     let scenario_root = run_root.join(scenario.id);
     let outcome = (|| -> Result<Outcome, Failure> {
         let sandbox = Sandbox::create(&scenario_root)?;
-        let needs_user_home =
-            host.provider == Provider::Gdrive || scenario.needs.contains(&Need::Full);
-        let sandbox = if needs_user_home {
+        let sandbox = if scenario.needs.contains(&Need::Full) {
             sandbox.keeping_user_home()
         } else {
             sandbox
         };
         let mut ctx = Ctx::new(host.clone(), paths.clone(), sandbox)?;
+        if let Some(drive) = drive {
+            ctx = ctx.with_drive(drive.clone());
+        }
         let body = (scenario.run)(&mut ctx);
         let mut failures = Vec::new();
         if let Err(error) = body {
@@ -445,6 +528,10 @@ fn run_one(
         ctx.release();
         Ok((failures, notes, diagnostics))
     })();
+    let outcome = match drive {
+        None => outcome,
+        Some(drive) => without_secrets(outcome, &scenario_root, &drive.guard),
+    };
     result.seconds = started.elapsed().as_secs_f64();
 
     let (failures, notes, diagnostics) = match outcome {
@@ -498,6 +585,101 @@ fn run_one(
     }
     let _ = writeln!(out, "{}", console_line(&result));
     result
+}
+
+/// What a Google Drive scenario leaves, with no secret in it: every
+/// file of its sandbox is searched, a file that holds one is removed,
+/// and the texts the harness prints lose theirs. Each finding fails
+/// the scenario and names the place and the kind of secret, never the
+/// secret.
+fn without_secrets(
+    outcome: Result<Outcome, Failure>,
+    scenario_root: &Path,
+    guard: &SecretGuard,
+) -> Result<Outcome, Failure> {
+    let (mut failures, mut notes, mut diagnostics) = match outcome {
+        Ok(triple) => triple,
+        Err(error) => (vec![error], Vec::new(), None),
+    };
+    let mut printed = std::collections::BTreeSet::new();
+    let mut scrub = |text: &mut String| {
+        let (clean, kinds) = guard.scrub(text);
+        *text = clean;
+        printed.extend(kinds);
+    };
+    failures
+        .iter_mut()
+        .for_each(|failure| scrub(&mut failure.message));
+    notes.iter_mut().for_each(&mut scrub);
+    if let Some(diagnostics) = diagnostics.as_mut() {
+        scrub(diagnostics);
+    }
+    failures.extend(printed.into_iter().map(|what| {
+        Failure::new(format!(
+            "what the scenario was about to print held {what}; it was taken out of the text"
+        ))
+    }));
+    failures.extend(
+        remove_leaks(scenario_root, scenario_root, guard)
+            .into_iter()
+            .map(Failure::new),
+    );
+    Ok((failures, notes, diagnostics))
+}
+
+/// Searches `place` for secrets and removes each file that holds one,
+/// so no secret stays under `.vapor/e2e/`. Returns one line for each
+/// finding, with the path relative to `base`.
+fn remove_leaks(place: &Path, base: &Path, guard: &SecretGuard) -> Vec<String> {
+    guard
+        .scan_tree(place)
+        .into_iter()
+        .map(|leak| {
+            let removed = fs::remove_file(&leak.path).is_ok() || !leak.path.exists();
+            let shown = leak.path.strip_prefix(base).unwrap_or(&leak.path);
+            let shown = if shown.as_os_str().is_empty() {
+                leak.path.as_path()
+            } else {
+                shown
+            };
+            format!(
+                "{} held {}; the file {}",
+                shown.display(),
+                leak.what,
+                if removed {
+                    "was removed"
+                } else {
+                    "could not be removed: remove it by hand"
+                }
+            )
+        })
+        .collect()
+}
+
+/// A Google Drive run made a folder in an account, and it has to move
+/// it to the trash also when a person stops the run. So the first
+/// SIGINT or SIGTERM only asks every wait to end; the scenarios stop
+/// their daemons and the run cleans up. A second signal ends the
+/// process at once.
+pub(crate) fn stop_on_a_signal() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_signal(signal: libc::c_int) {
+            crate::wait::request_stop();
+            // SAFETY: `signal` is async-signal-safe, and the number is
+            // the one this handler was called for.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler stores one atomic flag and restores the
+        // default action, both of which a signal handler may do.
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
+        }
+    }
 }
 
 /// Finds the repository root from the running executable
