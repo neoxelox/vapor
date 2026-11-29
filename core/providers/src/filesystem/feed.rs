@@ -316,12 +316,15 @@ fn directory_appeared(root: &Path, event: &WatchEvent) -> bool {
         event.kind,
         WatchEventKind::Created | WatchEventKind::Renamed | WatchEventKind::Other
     ) && event.path != root
-        && event.path.starts_with(root)
-        && event
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| !is_internal_file_name(name))
+        // No name on the way is one of Vapor's own: a folder that
+        // appears in the trash of the cloud root is not walked.
+        && event.path.strip_prefix(root).is_ok_and(|inside| {
+            inside.components().all(|name| {
+                name.as_os_str()
+                    .to_str()
+                    .is_some_and(|name| !is_internal_file_name(name))
+            })
+        })
         && fs::symlink_metadata(&event.path).is_ok_and(|metadata| metadata.is_dir())
 }
 
@@ -776,6 +779,27 @@ mod tests {
                 .iter()
                 .all(|change| change.kind == RemoteChangeKind::CreatedOrModified)
         );
+    }
+
+    #[test]
+    fn a_folder_that_appeared_in_the_trash_of_the_root_reports_nothing() {
+        // A deleted file went to `.vapor/cloud-trash/<day>/docs`, and
+        // the watcher said that the day and `docs` were created.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let baseline = expect_page(feed.poll(root, &tags, None, 100).expect("baseline"));
+
+        let day = crate::filesystem::cloud_trash_root(root).join("2026-11-29");
+        std::fs::create_dir_all(day.join("docs")).expect("dirs");
+        std::fs::write(day.join("docs/report.txt"), b"deleted").expect("file");
+        handle.emit_created(day.clone(), ts(5));
+        handle.emit_created(day.join("docs"), ts(5));
+
+        let page = expect_page(
+            feed.poll(root, &tags, Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+        );
+        assert_eq!(page.changes, vec![]);
     }
 
     #[test]

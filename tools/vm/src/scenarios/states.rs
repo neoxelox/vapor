@@ -190,9 +190,9 @@ fn paused(ctx: &mut Ctx) -> Result<(), Failure> {
 fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     // A one-way mode mirrors one side onto the other, so the daemon
-    // holds the profile until the user confirms it.
+    // holds the profile until the user confirms it. The daemon that
+    // runs takes the new mode with no restart.
     ctx.vapor_ok("config set syncMode pull-only")?;
-    ctx.vapor_ok("service restart")?;
     wait_run_state(ctx, "error")?;
     wait_until(
         PROCESS_TIMEOUT,
@@ -230,9 +230,9 @@ fn needs_answer(ctx: &mut Ctx) -> Result<(), Failure> {
 
 fn restart_required(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
-    // The sync folders are read at the start of the daemon only.
-    ctx.guest.sh_ok("mkdir -p ~/VaporTest/other-cloud")?;
-    ctx.vapor_ok("config set cloudRoot \"$HOME/VaporTest/other-cloud\"")?;
+    // The name of the device is read at the start of the daemon only:
+    // it is in the names of conflict copies and in operation ids.
+    ctx.vapor_ok("config set deviceId vm-other-device")?;
     wait_until(
         PROCESS_TIMEOUT,
         "the daemon to report that a restart is needed",

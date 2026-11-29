@@ -181,12 +181,14 @@ Properties that exist:
 - **Conflict copy names**: the name of a copy gives back the file it
   is a copy of, the device, the time, and the sequence number of a
   name that was taken, and the copy stays next to its original.
+- **Throttle monotonicity**: of two readings of the device where the
+  second is at least as bad in every condition (battery, Low Power
+  Mode, heat, CPU load, disk pressure, network errors, a user at the
+  device), the second gives a state that is at least as strict, and no
+  cap that is wider.
 
 Properties still to add:
 
-- **Throttle monotonicity**: monotonic input pressure produces
-  monotonic state transitions; the controller never moves from
-  `Throttled` to `Idle` while CPU pressure rises.
 - **Ignore-rule precedence**: given overlapping rules, the decision
   is deterministic per the documented precedence.
 - **IPC handshake**: any `(app_version, daemon_version)` pair in

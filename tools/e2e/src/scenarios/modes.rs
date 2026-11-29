@@ -136,6 +136,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: profile_changes_need_no_restart,
         },
         Scenario {
+            id: "S89",
+            name: "profiles-set-changes-one-profile",
+            proves: "vapor profiles set changes the mode of one profile in vapor.json, and the daemon that runs starts the profile again in that mode with no restart: it holds until the user confirms the mirror, then removes a file that only the cloud has; a later change of the local folder holds the profile and deletes nothing",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: profiles_set_changes_one_profile,
+        },
+        Scenario {
             id: "S46",
             name: "type-mismatch-decision",
             proves: "a name that is a file here and a folder in the cloud opens a type-mismatch decision and touches nothing; keep-both moves the file to a conflict name and brings the folder down",
@@ -871,6 +879,97 @@ fn pause_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.set_oracle(OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("here.txt"), "here\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("here.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let set = cli.json(&[
+        "profiles",
+        "set",
+        "default",
+        "--mode",
+        "push-only",
+        "--json",
+    ])?;
+    ensure!(
+        set["changed"] == true && set["profile"]["syncMode"] == "push-only",
+        "set reports the profile as it is written now: {set}"
+    );
+    // The daemon that runs starts the profile again in the new mode.
+    // No restart is asked for, and the mirror waits for the user. Then
+    // a file that only the cloud has is removed there.
+    ctx.confirm_one_way(&home)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    let extra = home.cloud.join("only-in-the-cloud.txt");
+    write_file(&extra, "extra\n")?;
+    ctx.wait_absent(&extra, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let Some(status) = cli.status() else {
+        return Err(Failure::new("no status after profiles set"));
+    };
+    ensure!(
+        status.restart_required.is_none(),
+        "status asks for a restart after profiles set: {:?}",
+        status.restart_required
+    );
+    ensure!(
+        !home.local.join("only-in-the-cloud.txt").exists(),
+        "a push-only profile took a file from the cloud"
+    );
+
+    // Another local folder: the profile adopted the first one, so it
+    // holds with a question. It makes no folder and deletes nothing.
+    let moved = ctx.sandbox.root.join("moved-local");
+    ctx.allow_warning("Local root is missing; holding the profile until it returns");
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--local",
+        &moved.to_string_lossy(),
+    ])?;
+    // The profile is composed again and parks: it says that its folder
+    // is missing, and it asks. A profile that only starts again is not
+    // that.
+    ctx.wait_until(CONVERGE_TIMEOUT, "the profile to hold", || {
+        cli.status().is_some_and(|status| {
+            status.profiles.iter().any(|profile| {
+                profile.id == "default"
+                    && profile.run.state == "error"
+                    && profile.run.reason.contains("is missing")
+            })
+        })
+    })?;
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-missing", CONVERGE_TIMEOUT)?;
+    ensure!(
+        question["evidence"]["side"] == "local",
+        "the question is about another folder: {question}"
+    );
+    ensure!(!moved.exists(), "a folder that was not adopted was made");
+    ensure!(
+        home.cloud.join("here.txt").is_file(),
+        "a profile whose folder moved away removed a file from the cloud"
+    );
+    // The folder that the profile adopted, again: it runs.
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--local",
+        &home.local.to_string_lossy(),
+    ])?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
 

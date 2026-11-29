@@ -64,6 +64,9 @@ pub(crate) struct DeviceRenames<'a> {
     pub local_root: &'a Path,
     pub sync_mode: SyncMode,
     pub now: SystemTime,
+    /// Which paths are on the volume of the local root. `None` in a
+    /// fixture with no runtime around it.
+    pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
 }
 
 impl DeviceRenames<'_> {
@@ -86,6 +89,18 @@ impl DeviceRenames<'_> {
         is_folder: bool,
     ) -> Result<CloudMove, StateDbError> {
         let sync_mode = self.sync_mode;
+        // A place on a disk that is mounted inside the root takes part
+        // in no rename: nothing on the disk gets another name, and no
+        // folder is made on it. The file-by-file path that follows
+        // leaves such a path out.
+        if let Some(volumes) = self.volumes {
+            let look = volumes.look();
+            if look.path_is_outside(from) || look.path_is_outside(to) {
+                return Ok(CloudMove::FileByFile(
+                    "a place of the entry is on another volume than the sync root".to_string(),
+                ));
+            }
+        }
         if from == to || self.is_synced_at(to, from, is_folder)? {
             return Ok(CloudMove::AlreadyThere);
         }
@@ -324,6 +339,7 @@ impl DeviceRenames<'_> {
             return Ok(None);
         };
         let mut twin = None;
+        let volumes = self.volumes.map(crate::volumes::VolumeBoundary::look);
         for (read, entry) in entries.flatten().enumerate() {
             if read >= TWIN_SEARCH_ENTRIES {
                 return Ok(None);
@@ -334,6 +350,14 @@ impl DeviceRenames<'_> {
                     .file_name()
                     .to_str()
                     .is_none_or(vapor_providers::filesystem::is_internal_file_name)
+            {
+                continue;
+            }
+            // A disk that is mounted next to the entry is no entry of
+            // the root, also when it holds a copy of the same files.
+            if volumes
+                .as_ref()
+                .is_some_and(|volumes| volumes.path_is_outside(&candidate))
             {
                 continue;
             }
@@ -467,6 +491,7 @@ mod tests {
                 local_root: &self.root,
                 sync_mode,
                 now: now(),
+                volumes: None,
             }
         }
 
@@ -514,6 +539,88 @@ mod tests {
                 .expect("read"),
             Some((root.join("Archive/Pictures"), true))
         );
+    }
+
+    #[test]
+    fn a_place_on_another_volume_takes_part_in_no_rename() {
+        let mut fixture = Fixture::new();
+        fixture.synced("Photos/a.jpg", b"aaa");
+        fixture.synced("disk/b.jpg", b"bbb");
+        let root = fixture.root.clone();
+        // A disk is mounted at `disk`.
+        let mut volumes = crate::volumes::VolumeBoundary::new(&root);
+        volumes.pretend_outside(&root.join("disk"));
+        let mut settle = |from: &str, to: &str, is_folder: bool| {
+            DeviceRenames {
+                state_db: &mut fixture.state_db,
+                renamed: &mut fixture.renamed,
+                tags: None,
+                local_root: &root,
+                sync_mode: SyncMode::TwoWay,
+                now: now(),
+                volumes: Some(&volumes),
+            }
+            .settle(&root.join(from), &root.join(to), is_folder)
+            .expect("settle")
+        };
+
+        // The cloud moved a file onto the disk's folder, and gave a
+        // file under it another name: neither is made on the device.
+        let onto = settle("Photos/a.jpg", "disk/nested/a.jpg", false);
+        let within = settle("disk/b.jpg", "disk/c.jpg", false);
+        let out_of = settle("disk/b.jpg", "Photos/b.jpg", false);
+
+        for outcome in [onto, within, out_of] {
+            assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        }
+        assert!(root.join("Photos/a.jpg").exists());
+        assert!(
+            !root.join("disk/nested").exists(),
+            "no folder is made on the disk"
+        );
+        assert!(root.join("disk/b.jpg").exists() && !root.join("disk/c.jpg").exists());
+        assert!(fixture.renamed.is_empty());
+    }
+
+    #[test]
+    fn a_disk_that_holds_a_copy_of_the_folder_is_not_the_folder_under_another_name() {
+        let mut fixture = Fixture::new();
+        let synced = fixture.synced("Photos/a.jpg", b"aaa");
+        let root = fixture.root.clone();
+        // The user copied the folder to a disk, with its times, mounted
+        // the disk next to it, and removed the folder.
+        let on_the_disk = root.join("MyDisk/a.jpg");
+        fs::create_dir(root.join("MyDisk")).expect("the mount point");
+        fs::copy(&synced, &on_the_disk).expect("copy");
+        let modified = fs::metadata(&synced)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        fs::File::options()
+            .write(true)
+            .open(&on_the_disk)
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time of the copy");
+        fs::remove_dir_all(root.join("Photos")).expect("removed here");
+        let mut volumes = crate::volumes::VolumeBoundary::new(&root);
+        volumes.pretend_outside(&root.join("MyDisk"));
+
+        // The cloud gives the folder another name. The disk is no
+        // entry of the root: the name of the disk is owed to nobody.
+        let outcome = DeviceRenames {
+            state_db: &mut fixture.state_db,
+            renamed: &mut fixture.renamed,
+            tags: None,
+            local_root: &root,
+            sync_mode: SyncMode::TwoWay,
+            now: now(),
+            volumes: Some(&volumes),
+        }
+        .settle(&root.join("Photos"), &root.join("Pictures"), true)
+        .expect("settle");
+
+        assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+        assert!(on_the_disk.is_file() && fixture.renamed.is_empty());
     }
 
     #[test]

@@ -299,6 +299,10 @@ pub struct ExecutionEnv<'a> {
     /// asks them first: an ignored name never syncs. `None` in a
     /// fixture with no rules.
     pub path_filter: Option<&'a crate::fs_events::SharedEventPathFilter>,
+    /// Which paths are on the volume of the local root. An intent for
+    /// a path on another volume (a disk mounted inside the root) does
+    /// nothing. `None` in a fixture with no runtime around it.
+    pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
 }
 
 /// One row of [`StagedExecutor::active_stages`].
@@ -673,7 +677,7 @@ impl StagedExecutor {
                     now_inst
                         .saturating_duration_since(execution.stage_started_inst)
                         .as_millis() as u64,
-                    execution.intent.attempt_count,
+                    execution.intent.tries(),
                     execution.intent.last_error.clone().unwrap_or_default(),
                 )
             })
@@ -843,8 +847,14 @@ impl StagedExecutor {
         } = execution;
         match stage {
             ActiveStage::Planner { permit } => {
-                if let Some((respelling, from, to)) =
-                    respelling_to_carry(app, state_db, env, &intent)
+                // A path on a disk that is mounted inside the root takes
+                // part in no step of the planner: no rename by spelling
+                // in the cloud, and no wait for one. `plan_intent` ends
+                // the intent with no action.
+                let outside = is_on_another_volume(env, &intent.path);
+                if !outside
+                    && let Some((respelling, from, to)) =
+                        respelling_to_carry(app, state_db, env, &intent)
                 {
                     if !self.respells_running.insert(respelling.old.clone()) {
                         // Another intent carries this rename right now.
@@ -879,7 +889,7 @@ impl StagedExecutor {
                         stage_started_inst: now_inst,
                     }));
                 }
-                if cloud_place_is_about_to_move(state_db, env, app, &intent) {
+                if !outside && cloud_place_is_about_to_move(state_db, env, app, &intent) {
                     app.release_work(permit);
                     state_db.defer_leased(
                         intent.id,
@@ -1087,6 +1097,7 @@ impl StagedExecutor {
                 Ok(None)
             }
             PlanOutcome::Defer { delay, reason } => {
+                let delay = stretched_wait(delay, intent.wait_count);
                 crate::logging::debug(
                     "Intent deferred during planning",
                     &[
@@ -1132,7 +1143,7 @@ impl StagedExecutor {
                     );
                     state_db.defer_leased(
                         intent.id,
-                        now + Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
+                        now + wait_for_a_root(&intent),
                         "the local root is not the folder this profile adopted",
                     )?;
                     report.retried += 1;
@@ -1211,6 +1222,11 @@ impl StagedExecutor {
                     report.cloud_root_unavailable += 1;
                 }
                 let plan_outcome = match pending {
+                    // A disk was mounted at the path while the probe
+                    // ran: nothing is written to it or recorded for it.
+                    _ if is_on_another_volume(env, &intent.path) => {
+                        PlanOutcome::Noop(ON_ANOTHER_VOLUME)
+                    }
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(state_db, plan, index, &probe, now)
                     }
@@ -1477,7 +1493,7 @@ impl StagedExecutor {
                 ProviderJobOutcome::Move(Err(error))
                     if error.kind == vapor_shared::ProviderErrorKind::NotFound
                         && source.remote_id.is_some()
-                        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
+                        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
                 {
                     // The cloud has no object under the old name, and
                     // the provider knows its objects by id: the object
@@ -1556,9 +1572,7 @@ impl StagedExecutor {
                             );
                             state_db.defer_leased(
                                 intent.id,
-                                now + Duration::from_secs(
-                                    constants::engine::ROOT_CHECK_INTERVAL_SECONDS,
-                                ),
+                                now + wait_for_a_root(&intent),
                                 "the cloud root is not confirmed as the folder this profile adopted",
                             )?;
                             report.retried += 1;
@@ -2033,6 +2047,14 @@ impl StagedExecutor {
                 self.resolve_failure(app, state_db, intent, failure, &message, now, report)?;
                 return Ok(None);
             }
+            // The folder holds a disk: the removal waits for it to
+            // leave.
+            PlanOutcome::Defer { delay, reason } => {
+                let delay = stretched_wait(delay, intent.wait_count);
+                state_db.defer_leased(intent.id, now + delay, reason)?;
+                report.retried += 1;
+                return Ok(None);
+            }
             _ => unreachable!("local delete apply has no other outcomes"),
         }
         self.complete(state_db, intent, report)?;
@@ -2055,11 +2077,7 @@ impl StagedExecutor {
             "Held a local removal: the cloud root is not confirmed as the folder this profile adopted",
             &[("path", intent.path.display().to_string())],
         );
-        state_db.defer_leased(
-            intent.id,
-            now + Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
-            reason,
-        )?;
+        state_db.defer_leased(intent.id, now + wait_for_a_root(intent), reason)?;
         report.retried += 1;
         report.cloud_root_suspect = true;
         Ok(())
@@ -2930,7 +2948,7 @@ fn cloud_place_is_about_to_move(
     intent: &DurableIntentRecord,
 ) -> bool {
     intent.kind != PendingIntentKind::ReconcileSubtree
-        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
         && env.sync_mode.allows_local_to_remote()
         && app.provider().capabilities().supports_server_side_move
         && state_db.name_carries().is_ok_and(|carries| {
@@ -3126,6 +3144,15 @@ fn abandon_respelling(
 /// reads, never a provider call. When the decision needs remote
 /// facts it returns [`PlanOutcome::Probe`] and the matching
 /// continuation resumes once the probe job completes.
+const ON_ANOTHER_VOLUME: &str = "the path is on another volume than the sync root";
+
+/// Whether `path` is on a disk that is mounted inside the local root.
+/// Such a path syncs in no direction.
+fn is_on_another_volume(env: &ExecutionEnv<'_>, path: &Path) -> bool {
+    env.volumes
+        .is_some_and(|volumes| volumes.look().path_is_outside(path))
+}
+
 fn plan_intent(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -3190,6 +3217,21 @@ fn plan_intent(
         },
     };
     let op_id = allocate_op_id(env, intent, now);
+
+    // A path on a disk that is mounted inside the root syncs in no
+    // direction. An index row for it would read as a deletion on this
+    // device the day the disk is away.
+    if matches!(
+        intent.kind,
+        PendingIntentKind::Upload
+            | PendingIntentKind::Rename
+            | PendingIntentKind::Delete
+            | PendingIntentKind::Download
+            | PendingIntentKind::ApplyRemoteDelete
+    ) && is_on_another_volume(env, &intent.path)
+    {
+        return PlanOutcome::Noop(ON_ANOTHER_VOLUME);
+    }
 
     // Direction gates: a one-way mode drops intents of
     // the gated direction as logged no-ops. This also absorbs stale
@@ -3327,10 +3369,10 @@ fn plan_intent(
             // feed has more to hand over, and on every planning while a
             // download that could be the new name is queued.
             if env.sync_mode == vapor_shared::SyncMode::TwoWay
-                && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+                && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
                 && let Ok(Some(_)) = state_db.sync_index(&intent.path)
                 && fs::symlink_metadata(&intent.path).is_ok()
-                && ((intent.attempt_count == 0 && env.remote_changes_pending)
+                && ((intent.tries() == 0 && env.remote_changes_pending)
                     || env
                         .move_hints
                         .download_could_be_a_move(state_db, &intent.path))
@@ -3441,8 +3483,8 @@ fn plan_delete(
     // upload of the same size is queued. With neither, nothing can turn
     // this deletion into a move, and waiting only costs the user time.
     if let Some(index) = &index
-        && intent.attempt_count < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
-        && ((intent.attempt_count == 0 && local_changes_pending)
+        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+        && ((intent.tries() == 0 && local_changes_pending)
             || move_hints.upload_of_size_is_queued(state_db, index.size_bytes))
     {
         return PlanOutcome::Defer {
@@ -3585,7 +3627,16 @@ fn continue_plan_delete(
             PlanOutcome::RemoteDelete(plan)
         }
         Ok(Some(remote_entry)) => {
+            // A row that was out of sight (an ignore rule, a disk
+            // mounted over the folder) says nothing about what this
+            // device did to the file in that time. A row that cannot
+            // be read is taken the same way.
+            let out_of_sight = index.is_some()
+                && state_db
+                    .sync_index_was_hidden(&plan.local_path)
+                    .unwrap_or(true);
             let unchanged = match &index {
+                Some(_) if out_of_sight => intent.names_path,
                 Some(index) => {
                     // The op-id tag alone is not proof (an in-place write
                     // keeps it); the size-and-mtime quick check has to
@@ -3630,7 +3681,15 @@ fn continue_plan_delete(
                     &[("error", error.to_string())],
                 );
             }
-            if index.is_some() {
+            if out_of_sight {
+                crate::logging::info(
+                    "Kept a cloud file whose index row was out of sight when the file went away; downloading it again",
+                    &[("path", plan.local_path.display().to_string())],
+                );
+                PlanOutcome::Noop(
+                    "the file went away while it was out of sight; the cloud file is kept",
+                )
+            } else if index.is_some() {
                 crate::logging::warning(
                     "Remote changed since last sync; preserving it over a local deletion",
                     &[("path", plan.local_path.display().to_string())],
@@ -5333,6 +5392,19 @@ fn apply_remote_delete_locally(
                 if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                     return guarded_remove_dir(env, state_db, path, local_hashes, now);
                 }
+                // A mirror removes a folder as a whole, with everything
+                // in it. With a disk mounted somewhere inside it, that
+                // would take the files of the disk to the trash, or
+                // remove them. The folder waits for the disk to leave.
+                if env
+                    .volumes
+                    .is_some_and(|volumes| volumes.look().folder_holds_another_volume(path))
+                {
+                    return PlanOutcome::Defer {
+                        delay: Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
+                        reason: "the folder holds a disk that is mounted inside it; it is removed when the disk is away",
+                    };
+                }
                 return match discard_local(env, path, now) {
                     Ok(()) => {
                         let _ = env.tags.remove(path);
@@ -5477,6 +5549,7 @@ fn remove_dir_preserving_unsynced(
     // content of the user either: they go with the folder, to the
     // trash, when nothing else stays in it.
     let mut os_files = Vec::new();
+    let volumes = env.volumes.map(crate::volumes::VolumeBoundary::look);
     for entry in entries {
         let entry = entry.map_err(|error| format!("cannot read directory entry: {error}"))?;
         let child = entry.path();
@@ -5485,6 +5558,15 @@ fn remove_dir_preserving_unsynced(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("cannot stat {}: {error}", child.display())),
         };
+        // A disk that is mounted here is no content of the folder that
+        // the cloud removed. It is not entered, and the folder stays.
+        if volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.entry_is_outside(&child, &metadata))
+        {
+            all_removed = false;
+            continue;
+        }
         if is_os_folder_file(&child, &metadata) && matches!(state_db.sync_index(&child), Ok(None)) {
             os_files.push(child);
             continue;
@@ -5804,6 +5886,31 @@ fn apply_downloaded_payload_keep_both(
     Ok(DownloadApply::KeptBoth)
 }
 
+/// How long a wait of the planner lasts at its `waits`-th look. The
+/// first looks keep the delay the planner asked for. A wait that goes
+/// on is looked at half as often for each further
+/// `PLANNER_WAIT_STRETCH_AFTER` looks, up to one look in
+/// `PLANNER_WAIT_MAX_SECONDS`: a wait that cannot end (a file that
+/// refuses to leave its folder) then costs a look each few minutes,
+/// which for a cloud API is a request, and not one each few seconds
+/// for as long as it lasts.
+/// The wait of an intent for a sync root that is in doubt: the cadence
+/// of the root check, stretched as any wait that goes on. A root that
+/// stays out of reach without being held (a cloud that answers with an
+/// error) then costs one look in minutes, not one in seconds.
+fn wait_for_a_root(intent: &DurableIntentRecord) -> Duration {
+    stretched_wait(
+        Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
+        intent.wait_count,
+    )
+}
+
+fn stretched_wait(delay: Duration, waits: u32) -> Duration {
+    let doublings = (waits / constants::engine::PLANNER_WAIT_STRETCH_AFTER).min(16);
+    let longest = Duration::from_secs(constants::engine::PLANNER_WAIT_MAX_SECONDS).max(delay);
+    delay.saturating_mul(1 << doublings).min(longest)
+}
+
 fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: SystemTime) -> String {
     let now_ms = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -5813,7 +5920,7 @@ fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: Sys
         "{}{}-a{}-t{now_ms}",
         own_op_id_prefix(env.device_id, env.profile_id),
         intent.id,
-        intent.attempt_count
+        intent.tries()
     )
 }
 
@@ -6089,6 +6196,7 @@ mod tests {
                     local_changes_pending: self.local_changes_pending,
                     remote_changes_pending: false,
                     path_filter: None,
+                    volumes: None,
                 };
                 // Wall time sits past the move-settle window, so a
                 // delete under test is never mistaken for a rename in
@@ -6164,6 +6272,7 @@ mod tests {
                     local_changes_pending: false,
                     remote_changes_pending: false,
                     path_filter: None,
+                    volumes: None,
                 };
                 let report = self
                     .executor
@@ -6197,6 +6306,20 @@ mod tests {
 
     /// The fixture's wall clock: past the move-settle window, so a
     /// delete under test is never mistaken for a rename in flight.
+    #[test]
+    fn a_wait_that_goes_on_is_looked_at_less_often_up_to_a_longest_delay() {
+        let asked = Duration::from_secs(3);
+        let run = constants::engine::PLANNER_WAIT_STRETCH_AFTER;
+        let longest = Duration::from_secs(constants::engine::PLANNER_WAIT_MAX_SECONDS);
+        assert_eq!(stretched_wait(asked, 0), asked);
+        assert_eq!(stretched_wait(asked, run - 1), asked);
+        assert_eq!(stretched_wait(asked, run), asked * 2);
+        assert_eq!(stretched_wait(asked, run * 3), asked * 8);
+        assert_eq!(stretched_wait(asked, u32::MAX), longest);
+        // A delay that is longer than the longest stretch is kept.
+        assert_eq!(stretched_wait(longest * 2, u32::MAX), longest * 2);
+    }
+
     #[test]
     fn a_small_transfer_takes_the_lane_only_where_commits_are_shared() {
         // The filesystem provider flushes one drive for the transfers
@@ -8624,6 +8747,7 @@ mod tests {
             local_changes_pending: false,
             remote_changes_pending: false,
             path_filter: None,
+            volumes: None,
         };
         let made_copy = apply_downloaded_payload_keep_both(
             &mut env,

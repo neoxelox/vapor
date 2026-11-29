@@ -27,6 +27,7 @@ reasons in engine terms, are in
 | Extended attributes, tags, and the modification time | The file arrives without them. | The content is what is compared and synced. |
 | A change of permissions alone | Nothing changes on the other side until the content changes too. | A change is found by the content of a file. |
 | Files that an ignore rule covers | Nothing, in both directions. | `docs/product/ignore-rules.md` lists the rules and how to change them. |
+| A disk mounted at a folder inside the synced folder | Nothing of the disk, in both directions. What the cloud holds under that folder stays there, and comes to the device when the disk is away. | When the disk is unplugged its folder is empty, and nothing tells Vapor why. Files that had synced through it would read as deleted on this device. |
 
 ## What to do about it
 

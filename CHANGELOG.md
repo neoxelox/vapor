@@ -49,7 +49,7 @@ in its pull request and in the documents under `docs/`.
 - A crash inside one profile stops that profile only. Vapor tries it again after 1, 5, and 30 minutes.
 - The Mac app is built for Apple silicon. There is no Intel Mac build.
 - `vapor pause`, `resume`, and `reconcile` take `--profile`, and `reconcile` tries at once the uploads that wait for room in the cloud. Profiles whose folders would lose or multiply files next to each other are refused, and a cloud folder that was swapped never removes a local file.
-- The mass-delete guard and the `safeguards` settings are gone: a deletion syncs at once, with no question. Vapor's trash on each device and the trash of Google Drive are the undo; a cloud folder on a mounted volume has none. A folder or a file that gets another name or place in Google Drive is one rename on each device, with no transfer and nothing in the trash, also when Vapor was not running. When both sides gave it another name before a sync, the name on this device stays in `two-way` and `push-only`, and the cloud's in `pull-only`. Two devices that save one file to Google Drive in the same moment keep both versions, also when Vapor is killed right after its upload. `.directory`, the file that KDE writes into a folder, is ignored by default.
+- The mass-delete guard and the `safeguards` settings are gone: a deletion syncs at once, with no question. Vapor's trash on each device, the trash of Google Drive, and the trash of a cloud folder on a mounted volume (`.vapor/cloud-trash` inside it, kept for `trash.retentionDays`) are the undo. A folder or a file that gets another name or place in Google Drive is one rename on each device, with no transfer and nothing in the trash, also when Vapor was not running. When both sides gave it another name before a sync, the name on this device stays in `two-way` and `push-only`, and the cloud's in `pull-only`. Two devices that save one file to Google Drive in the same moment keep both versions, also when Vapor is killed right after its upload. `.directory`, the file that KDE writes into a folder, is ignored by default.
 
 ### Fixed
 
@@ -60,6 +60,7 @@ in its pull request and in the documents under `docs/`.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
+- A disk mounted inside a sync folder is left out, so unplugging it deletes nothing. `vapor profiles set` changes the folders, the cloud, or the direction of one profile with no restart. Two Drive profiles on one folder with nested cloud folders are refused. A scan you ask for holds no other work.
 - A folder that had a burst of changes keeps syncing on battery and while you type.
 - A broken `vapor.json` no longer makes the daemon sync a default folder.
 - Google Drive: an upload over 5 MiB records its checksum, so the next edit of that file can upload (built from the API documents, not yet checked against a live account). Two files with one name no longer take turns. A full Drive holds uploads and lets downloads go on.

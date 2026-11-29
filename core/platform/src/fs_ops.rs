@@ -656,6 +656,24 @@ pub fn volume_root_of(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The volume of an entry whose metadata is in hand, with no further
+/// call to the OS. `None` where the metadata does not say (Windows):
+/// the caller then asks [`volume_of`] or takes the volume for unknown.
+pub fn volume_of_metadata(metadata: &std::fs::Metadata) -> Option<VolumeId> {
+    volume_in_metadata(metadata)
+}
+
+#[cfg(unix)]
+fn volume_in_metadata(metadata: &std::fs::Metadata) -> Option<VolumeId> {
+    use std::os::unix::fs::MetadataExt;
+    Some(VolumeId(VolumeIdInner::Device(metadata.dev())))
+}
+
+#[cfg(windows)]
+fn volume_in_metadata(_metadata: &std::fs::Metadata) -> Option<VolumeId> {
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeId(VolumeIdInner);
 
@@ -704,5 +722,18 @@ mod volume_tests {
         let root = volume_root_of(&file).expect("root");
         assert!(temp.path().starts_with(&root), "{root:?}");
         assert_eq!(volume_root_of(&root).expect("idempotent"), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_volume_in_the_metadata_of_a_file_is_the_volume_of_its_path() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let file = temp.path().join("a.txt");
+        std::fs::write(&file, b"a").expect("write");
+        let metadata = std::fs::symlink_metadata(&file).expect("metadata");
+        assert_eq!(
+            volume_of_metadata(&metadata),
+            Some(volume_of(&file).expect("volume"))
+        );
     }
 }

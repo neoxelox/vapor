@@ -806,12 +806,24 @@ pub fn add(
     })
 }
 
-/// What `enable`, `disable`, and `rename` do to a profile.
+/// What `enable`, `disable`, `rename`, and `set` do to a profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Change {
     Enable,
     Disable,
     Rename(String),
+    Set(Settings),
+}
+
+/// What `vapor profiles set` changes: the same values that `vapor
+/// profiles add` takes, under the same names. A value that is not
+/// given stays as it is.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Settings {
+    pub provider: Option<String>,
+    pub local: Option<String>,
+    pub cloud: Option<String>,
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -856,13 +868,47 @@ impl ChangeOutcome {
             (Change::Rename(_), false) => {
                 format!("Profile {id} is named \"{}\" already.\n", profile.name)
             }
+            (Change::Set(_), false) => format!("Profile {id} has these values already.\n"),
+            (Change::Set(_), true) => {
+                let mut text = format!(
+                    "Changed profile {id}: {} syncs {} with {}, {}.\n",
+                    profile.provider,
+                    profile.local_root.as_deref().unwrap_or("no local folder"),
+                    profile.cloud_root.as_deref().unwrap_or("no cloud folder"),
+                    profile.sync_mode,
+                );
+                if let Some(problem) = &profile.problem {
+                    text.push_str(&format!("It cannot run as it is written: {problem}\n"));
+                } else if profile.enabled {
+                    text.push_str(
+                        "A running daemon starts the profile again with these values within a \
+                         few seconds. The other profiles go on.\n",
+                    );
+                } else {
+                    text.push_str(&format!(
+                        "The profile is disabled; start it with: vapor profiles enable {id}\n"
+                    ));
+                }
+                // A one-way profile asks again for each new pair of
+                // folders, also when the mode itself did not change.
+                if let Some(warning) = super::config::one_way_warning(
+                    constants::config::KEY_SYNC_MODE,
+                    &profile.sync_mode,
+                ) {
+                    text.push_str(&warning);
+                    text.push('\n');
+                }
+                text
+            }
         }
     }
 }
 
-/// `vapor profiles enable|disable|rename`: one edit of one profile in
-/// `vapor.json`. A running daemon takes it within a few seconds, and
-/// the other profiles go on meanwhile.
+/// `vapor profiles enable|disable|rename|set`: one edit of one profile
+/// in `vapor.json`. A running daemon takes it within a few seconds,
+/// and the other profiles go on meanwhile. For what `set` changes (the
+/// folders, the provider, the mode) the daemon ends the runtime of the
+/// profile and composes it again.
 ///
 /// The id of a profile never changes: it names the sync state and the
 /// sign-in of the profile. `rename` sets the name that the surfaces
@@ -883,7 +929,11 @@ pub fn change(
             }
             Some(name.to_string())
         }
-        Change::Enable | Change::Disable => None,
+        Change::Enable | Change::Disable | Change::Set(_) => None,
+    };
+    let settings = match change {
+        Change::Set(settings) => Some(checked_settings(settings)?),
+        _ => None,
     };
     vapor_shared::runtime_paths::with_config_lock(config_path, || {
         let mut document = read_document(config_path)?;
@@ -905,10 +955,26 @@ pub fn change(
                 changed,
                 change: change.clone(),
             };
+        if let Some(settings) = &settings
+            && let Some(provider) = &settings.provider
+            && provider != current.provider_kind.trim()
+            && settings.cloud.is_none()
+        {
+            // `/Vapor` in a cloud account and `/Vapor` on a disk are
+            // two folders: no cloud folder goes from one provider to
+            // another.
+            return Err(ProfilesError::Invalid(format!(
+                "the cloud folder of profile {profile_id} is a folder of {}; give the one of \
+                 {provider} with it: --provider {provider} --cloud <path>",
+                current.provider_kind.trim()
+            )));
+        }
         let already = match change {
             Change::Enable => current.enabled,
             Change::Disable => !current.enabled,
             Change::Rename(_) => Some(&current.name) == new_name.as_ref(),
+            // Known when the entry is edited, below.
+            Change::Set(_) => false,
         };
         if already {
             return Ok(outcome(current, &load.config, false));
@@ -934,6 +1000,34 @@ pub fn change(
             }
             Change::Rename(_) => {
                 entry.insert(keys::KEY_NAME.to_string(), json!(new_name));
+            }
+            Change::Set(_) => {
+                let settings = settings.as_ref().expect("checked above");
+                if let Some(provider) = &settings.provider {
+                    entry.insert(keys::KEY_PROVIDER.to_string(), json!(provider));
+                }
+                if let Some(mode) = &settings.mode {
+                    entry.insert(keys::KEY_SYNC_MODE.to_string(), json!(mode));
+                }
+                if let Some(local) = &settings.local {
+                    entry.insert(keys::KEY_LOCAL_ROOT.to_string(), json!(full_path(local)));
+                }
+                if let Some(cloud) = &settings.cloud {
+                    // A cloud folder of the filesystem provider is a
+                    // path on this device, written in full as the
+                    // local folder is.
+                    let on_this_device = entry
+                        .get(keys::KEY_PROVIDER)
+                        .and_then(Value::as_str)
+                        .unwrap_or(&load.config.provider)
+                        == constants::provider::FILESYSTEM;
+                    let cloud = if on_this_device {
+                        full_path(cloud)
+                    } else {
+                        cloud.trim().to_string()
+                    };
+                    entry.insert(keys::KEY_CLOUD_ROOT.to_string(), json!(cloud));
+                }
             }
         }
         document.insert(
@@ -972,9 +1066,99 @@ pub fn change(
                     "profile '{profile_id}' is not in the edited file"
                 ))
             })?;
+        if matches!(change, Change::Set(_)) {
+            check_as_add_does(changed, &after)?;
+            // What reads the same to the daemon is no change: another
+            // spelling of a path composes no profile again.
+            if changed.provider_kind.trim() == current.provider_kind.trim()
+                && changed.scope == current.scope
+                && changed.invalid == current.invalid
+            {
+                return Ok(outcome(current, &load.config, false));
+            }
+        }
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
         Ok(outcome(changed, &after_config, true))
     })
+}
+
+/// What `add` refuses in a new profile, for a profile that `set`
+/// changed, whatever the profile was before the change and whether it
+/// is enabled or not: a profile that cannot run, a local folder that is
+/// no folder, a provider that Vapor does not have, two folders of the
+/// `filesystem` provider that overlap, and a folder that cannot stand
+/// next to the one of another profile.
+fn check_as_add_does(
+    changed: &ResolvedProfile,
+    profiles: &[ResolvedProfile],
+) -> Result<(), ProfilesError> {
+    let id = &changed.id;
+    let invalid = |reason: String| Err(ProfilesError::Invalid(reason));
+    if let Some(problem) = &changed.invalid {
+        return invalid(format!("profile {id} cannot run: {problem}"));
+    }
+    let Some(local) = &changed.scope.local_root else {
+        return invalid(format!(
+            "the local folder of profile {id} is not usable: it has to be a folder path"
+        ));
+    };
+    let provider = known_provider(&changed.provider_kind)?;
+    let provider = provider.as_str();
+    if provider == constants::provider::FILESYSTEM
+        && let Some(reason) = vapor_daemon::sync_directories::filesystem_roots_overlap(
+            local,
+            &changed.scope.cloud_root,
+        )
+    {
+        return invalid(format!("invalid sync directories: {reason}"));
+    }
+    let others: Vec<ResolvedProfile> = profiles
+        .iter()
+        .filter(|profile| profile.id != *id)
+        .cloned()
+        .collect();
+    match vapor_daemon::profiles::neighbour_problem(
+        &others,
+        provider,
+        local,
+        &changed.scope.cloud_root,
+        changed.scope.sync_mode,
+    ) {
+        Some(problem) => invalid(format!("profile {id} cannot run: {problem}")),
+        None => Ok(()),
+    }
+}
+
+/// The values of a `set` as they are written: a provider and a mode
+/// that Vapor knows, and folders that are not blank.
+fn checked_settings(settings: &Settings) -> Result<Settings, ProfilesError> {
+    let given = |value: &Option<String>, what: &str| -> Result<Option<String>, ProfilesError> {
+        match value.as_deref().map(str::trim) {
+            Some("") => Err(ProfilesError::Invalid(format!("{what} is empty"))),
+            Some(value) => Ok(Some(value.to_string())),
+            None => Ok(None),
+        }
+    };
+    let checked = Settings {
+        provider: given(&settings.provider, "the provider")?
+            .map(|provider| known_provider(&provider))
+            .transpose()?,
+        local: given(&settings.local, "the local folder")?,
+        cloud: given(&settings.cloud, "the cloud folder")?,
+        mode: given(&settings.mode, "the mode")?
+            .map(|mode| {
+                vapor_daemon::sync_directories::parse_sync_mode(&mode)
+                    .map(|mode| mode.as_config_value().to_string())
+                    .map_err(ProfilesError::Invalid)
+            })
+            .transpose()?,
+    };
+    if checked == Settings::default() {
+        return Err(ProfilesError::Invalid(
+            "nothing to change: give --provider, --local, --cloud, or --mode".to_string(),
+        ));
+    }
+    Ok(checked)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1987,6 +2171,291 @@ mod tests {
             unknown.to_string(),
             "no profile 'nope' (profiles: default, work)"
         );
+    }
+
+    #[test]
+    fn set_changes_what_it_is_given_in_one_profile_and_keeps_the_rest() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let work = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&temp, "work")
+        };
+        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        let home_entry = document(&path)["profiles"][0].clone();
+        let work_before = list(&path).profiles[1].clone();
+
+        let moved = temp.path().join("work-moved").display().to_string();
+        let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
+        let outcome = set(Settings {
+            local: Some(moved.clone()),
+            mode: Some("push-only".to_string()),
+            ..Settings::default()
+        })
+        .expect("set");
+        assert!(outcome.changed);
+        assert_eq!(outcome.profile.local_root.as_deref(), Some(moved.as_str()));
+        assert_eq!(outcome.profile.sync_mode, "push-only");
+        assert_eq!(
+            outcome.profile.cloud_root, work_before.cloud_root,
+            "a value that is not given stays"
+        );
+        let text = outcome.render_text();
+        assert!(text.contains("within a few seconds"), "{text}");
+        assert!(
+            text.contains("vapor decisions list"),
+            "a one-way mode says that the daemon asks first: {text}"
+        );
+        assert_eq!(
+            document(&path)["profiles"][0],
+            home_entry,
+            "the other profile is not touched"
+        );
+
+        let before = std::fs::read_to_string(&path).expect("read");
+        let same = set(Settings {
+            mode: Some("push-only".to_string()),
+            ..Settings::default()
+        })
+        .expect("the same value");
+        assert!(!same.changed);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            before,
+            "a value that the profile has already writes nothing"
+        );
+
+        // What the daemon would refuse is refused here, and nothing is
+        // written: a provider and a mode that Vapor does not know, no
+        // value at all, a folder that another profile syncs, and a
+        // local folder that is the cloud folder.
+        let home_local = list(&path).profiles[0].local_root.clone();
+        for (settings, says) in [
+            (
+                Settings {
+                    provider: Some("dropbox".to_string()),
+                    ..Settings::default()
+                },
+                "dropbox",
+            ),
+            (
+                Settings {
+                    mode: Some("mirror".to_string()),
+                    ..Settings::default()
+                },
+                "mirror",
+            ),
+            (Settings::default(), "nothing to change"),
+            (
+                Settings {
+                    local: Some("  ".to_string()),
+                    ..Settings::default()
+                },
+                "the local folder is empty",
+            ),
+            (
+                Settings {
+                    local: home_local.map(|home| format!("{home}/inside")),
+                    ..Settings::default()
+                },
+                "home",
+            ),
+            (
+                Settings {
+                    cloud: Some(moved.clone()),
+                    ..Settings::default()
+                },
+                "invalid sync directories",
+            ),
+        ] {
+            let refused = set(settings.clone()).expect_err("refused");
+            assert!(
+                matches!(refused, ProfilesError::Invalid(_)) && refused.to_string().contains(says),
+                "{settings:?}: {refused}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+
+        let unknown = change(
+            &path,
+            "nope",
+            &Change::Set(Settings {
+                mode: Some("two-way".to_string()),
+                ..Settings::default()
+            }),
+        )
+        .expect_err("unknown");
+        assert!(matches!(unknown, ProfilesError::UnknownProfile { .. }));
+    }
+
+    #[test]
+    fn set_checks_the_profile_as_add_does_whatever_it_was_before() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let work = AddRequest {
+            id: Some("work".to_string()),
+            mode: Some("push-only".to_string()),
+            ..request(&temp, "work")
+        };
+        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        let set = |settings: Settings| change(&path, "work", &Change::Set(settings));
+        let work_local = list(&path).profiles[1].local_root.clone().expect("local");
+        let home_local = list(&path).profiles[0].local_root.clone().expect("local");
+        let a_file = temp.path().join("a-file");
+        std::fs::write(&a_file, b"no folder").expect("a file");
+
+        // The same folder under another spelling of its path: nothing
+        // is written, and the daemon has no profile to compose again.
+        let before = std::fs::read_to_string(&path).expect("read");
+        let same = set(Settings {
+            local: Some(format!("{work_local}/")),
+            ..Settings::default()
+        })
+        .expect("the same folder");
+        assert!(!same.changed);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+
+        let refused = |settings: Settings, says: &str| {
+            let error = set(settings.clone()).expect_err("refused");
+            assert!(
+                matches!(error, ProfilesError::Invalid(_)) && error.to_string().contains(says),
+                "{settings:?}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        };
+        // A local folder that is a file.
+        refused(
+            Settings {
+                local: Some(a_file.display().to_string()),
+                ..Settings::default()
+            },
+            "not usable",
+        );
+        // Another provider with the cloud folder of this one.
+        refused(
+            Settings {
+                provider: Some("gdrive".to_string()),
+                ..Settings::default()
+            },
+            "--provider gdrive --cloud <path>",
+        );
+        // A profile that is disabled is checked like one that runs.
+        change(&path, "work", &Change::Disable).expect("disable");
+        let before = std::fs::read_to_string(&path).expect("read");
+        let refused = |settings: Settings, says: &str| {
+            let error = set(settings.clone()).expect_err("refused");
+            assert!(
+                matches!(error, ProfilesError::Invalid(_)) && error.to_string().contains(says),
+                "{settings:?}: {error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        };
+        refused(
+            Settings {
+                local: Some(format!("{home_local}/inside")),
+                ..Settings::default()
+            },
+            "overlaps the one of profile `default`",
+        );
+
+        // A file that was written by hand is checked too: a local
+        // folder that is a file stays refused when another file takes
+        // its place, and so does a provider that Vapor does not have.
+        let by_hand = |key: &str, value: &str| {
+            let mut written = document(&path);
+            written["profiles"][1][key] = json!(value);
+            std::fs::write(&path, written.to_string()).expect("edit by hand");
+        };
+        let another_file = temp.path().join("another-file");
+        std::fs::write(&another_file, b"no folder").expect("a file");
+        let good_local = document(&path)["profiles"][1]["localRoot"].clone();
+        by_hand("localRoot", &a_file.display().to_string());
+        let error = set(Settings {
+            local: Some(another_file.display().to_string()),
+            ..Settings::default()
+        })
+        .expect_err("a file for a file");
+        assert!(error.to_string().contains("not usable"), "{error}");
+        by_hand("localRoot", good_local.as_str().expect("a path"));
+        by_hand("provider", "s3");
+        let error = set(Settings {
+            mode: Some("two-way".to_string()),
+            ..Settings::default()
+        })
+        .expect_err("a provider that Vapor does not have");
+        assert!(
+            error.to_string().contains("unknown provider 's3'"),
+            "{error}"
+        );
+        by_hand("provider", "filesystem");
+
+        // A one-way profile that gets another cloud folder is asked
+        // again by the daemon, and the command says so with no `--mode`.
+        let moved = set(Settings {
+            cloud: Some(temp.path().join("another-cloud").display().to_string()),
+            ..Settings::default()
+        })
+        .expect("another cloud folder");
+        assert!(moved.changed);
+        let text = moved.render_text();
+        assert!(text.contains("vapor decisions list"), "{text}");
+    }
+
+    #[test]
+    fn set_changes_the_first_profile_of_an_install_and_writes_a_relative_folder_in_full() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        assert!(
+            document(&path).get("profiles").is_none(),
+            "the first profile is the top-level keys"
+        );
+
+        let outcome = change(
+            &path,
+            "default",
+            &Change::Set(Settings {
+                cloud: Some("relative/cloud".to_string()),
+                ..Settings::default()
+            }),
+        )
+        .expect("set");
+        assert!(outcome.changed);
+        let expected = std::path::absolute("relative/cloud")
+            .expect("absolute")
+            .display()
+            .to_string();
+        assert_eq!(
+            document(&path)["profiles"][0]["cloudRoot"],
+            json!(expected),
+            "a cloud folder of the filesystem provider is a path on this device"
+        );
+        assert_eq!(
+            outcome.profile.cloud_root.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(list(&path).profiles.len(), 1, "still one profile");
+
+        // A disabled profile takes the change when it is enabled.
+        change(&path, "default", &Change::Disable).expect("disable");
+        let disabled = change(
+            &path,
+            "default",
+            &Change::Set(Settings {
+                mode: Some("two-way".to_string()),
+                provider: Some("gdrive".to_string()),
+                cloud: Some("/Vapor".to_string()),
+                ..Settings::default()
+            }),
+        )
+        .expect("set");
+        assert_eq!(disabled.profile.provider, "gdrive");
+        assert_eq!(disabled.profile.cloud_root.as_deref(), Some("/Vapor"));
+        let text = disabled.render_text();
+        assert!(text.contains("vapor profiles enable default"), "{text}");
+        assert!(!text.contains("within a few seconds"), "{text}");
     }
 
     #[test]

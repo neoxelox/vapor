@@ -348,6 +348,8 @@ option of each is what is built.
    runtime of such a profile and compose it again at once, which makes
    every key but `deviceId` apply with no restart. That also applies a
    half-typed folder path the moment an editor saves it.
+   Replaced by D2 of `2026-11-26-core-runtime-round-three.md`: the
+   other way is what Vapor does now (owner, 2026-11-29).
 2. **A `vapor.json` that is empty or gone ends every profile only when
    two polls in a row find it so.** A writer that truncates the file
    shows the same for a moment.
@@ -401,6 +403,9 @@ option of each is what is built.
     profile that runs holds every profile that the same file adds or
     enables, until the restart. The other way: check each new profile
     against what really runs, and start the ones that fit.
+    Replaced by D2 of `2026-11-26-core-runtime-round-three.md`: no
+    profile waits for a restart any more, so every runtime follows
+    the file in one step (owner, 2026-11-29).
 13. **A tick that the database did not save ends the runtime.** The
     profile is composed again after the wait of a suspended profile
     (1 minute at first), and its first scan finds what the lost tick

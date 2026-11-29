@@ -162,8 +162,9 @@ Exit gate:
       with the destructive-action confirmation that Apple HIG asks for.
       The copy states what cannot be undone, in the words of
       `docs/architecture/sync-modes.md` §Safety: the local trash keeps
-      what a mirror removes on this device; an overwrite, and a removal
-      in a cloud without a trash, have no undo.
+      what a mirror removes on this device, each provider keeps what a
+      mirror removes in the cloud in a trash, and an overwrite has no
+      undo.
 
 Exit gate:
 

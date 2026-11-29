@@ -36,6 +36,46 @@ fn event_path() -> impl Strategy<Value = PathBuf> {
     })
 }
 
+/// Device conditions, each one from none to its worst.
+fn throttle_inputs() -> impl Strategy<Value = vapor_shared::ThrottleInputs> {
+    use vapor_shared::{ResourcePressure, ThermalPressure};
+    let thermal = prop_oneof![
+        Just(ThermalPressure::Nominal),
+        Just(ThermalPressure::Fair),
+        Just(ThermalPressure::Serious),
+        Just(ThermalPressure::Critical),
+    ];
+    let disk = prop_oneof![
+        Just(ResourcePressure::Nominal),
+        Just(ResourcePressure::Elevated),
+        Just(ResourcePressure::High),
+        Just(ResourcePressure::Severe),
+    ];
+    (
+        any::<bool>(),
+        any::<bool>(),
+        thermal,
+        0u8..=100,
+        disk,
+        0u8..=100,
+        any::<bool>(),
+    )
+        .prop_map(
+            |(on_battery, low_power_mode, thermal_pressure, cpu, disk_pressure, errors, active)| {
+                vapor_shared::ThrottleInputs {
+                    on_battery,
+                    low_power_mode,
+                    thermal_pressure,
+                    system_cpu_load_percent: cpu,
+                    disk_pressure,
+                    network_error_rate_percent: errors,
+                    user_active: active,
+                    ..vapor_shared::ThrottleInputs::default()
+                }
+            },
+        )
+}
+
 /// 256 cases for each property, or what `PROPTEST_CASES` says.
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
@@ -229,5 +269,79 @@ proptest! {
         prop_assert_eq!(&parsed.device_id, &device);
         prop_assert_eq!(parsed.timestamp_ms, timestamp_ms);
         prop_assert_eq!(parsed.sequence, (taken > 0).then_some(taken + 1));
+    }
+
+    /// More pressure on the device never opens the throttle. For two
+    /// readings where the second is at least as bad as the first in
+    /// every condition, the state of the second is at least as strict,
+    /// and no cap of it is wider.
+    #[test]
+    fn more_pressure_never_gives_a_wider_throttle(
+        calm in throttle_inputs(),
+        more in throttle_inputs(),
+    ) {
+        use vapor_daemon::throttle::ThrottleController;
+        use vapor_shared::{ResourcePressure, ThermalPressure, ThrottleState};
+        let thermal_rank = |pressure: ThermalPressure| match pressure {
+            ThermalPressure::Nominal => 0,
+            ThermalPressure::Fair => 1,
+            ThermalPressure::Serious => 2,
+            ThermalPressure::Critical => 3,
+        };
+        let disk_rank = |pressure: ResourcePressure| match pressure {
+            ResourcePressure::Nominal => 0,
+            ResourcePressure::Elevated => 1,
+            ResourcePressure::High => 2,
+            ResourcePressure::Severe => 3,
+        };
+        // The second reading: the worse of the two in each condition.
+        let worse = vapor_shared::ThrottleInputs {
+            on_battery: calm.on_battery || more.on_battery,
+            low_power_mode: calm.low_power_mode || more.low_power_mode,
+            thermal_pressure: if thermal_rank(more.thermal_pressure)
+                > thermal_rank(calm.thermal_pressure)
+            {
+                more.thermal_pressure
+            } else {
+                calm.thermal_pressure
+            },
+            system_cpu_load_percent: calm
+                .system_cpu_load_percent
+                .max(more.system_cpu_load_percent),
+            disk_pressure: if disk_rank(more.disk_pressure) > disk_rank(calm.disk_pressure) {
+                more.disk_pressure
+            } else {
+                calm.disk_pressure
+            },
+            network_error_rate_percent: calm
+                .network_error_rate_percent
+                .max(more.network_error_rate_percent),
+            user_active: calm.user_active || more.user_active,
+            ..calm
+        };
+        let strictness = |state: ThrottleState| match state {
+            ThrottleState::Idle => 0,
+            ThrottleState::Light => 1,
+            ThrottleState::Throttled => 2,
+            ThrottleState::Suspended => 3,
+        };
+        // A controller that starts: its first reading decides with no
+        // dwell of an earlier state.
+        let before = ThrottleController::new().evaluate(calm);
+        let after = ThrottleController::new().evaluate(worse);
+        prop_assert!(
+            strictness(after.state) >= strictness(before.state),
+            "{:?} for {calm:?}, {:?} for {worse:?}", before.state, after.state
+        );
+        let (wide, narrow) = (before.caps, after.caps);
+        prop_assert!(narrow.planner_workers <= wide.planner_workers);
+        prop_assert!(narrow.hash_workers <= wide.hash_workers);
+        prop_assert!(narrow.read_tokens <= wide.read_tokens);
+        prop_assert!(narrow.upload_concurrency <= wide.upload_concurrency);
+        prop_assert!(narrow.download_concurrency <= wide.download_concurrency);
+        prop_assert!(wide.allow_reconcile || !narrow.allow_reconcile);
+        prop_assert!(wide.allow_hashing || !narrow.allow_hashing);
+        prop_assert!(wide.allow_uploads || !narrow.allow_uploads);
+        prop_assert!(wide.allow_downloads || !narrow.allow_downloads);
     }
 }

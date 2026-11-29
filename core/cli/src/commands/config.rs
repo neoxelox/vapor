@@ -86,13 +86,6 @@ pub fn apply_hint(key: &str, value: &str) -> String {
     let top = key.split('.').next().unwrap_or(key);
     let mut hint = if constants::config::LIVE_RELOAD_KEYS.contains(&top) {
         format!("{key} saved; a running daemon applies it within a few seconds")
-    } else if top == constants::config::KEY_PROFILES {
-        // Which profiles there are applies at once; the folders, the
-        // provider, and the mode of one that runs do not.
-        format!(
-            "{key} saved; a running daemon starts and stops profiles within a few seconds, \
-             and `vapor status` says when a change to a profile that runs needs a restart"
-        )
     } else if constants::config::RESTART_REQUIRED_KEYS.contains(&top) {
         format!("{key} saved; restart the daemon to apply it (vapor service restart)")
     } else {
@@ -105,13 +98,25 @@ pub fn apply_hint(key: &str, value: &str) -> String {
     hint
 }
 
-/// What `config set` says after it saved `key`. The folders, the
-/// provider, and the mode are set at the top level for a profile that
-/// sets none of its own. Where a profile of the list sets its own,
-/// that one wins, and the answer says which profiles the value did not
-/// change: a user who turns a mirror back to `two-way` must not read
-/// "saved" for a profile that is still a mirror.
-pub fn set_hint(path: &Path, key: &str, value: &str) -> String {
+/// What `config get` adds, on stderr, for a key that profiles set for
+/// themselves (the folders, the provider, the mode). The top-level
+/// value that stdout carries is then not the value of those profiles,
+/// and with no top-level value stdout is an empty line.
+pub fn get_hint(path: &Path, key: &str) -> Option<String> {
+    let with_their_own = profiles_with_their_own(path, key);
+    if with_their_own.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{key} is set in the entry of each of these profiles: {}. See them with: vapor profiles list",
+        with_their_own.join(", ")
+    ))
+}
+
+/// The profiles of the list whose entry sets `key` itself. Empty for a
+/// key that is not one of the four a profile may set, and for a file
+/// with no list.
+fn profiles_with_their_own(path: &Path, key: &str) -> Vec<String> {
     use constants::config as keys;
     const OF_EACH_PROFILE: [&str; 4] = [
         keys::KEY_LOCAL_ROOT,
@@ -119,16 +124,10 @@ pub fn set_hint(path: &Path, key: &str, value: &str) -> String {
         keys::KEY_PROVIDER,
         keys::KEY_SYNC_MODE,
     ];
-    let entries: Vec<Value> = if OF_EACH_PROFILE.contains(&key) {
-        read_or_empty_object(path)
-            .ok()
-            .and_then(|document| document.get(keys::KEY_PROFILES).cloned())
-            .and_then(|profiles| profiles.as_array().cloned())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let with_their_own: Vec<String> = entries
+    if !OF_EACH_PROFILE.contains(&key) {
+        return Vec::new();
+    }
+    profile_entries(path)
         .iter()
         .filter(|entry| entry.get(key).is_some_and(|own| !own.is_null()))
         .map(|entry| {
@@ -138,21 +137,48 @@ pub fn set_hint(path: &Path, key: &str, value: &str) -> String {
                 .unwrap_or("?")
                 .to_string()
         })
-        .collect();
+        .collect()
+}
+
+fn profile_entries(path: &Path) -> Vec<Value> {
+    read_or_empty_object(path)
+        .ok()
+        .and_then(|document| document.get(constants::config::KEY_PROFILES).cloned())
+        .and_then(|profiles| profiles.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// What `config set` says after it saved `key`. The folders, the
+/// provider, and the mode are set at the top level for a profile that
+/// sets none of its own. Where a profile of the list sets its own,
+/// that one wins, and the answer says which profiles the value did not
+/// change: a user who turns a mirror back to `two-way` must not read
+/// "saved" for a profile that is still a mirror.
+pub fn set_hint(path: &Path, key: &str, value: &str) -> String {
+    use constants::config as keys;
+    let with_their_own = profiles_with_their_own(path, key);
     if with_their_own.is_empty() {
         return apply_hint(key, value);
     }
+    let entries = profile_entries(path);
     let names = with_their_own.join(", ");
+    let flag = match key {
+        keys::KEY_LOCAL_ROOT => "--local",
+        keys::KEY_CLOUD_ROOT => "--cloud",
+        keys::KEY_PROVIDER => "--provider",
+        _ => "--mode",
+    };
+    let command = format!("vapor profiles set <id> {flag} {value}");
     if with_their_own.len() == entries.len() {
         return format!(
             "{key} saved as the value for a profile that sets none of its own.\n\
              No profile changed: each one sets its own {key} ({names}). \
-             Change it in the entry of the profile in vapor.json (vapor config get profiles)."
+             Change one profile with: {command}"
         );
     }
     format!(
         "{}\nNot changed: {names}. A profile that sets its own {key} keeps it; \
-         change it in the entry of the profile in vapor.json (vapor config get profiles).",
+         change one profile with: {command}",
         apply_hint(key, value)
     )
 }
@@ -434,10 +460,22 @@ mod tests {
             r#"{"profiles":[{"id":"default","localRoot":"/tmp/a","cloudRoot":"/tmp/b","syncMode":"pull-only"}]}"#,
         )
         .expect("write");
+        assert_eq!(
+            get_hint(&path, "syncMode").as_deref(),
+            Some(
+                "syncMode is set in the entry of each of these profiles: default. \
+                 See them with: vapor profiles list"
+            )
+        );
+        assert_eq!(get_hint(&path, "timelineLimit"), None);
         let hint = set_hint(&path, "syncMode", "two-way");
         assert!(hint.contains("No profile changed"), "{hint}");
         assert!(hint.contains("(default)"), "{hint}");
-        assert!(!hint.contains("restart the daemon"), "{hint}");
+        assert!(!hint.contains("applies it within"), "{hint}");
+        assert!(
+            hint.contains("vapor profiles set <id> --mode two-way"),
+            "the answer names the command that changes one profile: {hint}"
+        );
 
         // One profile sets its own and one takes the top-level value.
         std::fs::write(
@@ -449,7 +487,7 @@ mod tests {
         )
         .expect("write");
         let hint = set_hint(&path, "syncMode", "push-only");
-        assert!(hint.contains("restart the daemon"), "{hint}");
+        assert!(hint.contains("applies it within a few seconds"), "{hint}");
         assert!(hint.contains("Not changed: default."), "{hint}");
 
         // A key that no profile sets for itself.
@@ -462,7 +500,7 @@ mod tests {
     #[test]
     fn setting_a_one_way_mode_says_what_it_does_and_that_the_daemon_asks_first() {
         let pull = apply_hint("syncMode", "pull-only");
-        assert!(pull.contains("restart the daemon"), "{pull}");
+        assert!(pull.contains("applies it within a few seconds"), "{pull}");
         assert!(pull.contains("removes files that are only here"), "{pull}");
         assert!(pull.contains("vapor decisions list"), "{pull}");
         let push = apply_hint("syncMode", "push-only");

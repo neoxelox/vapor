@@ -52,19 +52,20 @@ setting changed in one place survives a save in another.
   `useVaporignore`, `preIgnoreRules`, `postIgnoreRules`,
   `timelineLimit`, and the `resourceLimits`, `idleBoost`, and `trash`
   groups.
-- **Within a few seconds too**: which profiles there are. A profile
-  that is added or enabled starts, one that is removed from the file or
-  disabled stops, and a new `name` shows, while the other profiles go
-  on. The first profile of a fresh install starts the same way, as
-  soon as its two roots are set.
-- **On the next start**: the folders, the provider, and the mode of a
-  profile that runs (`localRoot`, `cloudRoot`, `provider`, `syncMode`,
-  at the top level or in its `profiles` entry), and `deviceId`. `vapor
-  status` reports `restartRequired`, naming the keys, until the daemon
-  restarts or the file names what runs again. `vapor service restart`
-  applies them. While a profile waits for that restart, no other
-  profile starts: a profile that is added or enabled in that time
-  starts with the restart too.
+- **Within a few seconds too**: which profiles there are, and the
+  folders, the provider, and the mode of each one (`localRoot`,
+  `cloudRoot`, `provider`, `syncMode`, at the top level or in its
+  `profiles` entry). A profile that is added or enabled starts, one
+  that is removed from the file or disabled stops, and a new `name`
+  shows. A profile whose folders, provider, or mode changed stops and
+  starts again with the new values. The other profiles go on. The
+  first profile of a fresh install starts the same way, as soon as its
+  two roots are set. A profile that gets another folder holds with a
+  question, because it adopted the first one: it makes no folder and
+  deletes nothing until you answer or the folder is back.
+- **On the next start**: `deviceId`. `vapor status` reports
+  `restartRequired`, naming the key, until the daemon restarts.
+  `vapor service restart` applies it.
 - **Elsewhere**: `autoLaunch` is acted on by `vapor service install`
   and `uninstall` (which also set it) and by the app at startup through
   `vapor service bootstrap`. `language` is read by the app only.
@@ -162,7 +163,7 @@ so renaming the machine does not change it.
 
 Named sync profiles. Absent means one implicit profile named `default`
 built from the top-level keys, which exists once both roots are set.
-`vapor profiles list|add|enable|disable|rename|remove` manages them. A
+`vapor profiles list|add|enable|disable|rename|set|remove` manages them. A
 running daemon takes an `add`, an `enable`, a `disable`, and a
 `rename` within a few seconds, with no restart, and `vapor init` runs
 the first `add` for a fresh install, with the sign-in and the
@@ -174,7 +175,11 @@ disabled, `vapor status` names the command that starts one. `disable`
 and `rename` of the implicit profile write it as an entry of the list,
 with its folders, its provider, and its mode: `vapor config set` of
 one of those keys then sets the value for a profile that has none of
-its own, and says which profiles it did not change. `remove`
+its own, and says which profiles it did not change. `set` changes
+the folders, the provider, or the mode of one profile, with the flags
+of `add` (`vapor profiles set work --mode pull-only`), and refuses what
+`add` refuses. A running daemon stops that profile and starts it
+again with the new values within a few seconds. `remove`
 needs the daemon stopped, forgets the profile's sync state and
 sign-in, keeps its trash, and leaves the files on both sides. Each
 entry runs as an isolated pipeline with its own state database, trash,
@@ -182,9 +187,12 @@ and queue. Two profiles may have the same `localRoot`, each with its
 own cloud folder. Two pairs on one folder are refused: one with a
 `pull-only` profile, which removes every file that its own cloud
 folder does not hold, and two `filesystem` profiles whose cloud
-folders are one folder or one inside the other. With Google Drive,
-give two profiles that share a folder cloud folders that are apart:
-Vapor does not check that yet. A `localRoot` inside the one of another
+folders are one folder or one inside the other. With Google Drive a
+path does not say that (two accounts can both hold `/Vapor`), so the
+daemon looks at the folders themselves when both profiles are signed
+in: when the cloud folder of one is the cloud folder of the other, or
+inside it, the later profile of the list is held and `vapor status`
+gives the reason. A `localRoot` inside the one of another
 profile is refused too. For each refused pair, `vapor profiles add`
 does not write the profile, and in a file edited by hand the later
 profile of the pair does not run and `vapor status` gives the reason.
@@ -257,6 +265,18 @@ for every profile on disk. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
 keeps the managed trash as the fallback. `enabled: false` deletes for
 good.
+
+The same settings cover a cloud folder that is a folder on a disk (the
+`filesystem` provider). A file that a deletion removes from it moves
+to `.vapor/cloud-trash/<day>/<its path>` inside the cloud folder, where
+`<day>` is the UTC day of the deletion (`2026-11-29`). A file whose
+place under the day is taken (the same file, deleted two times in one
+day) keeps its path under a folder of its own in that day, named `~`
+and a number. Vapor never syncs that folder, and removes a day that is
+older than `retentionDays`. To get a file back, move it out of the trash into the
+cloud folder: it syncs as a new file. With `enabled: false` a deletion
+there is for good. Google Drive has its own trash and keeps a deleted
+file there.
 
 ## Network
 

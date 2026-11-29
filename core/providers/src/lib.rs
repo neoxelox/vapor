@@ -494,6 +494,32 @@ pub trait Provider: Send + Sync {
     /// convergence, not failure.
     fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError>;
 
+    /// The identities of the folders on the way to the cloud root, the
+    /// root itself last, as the last [`Self::root_identity`] or
+    /// [`Self::ensure_cloud_root`] found them. Two cloud roots of one
+    /// account are one folder, or one inside the other, when the last
+    /// identity of one is in the list of the other. The engine reads
+    /// this to refuse two profiles that would sync one local folder
+    /// with such a pair. The call reads memory only.
+    ///
+    /// The default is empty: for a backend whose cloud root is a path
+    /// that says where it is (a folder on a disk), and for a stand-in.
+    fn root_ancestry(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// How long the backend keeps a file that [`Self::delete`] removes,
+    /// where the backend has no trash of its own and keeps one for
+    /// Vapor. `None` turns that trash off: a deletion then removes the
+    /// file for good. The engine calls this with the `trash` settings
+    /// of the user, at the start of a profile and when they change.
+    ///
+    /// The default is for a backend that needs no such trash: one with
+    /// a trash of its own (Google Drive), or a stand-in.
+    fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
+        let _ = retention;
+    }
+
     /// Moves a remote file from `from` to `to` in one call, keeping its
     /// content and tagging it with `op_id`, when
     /// `supports_server_side_move`. A missing source reports

@@ -5,6 +5,7 @@
 use std::fs;
 use std::time::Duration;
 
+use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, read_string, write_file};
 use crate::scenarios::sync::start_primary;
@@ -43,6 +44,22 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_folder_rename_leftover_folder,
+        },
+        Scenario {
+            id: "S90",
+            name: "cloud-folder-on-a-disk-keeps-deleted-files",
+            proves: "a file that is deleted on this device leaves the cloud folder and waits in the trash of that folder (.vapor/cloud-trash, under its day and its path); the trash never syncs to the device, and a scan of everything neither brings the file back nor removes it from the trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_folder_on_a_disk_keeps_deleted_files,
+        },
+        Scenario {
+            id: "S88",
+            name: "disk-mounted-inside-the-local-root",
+            proves: "a disk mounted at a folder of the local root syncs in no direction: its files are not sent, a cloud file of that folder is not written onto it, the synced file that it hides is not removed from the cloud, and when the disk leaves nothing is deleted and the folder syncs again",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: disk_mounted_inside_the_local_root,
         },
         Scenario {
             id: "S87",
@@ -634,5 +651,122 @@ fn cloud_rename_is_a_move(ctx: &mut Ctx) -> Result<(), Failure> {
         log.contains("Renamed the local file instead of downloading"),
         "the daemon log must record the move"
     );
+    Ok(())
+}
+
+fn disk_mounted_inside_the_local_root(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let folder = home.local.join("disk");
+    let kept = folder.join("kept.txt");
+    let cloud_kept = home.cloud.join("disk/kept.txt");
+    let mark = ctx.mark();
+    write_file(&kept, "synced before the disk came\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&cloud_kept, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A disk is mounted at the folder. The synced file is out of sight
+    // and the files of the disk are there.
+    let mut image = DiskImage::create_at(
+        &ctx.sandbox.root.join("inside.dmg"),
+        &folder,
+        "inside",
+        16,
+        ImageFs::Apfs,
+    )?;
+    ensure!(!kept.exists(), "the mount did not cover the folder");
+    for index in 0..6 {
+        write_file(&folder.join(format!("of-the-disk-{index}.txt")), "disk\n")?;
+    }
+    // A scan of everything: on a build that syncs through the mount it
+    // sends the six files, and reads the hidden file as deleted here.
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    write_file(&home.cloud.join("disk/from-the-cloud.txt"), "cloud\n")?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        cloud_kept.is_file(),
+        "the file that the disk hides was removed from the cloud"
+    );
+    ensure!(
+        !home.cloud.join("disk/of-the-disk-0.txt").exists(),
+        "a file of the disk was sent to the cloud"
+    );
+    ensure!(
+        !folder.join("from-the-cloud.txt").exists(),
+        "a cloud file was written onto the disk"
+    );
+
+    // The disk leaves, and no event says so. Nothing is deleted, and
+    // the folder syncs again.
+    image.detach();
+    ensure!(kept.is_file(), "the folder under the mount is back");
+    cli.ok(&["reconcile"])?;
+    ctx.wait_exists(&folder.join("from-the-cloud.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        cloud_kept.is_file(),
+        "the absence of the disk deleted a file"
+    );
+    ensure!(
+        read_string(&kept)? == "synced before the disk came\n",
+        "the synced file changed"
+    );
+    Ok(())
+}
+
+fn cloud_folder_on_a_disk_keeps_deleted_files(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let local = home.local.join("docs/doomed.txt");
+    let cloud = home.cloud.join("docs/doomed.txt");
+    let mark = ctx.mark();
+    write_file(&local, "deleted on this device\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_file(&local)?;
+    ctx.wait_absent(&cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // Under a folder for the day (`2026-11-29`, in UTC), at the path
+    // that the file had: the user finds it by the day and the name.
+    let trash = home.cloud.join(".vapor/cloud-trash");
+    let kept = || {
+        fs::read_dir(&trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|day| {
+                let name = day.file_name().to_string_lossy().into_owned();
+                name.len() == 10
+                    && name.bytes().enumerate().all(|(index, byte)| match index {
+                        4 | 7 => byte == b'-',
+                        _ => byte.is_ascii_digit(),
+                    })
+            })
+            .any(|day| {
+                fs::read(day.path().join("docs/doomed.txt"))
+                    .is_ok_and(|bytes| bytes == b"deleted on this device\n")
+            })
+    };
+    ensure!(
+        kept(),
+        "the deleted file is not in the trash of the cloud folder, under its day and its path"
+    );
+
+    // The trash is Vapor's own: it is no content of the cloud folder.
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !home.local.join(".vapor").exists(),
+        "the trash of the cloud folder came down to the device"
+    );
+    ensure!(!local.exists(), "the scan brought the deleted file back");
+    ensure!(kept(), "the scan removed the file from the trash");
     Ok(())
 }

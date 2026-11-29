@@ -320,7 +320,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S19 | a cloud-side delete of an uploaded file propagates through the live changes feed, no reconcile |
 | S20 | an offline edit that keeps the byte count is found by the startup reconcile and uploaded |
 | S21 | a daemon whose only profile cannot be composed stays up and names the reason in status |
-| S22 | a resource ceiling reaches the running daemon live; a restart-required key is reported |
+| S22 | a resource ceiling reaches the running daemon live; a restart-required key (`deviceId`) is reported |
 | S23 | SIGKILL mid-upload, restart: the upload completes, trees match, nothing duplicated |
 | S24 | SIGKILL mid-download, restart: the download completes and the local copy matches |
 | S25 | file rename, directory rename with children, and a move across subtrees converge to the same shape in the cloud |
@@ -384,6 +384,9 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S85 | 40 files that are removed one by one on this device leave the cloud, and 40 that are removed in the cloud leave this device: half of what the profile syncs each time, with no question to the user |
 | S86 | a folder that a rename in the cloud emptied of synced files is removed when everything left in it is a file that an OS wrote there by itself (`.DS_Store`, `Thumbs.db`), and those files are in the trash; a folder that holds anything else (an ignored build tree) stays as it is |
 | S87 | a synced file and a synced folder whose names both sides respelled in two ways while Vapor does not run end under the spelling of this device on both sides, with no conflict copy, no deletion, and nothing in the trash (needs a volume that folds case) |
+| S88 | a disk mounted at a folder of the local root syncs in no direction: its files are not sent, a cloud file of that folder is not written onto it, the synced file that it hides is not removed from the cloud, and when the disk leaves nothing is deleted and the folder syncs again |
+| S89 | `vapor profiles set` changes the mode of one profile in `vapor.json`, and the daemon that runs starts the profile again in that mode with no restart: it holds until the user confirms the mirror, then removes a file that only the cloud has; a later change of the local folder holds the profile and deletes nothing |
+| S90 | a file that is deleted on this device leaves the cloud folder and waits in the trash of that folder (`.vapor/cloud-trash`, under its day and its path); the trash never syncs to the device, and a scan of everything neither brings the file back nor removes it from the trash |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

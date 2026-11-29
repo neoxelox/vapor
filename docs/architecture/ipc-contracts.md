@@ -177,7 +177,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 - `blocked` counts the files that cannot be synced for now: a queued
   item that failed `BLOCKED_AFTER_ATTEMPTS` (5) times in a row, with the
   tries minutes apart (a file that cannot be read, a target that is
-  locked, a cloud that does not answer). They are not part of `queued`,
+  locked, a cloud that does not answer), or that was put back that many
+  times to wait for other work (a folder whose entries have to leave
+  first). Failed tries and waits count together here and in `attempts`. They are not part of `queued`,
   so a surface does not show "syncing" for them. `blockedFiles` names
   the first ten with the reason of the last try and the time of the
   next one; `vapor diagnostics` lists all. A new event for the path, a

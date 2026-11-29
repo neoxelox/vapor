@@ -998,6 +998,9 @@ pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
     /// Resolved id of the configured cloud root folder.
     root_id: Mutex<Option<String>>,
+    /// The id of each folder on the way to the cloud root, the root
+    /// last, as the last walk of its path found them.
+    root_chain: Mutex<Vec<String>>,
     /// Path → file-id cache; pruned on deletes/renames. A start fills
     /// it with the ids that the engine stored
     /// ([`Provider::restore_remote_ids`]).
@@ -1060,6 +1063,7 @@ impl GoogleDriveProvider {
                 refreshing: Mutex::new(()),
             }),
             root_id: Mutex::new(None),
+            root_chain: Mutex::new(Vec::new()),
             id_by_path: Mutex::new(BTreeMap::new()),
             path_by_id: Mutex::new(BTreeMap::new()),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
@@ -1686,6 +1690,13 @@ impl GoogleDriveProvider {
     }
 
     // -- Path/id resolution --------------------------------------------
+
+    fn remember_root_chain(&self, chain: Vec<String>) {
+        *self
+            .root_chain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = chain;
+    }
 
     fn require_root_id(&self) -> Result<String, ProviderError> {
         self.root_id
@@ -2397,6 +2408,7 @@ impl Provider for GoogleDriveProvider {
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
+        let mut chain = Vec::with_capacity(segments.len());
         for segment in &segments {
             parent_id = match self.find_child(&parent_id, segment)? {
                 Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
@@ -2407,7 +2419,9 @@ impl Provider for GoogleDriveProvider {
                 }
                 None => self.create_folder(&parent_id, segment)?,
             };
+            chain.push(parent_id.clone());
         }
+        self.remember_root_chain(chain);
         let was = {
             let mut root_id = self
                 .root_id
@@ -2479,6 +2493,7 @@ impl Provider for GoogleDriveProvider {
         // The folder id is the identity: a folder re-created at the
         // same path gets a new id, and a renamed folder keeps its own.
         let mut parent_id = "root".to_string();
+        let mut chain = Vec::new();
         for segment in cloud_root_segments(cloud_root)? {
             parent_id = match self.find_child(&parent_id, segment)? {
                 Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
@@ -2493,8 +2508,17 @@ impl Provider for GoogleDriveProvider {
                     )));
                 }
             };
+            chain.push(parent_id.clone());
         }
+        self.remember_root_chain(chain);
         Ok(Some(parent_id))
+    }
+
+    fn root_ancestry(&self) -> Vec<String> {
+        self.root_chain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {

@@ -74,6 +74,10 @@ pub(crate) struct PollEnv<'a> {
     pub local_root: Option<&'a Path>,
     pub path_filter: Option<&'a SharedEventPathFilter>,
     pub sync_mode: SyncMode,
+    /// Which paths are on the volume of the local root. A rename in
+    /// one step never touches a path on another volume. `None` in a
+    /// fixture with no runtime around it.
+    pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
 }
 
 pub struct RemotePoller {
@@ -794,6 +798,7 @@ fn settle_move(
             local_root,
             sync_mode: env.sync_mode,
             now,
+            volumes: env.volumes,
         }
         .settle(&from_local, &to_local, is_folder)?;
         for (old_path, new_path) in renamed {
@@ -1095,6 +1100,7 @@ mod tests {
                         local_root: Some(&self.local_root),
                         path_filter: self.path_filter.as_deref(),
                         sync_mode: self.sync_mode,
+                        volumes: None,
                     },
                     &clock,
                     now,
@@ -1362,6 +1368,7 @@ mod tests {
                         local_root: Some(&local_root),
                         path_filter: None,
                         sync_mode: SyncMode::TwoWay,
+                        volumes: None,
                     },
                     &shared,
                     now,

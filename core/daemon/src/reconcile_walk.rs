@@ -139,6 +139,13 @@ pub struct ReconcileWalker {
     /// new ones hide would upload. A reload was asked for, and the
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
+    /// Folders this walk left out because they are on another volume
+    /// than the local root (a disk mounted inside it).
+    other_volume_dirs: Vec<PathBuf>,
+    /// Which entries are on the volume of the local root. An entry on
+    /// another volume is left out in both directions, as an ignored
+    /// name is.
+    volumes: crate::volumes::VolumeBoundary,
     /// Ignore rules, applied symmetrically: local entries and remote
     /// entries (via their local-equivalent path) that match never
     /// produce intents and are never descended into. Without this the
@@ -179,6 +186,8 @@ impl ReconcileWalker {
             tags: None,
             unreadable_dirs: Vec::new(),
             dirs_waiting_for_rules: Vec::new(),
+            other_volume_dirs: Vec::new(),
+            volumes: crate::volumes::VolumeBoundary::new(scope_root),
             pending_dirs: VecDeque::from([subtree_root.to_path_buf()]),
             stats: WalkStats::default(),
             merge_without_deletions: false,
@@ -193,6 +202,11 @@ impl ReconcileWalker {
 
     pub fn with_device_id(mut self, device_id: &str) -> Self {
         self.device_id = device_id.to_string();
+        self
+    }
+
+    pub fn with_volumes(mut self, volumes: crate::volumes::VolumeBoundary) -> Self {
+        self.volumes = volumes;
         self
     }
 
@@ -311,6 +325,12 @@ impl ReconcileWalker {
     }
 
     /// The folders this walk left for the reload of the ignore rules.
+    /// The folders this walk left out so far because they are on
+    /// another volume than the local root.
+    pub fn take_other_volume_dirs(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.other_volume_dirs)
+    }
+
     pub fn take_dirs_waiting_for_rules(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.dirs_waiting_for_rules)
     }
@@ -637,6 +657,7 @@ impl ReconcileWalker {
                 local_root: &self.scope_root,
                 sync_mode,
                 now,
+                volumes: Some(&self.volumes),
             }
             .settle(&known_at, &here, is_folder)?;
             // An entry of this folder that was renamed away is no entry
@@ -894,6 +915,12 @@ impl ReconcileWalker {
             let Some(directory) = self.pending_dirs.pop_front() else {
                 return;
             };
+            // A folder on a disk that is mounted inside the root is not
+            // compared, so its cloud folder is not listed either.
+            if self.volumes.look().path_is_outside(&directory) {
+                self.other_volume_dirs.push(directory);
+                continue;
+            }
             let remote_dir = if directory == self.scope_root {
                 RemotePath::root()
             } else {
@@ -932,6 +959,29 @@ impl ReconcileWalker {
         let mut pairs: BTreeMap<String, EntryPair> = BTreeMap::new();
         // Names that an ignore rule kept out of this comparison.
         let mut hidden: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // The local names that are on another volume than the root, as
+        // this folder tells two names apart: folded where its volume
+        // folds them. The cloud entry of such a name is left out with
+        // it.
+        let folds_case = crate::name_collision::folds_case_at(directory);
+        let as_this_folder_reads = |name: &str| {
+            if folds_case {
+                crate::name_collision::fold(name)
+            } else {
+                name.to_string()
+            }
+        };
+        let mut on_another_volume: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+
+        let volumes = self.volumes.look();
+        if volumes.path_is_outside(directory) {
+            // The folder itself is on a disk mounted inside the root (a
+            // walk that an event or a cloud change asked for there).
+            // Nothing in it syncs, so nothing in it is compared.
+            self.other_volume_dirs.push(directory.to_path_buf());
+            return Ok(());
+        }
 
         match fs::read_dir(directory) {
             Ok(entries) => {
@@ -1028,6 +1078,16 @@ impl ReconcileWalker {
                             return Ok(());
                         }
                     };
+                    // A disk mounted at this entry. When the disk goes,
+                    // the folder is empty and no event says so: what
+                    // synced through it would read as deleted here. So
+                    // it is left out, with the cloud entry of its name.
+                    if volumes.entry_is_outside(&entry.path(), &metadata) {
+                        self.other_volume_dirs.push(entry.path());
+                        on_another_volume.insert(as_this_folder_reads(&name));
+                        hidden.insert(name);
+                        continue;
+                    }
                     // Regular files and directories only: symlinks,
                     // FIFOs, sockets, and device nodes are outside the
                     // sync contract (the executor refuses them too:
@@ -1076,7 +1136,10 @@ impl ReconcileWalker {
             // Remote entries are judged by the local path they would
             // converge onto, so one rule set governs both directions.
             let is_folder = entry.kind == vapor_providers::RemoteEntryKind::Directory;
-            if self.ignores(&directory.join(&name), is_folder) {
+            if self.ignores(&directory.join(&name), is_folder)
+                || (!on_another_volume.is_empty()
+                    && on_another_volume.contains(&as_this_folder_reads(&name)))
+            {
                 hidden.insert(name);
                 continue;
             }
@@ -1339,7 +1402,7 @@ impl ReconcileWalker {
                     if sync_mode == SyncMode::TwoWay
                         && !self.merge_without_deletions
                         && remote.kind == RemoteEntryKind::Directory
-                        && state_db.sync_index_has_rows_under(&local_path)?
+                        && state_db.sync_index_has_unhidden_rows_under(&local_path)?
                     {
                         // A folder this device synced and no longer has:
                         // it was removed here. One deletion of the
@@ -1507,7 +1570,7 @@ fn swap_made_by_one_side(
     remote: &RemoteEntry,
 ) -> Result<Option<OneSidedSwap>, WalkError> {
     let file_row = state_db.sync_index(local_path)?;
-    let folder_was_synced = state_db.sync_index_has_rows_under(local_path)?;
+    let folder_was_synced = state_db.sync_index_has_unhidden_rows_under(local_path)?;
     Ok(match (local.is_dir, file_row, folder_was_synced) {
         // A folder here, a file in the cloud.
         (true, Some(row), false) if row.matches_remote(remote.size_bytes, remote.modified_at) => {
@@ -1627,6 +1690,8 @@ mod tests {
         cloud_root: PathBuf,
         provider: Arc<dyn Provider>,
         state_db: DurableStateDb,
+        /// Folders that stand in for a disk mounted inside the root.
+        other_volume: Vec<PathBuf>,
     }
 
     impl Fixture {
@@ -1652,11 +1717,17 @@ mod tests {
                 _temp: temp,
                 provider: Arc::new(provider),
                 state_db,
+                other_volume: Vec::new(),
             }
         }
 
         fn run_walk(&mut self, mode: SyncMode) -> WalkStats {
-            let mut walker = ReconcileWalker::new(&self.local_root, &self.local_root, None);
+            let mut volumes = crate::volumes::VolumeBoundary::new(&self.local_root);
+            for folder in &self.other_volume {
+                volumes.pretend_outside(folder);
+            }
+            let mut walker = ReconcileWalker::new(&self.local_root, &self.local_root, None)
+                .with_volumes(volumes);
             for _ in 0..64 {
                 let done = walker
                     .process(
@@ -1757,6 +1828,170 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_folder_on_another_volume_is_left_out_on_both_sides() {
+        let mut fixture = Fixture::new();
+        // A disk is mounted at `disk`. The folder holds a file that
+        // synced before the disk was there, and a file of the disk. The
+        // cloud folder of that name holds one more.
+        let synced = seed_synced(&mut fixture, "disk/synced.txt", b"synced", None);
+        std::fs::write(fixture.local_root.join("disk/of-the-disk.txt"), b"disk").expect("disk");
+        std::fs::create_dir_all(fixture.cloud_root.join("disk")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("disk/synced.txt"), b"synced").expect("cloud");
+        std::fs::write(fixture.cloud_root.join("disk/of-the-cloud.txt"), b"c").expect("cloud");
+        std::fs::write(fixture.local_root.join("here.txt"), b"here").expect("here");
+        fixture.other_volume.push(fixture.local_root.join("disk"));
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(
+                fixture.local_root.join("here.txt"),
+                PendingIntentKind::Upload
+            )],
+            "nothing under the folder moves in either direction"
+        );
+        assert!(
+            fixture.state_db.sync_index(&synced).expect("row").is_some(),
+            "the row of a file that is out of sight stays"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_gone_after_its_disk_left_comes_back_from_the_cloud() {
+        let mut fixture = Fixture::new();
+        let synced = seed_synced(&mut fixture, "disk/synced.txt", b"synced", None);
+        std::fs::create_dir_all(fixture.cloud_root.join("disk")).expect("cloud folder");
+        let cloud_file = fixture.cloud_root.join("disk/synced.txt");
+        std::fs::write(&cloud_file, b"synced").expect("cloud");
+        // The cloud object is exactly what the row last saw: with the
+        // file gone from this device, that is a deletion made here.
+        std::fs::File::options()
+            .write(true)
+            .open(&cloud_file)
+            .and_then(|file| file.set_modified(ts(0)))
+            .expect("the time the row holds");
+
+        // A walk while a disk is mounted at the folder.
+        fixture.other_volume.push(fixture.local_root.join("disk"));
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(fixture.queued_kinds(), vec![]);
+
+        // The disk left. The folder is on the volume of the root again,
+        // and empty.
+        fixture.other_volume.clear();
+        std::fs::remove_file(&synced).expect("gone with the disk");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(synced, PendingIntentKind::Download)],
+            "a file that went with a disk is no deletion"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_was_out_of_sight_under_a_disk_is_no_folder_removed_here() {
+        let mut fixture = Fixture::new();
+        let deep = seed_synced(&mut fixture, "disk/sub/deep.txt", b"deep", None);
+        let cloud_file = fixture.cloud_root.join("disk/sub/deep.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"deep").expect("cloud");
+        std::fs::File::options()
+            .write(true)
+            .open(&cloud_file)
+            .and_then(|file| file.set_modified(ts(0)))
+            .expect("the time the row holds");
+
+        // A walk while a disk is mounted at `disk`, then the disk
+        // leaves and the folder under it is not there.
+        fixture.other_volume.push(fixture.local_root.join("disk"));
+        fixture.run_walk(SyncMode::TwoWay);
+        fixture.other_volume.clear();
+        std::fs::remove_dir_all(fixture.local_root.join("disk/sub")).expect("gone with the disk");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(deep.clone(), PendingIntentKind::Download)],
+            "a folder whose rows were all out of sight is not removed from the cloud"
+        );
+
+        // The mount point itself is gone too: still no removal.
+        std::fs::remove_dir_all(fixture.local_root.join("disk")).expect("the mount point");
+        fixture.run_walk(SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(deep, PendingIntentKind::Download)]
+        );
+    }
+
+    #[test]
+    fn a_disk_hides_the_cloud_entry_of_its_own_name_and_no_other() {
+        let mut fixture = Fixture::new();
+        let folds = crate::name_collision::folds_case_at(&fixture.local_root);
+        std::fs::create_dir(fixture.local_root.join("Disk")).expect("the mount point");
+        std::fs::write(fixture.local_root.join("Disk/on-disk.txt"), b"d").expect("disk file");
+        fixture.other_volume.push(fixture.local_root.join("Disk"));
+        // On a volume that folds names, `disk` in the cloud is the
+        // name of the mount point, and it is left out with it.
+        let in_the_cloud = if folds { "disk" } else { "Disk" };
+        std::fs::create_dir_all(fixture.cloud_root.join(in_the_cloud)).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join(in_the_cloud).join("c.txt"), b"c").expect("cloud");
+        // A file that both sides hold as the index last saw it.
+        let synced_on_both_sides = |fixture: &mut Fixture, name: &str| {
+            let local = seed_synced(fixture, name, b"file", None);
+            let cloud = fixture.cloud_root.join(name);
+            std::fs::write(&cloud, b"file").expect("cloud");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud)
+                .and_then(|file| file.set_modified(ts(0)))
+                .expect("the time the row holds");
+            local
+        };
+        let mut synced = vec![synced_on_both_sides(&mut fixture, "disk-notes")];
+        if !folds {
+            // On a volume that keeps `Disk` and `disk` apart, a synced
+            // file named `disk` is no entry of the mount point.
+            synced.push(synced_on_both_sides(&mut fixture, "disk"));
+        }
+
+        // A mirror of the cloud takes nothing from the disk, puts
+        // nothing on it, and removes no synced file next to it.
+        fixture.run_walk(SyncMode::PullOnly);
+
+        assert_eq!(fixture.queued_kinds(), vec![]);
+        assert!(synced.iter().all(|file| file.is_file()));
+    }
+
+    #[test]
+    fn a_walk_that_starts_on_another_volume_lists_nothing() {
+        let mut fixture = Fixture::new();
+        let inside = fixture.local_root.join("disk/sub");
+        std::fs::create_dir_all(&inside).expect("folders");
+        std::fs::create_dir_all(fixture.cloud_root.join("disk/sub")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("disk/sub/c.txt"), b"c").expect("cloud");
+        let mut volumes = crate::volumes::VolumeBoundary::new(&fixture.local_root);
+        volumes.pretend_outside(&fixture.local_root.join("disk"));
+        let mut walker =
+            ReconcileWalker::new(&fixture.local_root, &inside, None).with_volumes(volumes);
+        let done = walker
+            .process(
+                fixture.provider.clone(),
+                &ProviderCallMode::Inline,
+                SyncMode::TwoWay,
+                &mut fixture.state_db,
+                8,
+                ts(0),
+                &|| true,
+            )
+            .expect("walk step");
+        assert!(done);
+        assert_eq!(walker.stats().directories_compared, 0);
+        assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
+        assert_eq!(fixture.queued_kinds(), vec![]);
     }
 
     #[test]

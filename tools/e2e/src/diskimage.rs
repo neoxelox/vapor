@@ -57,8 +57,28 @@ impl DiskImage {
         size_mb: u32,
         fs: ImageFs,
     ) -> Result<Self, Failure> {
-        let image_path = directory.join(format!("{name}.dmg"));
-        let mount_point = directory.join(format!("{name}-mnt"));
+        Self::create_at(
+            &directory.join(format!("{name}.dmg")),
+            &directory.join(format!("{name}-mnt")),
+            name,
+            size_mb,
+            fs,
+        )
+    }
+
+    /// Creates a `size_mb` image at `image_path` and mounts it at
+    /// `mount_point`, hidden from Finder. A folder that is there
+    /// already is mounted over: what it holds is out of sight until
+    /// the image is detached.
+    pub fn create_at(
+        image_path: &Path,
+        mount_point: &Path,
+        name: &str,
+        size_mb: u32,
+        fs: ImageFs,
+    ) -> Result<Self, Failure> {
+        let image_path = image_path.to_path_buf();
+        let mount_point = mount_point.to_path_buf();
         std::fs::create_dir_all(&mount_point)?;
         let create = Command::new("hdiutil")
             .args([

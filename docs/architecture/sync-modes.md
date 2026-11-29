@@ -154,9 +154,11 @@ whole point of the feature, so the protection is *informed opt-in*.
 What can be undone, stated once for every document that needs it: the
 local trash (`data-flow.md` §Remote to local) keeps what a mirror
 removes on this device for `trash.retentionDays`. An overwrite, on
-either side, has no undo. A removal in the cloud has no undo on a
-provider without a trash (Google Drive trashes; the filesystem provider
-does not). The rules:
+either side, has no undo. A removal in the cloud has an undo on both
+providers: Google Drive moves the file to its trash, and the
+filesystem provider moves it to the trash of the cloud folder
+(`.vapor/cloud-trash`), for `trash.retentionDays`, unless the user
+turned the trash off. The rules:
 
 - **Opt-in, per profile.** A profile is `two-way` unless the user explicitly
   sets `syncMode` to `pull-only` or `push-only`. The mode is never inferred,

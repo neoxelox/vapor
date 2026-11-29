@@ -128,6 +128,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["config", "set", "nope", "1"], 1),
         (&["profiles", "enable", "nope"], 1),
         (&["profiles", "rename", "nope", "Name"], 1),
+        (&["profiles", "set", "nope", "--mode", "two-way"], 1),
         (&["decisions", "show", "99"], 1),
         (&["decisions", "resolve", "99", "--choose", "skip"], 1),
         (&["trash", "restore", "99"], 1),
@@ -143,6 +144,7 @@ fn each_command_ends_with_its_documented_exit_code() {
         (&["nope"], 2),
         (&["status", "--nope"], 2),
         (&["profiles", "rename", "only-an-id"], 2),
+        (&["profiles", "set", "default", "two-way"], 2),
         (&["config", "set", "provider"], 2),
     ];
     for (args, expected) in cases {
@@ -251,6 +253,16 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
     );
     let enabled = vapor(home.path(), &["profiles", "enable", "default"]);
     assert!(enabled.status.success(), "{}", stderr(&enabled));
+    let set = vapor(
+        home.path(),
+        &["profiles", "set", "default", "--mode", "two-way", "--json"],
+    );
+    assert!(set.status.success(), "{}", stderr(&set));
+    assert_eq!(json(&set)["profile"]["syncMode"], "two-way");
+    assert_eq!(json(&set)["changed"], true);
+    let nothing = vapor(home.path(), &["profiles", "set", "default"]);
+    assert_eq!(nothing.status.code(), Some(1));
+    assert!(stderr(&nothing).contains("nothing to change"));
     let unknown = vapor(home.path(), &["profiles", "enable", "nope", "--json"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(stdout(&unknown).is_empty(), "{}", stdout(&unknown));
@@ -533,4 +545,57 @@ fn a_closed_stdout_pipe_ends_the_process_quietly() {
     let output = child.wait_with_output().expect("wait");
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(!errors.contains("panicked"), "{errors}");
+}
+
+/// `vapor run` is the `vapord` next to the CLI: one binary is the
+/// daemon of an install, whichever command started it. A stand-in for
+/// `vapord` proves that it runs in place of the CLI, with the
+/// environment and the exit status passed through.
+#[cfg(unix)]
+#[test]
+fn run_becomes_the_vapord_next_to_the_cli() {
+    let home = TempDir::new().expect("home");
+    // Next to the test binaries: a temporary directory of the host can
+    // be on a volume that runs no program.
+    let install = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("install");
+    let cli = install.path().join("vapor");
+    let daemon = install.path().join("vapord");
+    // Another process writes the two programs. A file that this process
+    // has open for writing can reach the child of another test thread,
+    // and a program that anything has open for writing does not start.
+    let made = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"cp "$1" "$2" && chmod 755 "$2" &&
+               printf '%s\n' '#!/bin/sh' 'echo "stand-in for vapord in $VAPOR_DIR"' 'exit 7' > "$3" &&
+               chmod 755 "$3""#,
+        )
+        .arg("sh")
+        .arg(env!("CARGO_BIN_EXE_vapor"))
+        .arg(&cli)
+        .arg(&daemon)
+        .status()
+        .expect("make the install");
+    assert!(made.success(), "the CLI and the stand-in are in place");
+
+    let output = Command::new(&cli)
+        .arg("run")
+        .env("VAPOR_DIR", home.path())
+        .env("VAPOR_ENV", "dev")
+        .env("HOME", home.path())
+        .output()
+        .expect("vapor run");
+    assert_eq!(
+        stdout(&output).trim(),
+        format!("stand-in for vapord in {}", home.path().display())
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "the exit status of vapord is the exit status of vapor run"
+    );
+    assert!(
+        !home.path().join("state").exists(),
+        "the CLI started no daemon of its own"
+    );
 }
