@@ -1,20 +1,28 @@
 //! What the installer and the first start do to a Mac that never had
-//! Vapor. Each scenario gets a fresh guest, because a second install
-//! or a second first start proves nothing about the first.
+//! Vapor, and what its launchd does with the jobs of Vapor. Each
+//! scenario gets a fresh guest, because a second install or a second
+//! first start proves nothing about the first.
 
 use std::time::Duration;
 
 use vapor_e2e::wait::{hold_for, wait_until};
 use vapor_e2e::{Failure, ensure};
+use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
 use crate::guest::{guest_results, guest_stage};
 use crate::scenario::{APP_PATH, CLI_PATH, Ctx, GuestKind, PROCESS_TIMEOUT, Scenario};
+use crate::service_contract::{PROGRAM, PointResult, Report};
 use crate::ui;
 
 /// The round trip waits through a crash-loop backoff and takes about
 /// 85 s on an idle guest.
 const ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The contract takes about two minutes on an idle guest. A point that
+/// waits in vain waits a minute and a half, so a native installer that
+/// breaks every point still ends within this.
+const CONTRACT_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// Names of the debug binaries the e2e harness needs, as the runner
 /// stages them under `e2e/` in the stage share.
@@ -49,6 +57,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "the launchd round trip of Tier E2E (R01) passes on a Mac with the real launchd and no Vapor installed",
             guest: GuestKind::Fresh,
             run: service_round_trip,
+        },
+        Scenario {
+            id: "V28",
+            name: "service-contract",
+            proves: "the native `ServiceInstaller` keeps every point of its contract against the real launchd of a Mac",
+            guest: GuestKind::Fresh,
+            run: service_contract,
         },
     ]
 }
@@ -257,5 +272,79 @@ fn service_round_trip(ctx: &mut Ctx) -> Result<(), Failure> {
         output.status
     );
     ctx.note("R01 of Tier E2E passed inside the guest");
+    Ok(())
+}
+
+/// Runs the contract of `ServiceInstaller` against the native
+/// installer and the launchd of the guest, and reads the verdict of
+/// each point. On a contributor's Mac the program refuses to run: its
+/// jobs are real, and a fresh guest is the machine it needs.
+fn service_contract(ctx: &mut Ctx) -> Result<(), Failure> {
+    let staged = format!("{}/{PROGRAM}", guest_stage());
+    ensure!(
+        ctx.guest.succeeds(&format!("test -x '{staged}'")),
+        "the stage has no {PROGRAM}; run the tier through ./scripts/vm.sh, which builds it"
+    );
+    let evidence = format!("{}/{}", guest_results(), ctx.slug);
+    let home = "$HOME/service-contract";
+    ctx.guest.sh_ok(&format!(
+        "mkdir -p \"{home}\" && cp '{staged}' \"{home}/{PROGRAM}\""
+    ))?;
+    let output = ctx.guest.sh_within(
+        &format!(
+            "\"{home}/{PROGRAM}\" run --work \"{home}/work\" --report '{evidence}/contract.json' \
+             > '{evidence}/contract-output.txt' 2>&1"
+        ),
+        CONTRACT_TIMEOUT,
+    )?;
+    let text = std::fs::read_to_string(ctx.dir().join("contract.json")).map_err(|error| {
+        Failure::new(format!(
+            "the program wrote no report ({error}), and ended with {}; see contract-output.txt",
+            output.status
+        ))
+    })?;
+    let report: Report = serde_json::from_str(&text)?;
+    for point in &report.points {
+        ctx.note(point.line());
+    }
+
+    let reported: Vec<&str> = report
+        .points
+        .iter()
+        .map(|point| point.point.as_str())
+        .collect();
+    let contract: Vec<&str> = POINTS.iter().map(|(point, _)| *point).collect();
+    ensure!(
+        reported == contract,
+        "the program reported the points {reported:?}, and the contract has {contract:?}"
+    );
+    let failed: Vec<String> = report
+        .points
+        .iter()
+        .filter(|point| !point.passed)
+        .map(PointResult::line)
+        .collect();
+    ensure!(
+        failed.is_empty(),
+        "{} of {} points failed: {}",
+        failed.len(),
+        report.points.len(),
+        failed.join(" | ")
+    );
+    ensure!(
+        report.leftovers.is_empty(),
+        "the points left jobs behind: {}",
+        report.leftovers.join("; ")
+    );
+    ensure!(
+        output.status.success(),
+        "the program ended with {}; see contract-output.txt",
+        output.status
+    );
+    ensure!(
+        !ctx.guest
+            .succeeds(&format!("launchctl list | grep -qF '{LABEL_PREFIX}'")),
+        "launchd still has a job of the contract after the run"
+    );
     Ok(())
 }

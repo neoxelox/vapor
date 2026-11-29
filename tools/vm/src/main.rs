@@ -19,6 +19,10 @@ struct Args {
     /// Repository root (default: discovered from the executable path).
     #[arg(long, global = true)]
     repo_root: Option<PathBuf>,
+    /// Read the options and do nothing: `scripts/vm.sh` asks this
+    /// before it builds the installer.
+    #[arg(long, global = true, hide = true)]
+    check_options: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -82,6 +86,9 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.check_options {
+        return ExitCode::SUCCESS;
+    }
     let repo_root = match args
         .repo_root
         .clone()

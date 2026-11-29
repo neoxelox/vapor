@@ -16,5 +16,6 @@ pub mod places;
 pub mod runner;
 pub mod scenario;
 pub mod scenarios;
+pub mod service_contract;
 pub mod tart;
 pub mod ui;

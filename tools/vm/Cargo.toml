@@ -16,7 +16,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-e2e = { path = "../e2e" }
+vapor-platform = { path = "../../core/platform" }
 vapor-shared = { path = "../../core/shared" }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "=0.3.18"
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -27,3 +31,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "vapor-vm"
 path = "src/main.rs"
+
+# Runs the contract of `ServiceInstaller` against the real launchd of a
+# guest. The harness stages it into the guest; it refuses to run on a
+# machine that is not a virtual machine.
+[[bin]]
+name = "vapor-service-contract"
+path = "src/bin/service_contract.rs"

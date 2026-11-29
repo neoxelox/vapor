@@ -271,6 +271,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   bind mount), and a btrfs subvolume that it takes for one.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
+- `core.md` CT-16: the contract of `ServiceInstaller` against a user
+  systemd, in a container or a Linux guest.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

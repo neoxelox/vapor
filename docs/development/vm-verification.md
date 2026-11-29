@@ -54,7 +54,8 @@ that catalog too, never from a sentence in the scenario.
    `tart exec`. `AGENTS.md` §7.1 and §10.1 still forbid a start on the
    host.
 2. **A guest sees two host directories and nothing else.** The stage
-   directory (the installer, the driver, the e2e binaries) is shared
+   directory (the installer, the driver, the e2e binaries, the contract
+   program) is shared
    read-only. The directory of the run is shared read-write for the
    evidence.
 3. **A guest has no window, no sound, and no shared clipboard.** The
@@ -150,7 +151,12 @@ sees what changed.
 ./scripts/vm.sh --list             # the catalog
 ./scripts/vm.sh --clean            # delete this checkout's guests, and the prepared guests
                                    # unless another checkout needs them
+./scripts/vm.sh --help             # the usage text
 ```
+
+The harness reads the options before the script builds the installer,
+so an option that it does not know ends the run at once and builds
+nothing.
 
 The run prints one line for each scenario and ends with the path of
 `report.json`. The exit code is 0 for a green run, 1 when a scenario
@@ -377,9 +383,45 @@ suite uses them. Its `README.md` says how.
 | V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Error, the reason, and that one question waits. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
+| V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 
 The app reads the daemon's state on a 30-second timer, so a scenario
 that waits for a state on the screen waits up to one read.
+
+### The contract of `ServiceInstaller`
+
+`V28` runs the contract body of the trait
+(`core/platform/src/service/contract.rs`) against the native installer
+and the launchd of a fresh guest. The program that does it,
+`vapor-service-contract`, is a second binary of the `vapor-vm` crate.
+`./scripts/vm.sh` builds it with the harness, and the runner stages it
+next to the installer. The scenario copies it into the guest, runs it,
+and notes one line for each point of the contract. It fails on a point
+that failed, on a point that is missing, and on a job of the contract
+that launchd still has after the run.
+
+Each point installs a job of its own, with a label under
+`sh.arn.vapor.contract.`, never a label of the product, and removes it
+at its end. Each job runs a copy of the program. The copy writes its
+id, its arguments, and its variables to a file, holds a lock on that
+file while it lives, and waits to be ended.
+
+The program registers real jobs, so it refuses to run unless the
+kernel reports a hypervisor (`kern.hv_vmm_present` is 1) and the
+hardware is a virtual Mac (`hw.model` starts with `VirtualMac`). It
+reads these two values before anything reaches launchd, a read of
+launchd included. A contributor's Mac reads 0 and a model such as
+`Mac14,9`, so a run by hand ends with a refusal that names
+`./scripts/vm.sh --only V28`. A hosted macOS runner of CI is a virtual
+machine and passes the guard too. That is acceptable: a runner is
+disposable, as for Tier E2E `--full`, and no script or workflow runs
+the program there. Tier 1 runs the body against the fake only.
+
+The waits leave room for a slow guest: 90 seconds for launchd to do
+what it was asked, and a watch of 15 seconds for what must not happen,
+which is longer than the 10 seconds after which launchd starts a job
+that is kept alive again. Each line says how long its point took, and
+a point that failed because a wait ran out says so.
 
 ### The pace of the daemon in a guest
 

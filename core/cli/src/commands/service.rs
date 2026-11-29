@@ -556,7 +556,7 @@ fn service_environment(vapor_directory: &std::path::Path) -> Vec<(String, String
     environment
 }
 
-/// Registers the supervisor job next to a daemon job that is
+/// Registers and starts the supervisor job next to a daemon job that is
 /// registered, and reports whether it did. With no daemon job there is
 /// nothing to supervise, and a supervisor would only start and exit.
 pub fn ensure_supervisor(
@@ -567,6 +567,9 @@ pub fn ensure_supervisor(
         return Ok(false);
     }
     supervisor.install_and_enable()?;
+    // An install promises no start. A supervisor that runs keeps its
+    // process.
+    supervisor.start_daemon()?;
     Ok(true)
 }
 
@@ -1371,7 +1374,7 @@ mod tests {
             installer.operations(),
             vec!["install", "start", "stop", "start"]
         );
-        assert_eq!(supervisor.operations(), vec!["install"]);
+        assert_eq!(supervisor.operations(), vec!["install", "start"]);
 
         // Auto-launch off: a bootstrap installs nothing, the supervisor
         // included.
@@ -1393,15 +1396,21 @@ mod tests {
     }
 
     #[test]
-    fn the_supervisor_is_registered_only_next_to_a_registered_daemon() {
+    fn the_supervisor_runs_only_next_to_a_registered_daemon() {
         let daemon = fake_installer();
         let supervisor = fake_installer();
         assert!(!ensure_supervisor(daemon.as_ref(), supervisor.as_ref()).expect("ensure"));
         assert!(supervisor.operations().is_empty());
 
+        // The fake, like the trait, starts nothing at an install.
         daemon.install_and_enable().expect("install");
         assert!(ensure_supervisor(daemon.as_ref(), supervisor.as_ref()).expect("ensure"));
-        assert_eq!(supervisor.operations(), vec!["install"]);
+        assert_eq!(
+            supervisor.status().expect("status"),
+            ServiceStatus::Running,
+            "the supervisor must run after the install: {:?}",
+            supervisor.operations()
+        );
     }
 
     #[test]

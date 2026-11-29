@@ -26,6 +26,8 @@
 #                                   the prepared guests unless another
 #                                   checkout needs them; the image stays
 #
+#   ./scripts/vm.sh --help          print this text
+#
 # Run options (see `vapor-vm run --help`): --only V01,V10  --keep
 # --video  --skip-build  --json <path>  --wait <seconds>
 #
@@ -49,11 +51,19 @@ fi
 VM_ROOT="$ROOT_DIR/.vapor/vm"
 VM_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/vapor-vm"
 
+usage() {
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+}
+
 subcommand="run"
 args=()
 skip_build=0
 for arg in "$@"; do
   case "$arg" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
     --setup) subcommand="setup" ;;
     --guest) subcommand="guest" ;;
     --guest-stop) subcommand="guest-stop" ;;
@@ -66,6 +76,9 @@ done
 
 mkdir -p "$VM_ROOT"
 cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-vm
+# The harness reads the options before anything else is built, so an
+# option that it does not know ends here and starts nothing.
+"$VM_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"} --check-options
 
 build_driver() {
   swift build --quiet -c release \

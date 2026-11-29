@@ -762,15 +762,6 @@ a task costs a user.
       `NSFileManager.trashItem` now, and a contract test proves the
       file is in the trash of its volume; only a person at Finder sees
       the menu item. Needs the owner, in a guest window.
-- [ ] CT-5 Run the contract of `ServiceInstaller` against a native
-      implementation in Tier 1. Every other `core/platform` trait has
-      an in-memory fake and one contract body that the fake and the
-      native implementation both run. The native `ServiceInstaller`
-      registers a real job with the service manager of the host, which
-      no test may do on a contributor's device: its round trip runs in
-      Tier E2E with `--full` on a disposable runner and in Tier VM. A
-      service manager that a test owns (a launchd domain or a systemd
-      instance of its own) would let Tier 1 run it.
 
 ### Windows (deferred, optional)
 
@@ -938,6 +929,21 @@ runners. What remains before Linux ships a surface:
       (or the Drive provider on that transport) would hold every later
       backend to the same contract. Found by the review of the pull
       request, 2026-11-26.
+- [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
+      user unit of Linux. The Tier VM program `vapor-service-contract`
+      (`tools/vm`) builds on Linux and drives the native installer
+      through the trait. It needs a Linux arm of its guard (a container
+      or a virtual machine, as `systemd-detect-virt` reports it) and a
+      host with a user systemd: a container whose first process is
+      systemd, with a user session, or a Linux guest. Read from the
+      code and not run: the point `not-installed` probably fails.
+      `systemctl --user stop` of a unit that is gone exits with an
+      error, and the trait says that a stop of a job that is not
+      installed succeeds. `vapor service uninstall` stops the daemon
+      after the uninstall, so a user meets the same error. The point
+      `environment` may fail too: systemd reads `%` and `$` in
+      `Environment=` and `ExecStart=`, and the contract gives values
+      with both.
 - [ ] T-16 Resource-ceiling integration tests over the cross-product in
       `docs/performance/acceptance-budgets-and-benchmark-harness.md`
       (`{default, cpuPercent=5, memoryPercent=5}` x `{idle, active,

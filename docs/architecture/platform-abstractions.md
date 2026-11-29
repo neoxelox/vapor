@@ -101,12 +101,34 @@ background service. This is how "autolaunch at login" ports.
 | Windows (per-user) | Task Scheduler `AtLogOn` trigger via `ITaskService` |
 | Windows (system) | SCM (`CreateServiceW`) via `windows-service` |
 
+An install registers the job and promises no start: a caller that
+needs the job to run starts it, as the lifecycle manager and the
+install of the supervisor do. Today both native installers start the
+job at an install all the same: launchd loads it with `RunAtLoad`, and
+the Linux install runs `systemctl start`. A start of a job that runs
+keeps its process, and a second install of the same definition keeps
+the job and its process: an app installs at each of its starts. An
+uninstall and a stop of a job that is not installed succeed, because
+the engine stops the daemon after the uninstall that turns auto-launch
+off.
+
 `stop_daemon` asks the daemon to end and waits: a daemon that is still
 there after 10 seconds is ended with `kill_daemon` (`SIGKILL`), which
 the supervisor also calls for a daemon that hangs. `status` reads
 whether the job is loaded from the service manager and whether its
 process runs from the process table, so it is right for a daemon that
 no longer answers.
+
+The contract body, `core/platform/src/service/contract.rs`, is the one
+of this crate outside `cfg(test)`. The tests of the crate run it
+against the fake, and the Tier VM program `vapor-service-contract`
+runs it against the native installer and the real launchd of a guest
+(scenario `V28`): the native installer registers real jobs, which no
+test may do on a contributor's Mac. So the module is public and always
+compiled, as the in-memory fakes are, and no shipping code calls it. A
+crate feature would be the other way to expose it, and it would build
+`vapor-platform` twice in a release: once with the feature for the
+workspace build, once without it for the installer.
 
 Each installer configures the OS restart policy so the OS respects the
 backoff computed by `core/lifecycle::CrashLoopGuard`:
