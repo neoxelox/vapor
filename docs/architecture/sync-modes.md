@@ -184,6 +184,16 @@ turned the trash off. The rules:
   before the record landed withdraws its question when it finds the
   record. With `--json` the command asks nothing and leaves the
   question to the daemon. A `vapor resume` does not lift the hold.
+- **A new cloud folder path is no empty source of truth.** In
+  `two-way` and `push-only`, a cloud folder path that the user gives a
+  profile, and that names no folder, is made and filled from the
+  device (`data-flow.md` §Root identity). A `pull-only` profile makes
+  no such folder. The cloud is its source of truth, an empty folder
+  there says that every file is gone, and one confirmation of the
+  warning would move every file of the device to the trash. The
+  profile waits and opens the `root-missing` decision instead. In
+  `push-only` the folder is made, and the warning above asks again for
+  the new pair of roots before anything is sent.
 - **An unknown value stops the profile.** A `syncMode` the build does
   not know suspends that profile with the value in its reason. It never
   falls back to `two-way`, which would upload from a folder the user

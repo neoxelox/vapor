@@ -519,10 +519,7 @@ impl MultiProfileRuntime {
             let profile = self.slots[index].profile.clone();
             // `recreate` answered: the re-created folder becomes the
             // root, with a fresh marker and a merge that deletes
-            // nothing. The merge flag goes first and the decision is
-            // marked applied last, and the first failure stops the
-            // attempt: a folder re-created without the flag would be
-            // read as "everything was deleted" by the next walk.
+            // nothing.
             let recreate = match self.recreate_local_root(&profile.id, &root, now) {
                 Ok(recreated) => recreated,
                 Err(error) => {
@@ -601,16 +598,19 @@ impl MultiProfileRuntime {
         let Some(decision) = answered else {
             return Ok(false);
         };
-        state_db
-            .set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)
-            .map_err(|error| format!("cannot set the merge flag: {error}"))?;
         std::fs::create_dir_all(root)
             .map_err(|error| format!("cannot create the folder: {error}"))?;
-        crate::root_identity::reattach_local(&mut state_db, root, &self.composer.device_id, now)
-            .map_err(|error| format!("cannot record the new root: {error}"))?;
+        let device_id = self.composer.device_id.clone();
+        // One write, or none: a new identity with no merge flag, or
+        // with the sync index of the folder before, would let the next
+        // walk read the empty folder as "everything was deleted".
         state_db
-            .mark_decision_applied(decision.id, now)
-            .map_err(|error| format!("cannot mark the decision applied: {error}"))?;
+            .in_one_write(|state_db| {
+                crate::root_identity::reattach_local(state_db, root, &device_id, now)?;
+                crate::root_identity::merge_after_an_answer(state_db, now)?;
+                state_db.mark_decision_applied(decision.id, now)
+            })
+            .map_err(|error| format!("cannot record the new root: {error}"))?;
         self.timeline.push(
             constants::timeline::KIND_DECISION,
             profile_id.to_string(),
@@ -4876,6 +4876,815 @@ mod tests {
             !fixture.local_roots["right"].join("inbound.txt").exists(),
             "remote changes must stay inside their profile"
         );
+    }
+
+    /// A daemon with one profile, `home`, whose folders the test
+    /// changes in `vapor.json` while the daemon runs, as an editor or
+    /// `vapor profiles set` does.
+    struct ChangingProfile {
+        temp: TempDir,
+        clock: Arc<ManualClock>,
+        config_path: PathBuf,
+        multi: MultiProfileRuntime,
+        edits: u64,
+    }
+
+    impl ChangingProfile {
+        fn config(root: &Path, local: &str, cloud: &str, mode: &str) -> String {
+            serde_json::json!({ "profiles": [{
+                "id": "home",
+                "localRoot": root.join(local),
+                "cloudRoot": root.join(cloud),
+                "syncMode": mode,
+            }] })
+            .to_string()
+        }
+
+        /// The profile on the folders `local` and `cloud`, with the
+        /// file `first.txt` synced between them.
+        fn with_one_synced_file(local: &str, cloud: &str) -> Self {
+            let temp = TempDir::new().expect("temp dir");
+            let clock = Arc::new(ManualClock::at_now());
+            let config_path = temp.path().join("vapor.json");
+            std::fs::create_dir_all(temp.path().join(local)).expect("local folder");
+            std::fs::write(temp.path().join(local).join("first.txt"), b"first")
+                .expect("a file to sync");
+            std::fs::write(
+                &config_path,
+                Self::config(temp.path(), local, cloud, "two-way"),
+            )
+            .expect("seed config");
+            let multi = daemon_from_config(&temp, &config_path, clock.clone());
+            let mut profile = Self {
+                temp,
+                clock,
+                config_path,
+                multi,
+                edits: 0,
+            };
+            assert!(
+                profile.tick_until(|profile| profile.path(cloud).join("first.txt").is_file()),
+                "the first file syncs"
+            );
+            profile
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.temp.path().join(name)
+        }
+
+        /// A path of the profile as the sync index and the queue hold
+        /// it: under the folder with its links resolved.
+        fn indexed(&self, folder: &str, name: &str) -> PathBuf {
+            vapor_shared::paths::canonicalize(&self.path(folder))
+                .expect("canonical")
+                .join(name)
+        }
+
+        /// Writes the folders of the profile to the file, and lets the
+        /// daemon read it.
+        fn set_folders(&mut self, local: &str, cloud: &str) {
+            self.set(local, cloud, "two-way");
+        }
+
+        fn set(&mut self, local: &str, cloud: &str, mode: &str) {
+            self.edits += 1;
+            rewrite_config(
+                &self.config_path,
+                &Self::config(self.temp.path(), local, cloud, mode),
+                self.edits * 5,
+            );
+            self.tick();
+        }
+
+        fn tick(&mut self) {
+            use crate::clock::Clock as _;
+            self.clock.advance(Duration::from_secs(6));
+            self.clock.advance_system(Duration::from_secs(6));
+            self.multi.tick_all(self.clock.now_system());
+        }
+
+        fn tick_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
+            for _ in 0..80 {
+                if done(self) {
+                    return true;
+                }
+                self.tick();
+            }
+            done(self)
+        }
+
+        /// A second handle on the state database of the profile, as a
+        /// command of the CLI opens one.
+        fn database(&self) -> DurableStateDb {
+            DurableStateDb::open(self.path("state/profiles/home/vapor.sqlite")).expect("open")
+        }
+
+        fn open_questions(&self) -> Vec<String> {
+            self.database()
+                .decisions(false)
+                .expect("decisions")
+                .into_iter()
+                .map(|decision| {
+                    format!(
+                        "{} ({})",
+                        decision.kind,
+                        decision.evidence["side"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect()
+        }
+
+        fn asks(&self, question: &str) -> bool {
+            self.open_questions() == [question]
+        }
+
+        fn answer(&self, kind: &str, choice: &str) {
+            use crate::clock::Clock as _;
+            let mut database = self.database();
+            let decision = database
+                .decisions(false)
+                .expect("decisions")
+                .into_iter()
+                .find(|decision| decision.kind == kind)
+                .expect("the question is open");
+            database
+                .resolve_decision(decision.id, choice, self.clock.now_system())
+                .expect("resolve");
+        }
+
+        fn runs(&self) -> bool {
+            self.multi.profile_summaries()[0].run_state == RunState::Running
+        }
+
+        /// A file in `folder` with an upload of it in the queue, as a
+        /// change that the profile had not sent yet.
+        fn queue_an_upload(&self, folder: &str, name: &str) -> PathBuf {
+            use crate::clock::Clock as _;
+            std::fs::write(self.path(folder).join(name), b"not sent yet").expect("file");
+            let path = self.indexed(folder, name);
+            self.database()
+                .enqueue_intent(
+                    &path,
+                    crate::event_intents::PendingIntentKind::Upload,
+                    self.clock.now_system(),
+                )
+                .expect("intent");
+            path
+        }
+
+        /// Asserts that no intent failed and that nothing of `folder`
+        /// is left in the index or in the queue.
+        fn holds_nothing_of(&self, folder: &str) {
+            let database = self.database();
+            assert_eq!(
+                database.failed_depth().expect("failed"),
+                0,
+                "an intent failed"
+            );
+            let folder = vapor_shared::paths::canonicalize(&self.path(folder)).expect("canonical");
+            assert!(
+                !database.sync_index_has_rows_under(&folder).expect("index"),
+                "the index still names {}",
+                folder.display()
+            );
+            assert_eq!(
+                database.intents_under(&folder, -1).expect("queue"),
+                0,
+                "the queue still names {}",
+                folder.display()
+            );
+        }
+
+        fn read(&self, name: &str) -> Option<Vec<u8>> {
+            std::fs::read(self.path(name)).ok()
+        }
+    }
+
+    #[test]
+    fn a_cloud_folder_that_the_user_set_and_that_does_not_exist_is_made_with_no_question() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+
+        // An edit of `vapor.json` by hand: another cloud folder, and no
+        // folder is at that path. It is a first contact: the folder is
+        // made, adopted, and filled from the device.
+        profile.set_folders("home", "cloud-b");
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud-b/first.txt").is_file()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty(), "no question opens");
+        assert!(profile.runs());
+        assert!(
+            profile
+                .path("cloud-b")
+                .join(constants::provider::ROOT_MARKER_FILE_NAME)
+                .is_file(),
+            "the new folder is adopted"
+        );
+        // Nothing is deleted on either side, the folder before included.
+        assert_eq!(
+            profile.read("home/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(
+            profile.read("cloud-a/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(profile.database().failed_depth().expect("failed"), 0);
+
+        // The new folder is the adopted root from here on. When it goes
+        // missing, the profile waits for it and does not make it again.
+        std::fs::remove_dir_all(profile.path("cloud-b")).expect("the cloud folder goes");
+        assert!(profile.tick_until(|profile| profile.asks("root-missing (cloud)")));
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(
+            !profile.path("cloud-b").exists(),
+            "an adopted root is never made again"
+        );
+        assert!(profile.path("home/first.txt").is_file());
+    }
+
+    #[test]
+    fn a_new_cloud_folder_path_is_made_in_two_way_and_push_only_and_asks_in_pull_only() {
+        let one_way = |profile: &ChangingProfile| {
+            profile
+                .open_questions()
+                .iter()
+                .any(|question| question.starts_with(crate::one_way::DECISION_KIND))
+        };
+        for (mode, made) in [("two-way", true), ("push-only", true), ("pull-only", false)] {
+            let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+            if mode != "two-way" {
+                profile.set("home", "cloud-a", mode);
+                assert!(profile.tick_until(|profile| one_way(profile)), "{mode}");
+                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+                assert!(profile.tick_until(|profile| profile.runs()), "{mode}");
+            }
+
+            profile.set("home", "cloud-b", mode);
+            if !made {
+                // The folder would be an empty source of truth, and the
+                // mirror would empty the device after one confirmation.
+                // So a `pull-only` profile makes none: it waits and
+                // asks, as for a root that is missing.
+                assert!(
+                    profile.tick_until(|profile| profile
+                        .open_questions()
+                        .contains(&"root-missing (cloud)".to_string())),
+                    "{mode}: {:?}",
+                    profile.open_questions()
+                );
+                for _ in 0..10 {
+                    profile.tick();
+                }
+                assert!(!profile.path("cloud-b").exists(), "{mode}");
+                assert!(profile.path("home/first.txt").is_file(), "{mode}");
+                continue;
+            }
+            assert!(
+                profile.tick_until(|profile| profile.path("cloud-b").is_dir()),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+            if mode != "two-way" {
+                // Another pair of folders is another mirror: the
+                // warning of the mode asks again, and nothing syncs
+                // before the user confirms it.
+                assert!(profile.tick_until(|profile| one_way(profile)), "{mode}");
+                assert!(!profile.path("cloud-b/first.txt").exists(), "{mode}");
+                profile.answer(crate::one_way::DECISION_KIND, crate::one_way::OPTION_ENABLE);
+            }
+            assert!(
+                profile.tick_until(|profile| profile.path("cloud-b/first.txt").is_file()),
+                "{mode}: {:?}",
+                profile.open_questions()
+            );
+            assert!(profile.open_questions().is_empty(), "{mode}");
+            assert!(profile.path("home/first.txt").is_file(), "{mode}");
+            assert!(profile.path("cloud-a/first.txt").is_file(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_cloud_folder_that_the_user_set_and_that_exists_still_asks() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("cloud-c")).expect("a folder that exists");
+        std::fs::write(profile.path("cloud-c/theirs.txt"), b"theirs").expect("its file");
+
+        profile.set_folders("home", "cloud-c");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (cloud)")));
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(!profile.runs());
+        assert!(
+            !profile.path("cloud-c/first.txt").exists()
+                && !profile.path("home/theirs.txt").exists(),
+            "nothing syncs with a folder that was not adopted"
+        );
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("cloud-a/first.txt").is_file());
+
+        // The path taken back: the question goes, and the profile runs
+        // on what it had.
+        let row = profile
+            .database()
+            .sync_index(&profile.indexed("home", "first.txt"))
+            .expect("index");
+        assert!(row.is_some());
+        profile.set_folders("home", "cloud-a");
+        assert!(
+            profile.tick_until(|profile| profile.runs() && profile.open_questions().is_empty()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert_eq!(
+            profile
+                .database()
+                .sync_index(&profile.indexed("home", "first.txt"))
+                .expect("index"),
+            row,
+            "the index is as it was"
+        );
+    }
+
+    #[test]
+    fn reattach_of_a_cloud_folder_that_exists_syncs_with_that_folder_at_once() {
+        use crate::clock::Clock as _;
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("cloud-c")).expect("a folder that exists");
+        std::fs::write(profile.path("cloud-c/theirs.txt"), b"theirs").expect("its file");
+        profile.set_folders("home", "cloud-c");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (cloud)")));
+        // A check of the roots just ran, so the next one is 15 seconds
+        // away. A provider that only took the folder of the answer at
+        // that check would sync nothing with it until then.
+        profile.clock.advance(Duration::from_secs(16));
+        profile.clock.advance_system(Duration::from_secs(16));
+        profile.multi.tick_all(profile.clock.now_system());
+
+        profile.answer("root-replaced", "reattach");
+        for _ in 0..10 {
+            profile.clock.advance(Duration::from_secs(1));
+            profile.clock.advance_system(Duration::from_secs(1));
+            profile.multi.tick_all(profile.clock.now_system());
+        }
+        assert!(
+            profile.path("cloud-c/first.txt").is_file()
+                && profile.path("home/theirs.txt").is_file(),
+            "the two sides merge in the ticks after the answer"
+        );
+        assert!(profile.runs());
+        assert_eq!(profile.database().failed_depth().expect("failed"), 0);
+        assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[test]
+    fn an_answer_about_a_path_of_the_folder_before_is_never_applied_there() {
+        use crate::clock::Clock as _;
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        std::fs::write(profile.path("home/later.txt"), b"later").expect("a second file");
+        // A question about one path of the first folder, as the engine
+        // asks it: the answer `prefer-cloud` moves the local side to
+        // the trash.
+        let ask_about = |profile: &ChangingProfile, name: &str| {
+            let path = profile.indexed("home", name);
+            profile
+                .database()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&path),
+                    "?",
+                    &crate::type_mismatch::options(false, true),
+                    &serde_json::json!({ "local": "file", "cloud": "directory" }),
+                    profile.clock.now_system(),
+                )
+                .expect("decision")
+        };
+        let prefer_cloud = |profile: &ChangingProfile, id: i64| {
+            profile
+                .database()
+                .resolve_decision(
+                    id,
+                    crate::type_mismatch::OPTION_PREFER_CLOUD,
+                    profile.clock.now_system(),
+                )
+                .expect("resolve");
+        };
+        // One question is older than the question about the root, and
+        // one is newer: the answers are applied newest first.
+        let older = ask_about(&profile, "first.txt");
+        profile.set_folders("moved", "cloud-a");
+        assert!(profile.tick_until(|profile| {
+            profile
+                .open_questions()
+                .contains(&"root-replaced (local)".to_string())
+        }));
+        let newer = ask_about(&profile, "later.txt");
+
+        // Answered while the profile is on the other folder: the paths
+        // are no part of it, and nothing happens to them.
+        prefer_cloud(&profile, older);
+        prefer_cloud(&profile, newer);
+        for _ in 0..5 {
+            profile.tick();
+        }
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("home/later.txt").is_file());
+
+        // The answer about the root closes both, and neither is applied
+        // in the tick that drops them.
+        profile.answer("root-replaced", "reattach");
+        assert!(profile.tick_until(|profile| profile.runs()));
+        for _ in 0..5 {
+            profile.tick();
+        }
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("home/later.txt").is_file());
+        let database = profile.database();
+        assert!(
+            database
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty()
+        );
+        assert!(profile.open_questions().is_empty());
+        profile.holds_nothing_of("home");
+    }
+
+    #[test]
+    fn a_cloud_root_of_an_older_build_is_not_read_as_a_folder_that_the_user_set() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        // What an older build left: the identities, and no place.
+        let mut database = profile.database();
+        for key in [
+            constants::state::CLOUD_ROOT_PATH_KEY,
+            constants::state::LOCAL_ROOT_PATH_KEY,
+        ] {
+            assert!(
+                database.delete_state(key).expect("delete"),
+                "{key} was recorded"
+            );
+        }
+        drop(database);
+
+        // With no place on record, a cloud path with no folder cannot
+        // be told from the adopted root gone missing: the profile asks,
+        // and makes nothing.
+        profile.set_folders("home", "cloud-b");
+        assert!(profile.tick_until(|profile| profile.asks("root-missing (cloud)")));
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(!profile.path("cloud-b").exists());
+
+        // Back at its root, the profile records where the root is.
+        profile.set_folders("home", "cloud-a");
+        assert!(
+            profile.tick_until(|profile| profile.runs() && profile.open_questions().is_empty())
+        );
+        assert!(
+            profile
+                .database()
+                .state(constants::state::CLOUD_ROOT_PATH_KEY)
+                .expect("read")
+                .is_some()
+        );
+        // From then on the same change is a path that the user set.
+        profile.set_folders("home", "cloud-b");
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud-b/first.txt").is_file()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+    }
+
+    #[test]
+    fn a_daemon_that_stops_before_it_records_the_new_cloud_folder_adopts_it_at_the_next_start() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        profile.set_folders("home", "cloud-b");
+        // The profile first records that it makes the folder. The tick
+        // after that makes it, and that tick is the one that the state
+        // database does not save: a stop between the folder and the
+        // record of its adoption.
+        assert!(profile.tick_until(|profile| {
+            profile
+                .database()
+                .state(constants::state::CLOUD_ROOT_PENDING_KEY)
+                .expect("read")
+                .is_some()
+        }));
+        assert!(!profile.path("cloud-b").exists(), "the record comes first");
+        let database = profile
+            .multi
+            .runtime_for("home")
+            .expect("runtime")
+            .state_db_mut();
+        database.begin_batch().expect("begin");
+        database.fail_the_commit_of_the_open_batch();
+        profile.tick();
+        assert!(profile.path("cloud-b").is_dir(), "the folder was made");
+        assert_eq!(profile.multi.failed_profile_count(), 1);
+
+        // The profile is composed again. The folder is there with an
+        // identity that the database does not hold, and the record says
+        // that the profile made it: no question, and the device fills
+        // it.
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud-b/first.txt").is_file()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+        assert!(profile.runs());
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("cloud-a/first.txt").is_file());
+        assert_eq!(profile.database().failed_depth().expect("failed"), 0);
+    }
+
+    #[test]
+    fn a_local_folder_at_another_path_drops_the_index_and_the_queue_when_the_user_answers() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        std::fs::write(profile.path("moved/other.txt"), b"other").expect("its file");
+        let synced = profile.indexed("home", "first.txt");
+        let queued = profile.queue_an_upload("home", "second.txt");
+
+        profile.set_folders("moved", "cloud-a");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (local)")));
+        for _ in 0..5 {
+            profile.tick();
+        }
+        // Until the answer the profile keeps what it holds for the
+        // folder before, and nothing syncs.
+        let database = profile.database();
+        assert!(database.sync_index(&synced).expect("index").is_some());
+        assert!(!database.queued_kinds_at(&queued).expect("queue").is_empty());
+        assert!(!profile.path("cloud-a/other.txt").exists());
+        drop(database);
+
+        profile.answer("root-replaced", "reattach");
+        assert!(
+            profile.tick_until(|profile| {
+                profile.path("cloud-a/other.txt").is_file()
+                    && profile.path("moved/first.txt").is_file()
+            }),
+            "the folder of the answer and the cloud folder merge"
+        );
+        assert!(profile.tick_until(|profile| profile.runs()));
+        assert!(profile.open_questions().is_empty());
+        // No intent was tried against a path of the folder before, and
+        // no row names one.
+        profile.holds_nothing_of("home");
+        assert!(
+            !profile.path("cloud-a/second.txt").exists(),
+            "an intent for the folder before was not run"
+        );
+        // Nothing is deleted on either side, the folder before included.
+        assert_eq!(
+            profile.read("home/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(
+            profile.read("cloud-a/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(
+            profile.read("moved/other.txt").as_deref(),
+            Some(&b"other"[..])
+        );
+    }
+
+    #[test]
+    fn a_local_folder_path_that_is_set_back_before_the_answer_loses_nothing() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        let synced = profile.indexed("home", "first.txt");
+        let row = profile.database().sync_index(&synced).expect("index");
+        assert!(row.is_some());
+        let queued = profile.queue_an_upload("home", "second.txt");
+        let the_intent = profile
+            .database()
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| intent.path == queued)
+            .expect("the intent is queued")
+            .id;
+
+        profile.set_folders("moved", "cloud-a");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (local)")));
+
+        // The first folder again, with no answer given. The daemon is
+        // paused for the change, so the queue can be read before the
+        // profile sends what is in it: the question goes, and the
+        // intent is the one from before, not one that a scan queued
+        // again.
+        let control = Arc::new(RuntimeControl::new());
+        profile.multi.attach_control(control.clone());
+        control.request_pause();
+        profile.set_folders("home", "cloud-a");
+        assert!(
+            profile.tick_until(|profile| profile.open_questions().is_empty()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(
+            profile
+                .database()
+                .intent_record(the_intent)
+                .expect("queue")
+                .is_some(),
+            "the queued intent is still there"
+        );
+        assert!(!profile.path("cloud-a/second.txt").exists());
+
+        // The index is as it was, and the change that waited is sent.
+        control.request_resume();
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud-a/second.txt").is_file()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+        let database = profile.database();
+        assert_eq!(database.sync_index(&synced).expect("index"), row);
+        assert_eq!(database.failed_depth().expect("failed"), 0);
+        assert!(!profile.path("moved/first.txt").exists());
+        // The scan that the profile queued for the other folder while
+        // it held there is no work of this folder, and it is gone.
+        let other = profile.indexed("moved", "first.txt");
+        let other = other.parent().expect("folder");
+        assert!(database.queued_kinds_at(other).expect("queue").is_empty());
+        assert_eq!(database.intents_under(other, -1).expect("queue"), 0);
+    }
+
+    #[test]
+    fn a_local_folder_path_with_no_folder_drops_the_index_and_the_queue_at_recreate() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        profile.queue_an_upload("home", "second.txt");
+
+        profile.set_folders("gone", "cloud-a");
+        assert!(profile.tick_until(|profile| profile.asks("root-missing (local)")));
+        assert!(!profile.path("gone").exists(), "no folder is made unasked");
+
+        profile.answer("root-missing", "recreate");
+        assert!(
+            profile.tick_until(|profile| profile.path("gone/first.txt").is_file()),
+            "the cloud fills the folder of the answer"
+        );
+        assert!(profile.tick_until(|profile| profile.runs()));
+        assert!(profile.open_questions().is_empty());
+        profile.holds_nothing_of("home");
+        assert!(!profile.path("cloud-a/second.txt").exists());
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[test]
+    fn the_adopted_local_folder_moved_to_the_new_path_drops_the_index_and_the_queue_unasked() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        let synced = profile.indexed("home", "first.txt");
+        let queued = profile.queue_an_upload("home", "second.txt");
+
+        // The user moves the folder, marker and all, and gives the
+        // profile its new path. The folder is the adopted one, so no
+        // question opens. Every row and every intent names the path
+        // before.
+        std::fs::rename(profile.path("home"), profile.path("moved")).expect("move the folder");
+        profile.set_folders("moved", "cloud-a");
+        assert!(
+            profile.tick_until(|profile| profile.path("cloud-a/second.txt").is_file()),
+            "the scan of the start finds the file at its new path; questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.tick_until(|profile| profile.runs()));
+        assert!(profile.open_questions().is_empty());
+        let database = profile.database();
+        assert_eq!(
+            database.failed_depth().expect("failed"),
+            0,
+            "an intent failed"
+        );
+        assert!(database.sync_index(&synced).expect("index").is_none());
+        assert!(database.queued_kinds_at(&queued).expect("queue").is_empty());
+        assert!(
+            database
+                .sync_index(&profile.indexed("moved", "first.txt"))
+                .expect("index")
+                .is_some(),
+            "the scan compared the file and wrote its row"
+        );
+        assert_eq!(
+            profile.read("moved/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+        assert_eq!(
+            profile.read("cloud-a/first.txt").as_deref(),
+            Some(&b"first"[..])
+        );
+    }
+
+    #[test]
+    fn both_folders_changed_in_one_write_make_the_cloud_folder_and_ask_about_the_local_one() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        std::fs::write(profile.path("moved/other.txt"), b"other").expect("its file");
+        profile.queue_an_upload("home", "second.txt");
+
+        profile.set_folders("moved", "cloud-b");
+        assert!(profile.tick_until(|profile| profile.path("cloud-b").is_dir()));
+        for _ in 0..10 {
+            profile.tick();
+        }
+        // The cloud folder is a first contact and asks nothing. The
+        // local folder is one that the profile did not adopt, and
+        // nothing syncs until the user answers for it.
+        assert!(
+            profile.asks("root-replaced (local)"),
+            "{:?}",
+            profile.open_questions()
+        );
+        assert!(!profile.path("cloud-b/other.txt").exists());
+
+        profile.answer("root-replaced", "reattach");
+        assert!(profile.tick_until(|profile| profile.path("cloud-b/other.txt").is_file()));
+        assert!(profile.tick_until(|profile| profile.runs()));
+        assert!(profile.open_questions().is_empty());
+        profile.holds_nothing_of("home");
+        // The new pair holds what the new local folder held. The pair
+        // before is as it was.
+        assert!(!profile.path("cloud-b/first.txt").exists());
+        assert!(!profile.path("cloud-b/second.txt").exists());
+        assert!(!profile.path("moved/first.txt").exists());
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[test]
+    fn an_answer_for_a_local_folder_that_the_database_did_not_save_is_applied_at_the_next_start() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "cloud-a");
+        std::fs::create_dir_all(profile.path("moved")).expect("another folder");
+        std::fs::write(profile.path("moved/other.txt"), b"other").expect("its file");
+        profile.queue_an_upload("home", "second.txt");
+        profile.set_folders("moved", "cloud-a");
+        assert!(profile.tick_until(|profile| profile.asks("root-replaced (local)")));
+
+        // The tick that applies the answer is the one that the state
+        // database does not save: a stop in the middle of the answer.
+        profile.answer("root-replaced", "reattach");
+        let database = profile
+            .multi
+            .runtime_for("home")
+            .expect("runtime")
+            .state_db_mut();
+        database.begin_batch().expect("begin");
+        database.fail_the_commit_of_the_open_batch();
+        profile.tick();
+        assert_eq!(profile.multi.failed_profile_count(), 1);
+        // None of the writes of the answer landed: the index and the
+        // queue of the folder before are whole, and the answer waits.
+        let database = profile.database();
+        assert!(
+            database
+                .sync_index(&profile.indexed("home", "first.txt"))
+                .expect("index")
+                .is_some()
+        );
+        assert_eq!(
+            database
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .len(),
+            1
+        );
+        drop(database);
+
+        // The profile is composed again and applies the answer whole.
+        assert!(
+            profile.tick_until(|profile| {
+                profile.path("cloud-a/other.txt").is_file()
+                    && profile.path("moved/first.txt").is_file()
+            }),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.tick_until(|profile| profile.runs()));
+        assert!(
+            profile.open_questions().is_empty(),
+            "{:?}",
+            profile.open_questions()
+        );
+        profile.holds_nothing_of("home");
+        assert!(profile.path("home/first.txt").is_file());
+        assert!(profile.path("cloud-a/first.txt").is_file());
     }
 }
 

@@ -109,10 +109,25 @@ pub mod state {
     /// and on a cadence so a replaced root is never mirrored blindly.
     pub const LOCAL_ROOT_IDENTITY_KEY: &str = "root_identity.local";
     pub const CLOUD_ROOT_IDENTITY_KEY: &str = "root_identity.cloud";
+    /// Where each adopted root was: the local root with its links
+    /// resolved, and the provider with the cloud root as the
+    /// configuration gives it. A root at another place is a folder
+    /// that the user set, which is not the adopted root gone missing.
+    /// A profile with an identity and no place was adopted by an older
+    /// build, and reads as "the same place".
+    pub const LOCAL_ROOT_PATH_KEY: &str = "root_identity.local_path";
+    pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
+    /// The cloud place where the profile found no folder and makes
+    /// one. Written before the folder is made, so a daemon that stops
+    /// between the two still takes the folder as its own at the next
+    /// start. It goes when the folder is adopted.
+    pub const CLOUD_ROOT_PENDING_KEY: &str = "root_identity.cloud_pending";
     /// The one-way mode and the pair of roots the user acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
-    /// Set by a `reattach` answer: the next whole-scope reconcile merges
-    /// the two roots without propagating any deletion.
+    /// Set by an answer about a sync root (`reattach`, `recreate`) and
+    /// by the first contact with a new cloud folder: the next
+    /// whole-scope reconcile merges the two roots without propagating
+    /// any deletion.
     pub const MERGE_WITHOUT_DELETIONS_KEY: &str = "reconcile.merge_without_deletions";
     /// Written when a runtime ends in order, after everything that it
     /// held in memory only went to the durable queue. A start that
@@ -1158,6 +1173,18 @@ pub mod engine {
     /// initial attempt failed. Sync work stays blocked (and
     /// intents accumulate durably) between attempts.
     pub const CLOUD_ROOT_ENSURE_RETRY_SECONDS: u64 = 60;
+    /// How long the record counts that a profile makes a cloud folder
+    /// at a place the user set. The record lets the profile take the
+    /// folder as its own when the attempt that made it ended with no
+    /// answer. So it outlives one request of that attempt, which can
+    /// end at its timeout with the folder made, and the wait before the
+    /// attempt after it, which finds the folder. It does not live
+    /// longer: a folder that someone else makes at that path later is
+    /// no folder of this profile, and it asks.
+    pub const CLOUD_ROOT_CREATION_RECORD_SECONDS: u64 =
+        super::provider::HTTP_CONNECT_TIMEOUT_SECONDS
+            + super::provider::HTTP_SOCKET_TIMEOUT_SECONDS
+            + CLOUD_ROOT_ENSURE_RETRY_SECONDS;
     /// A read of the ignore files that failed is tried again after
     /// this long. Until it works, no local change is released: a name
     /// that an ignore file hides must not sync on the word of rules

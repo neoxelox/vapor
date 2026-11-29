@@ -144,6 +144,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: profiles_set_changes_one_profile,
         },
         Scenario {
+            id: "S93",
+            name: "new-cloud-folder-path",
+            proves: "a cloud folder path that vapor profiles set or an edit of vapor.json gives a running profile, and that names no folder, is made, adopted, and filled from the device with no question and no deletion on either side; a path that names a folder that exists holds the profile behind a question",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: new_cloud_folder_path,
+        },
+        Scenario {
+            id: "S94",
+            name: "changed-local-folder",
+            proves: "a profile whose local folder changes keeps its sync index and its queue until the user answers: a path that is set back loses nothing, and after reattach no intent of the folder before is tried, no index row names it, the two sides merge, and nothing is deleted",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: changed_local_folder,
+        },
+        Scenario {
             id: "S46",
             name: "type-mismatch-decision",
             proves: "a name that is a file here and a folder in the cloud opens a type-mismatch decision and touches nothing; keep-both moves the file to a conflict name and brings the folder down",
@@ -970,6 +986,312 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ])?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// The open questions of the primary profile.
+fn open_decisions(cli: &crate::cli::Cli) -> Result<Vec<serde_json::Value>, Failure> {
+    let report = cli.json(&["decisions", "list", "--json"])?;
+    Ok(report["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|decision| decision["choice"].is_null())
+        .cloned()
+        .collect())
+}
+
+fn new_cloud_folder_path(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A cloud folder path that names no folder is a first contact:
+    // the folder is made, adopted, and filled from the device.
+    let made_or_filled =
+        |ctx: &Ctx, folder: &Path, before: &Path, how: &str| -> Result<(), Failure> {
+            ctx.wait_exists(&folder.join("kept.txt"), CONVERGE_TIMEOUT)?;
+            cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+            ctx.settle(CONVERGE_TIMEOUT)?;
+            let open = open_decisions(&cli)?;
+            ensure!(open.is_empty(), "{how} opened a question: {open:?}");
+            ensure!(
+                folder.join(".vapor-root").is_file(),
+                "{how}: the new cloud folder was not adopted"
+            );
+            ensure!(
+                home.local.join("kept.txt").is_file() && before.join("kept.txt").is_file(),
+                "{how} removed a file from the device or from the cloud folder before"
+            );
+            let trash = cli.json(&["trash", "list", "--json"])?;
+            ensure!(
+                trash["entries"].as_array().is_some_and(Vec::is_empty),
+                "{how} put a file in the trash: {trash}"
+            );
+            Ok(())
+        };
+    let second = ctx.sandbox.root.join("cloud-second");
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--cloud",
+        &second.to_string_lossy(),
+    ])?;
+    made_or_filled(ctx, &second, &home.cloud, "vapor profiles set --cloud")?;
+    // The profile syncs with the new folder, and not with the one
+    // before.
+    write_file(&home.local.join("after.txt"), "after\n")?;
+    ctx.wait_exists(&second.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !home.cloud.join("after.txt").exists(),
+        "the profile still writes to the cloud folder that it left"
+    );
+
+    // An edit of the file by hand follows the same rule.
+    let third = ctx.sandbox.root.join("cloud-third");
+    let mut config: serde_json::Value = serde_json::from_str(&read_string(&home.config_path())?)
+        .map_err(|error| Failure::new(format!("vapor.json does not parse: {error}")))?;
+    let entry = match config["profiles"].get_mut(0) {
+        Some(entry) if entry["cloudRoot"].is_string() => entry,
+        _ => &mut config,
+    };
+    entry["cloudRoot"] = serde_json::Value::String(third.to_string_lossy().into_owned());
+    write_file(&home.config_path(), config.to_string())?;
+    made_or_filled(ctx, &third, &second, "an edit of vapor.json")?;
+    ensure!(
+        third.join("after.txt").is_file(),
+        "the new cloud folder does not hold every file of the device"
+    );
+    ensure!(
+        second.join("after.txt").is_file() && home.cloud.join("kept.txt").is_file(),
+        "a cloud folder that the profile left lost a file"
+    );
+
+    // A path that names a folder that exists is a folder that the
+    // profile did not adopt: it asks, and nothing syncs with it.
+    let taken = ctx.sandbox.root.join("cloud-taken");
+    write_file(&taken.join("theirs.txt"), "theirs\n")?;
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--cloud",
+        &taken.to_string_lossy(),
+    ])?;
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    ensure!(
+        question["evidence"]["side"] == "cloud",
+        "the question is about another folder: {question}"
+    );
+    wait::hold_for(
+        Duration::from_secs(5),
+        "nothing syncs with a cloud folder that was not adopted",
+        || !taken.join("kept.txt").exists() && !home.local.join("theirs.txt").exists(),
+    )?;
+    ctx.allow_warning("Sync root replaced");
+
+    // The adopted folder again: the question goes and the profile runs.
+    cli.ok(&[
+        "profiles",
+        "set",
+        "default",
+        "--cloud",
+        &third.to_string_lossy(),
+    ])?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question to be withdrawn", || {
+        open_decisions(&cli).is_ok_and(|open| open.is_empty())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    let report = oracle.compare(&home.local, &third)?;
+    ensure!(report.is_clean(), "{}", report.summary(10));
+    ctx.set_oracle(OracleMode::Skip(
+        "the profile ends on another cloud folder; compared explicitly above".to_string(),
+    ));
+    Ok(())
+}
+
+fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // What the state database holds for the folder that the profile
+    // has now: the names of its index rows and of its queued intents.
+    let database = ctx.db();
+    let rows_named = |table: &str, name: &str| {
+        database.scalar_i64(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE path_text LIKE '%/{name}';"
+        ))
+    };
+    // A change that the profile has not sent when its folder changes:
+    // a paused daemon records it in the queue and sends nothing.
+    let queue_a_change = |ctx: &Ctx, name: &str| -> Result<(), Failure> {
+        cli.pause()?;
+        write_file(&home.local.join(name), "not sent yet\n")?;
+        ctx.wait_until(CONVERGE_TIMEOUT, "the change to be in the queue", || {
+            rows_named("queue_intents", name).is_some_and(|rows| rows > 0)
+        })
+    };
+    // The rows of the first folder, by the path that the daemon holds:
+    // the folder with its links resolved.
+    let first_folder = vapor_shared::paths::canonicalize(&home.local)?
+        .to_string_lossy()
+        .replace('\'', "''");
+    let rows_of_the_first_folder = |table: &str| {
+        database.scalar_i64(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE instr(path_text, '{first_folder}/') > 0;"
+        ))
+    };
+    let moved = ctx.sandbox.root.join("moved-local");
+    write_file(&moved.join("other.txt"), "other\n")?;
+    let set_local = |folder: &Path| {
+        cli.ok(&[
+            "profiles",
+            "set",
+            "default",
+            "--local",
+            &folder.to_string_lossy(),
+        ])
+    };
+
+    // Another local folder, which exists: the profile adopted the
+    // first one, so it holds with a question. Until the answer it
+    // keeps what it holds for the first folder.
+    // The pause ends when the daemon has taken the new folder, which
+    // the question shows: until then the profile of the first folder
+    // would send the change.
+    queue_a_change(ctx, "first-change.txt")?;
+    // The intent and the index row as they are now. An intent that is
+    // queued again gets a new id, and a row that is written again gets
+    // a new time, so both tell "kept" from "dropped and built again".
+    let the_intent = database
+        .scalar_i64("SELECT id FROM queue_intents WHERE path_text LIKE '%/first-change.txt';")
+        .ok_or_else(|| Failure::new("the queued change has no row"))?;
+    let the_row_time = database
+        .scalar_i64("SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';")
+        .ok_or_else(|| Failure::new("the synced file has no index row"))?;
+    let kept_as_they_were = || {
+        database.scalar_i64(&format!(
+            "SELECT COUNT(*) FROM queue_intents WHERE id = {the_intent};"
+        )) == Some(1)
+            && database.scalar_i64(
+                "SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';",
+            ) == Some(the_row_time)
+    };
+    set_local(&moved)?;
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    ensure!(
+        question["evidence"]["side"] == "local",
+        "the question is about another folder: {question}"
+    );
+    cli.resume()?;
+    wait::hold_for(
+        Duration::from_secs(5),
+        "the index and the queue of the first folder stay until the answer, and nothing syncs",
+        || kept_as_they_were() && !home.cloud.join("other.txt").exists(),
+    )?;
+    ctx.allow_warning("Sync root replaced");
+
+    // The path set back before the answer loses nothing. The daemon is
+    // paused for the change, so that the queue can be read before the
+    // profile sends what is in it: the question goes, and the intent
+    // and the index row are the ones from before.
+    cli.pause()?;
+    set_local(&home.local)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the question to be withdrawn", || {
+        open_decisions(&cli).is_ok_and(|open| open.is_empty())
+    })?;
+    ensure!(
+        kept_as_they_were(),
+        "the profile dropped its queue or its index when the path was set back"
+    );
+    cli.resume()?;
+    ctx.wait_exists(&home.cloud.join("first-change.txt"), CONVERGE_TIMEOUT)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !moved.join("kept.txt").exists(),
+        "a file was written into a folder that the user did not confirm"
+    );
+
+    // The same change again, and this time the user answers. The index
+    // and the queue name paths of the first folder: both go with the
+    // answer, so no intent is tried against a path outside the folder
+    // that the profile has now.
+    queue_a_change(ctx, "second-change.txt")?;
+    set_local(&moved)?;
+    let question =
+        crate::scenarios::resilience::wait_open_decision(&cli, "root-replaced", CONVERGE_TIMEOUT)?;
+    // Before the answer both tables name the first folder, which also
+    // shows that the count below can find such a row.
+    for table in ["sync_index", "queue_intents"] {
+        let rows = rows_of_the_first_folder(table);
+        ensure!(
+            rows.is_some_and(|rows| rows > 0),
+            "{table} holds {rows:?} rows of the first folder before the answer"
+        );
+    }
+    cli.resume()?;
+    let id = question["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("other.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&moved.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&moved.join("first-change.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for table in ["sync_index", "queue_intents"] {
+        let left = rows_of_the_first_folder(table);
+        ensure!(
+            left == Some(0),
+            "{table} still holds {left:?} rows of the folder before"
+        );
+    }
+    ensure!(
+        !home.cloud.join("second-change.txt").exists(),
+        "an intent of the folder before was run after the answer"
+    );
+    // Nothing is deleted on either side, the folder before included.
+    for kept in ["kept.txt", "first-change.txt", "second-change.txt"] {
+        ensure!(
+            home.local.join(kept).is_file(),
+            "{kept} left the folder that the profile had before"
+        );
+    }
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "the change of the local folder put a file in the trash: {trash}"
+    );
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    let report = oracle.compare(&moved, &home.cloud)?;
+    ensure!(report.is_clean(), "{}", report.summary(10));
+    ctx.set_oracle(OracleMode::Skip(
+        "the profile ends on another local folder; compared explicitly above".to_string(),
+    ));
     Ok(())
 }
 

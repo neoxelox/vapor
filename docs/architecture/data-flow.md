@@ -471,9 +471,10 @@ old path of an entry after a restart. The ids are those of one cloud
 root. The provider gets them when that root is ready and is the folder
 that the profile adopted: while the root is missing or another folder
 is at its path, the profile waits for an answer and hands over none.
-An answer that takes another folder as the cloud root forgets every
-stored id and every move that the cloud was owed, and the Drive
-provider drops the paths it knew. The `filesystem` provider has no
+A profile that takes another folder as its cloud root (an answer, or a
+cloud folder path that the user set) forgets the sync index, and with
+it every stored id and every move that the cloud was owed (§Root
+identity), and the Drive provider drops the paths it knew. The `filesystem` provider has no
 ids, so nothing is paired there and a renamed folder is worked file by
 file.
 
@@ -777,7 +778,7 @@ running.
 
 | Condition | Effect | Way out |
 |---|---|---|
-| A sync root is missing (a volume unplugged, a folder deleted or moved) | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), or `recreate` |
+| A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), or `recreate` |
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back, or `reattach` (merge, no deletions) |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
 | The cloud storage is full | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too |
@@ -848,9 +849,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   recorded in `state_entries` under `root_identity.local` /
   `root_identity.cloud`), the root is created when missing, the marker
   is read or written (`Provider::adopt_root` on the cloud side), and
-  the identity is recorded. This is the only time Vapor creates a sync
-  root on its own, and it happens only for a profile whose two roots
-  the user set: neither root has a default. A local root that is a
+  the identity is recorded. Vapor creates a sync root on its own only
+  on a first contact: this one, and a cloud folder path that the user
+  set later (below). It happens only for a profile whose two roots the
+  user set: neither root has a default. A local root that is a
   symlink is followed to the folder it names. Two adopters that find
   no marker at the same moment (two profiles of one daemon on one
   cloud folder, two devices on a shared one) end with one identity:
@@ -860,6 +862,42 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   has the name, the marker is renamed into place, and of two adopters
   that reach that step at the same moment the last one wins. The
   marker is flushed to disk before it gets its name.
+- **Where the adopted root is.** Next to each identity the profile
+  records the place of the root (`root_identity.local_path`,
+  `root_identity.cloud_path`): the local root with its links resolved,
+  and the provider with the cloud folder path. The place tells a
+  folder that the user set from the adopted root gone missing. Both
+  look the same to a check: no folder at the configured path. A
+  profile that a build with no such record adopted reads as "still at
+  the same place", and the first check that finds the adopted identity
+  writes the record.
+- **A cloud folder path that the user set.** When the configuration
+  names another cloud place than the adopted one (another path, or
+  another provider) and no folder is there, that is a first contact:
+  the profile makes the folder, adopts it, and fills it from the
+  device, with no question about the folder. It holds for `vapor
+  profiles set --cloud`
+  and for an edit of `vapor.json` alike, so an editor that saves a path
+  half-typed leaves a folder for each save. The worker that checks the
+  root makes the folder, in two steps. The first check finds the place
+  free and makes nothing, and the tick records that the profile makes
+  a folder there (`root_identity.cloud_pending`). The next check makes
+  and adopts it. A daemon that stops between the folder and the record
+  of its adoption finds a folder with an identity that it does not
+  hold, and the record says that the folder is its own, so it adopts
+  it and does not ask. The record counts for a short time only
+  (`CLOUD_ROOT_CREATION_RECORD_SECONDS`): one request of the attempt
+  that makes the folder, which can end at its timeout with the folder
+  made, and the wait before the attempt after it. A folder that is at
+  the place later than that is one that somebody else made, and it
+  asks. A folder that is at the new place already is
+  one that the profile did not adopt, and it asks as a replaced root
+  does. A `pull-only` profile makes no folder this way. The new folder
+  would be an empty source of truth, and after the confirmation of the
+  mode the mirror would move every file of the device to the trash. It
+  waits and asks, as for a root that is missing. In `push-only` the
+  folder is made, and the confirmation of the mode asks again, because
+  another pair of folders is another mirror.
 - **Checks.** At every start and every 15 seconds afterwards
   (`ROOT_CHECK_INTERVAL_SECONDS`), the local root inline and the cloud
   root through a worker probe. A missing root holds the profile and
@@ -896,6 +934,71 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   and adopts it. Both set `reconcile.merge_without_deletions` so the
   reconcile that follows merges the two sides and propagates no
   deletion in either direction, then lift the hold.
+- **Another folder starts from an empty sync index.** The index
+  describes the pair of folders that the profile had. An answer takes
+  another folder as one of the two, and so does a first contact with a
+  new cloud folder path. The index goes in the write that records the
+  new identity: every row, the ids, the moves that the cloud was owed,
+  and the names that stand in for another. The merge flag covers one
+  scan, and the transfers that fill the new folder can outlast it (a
+  cloud with no room, a slow link). Read by a later scan, a row for a
+  file that is not in the new folder yet is a file that was deleted
+  there, and the scan would carry that deletion to the other side.
+  With no row nothing is deleted on either side, and the scan compares
+  each file one time, by content. What that costs: a file that was
+  deleted on one side while the profile held comes back. Everything
+  that an answer writes to the state database is one write, so no
+  start finds a new identity next to the index of the folder before.
+- **An answer acts only while the profile holds for its question.**
+  An answer can wait for its turn: `recreate` for the cloud root needs
+  the cloud, and the device may have no network. The root can settle
+  another way in that time: the folder comes back, or the user sets
+  another path. The answer is then closed with no action. Applied to a
+  profile that runs, it would drop the index and the queued deletions,
+  and a file that the user just deleted would come back. `reattach`
+  is for a folder that is there: when the folder of the question is
+  gone by the time of the answer, none is made in its place, the
+  answer is closed, and the profile asks about a root that is
+  missing.
+- **Nothing that started before an answer goes on after it.** A
+  transfer that was in flight when the root changed belongs to the
+  folders that the profile had: its end would write an index row for a
+  file of the folder before. A scan in progress holds listings of that
+  folder. The tick that applies an answer ends both. The intents of
+  the transfers return to the queue and start again against the
+  folders of the answer, and the scan of the answer starts from
+  nothing. A provider call that is already on its way cannot be called
+  back, and the word of a check of the cloud root that was on its way
+  is dropped: it read the root as it was before the answer. For the
+  cloud side the answer also has the provider take the folder that is
+  at the path now, in the same tick: until then a provider works on
+  the folder that it took last.
+- **An answer about one path waits while the profile is on another
+  local folder.** Such an answer acts on that path (a file that goes
+  to the trash, a deletion in the cloud), and the path is no part of
+  the profile then. It is applied when the first folder is set back,
+  and closed unapplied when the user answers for the new folder.
+- **A local folder at another path takes the queue with it.** The
+  sync index and the queue hold full paths. When the local root of a
+  profile is at another path than the adopted one, every row and
+  every queued intent names a path of the folder before: such an
+  intent can never run, because every path of a profile is inside its
+  local root. So the queue goes with the index, and with it each open
+  question about one path. That happens at the answer (`reattach`,
+  `recreate`), in the same write. A path that is set back before the
+  answer loses nothing: the profile is composed again on its adopted
+  folder, the question is withdrawn, and the index and the queue are
+  as they were. What the profile queued for the other folder while it
+  held there (the scan of that folder, what its watcher saw) is
+  removed then, because it names paths outside the folder that the
+  profile has. When the user moved the adopted folder itself to the
+  new path, marker and all, no question opens, and the index and the
+  queue go when the profile finds its folder there. The text of the
+  resolved path decides, because the rows are keyed by it: the same
+  folder under another spelling (a root whose capitals changed on a
+  volume that folds case) is another path for every row. An answer about
+  another folder at the same path keeps the queue, minus the
+  deletions: its paths are still paths of the profile.
 - **The outage is forgotten.** A root going away looks like deletions
   to a watcher that reports files one by one (inotify reports every
   file under a removed directory before the directory), so every
@@ -930,7 +1033,7 @@ Two enabled profiles may have the same local root: each sends it to its own clou
 - **Shared workgate, throttle, resource ceilings.** The workgate, throttle controller, bandwidth shaper, and effective resource ceilings are daemon-level (single process serving all profiles). Profile-override MIN-lowering resolves to a single effective ceiling set that gates all profiles; per-profile work still queues behind the shared workgate under the shared caps.
 - **Blast-radius containment.** A panic or error inside one profile's scheduler, reconcile, or provider execution must not kill the watcher or other profiles. Release builds unwind, each profile's tick and each provider job runs behind a panic catcher, and a caught panic suspends that profile with its reason and leaves the watcher and the other profiles running. The runtime composes a suspended profile again after 1, 5, and 30 minutes, then each 30 minutes. A profile that was never composed (an unknown provider, an unknown `syncMode`, a relative root, a local root inside the one of an earlier profile) is listed the same way. A profile composed while the daemon runs (the first profile of an install, one whose root came back, one composed again) starts from the settings and the pause state that hold then, not from the ones the daemon started with.
 - **Same-path double-write safety.** If two profiles target the same provider account and the same remote subtree, they are allowed to coexist but a write from profile A and a write from profile B to the same file are treated as simultaneous writes and resolved by the conflict-handling rules above (keep both). An op-id carries the device and a tag of the profile, so one profile never takes the write of the other for its own echo, and the two never stage an upload under one temporary name.
-- **A change of the profile set applies while the daemon runs.** The daemon reads `vapor.json` again each second. A profile that was added or enabled is composed, with its own startup reconcile. One that was disabled or removed from the file stops: what its watcher reported goes to its durable queue first, as at a shutdown, and its runtime ends on a thread of its own, because the end waits for its provider calls in flight. No profile is composed on a place of a runtime that still ends: a call in flight can still write into its folders, and a new profile can name the same folders under another id. A place is the id (one state database), the local folder, or the cloud folder, also when one folder is inside the other. The profiles that wait are composed by the tick after the end, and a profile on other folders does not wait. A new `name` is taken with no other effect. The other profiles keep their runtimes and start no scan. A profile whose folders, provider, or mode changed in the file ends the same way and is composed again from the new values, on its own state database. Every runtime on a definition that the file no longer has ends in the step that composes the new ones, so the set that runs is the set whose neighbours the file was checked for. A profile that got another folder adopted the first one: it holds behind the question of §Root identity, and creates and deletes nothing. Two profiles on one local folder whose cloud folders are one folder, or one inside the other, would copy each file one level deeper without end. For a cloud folder on a disk the paths say so, and the configuration refuses the pair. For a cloud API a path says nothing, so each provider reports the ids of the folders on the way to its root (`Provider::root_ancestry`, from memory), and after each tick the daemon holds the later profile of a pair whose roots hold each other, with the reason in its status. Its runtime ends as the runtime of a profile that leaves does, and a stand-in keeps its place; a profile that is held is no neighbour of a third one. A profile that is held this way is composed and judged again at the next change of the profile set. The order of the profiles in the file is the order that decides which one is the later, and a new order alone applies while the daemon runs. A file that is empty or gone ends every profile only when two polls in a row find it so, because a writer that truncates the file shows the same for a moment.
+- **A change of the profile set applies while the daemon runs.** The daemon reads `vapor.json` again each second. A profile that was added or enabled is composed, with its own startup reconcile. One that was disabled or removed from the file stops: what its watcher reported goes to its durable queue first, as at a shutdown, and its runtime ends on a thread of its own, because the end waits for its provider calls in flight. No profile is composed on a place of a runtime that still ends: a call in flight can still write into its folders, and a new profile can name the same folders under another id. A place is the id (one state database), the local folder, or the cloud folder, also when one folder is inside the other. The profiles that wait are composed by the tick after the end, and a profile on other folders does not wait. A new `name` is taken with no other effect. The other profiles keep their runtimes and start no scan. A profile whose folders, provider, or mode changed in the file ends the same way and is composed again from the new values, on its own state database. Every runtime on a definition that the file no longer has ends in the step that composes the new ones, so the set that runs is the set whose neighbours the file was checked for. A profile that got another local folder, or a cloud folder that exists, adopted the first one: it holds behind the question of §Root identity, and creates and deletes nothing. A cloud folder path that names no folder is made and filled with no question about the folder, in every mode but `pull-only`; a `push-only` profile asks for the confirmation of its mode again first (§Root identity). Two profiles on one local folder whose cloud folders are one folder, or one inside the other, would copy each file one level deeper without end. For a cloud folder on a disk the paths say so, and the configuration refuses the pair. For a cloud API a path says nothing, so each provider reports the ids of the folders on the way to its root (`Provider::root_ancestry`, from memory), and after each tick the daemon holds the later profile of a pair whose roots hold each other, with the reason in its status. Its runtime ends as the runtime of a profile that leaves does, and a stand-in keeps its place; a profile that is held is no neighbour of a third one. A profile that is held this way is composed and judged again at the next change of the profile set. The order of the profiles in the file is the order that decides which one is the later, and a new order alone applies while the daemon runs. A file that is empty or gone ends every profile only when two polls in a row find it so, because a writer that truncates the file shows the same for a moment.
 - **Crash recovery.** Restart reloads the enabled profile set, reconstructs watchers per distinct canonical root, and issues per-profile whole-scope reconcile intents at startup (profile-keyed) so each profile's volatile pre-DB intent loss is reconstructed independently.
 
 ## Control and observability

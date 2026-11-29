@@ -90,8 +90,6 @@ decides the order; this is the order by what a user loses.
   E-56 (the cloud side of the `filesystem` provider), E-57 (status
   does not name a folder that is left out), E-58.
 - Left by the profile change with no restart (2026-11-29): `core.md`
-  E-59 (the index and the queue keep the paths of the old local
-  folder), E-60 (a new cloud folder path asks before it is made),
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
   known).
@@ -102,6 +100,16 @@ decides the order; this is the order by what a user loses.
   C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
   `provider` and `syncMode` after the first profile moved into the
   list).
+- Left by the change of a profile's folders (2026-11-29): `core.md`
+  E-69 (an answer about the cloud root calls the provider on the tick
+  thread), E-70 (another spelling of the adopted cloud folder path
+  reads as another place), E-71 (a local root that is a link and gets
+  another target), E-72 (failed intents keep the paths of a folder
+  that the profile left), E-80 (what `recreate` for the cloud root
+  says and does in `pull-only`), E-98 (two fixes of its review that
+  have no test), E-99 (a replaced cloud root that is not checked again,
+  and a root that a check makes again), P-25 (two devices that make
+  one new Google Drive folder at the same moment).
 - Left by the Drive check for a replaced version (2026-11-29):
   `core.md` E-77 (one writer gets a conflict copy when the daemon is
   killed between an upload and its record), and what stays of P-12.

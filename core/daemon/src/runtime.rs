@@ -123,6 +123,10 @@ enum CloudRootOutcome {
         adopted: Option<String>,
     },
     Missing,
+    /// The configuration names another place than the adopted root, and
+    /// no folder is there. Nothing was made: the profile first records
+    /// that it makes the folder, and the next probe makes it.
+    NewPlaceIsFree,
     Unreachable(String),
     Replaced {
         found: Option<String>,
@@ -157,14 +161,18 @@ struct RootHold {
 }
 
 /// Ensures or checks the cloud root, on whichever thread calls it.
-/// With no recorded identity the root is ensured (created when the
-/// backend allows) and adopted; with one it is only checked, never
-/// created, and ensured when it matches so the provider's root cache
-/// is primed.
+/// With no adopted root the root is ensured (created when the backend
+/// allows) and adopted: the first contact. With one it is checked, and
+/// ensured when it matches so the provider's root cache is primed. The
+/// adopted root is never created again at its own place. A place that
+/// the user set since, and that holds no folder, is a first contact
+/// too: the folder is made and adopted there, once the profile has a
+/// record that it makes it. A folder that is there already asks.
 fn probe_cloud_root(
     provider: Arc<dyn Provider>,
     cloud_root: &str,
-    recorded: Option<String>,
+    adopted: Option<crate::root_identity::AdoptedCloudRoot>,
+    makes_a_new_folder: bool,
     device_id: &str,
 ) -> CloudRootOutcome {
     use crate::root_identity::{RootStatus, classify_cloud_probe};
@@ -175,46 +183,71 @@ fn probe_cloud_root(
             CloudRootOutcome::Unreachable(error.message)
         }
     };
-    match recorded {
-        None => match provider.ensure_cloud_root(cloud_root) {
-            Ok(()) => match provider.adopt_root(cloud_root, device_id) {
-                Ok(identity) => {
-                    logging::info(
-                        "Adopted the cloud root",
-                        &[
-                            ("cloud_root", cloud_root.to_string()),
-                            (
-                                "identity",
-                                identity.clone().unwrap_or_else(|| "none".to_string()),
-                            ),
-                        ],
-                    );
-                    CloudRootOutcome::Ready {
-                        adopted: Some(identity.unwrap_or_default()),
-                    }
+    let first_contact = || match provider.ensure_cloud_root(cloud_root) {
+        Ok(()) => match provider.adopt_root(cloud_root, device_id) {
+            Ok(identity) => {
+                logging::info(
+                    "Adopted the cloud root",
+                    &[
+                        ("cloud_root", cloud_root.to_string()),
+                        (
+                            "identity",
+                            identity.clone().unwrap_or_else(|| "none".to_string()),
+                        ),
+                    ],
+                );
+                CloudRootOutcome::Ready {
+                    adopted: Some(identity.unwrap_or_default()),
                 }
-                Err(error) => unreachable(error),
-            },
+            }
             Err(error) => unreachable(error),
         },
-        Some(recorded) => {
-            let probe = match provider.root_identity(cloud_root) {
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
-                    return CloudRootOutcome::SignInRequired(error.message);
-                }
-                probe => probe,
-            };
-            match classify_cloud_probe(&recorded, probe) {
-                RootStatus::Ready => match provider.ensure_cloud_root(cloud_root) {
-                    Ok(()) => CloudRootOutcome::Ready { adopted: None },
-                    Err(error) => unreachable(error),
-                },
-                RootStatus::Missing => CloudRootOutcome::Missing,
-                RootStatus::Unreachable(message) => CloudRootOutcome::Unreachable(message),
-                RootStatus::Replaced { found, .. } => CloudRootOutcome::Replaced { found },
-            }
+        Err(error) => unreachable(error),
+    };
+    let Some(adopted) = adopted else {
+        return first_contact();
+    };
+    let probe = match provider.root_identity(cloud_root) {
+        Err(error) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
+            return CloudRootOutcome::SignInRequired(error.message);
         }
+        probe => probe,
+    };
+    // A root that was adopted with no identity is known by its place
+    // alone, so a folder at another place is another folder.
+    let status = match probe {
+        Ok(found) if adopted.elsewhere && adopted.identity.is_empty() => RootStatus::Replaced {
+            expected: String::new(),
+            found,
+        },
+        probe => classify_cloud_probe(&adopted.identity, probe),
+    };
+    match status {
+        RootStatus::Ready => match provider.ensure_cloud_root(cloud_root) {
+            Ok(()) => CloudRootOutcome::Ready { adopted: None },
+            Err(error) => unreachable(error),
+        },
+        RootStatus::Missing if !makes_a_new_folder => CloudRootOutcome::Missing,
+        RootStatus::Missing if adopted.creation_recorded => first_contact(),
+        RootStatus::Missing if adopted.elsewhere => CloudRootOutcome::NewPlaceIsFree,
+        RootStatus::Missing => CloudRootOutcome::Missing,
+        RootStatus::Unreachable(message) => CloudRootOutcome::Unreachable(message),
+        // The folder that this profile made before a stop that came
+        // ahead of the record of its adoption.
+        RootStatus::Replaced { .. } if adopted.creation_recorded && makes_a_new_folder => {
+            first_contact()
+        }
+        RootStatus::Replaced { found, .. } => CloudRootOutcome::Replaced { found },
     }
+}
+
+/// Whether a profile in `sync_mode` makes a cloud folder at a place
+/// that the user set and that holds none. A `pull-only` profile does
+/// not. The new folder would be an empty source of truth, and after one
+/// confirmation the mirror would move every file of the device to the
+/// trash. Such a profile waits and asks, as for a root that is missing.
+fn makes_a_new_cloud_folder(sync_mode: vapor_shared::SyncMode) -> bool {
+    sync_mode != vapor_shared::SyncMode::PullOnly
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1770,6 +1803,7 @@ impl DaemonRuntime {
         }
         let device_id = vapor_shared::device_id::for_process();
         let mut local_replacement: Option<Option<String>> = None;
+        let mut local_root_is_the_adopted_one = false;
         if let Some(local_root) = sync_scope.local_root.as_deref() {
             match crate::root_identity::check_local_root(
                 &mut state_db,
@@ -1777,7 +1811,7 @@ impl DaemonRuntime {
                 &device_id,
                 now,
             )? {
-                crate::root_identity::RootStatus::Ready => {}
+                crate::root_identity::RootStatus::Ready => local_root_is_the_adopted_one = true,
                 crate::root_identity::RootStatus::Missing => {
                     return Err(DaemonRuntimeError::LocalRootMissing(
                         local_root.to_path_buf(),
@@ -1796,6 +1830,14 @@ impl DaemonRuntime {
             .transpose()?;
         if let Some(local_root) = sync_scope.local_root.as_deref() {
             vapor_shared::paths::note_sync_root(local_root);
+            // The adopted folder, found at the path that the profile
+            // has now. When the user moved it there, the sync index and
+            // the queue still name the path before, and they go before
+            // anything reads them. A folder that is not the adopted one
+            // keeps them until the user answers for it.
+            if local_root_is_the_adopted_one {
+                crate::root_identity::settle_local_path(&mut state_db, local_root, now)?;
+            }
         }
         // The cloud root: adopted on first contact, checked against the
         // recorded identity afterwards. A runtime on its own probes it
@@ -1804,45 +1846,80 @@ impl DaemonRuntime {
         // no local root (a parked profile) never touches the cloud.
         let first_cloud_probe_pending =
             startup == Startup::DaemonProfile && sync_scope.local_root.is_some();
+        let provider_name = app.provider().name();
+        let probe = |state_db: &DurableStateDb| -> Result<CloudRootOutcome, StateDbError> {
+            Ok(probe_cloud_root(
+                app.provider_handle(),
+                sync_scope.cloud_root.as_str(),
+                crate::root_identity::adopted_cloud_root(
+                    state_db,
+                    provider_name,
+                    sync_scope.cloud_root.as_str(),
+                    now,
+                )?,
+                makes_a_new_cloud_folder(sync_scope.sync_mode),
+                &device_id,
+            ))
+        };
         let cloud_outcome = if first_cloud_probe_pending {
             CloudRootOutcome::Unreachable("not probed yet".to_string())
         } else if sync_scope.local_root.is_some() {
-            probe_cloud_root(
-                app.provider_handle(),
-                sync_scope.cloud_root.as_str(),
-                crate::root_identity::recorded_identity(
-                    &state_db,
-                    crate::root_identity::RootSide::Cloud,
-                )?,
-                &device_id,
-            )
+            match probe(&state_db)? {
+                // The record that the profile makes the folder is
+                // durable before the probe that makes it.
+                CloudRootOutcome::NewPlaceIsFree => {
+                    crate::root_identity::record_cloud_creation(
+                        &mut state_db,
+                        provider_name,
+                        sync_scope.cloud_root.as_str(),
+                        now,
+                    )?;
+                    probe(&state_db)?
+                }
+                outcome => outcome,
+            }
         } else {
             CloudRootOutcome::Missing
         };
         let mut cloud_replacement: Option<Option<String>> = None;
         let mut cloud_missing = false;
+        let mut cloud_root_is_another_folder = false;
         let mut startup_sign_in_hold: Option<String> = None;
         let cloud_root_ready = match cloud_outcome {
             CloudRootOutcome::Ready { adopted } => {
-                if let Some(identity) = adopted {
-                    crate::root_identity::record_identity(
+                match adopted {
+                    Some(identity) => {
+                        cloud_root_is_another_folder = crate::root_identity::adopt_cloud(
+                            &mut state_db,
+                            provider_name,
+                            sync_scope.cloud_root.as_str(),
+                            &identity,
+                            now,
+                        )?;
+                    }
+                    None => crate::root_identity::note_cloud_place(
                         &mut state_db,
-                        crate::root_identity::RootSide::Cloud,
-                        &identity,
+                        provider_name,
+                        sync_scope.cloud_root.as_str(),
                         now,
-                    )?;
+                    )?,
                 }
                 true
             }
             CloudRootOutcome::Replaced { found } => {
+                crate::root_identity::forget_cloud_creation(&mut state_db)?;
                 cloud_replacement = Some(found);
                 true
             }
             CloudRootOutcome::Missing => {
+                // A runtime with no local root asked no provider.
                 cloud_missing = sync_scope.local_root.is_some();
+                if cloud_missing {
+                    crate::root_identity::forget_cloud_creation(&mut state_db)?;
+                }
                 false
             }
-            CloudRootOutcome::Unreachable(_) => false,
+            CloudRootOutcome::NewPlaceIsFree | CloudRootOutcome::Unreachable(_) => false,
             CloudRootOutcome::SignInRequired(message) => {
                 startup_sign_in_hold = Some(message);
                 false
@@ -2021,6 +2098,9 @@ impl DaemonRuntime {
             decision_retries: std::collections::HashMap::new(),
             reconcile_boost_until_inst: None,
         };
+        if cloud_root_is_another_folder {
+            runtime.forget_the_outage()?;
+        }
         if let Some(found) = local_replacement {
             runtime.hold_for_replaced_root(crate::root_identity::RootSide::Local, found, now)?;
         } else if let Some(found) = cloud_replacement {
@@ -2771,28 +2851,53 @@ impl DaemonRuntime {
         };
         let now = self.clock.now_system();
         let first_probe = std::mem::take(&mut self.first_cloud_probe_pending);
+        let provider_name = self.app.provider().name();
         match outcome {
             CloudRootOutcome::Ready { adopted } => {
-                if let Some(identity) = adopted
-                    && let Err(error) = crate::root_identity::record_identity(
+                let cloud_root = self.sync_scope.cloud_root.as_str();
+                let recorded = match adopted {
+                    Some(identity) => crate::root_identity::adopt_cloud(
                         &mut self.state_db,
-                        crate::root_identity::RootSide::Cloud,
+                        provider_name,
+                        cloud_root,
                         &identity,
                         now,
+                    ),
+                    None => crate::root_identity::note_cloud_place(
+                        &mut self.state_db,
+                        provider_name,
+                        cloud_root,
+                        now,
                     )
-                {
-                    logging::warning(
-                        "Could not record the adopted cloud root identity",
-                        &[("error", error.to_string())],
-                    );
-                }
+                    .map(|()| false),
+                };
+                let another_folder = match recorded {
+                    Ok(another_folder) => another_folder,
+                    Err(error) => {
+                        // Nothing syncs with a root that has no record:
+                        // the next probe finds the folder and records
+                        // it.
+                        logging::warning(
+                            "Could not record the adopted cloud root; the next check tries again",
+                            &[("error", error.to_string())],
+                        );
+                        self.first_cloud_probe_pending = first_probe;
+                        return Ok(());
+                    }
+                };
                 self.cloud_root_ready = true;
                 self.release_sign_in_hold(now);
                 self.release_root_hold(crate::root_identity::RootSide::Cloud, now);
+                self.withdraw_root_questions(crate::root_identity::RootSide::Cloud, now)?;
                 if first_probe {
                     // The profile's start, not the end of an outage:
                     // the queue holds what the last run left, and the
-                    // startup reconcile is queued already.
+                    // startup reconcile is queued already. With another
+                    // folder as the cloud root, the deletions in that
+                    // queue are about the folder before it.
+                    if another_folder {
+                        self.forget_the_outage()?;
+                    }
                     self.restore_run_state_after_root_recovery("cloud root ready");
                     return Ok(());
                 }
@@ -2815,6 +2920,7 @@ impl DaemonRuntime {
                 self.restore_run_state_after_root_recovery("cloud root recovered");
             }
             CloudRootOutcome::Replaced { found } => {
+                crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
                 self.cloud_root_ready = true;
                 if let Err(error) =
                     self.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)
@@ -2826,7 +2932,21 @@ impl DaemonRuntime {
                 }
             }
             CloudRootOutcome::Missing => {
+                crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
                 self.hold_for_missing_root(crate::root_identity::RootSide::Cloud, now)?;
+            }
+            CloudRootOutcome::NewPlaceIsFree => {
+                // The worker makes the folder at the next probe, which
+                // starts on a later tick: this record is in the state
+                // database by then.
+                crate::root_identity::record_cloud_creation(
+                    &mut self.state_db,
+                    provider_name,
+                    self.sync_scope.cloud_root.as_str(),
+                    now,
+                )?;
+                self.first_cloud_probe_pending = first_probe;
+                self.last_cloud_root_attempt_inst = None;
             }
             CloudRootOutcome::Unreachable(message) => {
                 logging::debug(
@@ -2871,11 +2991,13 @@ impl DaemonRuntime {
             return None;
         }
         self.last_cloud_root_attempt_inst = Some(now_inst);
-        let recorded = match crate::root_identity::recorded_identity(
+        let adopted = match crate::root_identity::adopted_cloud_root(
             &self.state_db,
-            crate::root_identity::RootSide::Cloud,
+            self.app.provider().name(),
+            self.sync_scope.cloud_root.as_str(),
+            self.clock.now_system(),
         ) {
-            Ok(recorded) => recorded,
+            Ok(adopted) => adopted,
             Err(error) => {
                 logging::warning(
                     "Could not read the recorded cloud root identity",
@@ -2887,10 +3009,19 @@ impl DaemonRuntime {
         let provider = self.app.provider_handle();
         let cloud_root = self.sync_scope.cloud_root.clone();
         let device_id = self.device_id.clone();
+        let makes_a_new_folder = makes_a_new_cloud_folder(self.sync_scope.sync_mode);
         let mut call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "probe-cloud-root",
-            move || probe_cloud_root(provider, cloud_root.as_str(), recorded, &device_id),
+            move || {
+                probe_cloud_root(
+                    provider,
+                    cloud_root.as_str(),
+                    adopted,
+                    makes_a_new_folder,
+                    &device_id,
+                )
+            },
         );
         match call.take() {
             Some(Ok(outcome)) => Some(outcome),
@@ -3441,13 +3572,10 @@ impl DaemonRuntime {
                     } else if std::mem::take(&mut self.reconcile_after_root_check) {
                         self.enqueue_startup_reconstruction_reconcile(now)?;
                     }
-                    // A `root-missing` question left by a start that found
-                    // no folder is moot now that the folder is here.
-                    self.withdraw_root_decisions(
-                        RootSide::Local,
-                        crate::root_identity::MISSING_DECISION_KIND,
-                        now,
-                    )?;
+                    // A question left by a start that found no folder
+                    // here, or another one, is moot now that the adopted
+                    // folder is here.
+                    self.withdraw_root_questions(RootSide::Local, now)?;
                 }
                 RootStatus::Missing => {
                     self.reconcile_after_root_check = false;
@@ -3486,6 +3614,12 @@ impl DaemonRuntime {
                 }
                 CloudRootOutcome::Replaced { found } => {
                     self.hold_for_replaced_root(crate::root_identity::RootSide::Cloud, found, now)?;
+                }
+                // A root that is ready has its place on record, so no
+                // probe of it gives this answer. If one does, the path
+                // that makes the folder takes it from here.
+                CloudRootOutcome::NewPlaceIsFree => {
+                    self.mark_cloud_root_unavailable("the cloud root is at another place", now);
                 }
             }
         }
@@ -3774,6 +3908,16 @@ impl DaemonRuntime {
         };
         let local_root = &local_root;
         self.queue_whole_scope_reconcile_intent(local_root, now)?;
+        self.hold_other_work_behind_the_scan();
+        Ok(())
+    }
+
+    /// Holds every other piece of work behind the whole-scope scan that
+    /// is in the queue, up to the deadline of the barrier.
+    fn hold_other_work_behind_the_scan(&mut self) {
+        let Some(local_root) = self.sync_scope.local_root.as_deref() else {
+            return;
+        };
         self.startup_reconstruction_barrier = true;
         // Monotonic deadline: a wall-clock rewind must not extend the
         // barrier (discipline, same as every other elapsed check).
@@ -3788,7 +3932,6 @@ impl DaemonRuntime {
                 ),
             ],
         );
-        Ok(())
     }
 
     /// Events can be lost: a watcher that dropped some, a folder the
@@ -4354,6 +4497,29 @@ impl DaemonRuntime {
             {
                 continue;
             }
+            // An answer about a sync root, earlier in this list, can
+            // have closed this one: it drops every question about a
+            // path of the folder before.
+            if self
+                .state_db
+                .decision(decision.id)?
+                .is_none_or(|current| current.applied_at.is_some())
+            {
+                continue;
+            }
+            // An answer about one path acts on that path. While the
+            // profile is on another local folder, the path is no part
+            // of it, and the answer waits: for the first folder set
+            // back, or for the answer about the root, which closes it.
+            if decision.scope == crate::state_db::DecisionScope::Path
+                && let (Some(path), Some(root)) = (
+                    decision.path.as_deref(),
+                    self.sync_scope.local_root.as_deref(),
+                )
+                && !path.starts_with(root)
+            {
+                continue;
+            }
             let choice = decision.choice.clone().unwrap_or_default();
             let summary = match (decision.kind.as_str(), choice.as_str()) {
                 (crate::type_mismatch::DECISION_KIND, choice) => {
@@ -4663,9 +4829,19 @@ impl DaemonRuntime {
         Ok(summary)
     }
 
-    /// Applies a `reattach` answer: the folder now at the root becomes
-    /// the profile's root, the next whole-scope reconcile merges the
-    /// two sides without propagating any deletion, and the hold lifts.
+    /// Applies a `reattach` or a `recreate` answer: the folder now at
+    /// the root becomes the profile's root, the next whole-scope
+    /// reconcile merges the two sides without propagating any deletion,
+    /// and the hold lifts.
+    ///
+    /// The sync index describes the pair of folders that the profile
+    /// had, so it goes with the answer, on either side: read against
+    /// another folder, a row is a file that was deleted there, and a
+    /// scan after the merge would carry that deletion to the other
+    /// side. A local root at another path takes the queue with it too,
+    /// because every intent names a path of the folder before.
+    /// Everything that the answer writes to the state database lands in
+    /// one write, or none of it does.
     fn reattach_root(
         &mut self,
         decision: &crate::state_db::DecisionRecord,
@@ -4676,85 +4852,172 @@ impl DaemonRuntime {
             Some("cloud") => RootSide::Cloud,
             _ => RootSide::Local,
         };
-        match side {
+        let recreate = decision.kind == crate::root_identity::MISSING_DECISION_KIND;
+        // An answer is for the hold that asks. It can wait for its turn
+        // (a device with no network), and the root can settle another
+        // way in that time: the folder comes back, or the user sets
+        // another path. Applied then, the answer would drop the index
+        // and the queued deletions of a profile that runs. It is closed
+        // with no action.
+        let asked = self
+            .root_hold
+            .as_ref()
+            .is_some_and(|hold| hold.side == side && hold.missing == recreate);
+        if !asked {
+            return Ok("not needed any more: the root is settled".to_string());
+        }
+        let device_id = self.device_id.clone();
+        // What the answer changes outside the state database comes
+        // first. When that fails, nothing of the profile has changed,
+        // and the answer is tried again.
+        enum Adopted {
+            Local(PathBuf),
+            Cloud(String),
+        }
+        let adopted = match side {
             RootSide::Local => {
                 let root = self
                     .sync_scope
                     .local_root
                     .clone()
                     .ok_or_else(|| "no local root configured".to_string())?;
-                if decision.kind == crate::root_identity::MISSING_DECISION_KIND {
+                if recreate {
                     std::fs::create_dir_all(&root)
                         .map_err(|error| format!("cannot re-create {}: {error}", root.display()))?;
                 }
                 if !root.is_dir() {
                     return Err(format!("{} is not there", root.display()));
                 }
-                crate::root_identity::reattach_local(
-                    &mut self.state_db,
-                    &root,
-                    &self.device_id,
-                    now,
-                )
-                .map_err(|error| error.to_string())?;
+                Adopted::Local(root)
             }
             RootSide::Cloud => {
-                // Rare and user-triggered: the one provider call the
+                // Rare and user-triggered: the provider calls that the
                 // tick thread makes outside startup.
-                let cloud_root = self.sync_scope.cloud_root.clone();
-                if decision.kind == crate::root_identity::MISSING_DECISION_KIND {
-                    self.app
+                if !recreate {
+                    // `reattach` is for the folder that is there. One
+                    // that is gone by now is not made in its place: the
+                    // answer is closed, and the profile asks about a
+                    // root that is missing.
+                    let there = self
+                        .app
                         .provider()
-                        .ensure_cloud_root(cloud_root.as_str())
-                        .map_err(|error| error.message)?;
+                        .root_identity(self.sync_scope.cloud_root.as_str());
+                    match there {
+                        Ok(_) => {}
+                        Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                            self.mark_cloud_root_unavailable("the cloud root is missing", now);
+                            self.hold_for_missing_root(RootSide::Cloud, now)
+                                .map_err(|error| format!("{error:?}"))?;
+                            return Ok(
+                                "not applied: the folder of the question is gone, and the profile \
+                                 asks about a root that is missing"
+                                    .to_string(),
+                            );
+                        }
+                        Err(error) => return Err(error.message),
+                    }
                 }
-                let identity = self
-                    .app
-                    .provider()
-                    .adopt_root(cloud_root.as_str(), &self.device_id)
+                let cloud_root = self.sync_scope.cloud_root.as_str();
+                let provider = self.app.provider();
+                // The root is ensured for `reattach` too. The provider
+                // works on the folder that it ensured last: until it
+                // takes the folder of the answer it has none (a profile
+                // that was composed on a replaced root) or the folder
+                // before.
+                provider
+                    .ensure_cloud_root(cloud_root)
                     .map_err(|error| error.message)?;
-                crate::root_identity::record_identity(
-                    &mut self.state_db,
-                    RootSide::Cloud,
-                    identity.as_deref().unwrap_or(""),
-                    now,
-                )
-                .map_err(|error| error.to_string())?;
-                // The folder at the path of the cloud root is another
-                // one now. The ids in the index are those of the
-                // folder before it.
-                let forgotten = self
-                    .state_db
-                    .forget_what_belongs_to_the_cloud_root()
-                    .map_err(|error| error.to_string())?;
-                if forgotten > 0 {
-                    logging::info(
-                        "Forgot the ids of the cloud objects of the cloud root before this one",
-                        &[("ids", forgotten.to_string())],
-                    );
-                }
-                self.cloud_root_ready = true;
+                let identity = provider
+                    .adopt_root(cloud_root, &device_id)
+                    .map_err(|error| error.message)?;
+                Adopted::Cloud(identity.unwrap_or_default())
             }
+        };
+        // What started before the hold belongs to the folders that the
+        // profile had: a transfer that ends now would write an index
+        // row for a file of the folder before, a deletion that waits
+        // for its turn would go on from a row that the answer drops,
+        // and a scan in progress holds listings of the folder before.
+        // None of it goes on. The intents return to the queue, and the
+        // scan of the answer starts from nothing. A check of the cloud
+        // root that is on its way read the root as it was before the
+        // answer, so its word is dropped too.
+        self.abort_and_release(now);
+        self.reconcile_walker = None;
+        self.whole_scope_rescan_wanted = false;
+        if side == RootSide::Cloud {
+            self.cloud_root_call = None;
         }
-        self.state_db
-            .set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)
+        let provider_name = self.app.provider().name();
+        let cloud_root = self.sync_scope.cloud_root.clone();
+        let scan_root = self.sync_scope.local_root.clone();
+        let (queue_went_too, withdrawn) = self
+            .state_db
+            .in_one_write(|state_db| {
+                let moved = match &adopted {
+                    Adopted::Local(root) => {
+                        crate::root_identity::reattach_local(state_db, root, &device_id, now)?
+                    }
+                    Adopted::Cloud(identity) => {
+                        crate::root_identity::adopt_cloud(
+                            state_db,
+                            provider_name,
+                            cloud_root.as_str(),
+                            identity,
+                            now,
+                        )?;
+                        false
+                    }
+                };
+                crate::root_identity::merge_after_an_answer(state_db, now)?;
+                state_db.recover_leased(now)?;
+                // The answer settles the root: a second question about
+                // it, left by a start that came between the answer and
+                // this tick, has nothing to ask.
+                let withdrawn = crate::root_identity::withdraw_questions(state_db, side, now)?;
+                if let Some(root) = &scan_root {
+                    state_db.enqueue_startup_reconcile_intent(root, now)?;
+                }
+                Ok((moved, withdrawn))
+            })
             .map_err(|error| error.to_string())?;
-        self.forget_the_outage()
-            .map_err(|error| error.to_string())?;
+        // Nothing from here on can fail: the answer is applied whole.
+        for kind in [
+            PendingIntentKind::Delete,
+            PendingIntentKind::ApplyRemoteDelete,
+        ] {
+            self.scheduler.discard_pending_of_kind(kind);
+        }
+        self.remote_poller.discard_history();
+        self.decision_changes += withdrawn as u64;
+        self.hold_other_work_behind_the_scan();
         self.root_hold = None;
+        self.cloud_root_ready |= side == RootSide::Cloud;
         self.local_root_changed |= side == RootSide::Local;
-        self.enqueue_startup_reconstruction_reconcile(now)
-            .map_err(|error| format!("{error:?}"))?;
         self.restore_run_state_after_root_recovery("sync root reattached");
         Ok(format!(
-            "{} the {} root; merging without deletions",
-            if decision.kind == crate::root_identity::MISSING_DECISION_KIND {
-                "re-created"
+            "{} the {} root; merging without deletions, from an empty sync index{}",
+            if recreate { "re-created" } else { "reattached" },
+            side.label(),
+            if queue_went_too {
+                " and an empty queue"
             } else {
-                "reattached"
-            },
-            side.label()
+                ""
+            }
         ))
+    }
+
+    /// Withdraws every open question about the root of `side`. The root
+    /// is settled: it carries the recorded identity, or the user just
+    /// answered for it. A question can be older than this runtime, from
+    /// a profile that was composed again after its folder was set back.
+    fn withdraw_root_questions(
+        &mut self,
+        side: crate::root_identity::RootSide,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        self.withdraw_root_decisions(side, crate::root_identity::MISSING_DECISION_KIND, now)?;
+        self.withdraw_root_decisions(side, crate::root_identity::DECISION_KIND, now)
     }
 
     /// A sync root that went away and came back: the deletions the
@@ -5549,6 +5812,10 @@ mod tests {
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
         std::fs::create_dir_all(&watch_root).expect("create watch root");
+        // The paths of the queue start at the root with its links
+        // resolved, as every path that the daemon queues does.
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let mut state_db = DurableStateDb::open(&database_path).expect("open durable state db");
 
@@ -5579,6 +5846,10 @@ mod tests {
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
         std::fs::create_dir_all(&watch_root).expect("create watch root");
+        // The paths of the queue start at the root with its links
+        // resolved, as every path that the daemon queues does.
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let mut state_db = DurableStateDb::open(&database_path).expect("open durable state db");
 
@@ -6122,6 +6393,59 @@ mod tests {
                 feed,
                 clock,
                 now_ms: 0,
+                watched_tree: None,
+            }
+        }
+
+        /// The same profile after a stop of the daemon: a runtime
+        /// built again on the state database, with a provider that
+        /// holds nothing of the run before, and the scan of a start in
+        /// its queue.
+        fn restarted(
+            self,
+            wrap: impl FnOnce(vapor_providers::FilesystemProvider) -> Box<dyn Provider>,
+        ) -> Self {
+            let Self {
+                _temp: temp,
+                watch_root,
+                cloud_root,
+                runtime,
+                clock,
+                now_ms,
+                ..
+            } = self;
+            let sync_mode = runtime.sync_scope().sync_mode;
+            drop(runtime);
+            let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
+                Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
+            let (provider, feed) =
+                vapor_providers::FilesystemProvider::with_manual_feed(&cloud_root, caps)
+                    .expect("manual-feed provider");
+            let mut runtime = DaemonRuntime::build(
+                SyncScope {
+                    local_root: Some(watch_root.clone()),
+                    cloud_root: cloud_root.to_string_lossy().into_owned(),
+                    sync_mode,
+                },
+                EventPathFilterOptions::default(),
+                DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open"),
+                wrap(provider),
+                Arc::new(StaticMetricsSampler::default()),
+                clock.clone(),
+                false,
+            )
+            .expect("runtime");
+            runtime
+                .schedule_startup_reconcile(timestamp_ms(now_ms))
+                .expect("the scan of a start");
+            Self {
+                _temp: temp,
+                watch_root,
+                cloud_root,
+                runtime,
+                feed,
+                clock,
+                now_ms,
                 watched_tree: None,
             }
         }
@@ -7107,6 +7431,563 @@ mod tests {
                 .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
                 .expect("query")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_probe_makes_a_cloud_folder_only_at_a_place_that_the_user_set() {
+        use crate::root_identity::AdoptedCloudRoot;
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("cloud/Vapor");
+        let probe = |identity: &str, elsewhere: bool, creation_recorded: bool| {
+            probe_cloud_root(
+                Arc::new(vapor_providers::FilesystemProvider::new()),
+                &root.to_string_lossy(),
+                Some(AdoptedCloudRoot {
+                    identity: identity.to_string(),
+                    elsewhere,
+                    creation_recorded,
+                }),
+                true,
+                "testdev",
+            )
+        };
+
+        // The adopted root, gone from its own place: it is waited for,
+        // and no probe makes it again. A root of an older build, which
+        // has no place on record, reads the same way.
+        assert!(matches!(
+            probe("adopted", false, false),
+            CloudRootOutcome::Missing
+        ));
+        assert!(!root.exists());
+
+        // A place that the user set, with no folder: nothing is made
+        // before the profile has its record of that.
+        assert!(matches!(
+            probe("adopted", true, false),
+            CloudRootOutcome::NewPlaceIsFree
+        ));
+        assert!(!root.exists());
+
+        // With the record, the folder is made and adopted.
+        let CloudRootOutcome::Ready {
+            adopted: Some(made),
+        } = probe("adopted", true, true)
+        else {
+            panic!("the folder is made and adopted");
+        };
+        assert!(root.is_dir());
+        assert!(!made.is_empty() && made != "adopted");
+
+        // A daemon that stopped before it recorded that adoption finds
+        // the folder there at its next start. The record says that the
+        // folder is its own, so it adopts it and does not ask.
+        assert!(matches!(
+            probe("adopted", true, true),
+            CloudRootOutcome::Ready { adopted: Some(again) } if again == made
+        ));
+
+        // A folder that is there with no such record is another
+        // folder: it asks. That holds for a root that was adopted with
+        // no identity too, which is known by its place alone.
+        for identity in ["adopted", ""] {
+            assert!(
+                matches!(
+                    probe(identity, true, false),
+                    CloudRootOutcome::Replaced { found: Some(ref found) } if *found == made
+                ),
+                "identity {identity:?}"
+            );
+        }
+        // At its own place, a root with no identity is only present.
+        assert!(matches!(
+            probe("", false, false),
+            CloudRootOutcome::Ready { adopted: None }
+        ));
+        // The adopted folder under a path that the user gave it is the
+        // adopted folder.
+        assert!(matches!(
+            probe(&made, true, false),
+            CloudRootOutcome::Ready { adopted: None }
+        ));
+    }
+
+    #[test]
+    fn a_scan_after_a_new_cloud_root_reads_no_file_as_deleted_in_the_cloud() {
+        // The index says what each file was in the cloud folder before.
+        // The folder of the answer is empty, and the uploads that fill
+        // it can wait for a long time. No scan in that time may read a
+        // row as a file that the cloud deleted.
+        let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"synced before").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the file syncs");
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete cloud root");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-missing decision is open");
+
+        // The cloud takes no upload for now.
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        assert!(fixture.cloud_root.is_dir(), "the answer made the folder");
+        assert!(
+            !fixture.cloud_root.join("kept.txt").exists(),
+            "the upload waits for room"
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            0,
+            "no row describes a file of the new folder"
+        );
+
+        // A second scan and a third, with the upload still in the queue.
+        for scan in 2..=3 {
+            control.request_reconcile();
+            for _ in 0..10 {
+                fixture.tick(6_000);
+            }
+            assert!(
+                kept.is_file(),
+                "scan {scan} read the file as deleted in the cloud"
+            );
+        }
+
+        // And the scan of the next start, with the upload still there.
+        let full = cloud_full.clone();
+        let mut fixture = fixture.restarted(move |provider| {
+            Box::new(SwitchedProvider {
+                inner: provider,
+                signed_out: Arc::default(),
+                downloads_fail: Arc::default(),
+                cloud_full: full,
+                offline: Arc::default(),
+                listings_held: Arc::default(),
+            })
+        });
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            kept.is_file(),
+            "the scan of the next start read the file as deleted in the cloud"
+        );
+        assert!(!fixture.cloud_root.join("kept.txt").exists());
+
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(constants::engine::CLOUD_FULL_RETRY_SECONDS * 1_000 + 1_000);
+        fixture.converge(12);
+        assert_eq!(
+            std::fs::read(&kept).expect("still on this device"),
+            b"synced before"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("kept.txt")).expect("uploaded"),
+            b"synced before"
+        );
+        assert_eq!(
+            fixture.runtime.state_db().failed_depth().expect("failed"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_scan_after_a_new_local_root_reads_no_file_as_deleted_on_this_device() {
+        // The mirror image: the folder of the answer is empty on this
+        // device, and the downloads that fill it can take a long time.
+        // No scan in that time may read a row as a file that this
+        // device deleted, and remove it from the cloud.
+        let (mut fixture, downloads_fail) = BidirectionalFixture::new_with_download_switch();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"synced before").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the file syncs");
+        let in_the_cloud = fixture.cloud_root.join("kept.txt");
+        assert!(in_the_cloud.is_file());
+
+        // Another folder at the path of the local root, with no file.
+        std::fs::remove_dir_all(&fixture.watch_root).expect("remove the local root");
+        std::fs::create_dir_all(&fixture.watch_root).expect("an empty folder at its path");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(
+                    crate::root_identity::DECISION_KIND,
+                    Some(&fixture.watch_root),
+                )
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-replaced decision is open");
+        assert!(
+            in_the_cloud.is_file(),
+            "nothing is deleted before the answer"
+        );
+
+        downloads_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "reattach", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        assert!(!kept.exists(), "the download does not land yet");
+
+        // A second scan and a third, with the download still in the queue.
+        for scan in 2..=3 {
+            control.request_reconcile();
+            for _ in 0..10 {
+                fixture.tick(6_000);
+            }
+            assert!(
+                in_the_cloud.is_file(),
+                "scan {scan} read the file as deleted on this device"
+            );
+        }
+
+        downloads_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        control.request_reconcile();
+        fixture.converge(60);
+        assert_eq!(std::fs::read(&kept).expect("downloaded"), b"synced before");
+        assert_eq!(
+            std::fs::read(&in_the_cloud).expect("still in the cloud"),
+            b"synced before"
+        );
+    }
+
+    #[test]
+    fn an_answer_about_a_root_leaves_nothing_in_flight_and_loses_no_intent() {
+        // A transfer that started before the hold belongs to the folders
+        // that the profile had. When the user answers, it must not go
+        // on: its end would write an index row for a file of the folder
+        // before. Its intent goes back to the queue.
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // A link that carries about 31 bytes each second: an upload
+        // starts and then holds at its checkpoint for as long as the
+        // test needs it in flight.
+        fixture.runtime.pin_link_capacity_kbps(1);
+        fixture.tick(6_000);
+        let slow = fixture.watch_root.join("slow.bin");
+        std::fs::write(&slow, vec![7_u8; 64 * 1024]).expect("a file");
+        fixture.record_local_event(&slow, FsEventKind::Created, fixture.now_ms);
+        let in_flight = |fixture: &BidirectionalFixture| {
+            !fixture
+                .runtime
+                .staged_executor
+                .active_intent_ids()
+                .is_empty()
+        };
+        let mut started = false;
+        for _ in 0..10 {
+            fixture.tick(1_500);
+            if in_flight(&fixture) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "the upload is in flight");
+        assert!(!fixture.cloud_root.join("slow.bin").exists());
+
+        // Another folder at the path of the cloud root, and the answer.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        std::fs::create_dir_all(&fixture.cloud_root).expect("empty folder");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-replaced decision is open");
+        assert!(
+            in_flight(&fixture),
+            "the upload is still held when the user answers"
+        );
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "reattach", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        // The tick that applies the answer ends what was in flight. The
+        // intent is in the queue again, and the same tick may start it
+        // anew: against the folder of the answer.
+        let report = fixture.tick(250);
+        assert_eq!(report.completed_intents, 0, "{report:?}");
+        assert!(
+            !fixture
+                .runtime
+                .state_db()
+                .queued_kinds_at(&slow)
+                .expect("queue")
+                .is_empty(),
+            "the intent of the transfer is not lost"
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            0,
+            "no row was written for the transfer that started before the answer"
+        );
+        // The transfer starts again, into the folder of the answer: its
+        // staging file is there. The one that was in flight wrote into
+        // the folder before.
+        let staging_in_the_new_folder = |fixture: &BidirectionalFixture| {
+            std::fs::read_dir(&fixture.cloud_root)
+                .expect("list")
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(constants::provider::TEMP_FILE_PREFIX)
+                })
+        };
+        let mut started_again = staging_in_the_new_folder(&fixture);
+        for _ in 0..6 {
+            if started_again {
+                break;
+            }
+            fixture.tick(1_500);
+            started_again = staging_in_the_new_folder(&fixture);
+        }
+        assert!(
+            started_again,
+            "the transfer that was in flight went on, and none started for the new folder"
+        );
+
+        // A link that carries more: the file reaches the new folder.
+        fixture.runtime.pin_link_capacity_kbps(100_000);
+        fixture.converge(60);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("slow.bin")).expect("uploaded"),
+            vec![7_u8; 64 * 1024]
+        );
+        assert!(slow.is_file());
+    }
+
+    #[test]
+    fn an_answer_about_a_root_that_settled_another_way_is_closed_with_no_action() {
+        // An answer can wait for its turn: `recreate` needs the cloud,
+        // and the device has no network. The folder comes back in that
+        // time, and the profile runs. When the answer is tried again it
+        // must do nothing: applied to a profile that runs, it drops the
+        // index, and a deletion that the user just made comes back.
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switch = offline.clone();
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: Arc::default(),
+                    downloads_fail: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: switch,
+                    listings_held: Arc::default(),
+                })
+            },
+        );
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the file syncs");
+        let in_the_cloud = fixture.cloud_root.join("kept.txt");
+        assert!(in_the_cloud.is_file());
+
+        // The cloud folder goes away, and the user asks for a new one
+        // while the device has no network.
+        let parked = fixture._temp.path().join("parked");
+        std::fs::rename(&fixture.cloud_root, &parked).expect("unmount");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-missing decision is open");
+        offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        // Two tries fail, so the next one is a minute away.
+        fixture.tick(250);
+        fixture.tick(6_000);
+        let waits = constants::decision::APPLY_RETRY_SECONDS;
+        let next_try = fixture.runtime.decision_retries[&decision.id].next_attempt;
+        assert_eq!(fixture.runtime.decision_retries[&decision.id].failures, 2);
+        assert!(!fixture.cloud_root.exists(), "nothing was made");
+
+        // The folder comes back on its own and the network with it: the
+        // profile runs, with its index.
+        std::fs::rename(&parked, &fixture.cloud_root).expect("mount again");
+        offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut running = false;
+        for _ in 0..4 {
+            fixture.tick(6_000);
+            if fixture.runtime.app().snapshot().run_state == RunState::Running {
+                running = true;
+                break;
+            }
+        }
+        assert!(running, "the root that came back lifts the hold");
+        assert!(
+            timestamp_ms(fixture.now_ms) < next_try,
+            "the answer was not tried again yet"
+        );
+        fixture.converge(12);
+
+        // The user deletes the file, just before the answer has its
+        // next try.
+        let until_the_try = next_try
+            .duration_since(timestamp_ms(fixture.now_ms))
+            .expect("the try is ahead")
+            .as_millis() as u64;
+        assert!(until_the_try <= waits[1] * 1_000);
+        std::fs::remove_file(&kept).expect("delete local");
+        fixture.record_local_event(&kept, FsEventKind::Removed, fixture.now_ms);
+        fixture.tick(until_the_try + 250);
+        fixture.converge(30);
+        assert!(
+            !in_the_cloud.exists(),
+            "the deletion of the user reached the cloud"
+        );
+        assert!(!kept.exists(), "the deleted file did not come back");
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty(),
+            "the answer is closed"
+        );
+    }
+
+    #[test]
+    fn reattach_of_a_cloud_folder_that_is_gone_by_then_makes_no_folder_and_asks() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed local");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        // Another folder where the cloud root was: the profile asks.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        std::fs::create_dir_all(&fixture.cloud_root).expect("empty folder");
+        let mut decision = None;
+        for _ in 0..30 {
+            fixture.tick(6_000);
+            decision = fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::root_identity::DECISION_KIND, None)
+                .expect("query");
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.expect("a root-replaced decision is open");
+
+        // That folder goes too, and then the user answers for it.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(decision.id, "reattach", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        for _ in 0..5 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            !fixture.cloud_root.exists(),
+            "`reattach` is for a folder that is there, and makes none"
+        );
+        assert!(kept.is_file());
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .resolved_unapplied_decisions()
+                .expect("answers")
+                .is_empty(),
+            "the answer is closed"
+        );
+        let missing = fixture
+            .runtime
+            .state_db()
+            .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
+            .expect("query")
+            .expect("the profile asks about a root that is missing");
+        assert_eq!(missing.evidence["side"], "cloud");
+
+        // The question that fits is answered: the folder is made and
+        // the device fills it.
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(missing.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        fixture.converge(30);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("kept.txt")).expect("uploaded"),
+            b"kept"
         );
     }
 
@@ -9728,6 +10609,10 @@ mod tests {
         let watch_root = temp.path().join("watch");
         let cloud_root = temp.path().join("cloud");
         std::fs::create_dir_all(&watch_root).expect("watch root");
+        // The paths of the queue start at the root with its links
+        // resolved, as every path that the daemon queues does.
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
         std::fs::create_dir_all(&cloud_root).expect("cloud root");
         let cloud_root = vapor_shared::paths::canonicalize(&cloud_root).expect("canonical");
         // What the last run left in the queue.
@@ -10302,6 +11187,10 @@ mod tests {
         let temp_dir = TempDir::new().expect("temp dir");
         let watch_root = temp_dir.path().join("watch");
         std::fs::create_dir_all(&watch_root).expect("create watch root");
+        // The paths of the queue start at the root with its links
+        // resolved, as every path that the daemon queues does.
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
         let mut state_db = DurableStateDb::open(&database_path).expect("open durable state db");
         state_db

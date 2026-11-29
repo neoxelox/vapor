@@ -1,9 +1,9 @@
 # The third round on the core and the CLI before the Mac app
 
 Status: agreed. The first build is of 2026-11-26, and the build of
-the decisions of round 1 is of 2026-11-29. D8 of round 2 is agreed and
-not built yet (`docs/tasks/core.md` E-60). The open points wait for
-the owner.
+the decisions of round 1 is of 2026-11-29. D8 of round 2 was built on
+2026-11-29 in a change of its own (under "What D8 built"). The open
+points that are not marked as settled wait for the owner.
 
 ## Goal
 
@@ -254,10 +254,12 @@ Choices of this build that wait for the owner, as open points 8 to
    known. The later profile can run for one tick before that.
 10. **A new cloud folder path asks before the folder is made.** Built:
     a profile that adopted a cloud folder reads another path that does
-    not exist as a root that is missing, and asks (`core.md` E-60).
+    not exist as a root that is missing, and asks (the former
+    `core.md` E-60). Settled by D8, which is built.
 11. **What a profile keeps of its old local folder.** Built: nothing
-    is dropped when the local folder of a profile changes (`core.md`
-    E-59).
+    is dropped when the local folder of a profile changes (the former
+    `core.md` E-59). Settled by D1 of
+    `2026-11-29-core-cli-round-four.md`, which is built.
 12. **`vapor run` with no `vapord` next to it** runs the daemon in its
     own process. The other way is to refuse.
 
@@ -270,7 +272,165 @@ recommendation was yes, and the owner took it.
 
 | # | Decision |
 |---|---|
-| D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. |
+| D8 | A cloud folder path that the user set for a profile, and that does not exist, is a first contact: Vapor makes the folder, adopts it, and fills it from the device, with no question and no deletion on either side. A path that names a folder that exists still asks, as a root that was replaced does (owner, 2026-11-29). This settles open point 10. Not built yet. Those last three words are from the day of the decision: D9 of `2026-11-29-core-cli-round-four.md` narrows D8 for `pull-only`, and the build of both is under "What D8 built" below. |
+
+## What D8 built, 2026-11-29
+
+One change built D8 together with D1, D9, D10, and D11 of
+`2026-11-29-core-cli-round-four.md`, because all of them are about a
+profile whose folders change while the daemon runs. The detail is in
+`data-flow.md` §Root identity and in `docs/product/configuration.md`.
+
+- **A cloud folder path that the user set, with no folder at it.** The
+  profile makes the folder, adopts it, and fills it from the device.
+  No question opens, and nothing is deleted on either side, the cloud
+  folder before included. `vapor profiles set --cloud` and an edit of
+  `vapor.json` follow the same rule. A path that names a folder that
+  exists holds the profile behind `root-replaced`, as before. An
+  adopted root that goes missing at its own place is waited for and
+  never made again, as before.
+- **`pull-only` makes no folder.** The profile waits and asks
+  `root-missing`. In `push-only` the folder is made, and the warning
+  of the mode asks again for the new pair of folders before anything
+  is sent.
+- **How the profile tells the two cases apart.** It records the place
+  of each adopted root next to its identity: the local root with its
+  links resolved, and the provider with the cloud folder path. A state
+  database of a build before this one has an identity and no place.
+  It reads as "still at the same place", so it asks as it did, and the
+  first check that finds the adopted identity writes the place. No
+  schema version changed.
+- **A stop between the folder and its record.** The profile first
+  records that it makes a folder at the new place, and the next check
+  of the root makes it. A daemon that stops in between finds a folder
+  with an identity that it does not hold, takes it as its own from
+  that record, and asks nothing.
+- **A local folder at another path.** The sync index and the queue go
+  in the write that applies the answer, with each open question about
+  one path. A path that is set back before the answer keeps both.
+  When the user moved the adopted folder itself to the new path, no
+  question opens, and both go when the profile takes the folder.
+- **Every answer about a sync root drops the sync index.** The build
+  found a fault that is older than this change. After `recreate` for
+  the cloud root, the uploads of the merge can wait (a cloud with no
+  room). A second scan then read the index row of each file as a
+  deletion made in the cloud, and moved the file of the device to the
+  trash. After `reattach` of another local folder the mirror image
+  happened: a second scan deleted the files in the cloud while their
+  downloads waited. The flag that makes a scan merge covers one scan.
+  The index now goes with the answer, on either side, and with the
+  first contact with a new cloud folder.
+
+Choices of this build that no decision covers:
+
+13. **The provider is part of the place of a cloud root.** A change
+    of the provider with the same path text is another place, so a
+    folder that is missing there is made.
+14. **A cloud folder path is compared as text.** A slash at the end
+    is the same path. Another spelling of a folder that only the
+    provider can tell is one folder reads as another place (`core.md`
+    E-70).
+15. **A root that was adopted with no identity** is known by its
+    place alone. A folder at another place then asks, where before it
+    read as the adopted root.
+16. **An adoption that the state database does not take** leaves the
+    profile not ready, and the next check records it. Before, a first
+    adoption that was not recorded let the profile run.
+17. **The failures that `vapor status` lists stay** when the queue
+    goes (`core.md` E-72).
+18. **Queued intents for paths outside the local folder go** when a
+    profile settles on its adopted root. A profile that held behind
+    the question about another local folder queued the scan of that
+    folder and what its watcher saw there. Set back to its own
+    folder, it can run none of them.
+
+Verification of this build:
+
+- Tier 1 is green. Each part has a test that fails without it: the
+  folder at a new place, the record that closes the stop, the drop at
+  the answer and at a moved folder, the condition for `pull-only`,
+  and the two scans that read a file as deleted.
+- Tier E2E: S93 (a new cloud folder path), S94 (a changed local
+  folder), and S98 (a scan after `recreate` while the uploads wait
+  for room) are new. All three fail with the binaries of the base
+  commit (`de1be01`) and pass on this build. With slow uploads the
+  base daemon queued the wrong deletions and planned them only after
+  the uploads, so S98 uses a cloud volume with no room, which parks
+  the uploads. On the final tree, after the rebase on two changes of
+  other lanes, 92 scenarios pass and 2 are skipped on the contributor
+  Mac.
+- The soak, with the seed and the flags of the builds before
+  (`--seed 4217 --duration 15m --faults all --throttle walk`): 12
+  phases, 794 operations, 19 faults, no violation.
+- Google Drive with the test account, in a manual guest with the
+  Internet and the installed build. `vapor profiles set --cloud` with
+  a path that names no folder: the Drive folder was made, adopted, and
+  filled, no question opened, the trash stayed empty, and the folder
+  before kept its files. A path that names a Drive folder that exists
+  held the profile behind `root-replaced`, and nothing went into that
+  folder. The path set back withdrew the question. `reattach` of the
+  existing folder dropped the index and merged, and two more scans
+  put nothing in the trash. A `pull-only` profile with a path that
+  names no folder made none and asked `root-missing`. The daemon log
+  held no `ERROR` line. The folder of the session is in the trash of
+  the account.
+- Not run: Tier VM as a suite. No file of the app or of the installer
+  changed.
+
+### The review of this change
+
+Three reviewers read pull request #32 on 2026-11-29, one area each.
+Each finding was checked against the code before it was acted on. A
+fixed finding has a test that fails without the fix, unless the row
+says otherwise.
+
+The answers and the drop of the index, read by a reviewer on another
+model family:
+
+| Finding | Verdict |
+|---|---|
+| `reattach` for the cloud root did not make the provider take the folder of the answer. The provider worked on the folder that it took last: on Google Drive the folder before, for up to 15 seconds. The scan of the answer then wrote index rows for that folder, and a later scan moved those files of the device to the trash. A profile that was composed on a replaced root had no folder at all in that time. | Fixed. The answer has the provider take the folder (`reattach_of_a_cloud_folder_that_exists_syncs_with_that_folder_at_once`). The fault is older than this change. |
+| Work that was in flight before the hold went on after the answer: a transfer could write an index row for a file of the folder before, and a deletion that waited for its turn went on from a row that the answer dropped. | Fixed. The answer ends what is in flight, and the intents return to the queue (`an_answer_about_a_root_leaves_nothing_in_flight_and_loses_no_intent`). A provider call that is on its way cannot be called back. |
+| A local root that ends in a separator (`/`, a drive root on Windows) lost every queued intent at each start. | Fixed (`the_intents_outside_a_local_root_go_and_the_ones_inside_stay`). |
+| An answer about one path of the folder before was applied after the answer about the root had closed it, because the answers of a tick are read one time. An answer given while the profile was on another folder acted on a path outside it. | Fixed. An answer about a path waits while the path is outside the local folder, and each answer is read again before it is applied (`an_answer_about_a_path_of_the_folder_before_is_never_applied_there`). |
+| The same folder under another spelling of its path (a root whose capitals changed, a link where the folder was) kept index rows that nothing reads, and lost its queue. | Fixed. The text of the resolved path decides that the folder is at another path (the unit test of the drop has the case). |
+| A panic inside the one write of an answer left its writes for the tick to commit. A part that could not be taken back alone stayed in the batch. | Fixed. A panic takes the writes back, and a batch with such a part does not commit (`writes_made_as_one_write_land_together_or_not_at_all`, `a_batch_with_a_part_that_cannot_be_taken_back_alone_does_not_commit`). |
+| The hold lifted before the last steps of the answer that can fail. | Fixed by their order. No test of its own (`core.md` E-98). |
+| A scan that was in progress when the hold began went on after the answer, with listings of the folder before. | Fixed. The answer drops it, and its own scan starts from nothing. No test of its own (`core.md` E-98). |
+
+The check of the cloud root, and the eight fixes above, read by a
+reviewer on another model of the family that wrote the change:
+
+| Finding | Verdict |
+|---|---|
+| An answer about a root that could not be applied yet (a device with no network) was applied later, after the root had settled another way: the folder came back, or the user set another path. It dropped the index and the queued deletions of a profile that runs, and a file that the user just deleted came back. | Fixed. An answer acts only while the profile holds for its question, and is closed otherwise (`an_answer_about_a_root_that_settled_another_way_is_closed_with_no_action`). |
+| A check of the cloud root that was on its way when the user answered came back with what it read before the answer, and opened a second question about the folder that Vapor just made. | Fixed. The answer drops the word of that check. No test of its own (`core.md` E-98). |
+| The record that a profile makes a folder at a new place had no time limit. A folder that somebody else made there hours later was adopted with no question. | Fixed. The record counts for one request timeout and one retry wait (the unit test of the place records has the limit). |
+| Another spelling of the adopted cloud folder path reads as another place, so a root that is missing can be made again under that spelling. | Not fixed: `core.md` E-70. It needs a provider call that says whether two paths name one folder. |
+| After the first fix of the table above, `reattach` for a cloud folder that was gone by then made an empty one. | Fixed. `reattach` is for a folder that is there. When it is gone, the answer is closed and the profile asks about a root that is missing (`reattach_of_a_cloud_folder_that_is_gone_by_then_makes_no_folder_and_asks`). |
+| Four steps of an answer were outside its one write. | Fixed. Every write of the answer is in the one write, and what follows it cannot fail. No test of its own (`core.md` E-98). |
+| Older than this change: a cloud root that holds as replaced is not checked again, and a check can make a root again that was deleted between its two calls. | Not fixed: `core.md` E-99. |
+
+The scenarios, the tests, and the documents, read by a second reviewer
+on that model:
+
+| Finding | Verdict |
+|---|---|
+| S94 counted the rows of the folder before by a path with its links not resolved, so the count could find no row whatever the index held. Its check of the queue could not fail after the queue was empty. | Fixed. The path is resolved, and the same count must find rows before the answer. |
+| S93 looked at the wrong "folder before" in its step with an edit of `vapor.json`. | Fixed. Each step names the folder that the profile left. |
+| S98 did not show that a scan had ended inside the time in which it looked for a file in the trash, and it allowed every warning with "cloud root" in it. | Fixed. The look starts when the scan has left the queue, and the wide pattern is gone. |
+| No test showed that a queued intent itself survives a path that is set back: a scan would queue it again. | Fixed. The Tier 1 test and S94 read the intent by its id while the daemon is paused. |
+| The words "with no question" were not true for `push-only`, which asks for the confirmation of its mode again. A code comment on the merge flag was out of date. A list in the roadmap pointed at the wrong pull request. A sentence in `AGENTS.md` §1 stood after the mark of an owner ruling and is a choice of the build. The row of D8 said "Not built yet" next to the pointer to its build. | Fixed. The row of D8 keeps its words, and the sentence after them says what they are. |
+| Three fixes of the first table have no test of their own, and no task said so. | One got its test (a part of a batch that cannot be taken back alone). The other two are `core.md` E-98. |
+
+One test that this change does not touch failed one time on Linux in
+the checks of the pull request, and passed in a second run: the test of
+a keyring that is locked wrote its stand-in program from the test
+process and ran it at once, and a program that another test thread
+holds open does not start. The test of the command shim in the same
+file did the same, and failed one time in the checks of another pull
+request. One helper now has another process write the script of both
+tests.
 
 ## The review of the pull request
 
