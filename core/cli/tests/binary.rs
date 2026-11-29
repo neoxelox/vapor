@@ -13,14 +13,24 @@ use tempfile::TempDir;
 /// directory and as its home directory, so neither a `~` path nor the
 /// login keychain of whoever runs the tests is in reach.
 fn vapor(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vapor"))
+    command(home, args).output().expect("vapor binary runs")
+}
+
+/// The command that [`vapor`] runs, for a test that sets more of its
+/// environment.
+fn command(home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    command
         .args(args)
         .env("VAPOR_DIR", home)
         .env("VAPOR_ENV", "dev")
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .output()
-        .expect("vapor binary runs")
+        // Where the systemd units of a user are looked for before the
+        // home directory: with it set, `vapor doctor` would read the
+        // units of whoever runs the tests.
+        .env_remove("XDG_CONFIG_HOME");
+    command
 }
 
 fn stdout(output: &Output) -> String {
@@ -318,6 +328,24 @@ fn profiles_set_an_install_up_without_a_daemon_and_never_ask_without_a_terminal(
         "{}",
         stderr(&too_much)
     );
+    // A negative number is refused the same way: the command names the
+    // range, where the option parser would name an unknown option.
+    let negative = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "default",
+            "--idle-boost-min-idle-seconds",
+            "-1",
+        ],
+    );
+    assert_eq!(negative.status.code(), Some(1), "{}", stderr(&negative));
+    assert!(
+        stderr(&negative).contains("0 or more"),
+        "{}",
+        stderr(&negative)
+    );
     let listed = vapor(home.path(), &["profiles", "list", "--json"]);
     assert_eq!(
         json(&listed)["profiles"][0]["resourceLimits"],
@@ -580,17 +608,12 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         assert!(check["status"].is_string(), "{check}");
     }
     assert!(report["worstStatus"].is_string(), "{report}");
-    // Lingering is a matter of systemd: no other platform has the row,
-    // and where it shows it says what to do and fails nothing.
-    let linger = checks.iter().find(|check| check["name"] == "linger");
-    if cfg!(target_os = "linux") {
-        assert!(
-            linger.is_none_or(|row| row["status"] != "failure"),
-            "{report}"
-        );
-    } else {
-        assert!(linger.is_none(), "{report}");
-    }
+    // No service is installed in the throwaway home, so no platform
+    // has a row about lingering.
+    assert!(
+        checks.iter().all(|check| check["name"] != "linger"),
+        "{report}"
+    );
     // The exit code follows the worst check, never the JSON rendering.
     let expected = if report["worstStatus"] == "failure" {
         Some(1)
@@ -598,6 +621,70 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         Some(0)
     };
     assert_eq!(output.status.code(), expected, "{report}");
+}
+
+/// The row about lingering through the real binary, on the one
+/// platform that has it. The unit file is what `vapor service install`
+/// writes. An empty one will do: the row asks only whether it is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_names_lingering_where_the_unit_is_installed_and_no_desktop_keeps_a_session() {
+    let home = TempDir::new().expect("home");
+    let unit = home.path().join(".config/systemd/user").join(format!(
+        "{}.service",
+        vapor_shared::constants::service::DAEMON_LABEL
+    ));
+    std::fs::create_dir_all(unit.parent().expect("a parent")).expect("unit directory");
+    std::fs::write(&unit, b"").expect("unit");
+    let linger = |doctor: &mut Command| -> Option<serde_json::Value> {
+        let report = json(&doctor.output().expect("vapor binary runs"));
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["name"] == "linger")
+            .cloned()
+    };
+    let doctor = || command(home.path(), &["doctor", "--json"]);
+
+    // A server: no display. What the row says is the answer of this
+    // host (on, off, or no answer from `loginctl`), and none of the
+    // three is a failure.
+    let row = linger(
+        doctor()
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_CONNECTION"),
+    )
+    .expect("a row on a host with no desktop");
+    assert!(
+        matches!(row["status"].as_str(), Some("ok" | "warning")),
+        "{row}"
+    );
+    assert!(
+        row["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "{row}"
+    );
+
+    // A desktop keeps a session open: no row.
+    let row = linger(
+        doctor()
+            .env("DISPLAY", ":0")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_CONNECTION"),
+    );
+    assert!(row.is_none(), "{row:?}");
+
+    // A display that an SSH session forwards ends with the connection.
+    let row = linger(
+        doctor()
+            .env("DISPLAY", "localhost:10.0")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+    );
+    assert!(row.is_some(), "a forwarded display is no desktop");
 }
 
 #[test]

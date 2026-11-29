@@ -105,7 +105,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S113",
             name: "profile-limits-apply-live",
             proves: "vapor profiles set changes the limits of one profile in vapor.json, and the daemon that runs takes them with no restart and without starting the profile again: a lower CPU ceiling and a boost turned off show in status, a value outside its range changes nothing, and null gives the profile the global values back",
-            needs: &[Need::NativeWatcher],
+            needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: profile_limits_apply_live,
         },
@@ -871,15 +871,21 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     start_primary(ctx)?;
     let cli = ctx.cli();
-    let resources = || cli.status().and_then(|status| status.resources);
-    let cpu_limit = || resources().map(|resources| resources.cpu.limit_percent);
-    let boost_is_off_by_configuration = || {
-        resources().is_some_and(|resources| {
-            resources
-                .idle_boost
-                .reason
-                .contains("disabled by configuration")
-        })
+    // The CPU ceiling in force, and whether the configuration turned
+    // the boost off, from one status answer. No answer is `None`: it
+    // proves neither that a limit holds nor that it is gone.
+    let limits_in_force = || {
+        cli.status()
+            .and_then(|status| status.resources)
+            .map(|resources| {
+                (
+                    resources.cpu.limit_percent,
+                    resources
+                        .idle_boost
+                        .reason
+                        .contains("disabled by configuration"),
+                )
+            })
     };
     // How many times the daemon started or ended a profile so far.
     let profile_events = || -> Result<usize, Failure> {
@@ -898,13 +904,9 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     let global = constants::resource_limits::DEFAULT_CPU_PERCENT;
     ctx.wait_until(
         CONVERGE_TIMEOUT,
-        "the daemon to start with the global CPU ceiling",
-        || cpu_limit() == Some(global),
+        "the daemon to start with the global CPU ceiling and with the boost not turned off",
+        || limits_in_force() == Some((global, false)),
     )?;
-    ensure!(
-        !boost_is_off_by_configuration(),
-        "the boost is off before any profile turned it off"
-    );
     let mark = ctx.mark();
     write_file(&home.local.join("before.txt"), "before the limits\n")?;
     ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
@@ -933,7 +935,7 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "the running daemon to take the CPU ceiling of the profile and to turn the boost off",
-        || cpu_limit() == Some(7) && boost_is_off_by_configuration(),
+        || limits_in_force() == Some((7, true)),
     )?;
     let Some(status) = cli.status() else {
         return Err(Failure::new("no status after profiles set"));
@@ -997,7 +999,7 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "the running daemon to go back to the global CPU ceiling and boost",
-        || cpu_limit() == Some(global) && !boost_is_off_by_configuration(),
+        || limits_in_force() == Some((global, false)),
     )?;
     ensure!(
         profile_events()? == events_before,

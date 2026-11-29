@@ -1329,8 +1329,10 @@ pub fn change(
                         }
                         (None, Some(fields)) => {
                             fields.remove(key);
-                            // A group with no field says nothing.
-                            if fields.is_empty() {
+                            // A group with no value says nothing. A
+                            // field that a hand wrote as `null` is a
+                            // field with no value.
+                            if fields.values().all(Value::is_null) {
                                 entry.remove(group);
                             }
                         }
@@ -2997,6 +2999,22 @@ mod tests {
         let nothing = set(limits(&[(CpuPercent, "null")])).expect("not there");
         assert!(!nothing.changed, "a value that is not there cannot leave");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+
+        // A group that a hand left with a `null` field: when its last
+        // value leaves, the group leaves too. What stays in the file
+        // is what the command and the list report.
+        let mut by_hand = document(&path);
+        by_hand["profiles"][1]["resourceLimits"] =
+            json!({ "cpuPercent": 5, "memoryPercent": null });
+        std::fs::write(&path, by_hand.to_string()).expect("edit by hand");
+        let emptied = set(limits(&[(CpuPercent, "null")])).expect("the last value");
+        assert!(emptied.changed);
+        assert_eq!(emptied.profile.resource_limits, None);
+        assert!(
+            work_entry().get("resourceLimits").is_none(),
+            "{}",
+            work_entry()
+        );
     }
 
     #[test]

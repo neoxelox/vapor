@@ -404,46 +404,50 @@ enum ProfilesAction {
 /// The `resourceLimits` and `idleBoost` fields of one profile: one
 /// option for each field, named as its key in `vapor.json` in
 /// kebab-case (`resourceLimits.cpuPercent`).
+///
+/// Each option takes what was typed, a negative number too: the
+/// command refuses a value with the range of the field, where `clap`
+/// would read `-1` as an option that does not exist.
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Limits of this profile")]
 struct ProfileLimits {
     /// CPU ceiling, as a share of the whole device: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     resource_limits_cpu_percent: Option<String>,
     /// Memory ceiling, as a share of physical memory: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     resource_limits_memory_percent: Option<String>,
     /// Network ceiling, as a share of what the link carries: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     resource_limits_bandwidth_percent: Option<String>,
     /// Parallel uploads and parallel downloads: 1 to 16.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
     resource_limits_concurrent_transfers: Option<String>,
     /// Raise the ceilings while the device is idle. `off` in one
     /// enabled profile turns the boost off for the whole daemon.
-    #[arg(long, value_name = "on|off")]
+    #[arg(long, value_name = "on|off", allow_negative_numbers = true)]
     idle_boost_enabled: Option<String>,
     /// Seconds without input before the boost: 0 or more.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
     idle_boost_min_idle_seconds: Option<String>,
     /// CPU ceiling while boosted: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     idle_boost_cpu_percent: Option<String>,
     /// Memory ceiling while boosted: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     idle_boost_memory_percent: Option<String>,
     /// Network ceiling while boosted: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     idle_boost_bandwidth_percent: Option<String>,
     /// Boost only while other processes use at most this share of the
     /// CPU: 1 to 100.
-    #[arg(long, value_name = "PERCENT")]
+    #[arg(long, value_name = "PERCENT", allow_negative_numbers = true)]
     idle_boost_headroom_cpu_percent: Option<String>,
     /// Seconds to climb to the boosted ceilings: 1 or more.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
     idle_boost_ramp_up_seconds: Option<String>,
     /// Seconds to drop back when you return: 1 or more.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", allow_negative_numbers = true)]
     idle_boost_ramp_down_seconds: Option<String>,
 }
 
@@ -1887,6 +1891,8 @@ mod tests {
         // with no field behind it would be read and dropped.
         assert_eq!(options.len(), 4 + profiles_cmd::LimitField::ALL.len() + 1);
 
+        // A negative number is a value, so the command can refuse it
+        // with the range of the field.
         let parsed = Cli::try_parse_from([
             "vapor",
             "profiles",
@@ -1896,6 +1902,8 @@ mod tests {
             "off",
             "--resource-limits-cpu-percent",
             "5",
+            "--idle-boost-min-idle-seconds",
+            "-1",
         ])
         .expect("parse");
         let Command::Profiles {
@@ -1909,6 +1917,10 @@ mod tests {
             vec![
                 (profiles_cmd::LimitField::CpuPercent, "5".to_string()),
                 (profiles_cmd::LimitField::BoostEnabled, "off".to_string()),
+                (
+                    profiles_cmd::LimitField::BoostMinIdleSeconds,
+                    "-1".to_string()
+                ),
             ]
         );
     }
