@@ -1451,6 +1451,33 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_got_other_capitals_did_not_leave() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.root) {
+            return;
+        }
+        synced_at(&mut fixture, "Photos/main.txt", b"a photo", now());
+        let root = fixture.root.clone();
+        // The folder got other capitals, and its file went one folder
+        // down. On this volume the old spelling still names the
+        // folder, so nothing left: the new spelling is the matter of
+        // the move by spelling, and the nested folder is a new one.
+        fs::rename(root.join("Photos"), root.join("photos")).expect("other capitals");
+        fs::create_dir(root.join("photos/Nested")).expect("folder");
+        fs::rename(
+            root.join("photos/main.txt"),
+            root.join("photos/Nested/main.txt"),
+        )
+        .expect("local move");
+
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            folder_of(&fixture, &mut pairs, "photos/Nested/main.txt"),
+            None
+        );
+    }
+
+    #[test]
     fn a_folder_is_found_among_many_that_hold_a_file_of_one_name_and_content() {
         let mut fixture = Fixture::new();
         for number in 0..40 {
