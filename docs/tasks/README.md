@@ -135,6 +135,9 @@ build, by what a user loses:
   (the deletion of an old name waits 9 seconds for its upload).
 - An index row that stays for a path that is gone: `core.md` E-67.
 - A comparison that a folder id would save: `core.md` E-65.
+- Found by its review, in older code: `core.md` E-87 (a local folder
+  is removed on an answer of the cloud that is out of date), E-88 (a
+  copy of a folder is paired on a volume that folds case).
 
 ### Wave 9: macOS app UX
 

@@ -561,33 +561,44 @@ ask the sync index:
   folder is looked at. It finds a folder that was renamed where it
   was.
 - The first file under the new name that reaches the upload gate. The
-  index is asked for the same content at the same place under another
-  folder, and that folder is the old name when it is gone from this
-  device. It finds a folder that moved into another folder. The place
-  is part of the question, so a tree of many files with one content
-  (empty files) pairs as any other.
+  index is asked for the same content under the same file name in a
+  folder that is gone from this device, and that folder is the old
+  name when the file is at the same place under it. It finds a folder
+  that moved into another folder. The place is part of the question,
+  so a tree of many files with one content (empty files) pairs as any
+  other. The index is read one time in a tick for one content and
+  name, 4 096 rows of that content at most.
 
 The evidence is the one of a name that both sides changed: no index
 row is under the new folder, the old one is gone from this device, and
 the first 16 files of the index rows of the old name are under the new
-folder, each at the same place with the same size and time. A file
-among those 16 that changed or left means no pairing. So does a second
-folder that could be the one. A folder that an ignore rule hides, a
+folder, each at the same place with the same size and time. Each of
+those files is reached through folders of the new folder itself: a
+file behind a link is none of its files. A file among those 16 that
+changed or left means no pairing. So does a second folder that could
+be the old name, or the new one. A folder that an ignore rule hides, a
 folder on another volume, and index rows that were out of sight take
-part in none. The files of a pair are read one time: the answer is
-kept until an intent under one of the two folders completes, and the
-next file of the folder costs index reads only.
+part in none. Neither does a name that the cloud cannot hold, or a
+folder with a name at, under, or above a name of another move that the
+cloud is still owed. The files of a pair are read one time: the answer
+is kept until an intent at, under, or above one of the two folders
+completes, and the next file of the folder costs index reads only.
 
 **The move.** The pairing writes a row in `name_carries` (the index
 rows and the cloud object are under the old name, the folder of this
 device is under the new one) and does nothing else. An intent at or
 under either name then makes the move before it is planned, whichever
 is planned first, and the others wait for it. Three checks come before
-the request. No other intent is in work at or under one of the two
-names: such work was planned on the index rows as they are, and it
-records its outcome by its own path. No upload is on its way to the
-new name: it makes the folder in the cloud, and a move to a name that
-is taken is refused. And the evidence still holds, read one more time.
+the request. No other intent is in work at, under, or above one of the
+two names: such work was planned on the index rows and on the cloud as
+they are, and it records its outcome by its own path. The move of a
+single file counts by the path that it takes its cloud object from
+too. No upload is on its way to the new name: it makes the folder in
+the cloud, and a move to a name that is taken is refused. And the
+evidence still holds, read one more time. While the move is owed, no
+file takes the cloud object of an index row of the folder as its own:
+a copy of one of its files, made somewhere else, is sent as a new
+file.
 
 The index rows move with the outcome of the move and never before it.
 The write that records the move also moves the rows and the ids of the

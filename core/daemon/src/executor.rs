@@ -334,9 +334,10 @@ pub struct StagedExecutor {
     /// deterministic tests; the daemon bootstrap switches it to worker
     /// threads.
     jobs: crate::provider_jobs::ProviderJobPool,
-    /// The old paths of the spelling-only renames whose move in the
-    /// cloud is in flight: one intent carries each, the others wait.
-    respells_running: BTreeSet<PathBuf>,
+    /// The renames whose move in the cloud is in flight, each as the
+    /// path that the index rows are under and the path that they go
+    /// to: one intent carries each, the others wait.
+    respells_running: BTreeMap<PathBuf, PathBuf>,
     /// What the look for a folder that this device renamed found so
     /// far, so that the files of one folder do not ask one by one.
     folder_pairs: crate::remote_move::FolderPairs,
@@ -638,7 +639,7 @@ impl StagedExecutor {
             active_paths: BTreeSet::new(),
             clock,
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
-            respells_running: BTreeSet::new(),
+            respells_running: BTreeMap::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             root_identity: Arc::default(),
         }
@@ -776,6 +777,7 @@ impl StagedExecutor {
         let caps = app.workgate_snapshot().caps;
         self.jobs
             .update_gates(caps.allow_uploads, caps.allow_downloads, caps.allow_hashing);
+        self.folder_pairs.forget_what_a_tick_read();
 
         self.harvest_jobs(app, state_db, env, now, report)?;
 
@@ -888,7 +890,7 @@ impl StagedExecutor {
                     && let Some((respelling, from, to)) =
                         respelling_to_carry(app, state_db, env, &intent)
                 {
-                    if self.respells_running.contains(&respelling.old) {
+                    if self.respells_running.contains_key(&respelling.old) {
                         // Another intent carries this rename right now.
                         app.release_work(permit);
                         state_db.requeue_leased(
@@ -948,7 +950,8 @@ impl StagedExecutor {
                             return Ok(None);
                         }
                     }
-                    self.respells_running.insert(respelling.old.clone());
+                    self.respells_running
+                        .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
                     self.jobs.dispatch(
                         intent.id,
@@ -972,15 +975,16 @@ impl StagedExecutor {
                     }));
                 }
                 if !outside
-                    && self
-                        .respells_running
-                        .iter()
-                        .any(|old| intent.path.starts_with(old))
+                    && self.respells_running.iter().any(|(old, new)| {
+                        is_at_under_or_above(&intent.path, old)
+                            || is_at_under_or_above(&intent.path, new)
+                    })
                 {
-                    // The index rows of this path are about to follow
-                    // their folder to another name. A plan made now
-                    // would be a plan on rows that are gone when its
-                    // outcome is recorded.
+                    // The index rows at this path are about to follow
+                    // their folder to another name, or the path holds
+                    // one of the two names. A plan made now would be a
+                    // plan on rows, and on a cloud, that are different
+                    // when its outcome is recorded.
                     app.release_work(permit);
                     state_db.requeue_leased(
                         intent.id,
@@ -2805,15 +2809,31 @@ impl StagedExecutor {
         Ok(())
     }
 
-    /// What is in work at or under the two names of a folder that this
-    /// device renamed. An intent that was leased and not planned yet
-    /// has done nothing, and waits for the move when it is planned.
+    /// What is in work at, under, or above the two names of a folder
+    /// that this device renamed. An intent that was leased and not
+    /// planned yet has done nothing, and waits for the move when it is
+    /// planned.
+    ///
+    /// The move of a single file counts by the path it takes its cloud
+    /// object from too: a copy of a file of the folder, made somewhere
+    /// else, can be on its way as a move of the object that the folder
+    /// still holds. And work on a folder above one of the names counts:
+    /// the removal of a folder that the cloud deleted was planned
+    /// before the move puts a folder into it.
     fn in_the_way_of(&self, respelling: &Respelling) -> InTheWay {
         let mut in_the_way = InTheWay::Nothing;
+        let touches = |path: &Path| {
+            is_at_under_or_above(path, &respelling.old)
+                || is_at_under_or_above(path, &respelling.new)
+        };
         for execution in self.active.values() {
             let path = &execution.intent.path;
             let under_new = path.starts_with(&respelling.new);
-            if !under_new && !path.starts_with(&respelling.old) {
+            let takes_from_the_folder = matches!(
+                &execution.stage,
+                ActiveStage::MoveRunning { source, .. } if touches(&source.path)
+            );
+            if !touches(path) && !takes_from_the_folder {
                 continue;
             }
             match execution.stage {
@@ -2909,10 +2929,10 @@ impl StagedExecutor {
             || !app.provider().capabilities().supports_server_side_move
             || gone == local_root
             || !gone.starts_with(local_root)
+            || self.folder_pairs.found_no_new_name_next_to(gone)
             || fs::symlink_metadata(gone).is_ok()
             || state_db.sync_index(gone)?.is_some()
             || !state_db.sync_index_has_unhidden_rows_under(gone)?
-            || owed_cloud_move(state_db, gone).is_some()
         {
             return Ok(());
         }
@@ -2923,14 +2943,7 @@ impl StagedExecutor {
         else {
             return Ok(());
         };
-        crate::remote_move::owe_cloud_move(state_db, &new, gone, gone, now)?;
-        crate::logging::info(
-            "A folder was renamed on this device; the cloud folder is moved to the new name",
-            &[
-                ("from", gone.display().to_string()),
-                ("to", new.display().to_string()),
-            ],
-        );
+        owe_the_move_of_a_renamed_folder(state_db, local_root, gone, &new, now)?;
         Ok(())
     }
 
@@ -2963,8 +2976,10 @@ impl StagedExecutor {
         {
             return Ok(false);
         }
-        // Another file of the folder found the rename already.
-        if owed_cloud_move(state_db, &plan.local_path).is_some() {
+        // Another file of the folder found the rename already. The file
+        // waits only for a move that an intent can make: a record whose
+        // names the cloud cannot hold is no reason to wait.
+        if owed_move_to_make(state_db, local_root, &plan.local_path).is_some() {
             return Ok(true);
         }
         // The planner of `two-way` saw an object at the path: the cloud
@@ -2995,15 +3010,7 @@ impl StagedExecutor {
         else {
             return Ok(false);
         };
-        crate::remote_move::owe_cloud_move(state_db, &new, &old, &old, now)?;
-        crate::logging::info(
-            "A folder was renamed on this device; the cloud folder is moved to the new name",
-            &[
-                ("from", old.display().to_string()),
-                ("to", new.display().to_string()),
-            ],
-        );
-        Ok(true)
+        owe_the_move_of_a_renamed_folder(state_db, local_root, &old, &new, now)
     }
 
     fn resolve_provider_failure(
@@ -3278,6 +3285,11 @@ fn respelling_of(state_db: &DurableStateDb, path: &Path) -> Option<Respelling> {
     })
 }
 
+/// Whether `path` is `name`, lies under it, or is a folder above it.
+fn is_at_under_or_above(path: &Path, name: &Path) -> bool {
+    path.starts_with(name) || name.starts_with(path)
+}
+
 /// The move that the cloud is owed for `path`: a row of `name_carries`
 /// for the path, or for a folder above it.
 ///
@@ -3302,6 +3314,51 @@ fn owed_cloud_move(state_db: &DurableStateDb, path: &Path) -> Option<Respelling>
             path.starts_with(&owed.new)
                 || (owed.only_this_device_renamed() && path.starts_with(&owed.old))
         })
+}
+
+/// The move that the cloud is owed for `path`, with the two cloud paths
+/// of the request that makes it. `None` also when one of the two is a
+/// path that the cloud cannot hold: no intent can make that move, and
+/// none waits for it.
+fn owed_move_to_make(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    path: &Path,
+) -> Option<(Respelling, RemotePath, RemotePath)> {
+    let owed = owed_cloud_move(state_db, path)?;
+    let from = RemotePath::from_local(local_root, owed.owed_from.as_deref()?)?;
+    let to = RemotePath::from_local(local_root, &owed.new)?;
+    Some((owed, from, to))
+}
+
+/// Records that the cloud is owed one move of the folder that this
+/// device holds as `new` and the index as `old`. `false` when no record
+/// is made: a name of the two is one that the cloud cannot hold (a
+/// record for it would stay for good, with every intent under the old
+/// name behind it), or another move that is owed has a name at, under,
+/// or above one of them.
+fn owe_the_move_of_a_renamed_folder(
+    state_db: &mut DurableStateDb,
+    local_root: &Path,
+    old: &Path,
+    new: &Path,
+    now: SystemTime,
+) -> Result<bool, StateDbError> {
+    if RemotePath::from_local(local_root, old).is_none()
+        || RemotePath::from_local(local_root, new).is_none()
+        || crate::remote_move::an_owed_move_is_in_the_way(state_db, old, new)?
+    {
+        return Ok(false);
+    }
+    crate::remote_move::owe_cloud_move(state_db, new, old, old, now)?;
+    crate::logging::info(
+        "A folder was renamed on this device; the cloud folder is moved to the new name",
+        &[
+            ("from", old.display().to_string()),
+            ("to", new.display().to_string()),
+        ],
+    );
+    Ok(true)
 }
 
 /// Whether `path` is at or under the place of a cloud object that is
@@ -3380,10 +3437,8 @@ fn respelling_to_carry(
     // A move that the cloud is owed goes before everything else at the
     // path, also when the path has a row of its own: the row is right,
     // and the cloud object is somewhere else.
-    if let Some(owed) = owed_cloud_move(state_db, &stored) {
-        let from = RemotePath::from_local(local_root, owed.owed_from.as_deref()?)?;
-        let to = RemotePath::from_local(local_root, &owed.new)?;
-        return Some((owed, from, to));
+    if owed_cloud_move(state_db, &stored).is_some() {
+        return owed_move_to_make(state_db, local_root, &stored);
     }
     if state_db.sync_index(&stored).ok()?.is_some() {
         return None;
@@ -5610,12 +5665,21 @@ fn move_source_for(
         return None;
     }
     let _ = env;
+    // The rows of a folder that is owed a move in the cloud follow the
+    // folder when the move is made. A file that takes the cloud object
+    // of one of them in that time (a copy of a file of the folder, made
+    // somewhere else) would leave a row that follows the folder with no
+    // object behind it.
+    let owed = state_db.name_carries().ok()?;
     state_db
         .sync_index_by_content(content_hash, size_bytes)
         .ok()?
         .into_iter()
         .find(|entry| {
             entry.path != intent.path
+                && !owed
+                    .iter()
+                    .any(|carry| entry.path.starts_with(&carry.rows_at))
                 && !crate::name_collision::exactly_present(&entry.path)
                 && !state_db
                     .queued_kinds_at(&entry.path)
@@ -9613,6 +9677,8 @@ mod tests {
     #[derive(Default)]
     struct HeldState {
         hold: bool,
+        /// Whether a move waits too, as a deletion and an upload do.
+        hold_moves: bool,
         waiting: usize,
         moves: Vec<(String, String)>,
     }
@@ -9628,7 +9694,12 @@ mod tests {
         }
 
         fn release(&self) {
-            self.state.lock().expect("held").hold = false;
+            // A test that failed with the lock in its hands must still
+            // let the workers go.
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .hold = false;
             self.let_go.notify_all();
         }
 
@@ -9697,6 +9768,9 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
         ) -> Result<(), ProviderError> {
+            if self.held.state.lock().expect("held").hold_moves {
+                self.held.wait_while_held();
+            }
             self.inner.move_object(from, to, op_id)?;
             self.held
                 .state
@@ -9715,9 +9789,30 @@ mod tests {
         }
     }
 
+    /// The hold of a test on the work of its provider. It lets the work
+    /// go when the test ends, also when an assertion failed: a worker
+    /// that is still held would keep the test from its end, and a
+    /// failure would show as a test that never returns.
+    struct HeldWork(Arc<Held>);
+
+    impl std::ops::Deref for HeldWork {
+        type Target = Held;
+        fn deref(&self) -> &Held {
+            &self.0
+        }
+    }
+
+    impl Drop for HeldWork {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
     /// A fixture on worker threads with a folder `Photos` of `files`
     /// synced files, and a provider that holds deletions and uploads.
-    fn fixture_with_a_synced_folder_and_held_work(files: usize) -> (Fixture, Arc<Held>) {
+    /// The hold is the second value, so it ends before the fixture
+    /// does.
+    fn fixture_with_a_synced_folder_and_held_work(files: usize) -> (Fixture, HeldWork) {
         let held = Arc::new(Held::default());
         held.state.lock().expect("held").hold = true;
         let for_provider = held.clone();
@@ -9752,16 +9847,22 @@ mod tests {
                 )
                 .expect("seed index");
         }
-        (fixture, held)
+        (fixture, HeldWork(held))
     }
 
     /// Records the move that the cloud is owed for the folder of the
     /// fixture, which this device holds as `Pics` now, and starts the
     /// intent that makes the move.
     fn start_the_move_of_the_renamed_folder(fixture: &mut Fixture) -> DurableIntentRecord {
+        start_the_move_of_the_folder_to(fixture, "Pics")
+    }
+
+    /// [`start_the_move_of_the_renamed_folder`], for a folder that this
+    /// device holds at `new` now.
+    fn start_the_move_of_the_folder_to(fixture: &mut Fixture, new: &str) -> DurableIntentRecord {
         let (photos, pics) = (
             fixture.local_root.join("Photos"),
-            fixture.local_root.join("Pics"),
+            fixture.local_root.join(new),
         );
         crate::remote_move::owe_cloud_move(
             &mut fixture.state_db,
@@ -9832,19 +9933,7 @@ mod tests {
         // The move is sent now. No row follows the folder for the file
         // that is gone: such a row would say that the cloud deleted a
         // file of the new name.
-        let again = fixture
-            .state_db
-            .lease_next_ready(fixture_now() + Duration::from_secs(60))
-            .expect("lease")
-            .expect("the move waits in the queue");
-        assert_eq!(again.id, carrier.id);
-        assert_eq!(
-            fixture
-                .executor
-                .try_start(&mut fixture.app, again, timestamp_ms(0)),
-            StartDecision::Started
-        );
-        fixture.run_on_worker_threads();
+        run_the_move_that_waited(&mut fixture, &carrier);
 
         assert_eq!(
             held.moves(),
@@ -9906,5 +9995,259 @@ mod tests {
                 .is_some()
         );
         assert!(fixture.cloud_root.join("Photos/f00.txt").exists());
+    }
+
+    /// Starts the intent that the queue holds for the move of the
+    /// folder again, after its wait, and runs it to its end.
+    fn run_the_move_that_waited(fixture: &mut Fixture, carrier: &DurableIntentRecord) {
+        // Other work can be in the queue by now (the comparison of a
+        // folder that a removal left on this device): it is leased and
+        // left alone.
+        let again = loop {
+            let next = fixture
+                .state_db
+                .lease_next_ready(fixture_now() + Duration::from_secs(60))
+                .expect("lease")
+                .expect("the move waits in the queue");
+            if next.id == carrier.id {
+                break next;
+            }
+        };
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, again, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+    }
+
+    #[test]
+    fn the_move_of_a_renamed_folder_waits_for_a_file_move_that_takes_from_it() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.state.lock().expect("held").hold_moves = true;
+        let (photos, pics) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        );
+        std::fs::rename(&photos, &pics).expect("local rename");
+        // A copy of a file of the folder, made somewhere else. Nothing
+        // paired the folder yet, so the copy takes the cloud object of
+        // the file as its own: a move of that object, on its way.
+        let copy = fixture.local_root.join("Other/copy.txt");
+        std::fs::create_dir_all(copy.parent().expect("parent")).expect("folder");
+        std::fs::write(&copy, b"file number 0").expect("copy");
+        let upload = fixture.enqueue_and_lease(&copy, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+        assert!(
+            held.moves().is_empty(),
+            "the move of the folder is not sent"
+        );
+
+        held.release();
+        fixture.run_on_worker_threads();
+        run_the_move_that_waited(&mut fixture, &carrier);
+
+        assert_eq!(
+            held.moves(),
+            vec![
+                ("Photos/f00.txt".to_string(), "Other/copy.txt".to_string()),
+                ("Photos".to_string(), "Pics".to_string()),
+            ]
+        );
+        // The row of the file that left the folder did not follow the
+        // folder: with no object behind it, it would say that the cloud
+        // deleted the file of this device under the new name.
+        let row = |path: PathBuf| fixture.state_db.sync_index(&path).expect("read");
+        assert!(row(pics.join("f00.txt")).is_none());
+        assert!(row(pics.join("f01.txt")).is_some() && row(copy).is_some());
+        assert!(pics.join("f00.txt").exists());
+    }
+
+    #[test]
+    fn a_copy_takes_no_cloud_object_from_a_folder_that_is_owed_a_move() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        let (photos, pics) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        );
+        std::fs::rename(&photos, &pics).expect("local rename");
+        crate::remote_move::owe_cloud_move(
+            &mut fixture.state_db,
+            &pics,
+            &photos,
+            &photos,
+            timestamp_ms(0),
+        )
+        .expect("owe the move");
+        let copy = fixture.local_root.join("Other/copy.txt");
+        std::fs::create_dir_all(copy.parent().expect("parent")).expect("folder");
+        std::fs::write(&copy, b"file number 0").expect("copy");
+        fixture
+            .state_db
+            .enqueue_intent(&copy, PendingIntentKind::Upload, timestamp_ms(0))
+            .expect("enqueue");
+        let upload = fixture
+            .state_db
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| intent.path == copy)
+            .expect("the upload of the copy");
+        let leased = loop {
+            let next = fixture
+                .state_db
+                .lease_next_ready(fixture_now())
+                .expect("lease")
+                .expect("an intent");
+            if next.id == upload.id {
+                break next;
+            }
+        };
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, leased, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+
+        // The copy is sent as a file of its own. The object of the
+        // folder stays where the index rows say it is.
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Other/copy.txt")).expect("uploaded"),
+            b"file number 0"
+        );
+        assert!(fixture.cloud_root.join("Photos/f00.txt").exists());
+        assert!(
+            fixture
+                .state_db
+                .sync_index(&photos.join("f00.txt"))
+                .expect("read")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_move_of_a_renamed_folder_waits_for_work_on_a_folder_above_its_new_name() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        // The cloud holds an empty folder that this device no longer
+        // has, and its removal is at the provider.
+        let other = fixture.local_root.join("Other");
+        std::fs::create_dir(fixture.cloud_root.join("Other")).expect("cloud folder");
+        let removal = fixture.enqueue_and_lease(&other, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, removal, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        // The user makes that folder again and moves the synced folder
+        // into it.
+        std::fs::create_dir(&other).expect("local folder");
+        std::fs::rename(fixture.local_root.join("Photos"), other.join("Pics")).expect("local move");
+        let carrier = start_the_move_of_the_folder_to(&mut fixture, "Other/Pics");
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+        assert!(
+            held.moves().is_empty(),
+            "the move waits for the work on the folder that it goes into"
+        );
+
+        held.release();
+        fixture.run_on_worker_threads();
+        run_the_move_that_waited(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "Other/Pics".to_string())]
+        );
+        assert!(fixture.cloud_root.join("Other/Pics/f00.txt").exists());
+    }
+
+    #[test]
+    fn the_deletion_of_the_old_name_leaves_the_record_of_a_rename_of_both_sides() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        let (photos, pics, pictures) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+            fixture.local_root.join("Pictures"),
+        );
+        // Both sides gave the folder another name, and the report of
+        // the cloud is in: the cloud object is under `Pictures`.
+        std::fs::rename(&photos, &pics).expect("local rename");
+        std::fs::rename(
+            fixture.cloud_root.join("Photos"),
+            fixture.cloud_root.join("Pictures"),
+        )
+        .expect("cloud rename");
+        let both_renamed = crate::state_db::NameCarry {
+            new: pics.clone(),
+            rows_at: photos.clone(),
+            cloud_at: pictures,
+        };
+        crate::remote_move::owe_cloud_move(
+            &mut fixture.state_db,
+            &both_renamed.new,
+            &both_renamed.rows_at,
+            &both_renamed.cloud_at,
+            timestamp_ms(0),
+        )
+        .expect("owe the move");
+        let carrier = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the intent that makes the move");
+
+        // The deletion of the old name is planned before that intent.
+        // The folder next to it holds what its index rows describe.
+        let deletion = fixture.enqueue_and_lease(&photos, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, deletion, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+        assert_eq!(
+            fixture.state_db.name_carries().expect("read"),
+            vec![both_renamed],
+            "the record still says where the cloud object is"
+        );
+        assert!(held.moves().is_empty());
+
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, carrier, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+        assert_eq!(
+            held.moves(),
+            vec![("Pictures".to_string(), "Pics".to_string())]
+        );
+        assert!(
+            fixture
+                .state_db
+                .sync_index(&pics.join("f00.txt"))
+                .expect("read")
+                .is_some()
+        );
     }
 }

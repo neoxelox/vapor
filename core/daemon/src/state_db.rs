@@ -1597,33 +1597,36 @@ impl DurableStateDb {
         Ok(entries)
     }
 
-    /// The synced paths whose last transfer had this content and that
-    /// end with the path `below`: the same file at the same place under
+    /// The synced paths whose last transfer had this content and whose
+    /// file name is `name`: the same file under the same name in
     /// another folder. The look for a folder that this device renamed
     /// asks for them. A tree can hold one content many times (empty
-    /// files), so the place is part of the query and no filter after
-    /// it. A row that was out of sight is left out: it says nothing
-    /// about what this device did to its file.
-    pub fn sync_index_by_content_at_place(
+    /// files), so the name is part of the query, and at most
+    /// `rows_to_read` rows of the content are read: the query runs on
+    /// the tick thread. A row that was out of sight is left out: it
+    /// says nothing about what this device did to its file.
+    pub fn sync_index_by_content_and_name(
         &self,
         content_hash: &str,
         size_bytes: u64,
-        below: &Path,
+        name: &Path,
+        rows_to_read: usize,
     ) -> Result<Vec<PathBuf>, StateDbError> {
-        let ending = format!("{}{}", std::path::MAIN_SEPARATOR, path_to_text(below)?);
+        let ending = format!("{}{}", std::path::MAIN_SEPARATOR, path_to_text(name)?);
         let mut statement = self.connection.prepare_cached(
-            "SELECT path_text FROM sync_index
-             WHERE content_hash = ?1 AND size_bytes = ?2
-               AND hidden_since_ms IS NULL
-               AND substr(path_text, -length(?3)) = ?3
-             LIMIT 16",
+            "SELECT path_text FROM (
+                 SELECT path_text, hidden_since_ms FROM sync_index
+                 WHERE content_hash = ?1 AND size_bytes = ?2 LIMIT ?4)
+             WHERE hidden_since_ms IS NULL
+               AND substr(path_text, -length(?3)) = ?3",
         )?;
         let paths = statement
             .query_map(
                 params![
                     content_hash,
                     i64::try_from(size_bytes).unwrap_or(i64::MAX),
-                    ending
+                    ending,
+                    i64::try_from(rows_to_read).unwrap_or(i64::MAX)
                 ],
                 |row| row.get::<_, String>(0),
             )?

@@ -2443,3 +2443,100 @@ fn a_folder_of_files_with_one_content_is_one_move() {
     );
     assert_eq!(assert_both_sides_agree(&device).len(), 22);
 }
+
+#[test]
+fn a_package_among_many_with_one_empty_file_moves_as_one_folder() {
+    // Twenty folders, each with an empty file of one name. The empty
+    // file is the first of its folder that the scan reaches, and what
+    // it holds says nothing about which folder it is in. Its place
+    // does, among the folders that left this device.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for number in 0..20 {
+        files.push((format!("pkg{number:02}/__init__.py"), Vec::new()));
+        files.push((
+            format!("pkg{number:02}/module.py"),
+            format!("the code of package {number}").into_bytes(),
+        ));
+    }
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    let before = device.cloud.traffic();
+    std::fs::create_dir(device.local("archive")).expect("new folder");
+    std::fs::rename(device.local("pkg19"), device.local("archive/pkg19")).expect("local move");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("pkg19", "archive/pkg19"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 40);
+}
+
+#[test]
+fn a_copy_of_a_file_made_elsewhere_takes_nothing_from_the_renamed_folder() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    let before = device.cloud.traffic();
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    std::fs::create_dir(device.local("Other")).expect("folder");
+    std::fs::copy(device.local("Pics/a.jpg"), device.local("Other/a.jpg")).expect("copy");
+    device.start();
+    device.converge();
+
+    // The folder is one move with both of its files, and the copy is a
+    // file of its own. No file of this device is removed.
+    let (uploads, downloads, deletes, moves) = traffic_since(&device, &before);
+    assert_eq!((downloads, deletes), (0, 0));
+    assert!(
+        moves.contains(&("Photos".to_string(), "Pics".to_string())),
+        "{moves:?}"
+    );
+    assert!(uploads <= 1, "the copy is the one file that can be sent");
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(
+        files,
+        vec!["Other/a.jpg", "Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+    );
+    assert!(device.has_row("Pics/a.jpg") && device.has_row("Other/a.jpg"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_name_that_the_cloud_cannot_hold_is_no_move_and_holds_nothing_back() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // A backslash is a name on this device and no name of a sync path.
+    std::fs::rename(device.local("Photos"), device.local("Pics\\2026")).expect("local rename");
+    device.converge();
+
+    let (uploads, _, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, moves), (0, Vec::new()));
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .is_empty(),
+        "no move is owed that no intent could make"
+    );
+    assert!(device.local("Pics\\2026/a.jpg").exists() && device.trash_is_empty());
+
+    // The old name is free for the user: a file under it syncs.
+    std::fs::create_dir(device.local("Photos")).expect("folder");
+    std::fs::write(device.local("Photos/new.jpg"), b"a new photo").expect("new file");
+    device.converge();
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Photos/new.jpg")).expect("cloud"),
+        b"a new photo"
+    );
+}

@@ -156,6 +156,32 @@ this device changed). What that change found and did not build:
       so that a refusal costs one request and not one for each file.
       A second rename of the same folder to the same name in one run
       of the daemon goes file by file.
+- [ ] E-87 The removal of a local folder that the cloud deleted acts on
+      an answer of the cloud that can be out of date. The planner asks
+      the cloud whether the folder is gone, and a later tick removes
+      the local folder on that answer: each file in it that is exactly
+      what its index row holds goes to the trash. Content that reaches
+      the folder in the cloud between the answer and the removal (an
+      upload of this device that completes, a file that is moved in)
+      has an index row by then, so it goes to the trash too, while the
+      cloud holds it. The next scan fetches it again. The move of a
+      whole folder waits for such a removal since 2026-11-29; an
+      upload and the move of a single file do not. A second look at
+      the cloud right before the removal would close it. Found by the
+      review of the folder move, 2026-11-29. Read from the code; no
+      run showed it.
+- [ ] E-88 On a volume that folds case, a rename that both sides made
+      can pair a copy of the folder. The look for the entry that this
+      device renamed takes a folder as gone when it is stored under
+      another spelling. When this device changed the capitals of a
+      folder, edited a file in it, and holds a copy of the folder next
+      to it with the times of the files kept, and the cloud gives the
+      folder another name before a sync, the copy is the one entry
+      that holds what the index rows describe. The cloud folder then
+      goes to the name of the copy, and the real folder is sent as a
+      new one. No file is lost. Found by the review of the folder
+      move, 2026-11-29, in the pairing of a rename in the cloud. Read
+      from the code; no run showed it.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 

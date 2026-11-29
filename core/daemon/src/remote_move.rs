@@ -310,6 +310,17 @@ pub(crate) fn renamed_in_its_folder(
     let Some(folder) = gone.parent() else {
         return Ok(None);
     };
+    // The index rows of a folder are read one time for the whole look,
+    // and not again for each entry next to it.
+    let rows = if is_folder {
+        let rows = state_db.sync_index_first_rows_under(gone, TWIN_EVIDENCE_ROWS)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows
+    } else {
+        Vec::new()
+    };
     let Ok(entries) = fs::read_dir(folder) else {
         return Ok(None);
     };
@@ -346,7 +357,12 @@ pub(crate) fn renamed_in_its_folder(
         {
             continue;
         }
-        if holds_what_the_index_describes(state_db, &candidate, gone, is_folder)? {
+        let holds = if is_folder {
+            folder_holds_the_rows(state_db, &candidate, gone, &rows)?
+        } else {
+            holds_what_the_index_describes(state_db, &candidate, gone, false)?
+        };
+        if holds {
             if twin.is_some() {
                 // Two entries could be it: nothing says which.
                 return Ok(None);
@@ -401,34 +417,72 @@ pub(crate) fn holds_what_the_index_describes(
     rows_at: &Path,
     is_folder: bool,
 ) -> Result<bool, StateDbError> {
-    if candidate == rows_at || !is_at(candidate, is_folder) {
+    if is_folder {
+        let rows = state_db.sync_index_first_rows_under(rows_at, TWIN_EVIDENCE_ROWS)?;
+        return folder_holds_the_rows(state_db, candidate, rows_at, &rows);
+    }
+    if candidate == rows_at || !is_at(candidate, false) || state_db.sync_index(candidate)?.is_some()
+    {
         return Ok(false);
     }
-    let matches_row = |path: &Path, row: &crate::state_db::SyncIndexEntry| {
-        fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
-        })
+    Ok(state_db
+        .sync_index(rows_at)?
+        .is_some_and(|row| file_is_what_its_row_holds(candidate, &row)))
+}
+
+/// Whether the file at `path` has the size and the modification time
+/// of `row`. A link is no file.
+fn file_is_what_its_row_holds(path: &Path, row: &crate::state_db::SyncIndexEntry) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && row.matches_local(metadata.len(), metadata.modified().ok())
+    })
+}
+
+/// The folder half of [`holds_what_the_index_describes`], for a caller
+/// that has read `rows`, the first index rows under `rows_at`.
+///
+/// The first row is looked at before anything else: a folder that is
+/// not the one fails there, with one `stat`. Each file is reached
+/// through folders of the candidate itself. A link on the way leads to
+/// another place, and a file behind it is no file of this folder,
+/// whatever its size and time.
+fn folder_holds_the_rows(
+    state_db: &DurableStateDb,
+    candidate: &Path,
+    rows_at: &Path,
+    rows: &[crate::state_db::SyncIndexEntry],
+) -> Result<bool, StateDbError> {
+    let at_the_same_place = |row: &crate::state_db::SyncIndexEntry| {
+        row.path
+            .strip_prefix(rows_at)
+            .is_ok_and(|below| file_is_what_its_row_holds(&candidate.join(below), row))
     };
-    if !is_folder {
-        if state_db.sync_index(candidate)?.is_some() {
-            return Ok(false);
-        }
-        return Ok(state_db
-            .sync_index(rows_at)?
-            .is_some_and(|row| matches_row(candidate, &row)));
-    }
-    if state_db.sync_index_has_rows_under(candidate)?
+    if candidate == rows_at
+        || !rows.first().is_some_and(at_the_same_place)
+        || !is_at(candidate, true)
+        || state_db.sync_index_has_rows_under(candidate)?
         || state_db.synced_folder_id(candidate)?.is_some()
     {
         return Ok(false);
     }
-    let rows = state_db.sync_index_first_rows_under(rows_at, TWIN_EVIDENCE_ROWS)?;
-    Ok(!rows.is_empty()
-        && rows.iter().all(|row| {
-            row.path
-                .strip_prefix(rows_at)
-                .is_ok_and(|below| matches_row(&candidate.join(below), row))
-        }))
+    let mut folders_on_the_way = std::collections::BTreeSet::new();
+    Ok(rows.iter().all(|row| {
+        let Ok(below) = row.path.strip_prefix(rows_at) else {
+            return false;
+        };
+        let file = candidate.join(below);
+        let mut folder = file.parent();
+        while let Some(on_the_way) = folder.filter(|folder| *folder != candidate) {
+            if !folders_on_the_way.contains(on_the_way) {
+                if !fs::symlink_metadata(on_the_way).is_ok_and(|metadata| metadata.is_dir()) {
+                    return false;
+                }
+                folders_on_the_way.insert(on_the_way.to_path_buf());
+            }
+            folder = on_the_way.parent();
+        }
+        file_is_what_its_row_holds(&file, row)
+    }))
 }
 
 /// What the look for a folder renamed on this device remembers from
@@ -450,21 +504,83 @@ pub(crate) struct FolderPairs {
     /// The pairs whose move in the cloud was refused or given up in
     /// this run of the daemon. Their files go one by one.
     given_up: std::collections::BTreeSet<(PathBuf, PathBuf)>,
+    /// For a content and a file name: the synced files with both whose
+    /// folder is gone from this device, as the index and the device
+    /// said in this tick ([`Self::forget_what_a_tick_read`]). The files
+    /// of one folder that share a content and a name (empty files of
+    /// one name in many folders) cost one read of the index together.
+    gone_twins: std::collections::BTreeMap<(String, u64, std::ffi::OsString), Vec<PathBuf>>,
 }
 
 /// How many answers [`FolderPairs`] keeps before it starts again. The
 /// answers are a cache: with none, a pair is read one more time.
 const FOLDER_PAIR_ANSWERS_LIMIT: usize = 1_024;
 
+/// How many synced files with one content and one name, each in a
+/// folder that is gone, the look for a renamed folder takes as the
+/// file it looks at under its old path.
+const GONE_TWINS: usize = 16;
+
 impl FolderPairs {
     /// Forgets the answers that an intent for `path` can have changed
     /// when it completed: the pairs with a folder that holds the path,
     /// and the folders that left from the folder that holds it.
     pub(crate) fn forget_answers_about(&mut self, path: &Path) {
+        let holds_or_is_in = |folder: &Path| path.starts_with(folder) || folder.starts_with(path);
         self.not_paired
-            .retain(|(old, new)| !path.starts_with(old) && !path.starts_with(new));
+            .retain(|(old, new)| !holds_or_is_in(old) && !holds_or_is_in(new));
         self.no_new_name
-            .retain(|gone| !gone.parent().is_some_and(|folder| path.starts_with(folder)));
+            .retain(|gone| !gone.parent().is_some_and(holds_or_is_in));
+    }
+
+    /// Forgets what was read for one tick only: which folders are gone
+    /// from this device can be different at the next one.
+    pub(crate) fn forget_what_a_tick_read(&mut self) {
+        self.gone_twins.clear();
+    }
+
+    /// Whether the look found no new name next to `gone`, and nothing
+    /// that could change the answer completed since.
+    pub(crate) fn found_no_new_name_next_to(&self, gone: &Path) -> bool {
+        self.no_new_name.contains(gone)
+    }
+
+    /// The synced files that hold `content_hash` in `size_bytes` bytes
+    /// under the name `name`, each in a folder that is gone from this
+    /// device: what a file under a new name can be the same file as.
+    ///
+    /// The index is read one time in a tick for one content and name,
+    /// at most [`TWIN_SEARCH_ENTRIES`] rows of that content. A row
+    /// whose folder is on this device is left out before the first
+    /// [`GONE_TWINS`] are taken: with many folders that hold a file of
+    /// one name and one content, the folder that left would else be
+    /// one that the limit drops.
+    fn gone_twins(
+        &mut self,
+        state_db: &DurableStateDb,
+        content_hash: &str,
+        size_bytes: u64,
+        name: &std::ffi::OsStr,
+    ) -> Result<&[PathBuf], StateDbError> {
+        let key = (content_hash.to_string(), size_bytes, name.to_os_string());
+        if !self.gone_twins.contains_key(&key) {
+            let twins = state_db
+                .sync_index_by_content_and_name(
+                    content_hash,
+                    size_bytes,
+                    Path::new(name),
+                    TWIN_SEARCH_ENTRIES,
+                )?
+                .into_iter()
+                .filter(|twin| {
+                    twin.parent()
+                        .is_some_and(|folder| fs::symlink_metadata(folder).is_err())
+                })
+                .take(GONE_TWINS)
+                .collect();
+            self.gone_twins.insert(key.clone(), twins);
+        }
+        Ok(self.gone_twins.get(&key).map_or(&[], Vec::as_slice))
     }
 
     /// The folder next to `gone` that is `gone` under a new name: this
@@ -478,7 +594,7 @@ impl FolderPairs {
         gone: &Path,
         left_out: &dyn Fn(&Path) -> bool,
     ) -> Result<Option<PathBuf>, StateDbError> {
-        if self.no_new_name.contains(gone) || left_out(gone) {
+        if self.found_no_new_name_next_to(gone) || left_out(gone) {
             return Ok(None);
         }
         let new = renamed_in_its_folder(state_db, volumes, gone, true)?.filter(|new| {
@@ -501,6 +617,11 @@ impl FolderPairs {
     }
 
     pub(crate) fn give_up(&mut self, old: &Path, new: &Path) {
+        // With the pairs forgotten, one of them can be asked for again:
+        // that costs one request, and the answer is the same.
+        if self.given_up.len() >= FOLDER_PAIR_ANSWERS_LIMIT {
+            self.given_up.clear();
+        }
         self.given_up.insert((old.to_path_buf(), new.to_path_buf()));
     }
 
@@ -514,15 +635,17 @@ impl FolderPairs {
 /// `content_hash` in `size_bytes` bytes. Returns the path that the
 /// index holds the folder under, and the path it has on this device.
 ///
-/// The folders above `file` are tried from the top down, and only the
-/// ones that are new to the index: a folder that the index knows holds
-/// a new file, and is no new name. For each one the index is asked for
-/// the same content at the same place under another folder. That other
-/// folder is the old name when it is gone from this device and the new
-/// folder holds what its index rows describe
-/// ([`holds_what_the_index_describes`]). The place is part of the
-/// evidence: a file that the user also gave another name pairs no
-/// folder.
+/// The index is asked for the same content under the same file name in
+/// a folder that is gone from this device. The folders above `file`
+/// are then tried from the top down, and only the ones that are new to
+/// the index: a folder that the index knows holds a new file, and is
+/// no new name. A folder is the old name of one of them when a file of
+/// that content is at the same place under it, nothing is on this
+/// device at its path, and the new folder holds what its index rows
+/// describe ([`holds_what_the_index_describes`]). The place is part of
+/// the evidence: a file that the user also gave another name pairs no
+/// folder. Two folders that could each be the old name mean no
+/// pairing, as two entries next to an old name do.
 ///
 /// `left_out` says whether a folder is out of sync on this device (an
 /// ignore rule, another volume): such a folder takes part in no move.
@@ -537,9 +660,17 @@ pub(crate) fn folder_renamed_on_this_device(
     left_out: &dyn Fn(&Path) -> bool,
     pairs: &mut FolderPairs,
 ) -> Result<Option<(PathBuf, PathBuf)>, StateDbError> {
-    let Ok(below_root) = file.strip_prefix(local_root) else {
+    let (Ok(below_root), Some(name)) = (file.strip_prefix(local_root), file.file_name()) else {
         return Ok(None);
     };
+    // A file that is new has no twin, and most files are new: nothing
+    // more is read for them.
+    let twins = pairs
+        .gone_twins(state_db, content_hash, size_bytes, name)?
+        .to_vec();
+    if twins.is_empty() {
+        return Ok(None);
+    }
     let names: Vec<_> = below_root.components().collect();
     let mut new = local_root.to_path_buf();
     let mut new_to_the_index = false;
@@ -553,31 +684,66 @@ pub(crate) fn folder_renamed_on_this_device(
             }
             new_to_the_index = true;
         }
+        if left_out(&new) {
+            continue;
+        }
         let below: PathBuf = names[depth + 1..].iter().collect();
-        for twin in state_db.sync_index_by_content_at_place(content_hash, size_bytes, &below)? {
+        let mut renamed: Option<(PathBuf, PathBuf)> = None;
+        for twin in twins.iter().filter(|twin| twin.ends_with(&below)) {
             // The folder that holds the twin at the place `below`.
             let Some(old) = twin.ancestors().nth(names.len() - depth - 1) else {
                 continue;
             };
             let pair = (old.to_path_buf(), new.clone());
+            // Nothing is at the old path, under any spelling: on a
+            // volume that folds names, a folder that got other
+            // capitals answers for its old spelling, and its rename is
+            // the matter of the move by spelling.
             if old == local_root
                 || !old.starts_with(local_root)
                 || old.starts_with(&new)
                 || new.starts_with(old)
-                || crate::name_collision::exactly_present(old)
+                || fs::symlink_metadata(old).is_ok()
                 || pairs.is_settled(&pair)
                 || left_out(old)
-                || left_out(&new)
             {
                 continue;
             }
-            if holds_what_the_index_describes(state_db, &new, old, true)? {
-                return Ok(Some(pair));
+            if !holds_what_the_index_describes(state_db, &new, old, true)? {
+                pairs.remember_not_paired(pair);
+            } else if renamed.is_some() {
+                // Two folders could be the old name: nothing says
+                // which.
+                return Ok(None);
+            } else {
+                renamed = Some(pair);
             }
-            pairs.remember_not_paired(pair);
+        }
+        if renamed.is_some() {
+            return Ok(renamed);
         }
     }
     Ok(None)
+}
+
+/// Whether a move that the cloud is owed has a name at, under, or above
+/// `old` or `new`. A second move there would be planned on index rows
+/// that the first one is about to move, and a record for the same name
+/// would take the place of the first, with where its cloud object is.
+pub(crate) fn an_owed_move_is_in_the_way(
+    state_db: &DurableStateDb,
+    old: &Path,
+    new: &Path,
+) -> Result<bool, StateDbError> {
+    Ok(state_db.name_carries()?.iter().any(|carry| {
+        [&carry.new, &carry.rows_at, &carry.cloud_at]
+            .into_iter()
+            .any(|owed| {
+                [old, new]
+                    .into_iter()
+                    .any(|path| path.starts_with(owed) || owed.starts_with(path))
+            })
+    }))
 }
 
 /// Whether a file (or a folder, for `is_folder`) is on this device at
@@ -1224,6 +1390,183 @@ mod tests {
         assert_eq!(
             next_to(&fixture, &mut pairs, "Photos"),
             Some(library.join("Pics"))
+        );
+    }
+
+    /// A file on this device with an index row that holds the time
+    /// `modified`, so that two files can be alike to the millisecond.
+    fn synced_at(fixture: &mut Fixture, name: &str, body: &[u8], modified: SystemTime) {
+        let path = fixture.root.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(&path, body).expect("seed");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(modified))
+            .expect("time");
+        fixture
+            .state_db
+            .set_sync_index(
+                &path,
+                "hash",
+                body.len() as u64,
+                Some(modified),
+                None,
+                "op",
+                now(),
+            )
+            .expect("index");
+    }
+
+    #[test]
+    fn two_folders_that_could_be_the_old_name_pair_none() {
+        let mut fixture = Fixture::new();
+        // Two folders from one template: the same files, to the
+        // millisecond.
+        for folder in ["ProjectA", "ProjectB"] {
+            synced_at(
+                &mut fixture,
+                &format!("{folder}/main.txt"),
+                b"template",
+                now(),
+            );
+        }
+        let root = fixture.root.clone();
+        fs::create_dir(root.join("Elsewhere")).expect("folder");
+        fs::rename(root.join("ProjectA"), root.join("Elsewhere/New")).expect("local move");
+        fs::remove_dir_all(root.join("ProjectB")).expect("removed here");
+
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            folder_of(&fixture, &mut pairs, "Elsewhere/New/main.txt"),
+            None
+        );
+        // With one of the two on this device, the other is the one.
+        fs::create_dir(root.join("ProjectB")).expect("it is back");
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            folder_of(&fixture, &mut pairs, "Elsewhere/New/main.txt"),
+            Some((root.join("ProjectA"), root.join("Elsewhere/New")))
+        );
+    }
+
+    #[test]
+    fn a_folder_is_found_among_many_that_hold_a_file_of_one_name_and_content() {
+        let mut fixture = Fixture::new();
+        for number in 0..40 {
+            synced_at(
+                &mut fixture,
+                &format!("pkg{number:02}/__init__.py"),
+                b"",
+                now(),
+            );
+        }
+        let root = fixture.root.clone();
+        fs::create_dir(root.join("archive")).expect("folder");
+        fs::rename(root.join("pkg39"), root.join("archive/pkg39")).expect("local move");
+
+        // Thirty-nine folders with that file are on this device. The
+        // one that left is not lost among them.
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            folder_of(&fixture, &mut pairs, "archive/pkg39/__init__.py"),
+            Some((root.join("pkg39"), root.join("archive/pkg39")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_link_is_no_file_of_the_folder() {
+        let mut fixture = Fixture::new();
+        fixture.synced("Photos/sub/a.jpg", b"aaa");
+        let root = fixture.root.clone();
+        // The folder left the synced folder, and a new folder holds a
+        // link to a folder of it.
+        let outside = root.parent().expect("temp").join("outside");
+        fs::rename(root.join("Photos"), &outside).expect("moved out");
+        fs::create_dir(root.join("Shortcut")).expect("folder");
+        std::os::unix::fs::symlink(outside.join("sub"), root.join("Shortcut/sub")).expect("link");
+        assert!(
+            root.join("Shortcut/sub/a.jpg").exists(),
+            "the link leads there"
+        );
+
+        assert!(
+            !holds_what_the_index_describes(
+                &fixture.state_db,
+                &root.join("Shortcut"),
+                &root.join("Photos"),
+                true
+            )
+            .expect("look")
+        );
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            pairs
+                .new_name_next_to(
+                    &fixture.state_db,
+                    None,
+                    &root.join("Photos"),
+                    &nothing_left_out
+                )
+                .expect("look"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_move_that_is_owed_at_under_or_above_a_name_is_in_the_way() {
+        let mut fixture = Fixture::new();
+        let root = fixture.root.clone();
+        owe_cloud_move(
+            &mut fixture.state_db,
+            &root.join("Pics"),
+            &root.join("Photos"),
+            &root.join("Pictures"),
+            now(),
+        )
+        .expect("owe");
+        let in_the_way = |old: &str, new: &str| {
+            an_owed_move_is_in_the_way(&fixture.state_db, &root.join(old), &root.join(new))
+                .expect("read")
+        };
+        // The same rows, the same name, a folder in one of them, and
+        // the place of the cloud object.
+        assert!(in_the_way("Photos", "Other"));
+        assert!(in_the_way("Albums", "Pics"));
+        assert!(in_the_way("Photos/2026", "Old2026"));
+        assert!(in_the_way("Albums", "Pictures/Albums"));
+        assert!(!in_the_way("Albums", "Shots"));
+        // A name that starts with the same letters is another name.
+        assert!(!in_the_way("Photos-old", "Pics-old"));
+    }
+
+    #[test]
+    fn an_answer_goes_when_an_intent_for_a_folder_above_the_pair_completes() {
+        let mut fixture = Fixture::new();
+        let synced = fixture.synced("Library/Photos/a.jpg", b"aaa");
+        fixture.synced("Library/Photos/b.jpg", b"bbbb");
+        let library = fixture.root.join("Library");
+        let modified = fs::metadata(&synced)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        fs::rename(library.join("Photos"), library.join("Pics")).expect("local rename");
+        fs::write(library.join("Pics/a.jpg"), b"edited").expect("edit");
+        let mut pairs = FolderPairs::default();
+        assert_eq!(folder_of(&fixture, &mut pairs, "Library/Pics/b.jpg"), None);
+        fs::write(library.join("Pics/a.jpg"), b"aaa").expect("as it was");
+        fs::File::options()
+            .write(true)
+            .open(library.join("Pics/a.jpg"))
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time it had");
+        assert_eq!(folder_of(&fixture, &mut pairs, "Library/Pics/b.jpg"), None);
+
+        // The intent was for the folder that holds both names.
+        pairs.forget_answers_about(&library);
+        assert_eq!(
+            folder_of(&fixture, &mut pairs, "Library/Pics/b.jpg"),
+            Some((library.join("Photos"), library.join("Pics")))
         );
     }
 }
