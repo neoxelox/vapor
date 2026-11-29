@@ -1597,6 +1597,44 @@ impl DurableStateDb {
         Ok(entries)
     }
 
+    /// The synced paths whose last transfer had this content and whose
+    /// file name is `name`: the same file under the same name in
+    /// another folder. The look for a folder that this device renamed
+    /// asks for them. A tree can hold one content many times (empty
+    /// files), so the name is part of the query, and at most
+    /// `rows_to_read` rows of the content are read: the query runs on
+    /// the tick thread. A row that was out of sight is left out: it
+    /// says nothing about what this device did to its file.
+    pub fn sync_index_by_content_and_name(
+        &self,
+        content_hash: &str,
+        size_bytes: u64,
+        name: &Path,
+        rows_to_read: usize,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let ending = format!("{}{}", std::path::MAIN_SEPARATOR, path_to_text(name)?);
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM (
+                 SELECT path_text, hidden_since_ms FROM sync_index
+                 WHERE content_hash = ?1 AND size_bytes = ?2 LIMIT ?4)
+             WHERE hidden_since_ms IS NULL
+               AND substr(path_text, -length(?3)) = ?3",
+        )?;
+        let paths = statement
+            .query_map(
+                params![
+                    content_hash,
+                    i64::try_from(size_bytes).unwrap_or(i64::MAX),
+                    ending,
+                    i64::try_from(rows_to_read).unwrap_or(i64::MAX)
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|path| path.map(path_from_text))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// Every synced path whose remote object had this size and mtime
     /// at the last transfer: the cheap first filter for a cloud-side
     /// move (the object keeps both when it is renamed).
@@ -2287,6 +2325,30 @@ impl DurableStateDb {
                AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
             params![
                 intent_kind_label(kind),
+                path_to_text(path)?,
+                lower,
+                upper,
+                STATE_PENDING
+            ],
+        )?)
+    }
+
+    /// Removes the uploads that wait at `path` or under it, for a
+    /// comparison of the folder that is queued in the same write and
+    /// does their work. An upload that the user asked for (an answer to
+    /// a decision) stays, and so does one that names its own cloud
+    /// path: a comparison would not queue it the same way. An intent
+    /// that is in work stays too.
+    pub fn withdraw_waiting_uploads_under(&mut self, path: &Path) -> Result<usize, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self.connection.execute(
+            "DELETE FROM queue_intents
+             WHERE kind IN (?1, ?2) AND state = ?6
+               AND approved = 0 AND remote_path_text IS NULL
+               AND (path_text = ?3 OR (path_text >= ?4 AND path_text < ?5))",
+            params![
+                intent_kind_label(PendingIntentKind::Upload),
+                intent_kind_label(PendingIntentKind::Rename),
                 path_to_text(path)?,
                 lower,
                 upper,

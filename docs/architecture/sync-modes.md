@@ -61,6 +61,9 @@ the engine will:
 - **Delete on the cloud** any file that was deleted locally.
 - **Overwrite** a remotely-modified file with the local canonical content.
 - **Remove** cloud-only files that do not exist in the local folder.
+- **Move** the cloud folder when its folder on this device gets
+  another name or another place, with one move of the folder and no
+  file sent again.
 - **Move back** a cloud file or folder that got another name or another
   place in the cloud, with one move of the cloud object where the
   provider has an id for it. When this device renamed the same entry

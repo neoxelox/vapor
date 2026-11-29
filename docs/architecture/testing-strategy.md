@@ -54,7 +54,9 @@ Target modules with heavy coverage expected in `core/daemon`:
   download that meets a cloud object with an op-id of this device
   that the index row does not hold tells the provider, whatever the
   local file holds; content of another writer and a path with no base
-  give no call.
+  give no call; the move of a folder that this device renamed waits
+  for a deletion that is in work under its old name, and is given up
+  for an upload that is in work under its new one.
 - `local_hash.rs`: which local files a worker reads (the quick check
   and the size decide); a hash is not used for a file that changed
   after it was read.
@@ -70,7 +72,10 @@ Target modules with heavy coverage expected in `core/daemon`:
   a new path that is taken is never replaced; work that is queued
   under the old path stops the rename; a name that both sides changed
   stays as the sync mode says; an entry that this device removed, or
-  that two entries could be, is not paired.
+  that two entries could be, is not paired; a folder that this device
+  renamed is found from the folder next to its old name and from one
+  file under its new name, a folder that is out of sync is not, and
+  the answer for a pair of folders is kept until it is forgotten.
 - `remote_ids.rs`: a start hands the provider the id of each synced
   file and folder, and leaves out a file that syncs under another
   name.

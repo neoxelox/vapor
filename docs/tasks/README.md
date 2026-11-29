@@ -115,10 +115,29 @@ and did not build, by what a user loses:
 - A name that both sides changed and that can still end as two
   folders: `core.md` E-48 (this device also moved the entry), P-20
   (the `filesystem` provider, which has no ids).
-- Renames that still cost more than one step: `core.md` E-49 (a folder
-  renamed on this device), P-21 (a folder that this device made, until
-  a scan), P-15 and P-16 (the file-by-file path that stays).
+- Renames that still cost more than one step: `core.md` P-21 (a
+  folder that this device made, until a scan), P-15 and P-16 (the
+  file-by-file path that stays).
 - The rest: `core.md` E-50, E-52, E-53, E-55.
+
+### Before the next wave: left open by the folder rename as one move, 2026-11-29
+
+Status: open. A folder that this device renames or moves is one move
+of the cloud folder (`docs/architecture/data-flow.md` §A name or a
+place that this device changed). What the change found and did not
+build, by what a user loses:
+
+- A renamed folder that still goes file by file, with no transfer:
+  `core.md` E-63 (it moved into another folder and a new file went
+  first), E-64 (one of its first sixteen files changed or left), E-68
+  (a second try in one run of the daemon).
+- Files that are removed in the cloud and sent again: `core.md` E-66
+  (the deletion of an old name waits 9 seconds for its upload).
+- An index row that stays for a path that is gone: `core.md` E-67.
+- A comparison that a folder id would save: `core.md` E-65.
+- Found by its review, in older code: `core.md` E-87 (a local folder
+  is removed on an answer of the cloud that is out of date), E-88 (a
+  copy of a folder is paired on a volume that folds case).
 
 ### Wave 9: macOS app UX
 

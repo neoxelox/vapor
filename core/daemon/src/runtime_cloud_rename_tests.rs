@@ -37,6 +37,19 @@ struct CloudBook {
     downloads: usize,
     deletes: usize,
     moves: Vec<(String, String)>,
+    /// A cloud that has no id for its objects, as a folder on a disk.
+    without_ids: bool,
+    /// How the next move that a daemon asks for goes wrong.
+    next_move: Option<MoveFault>,
+}
+
+/// A move in the cloud whose answer is a failure.
+#[derive(Clone, Copy)]
+enum MoveFault {
+    /// The request never reached the cloud: nothing moved.
+    NotMade,
+    /// The cloud made the move, and its answer did not come.
+    MadeAndTheAnswerLost,
 }
 
 impl CloudBook {
@@ -74,6 +87,10 @@ impl CloudBook {
         }
     }
 }
+
+/// What a daemon asked of the cloud: uploads, downloads, deletions,
+/// and moves.
+type Traffic = (usize, usize, usize, Vec<(String, String)>);
 
 /// The cloud of a test: a folder, and the book that goes with it.
 #[derive(Clone)]
@@ -122,7 +139,7 @@ impl IdCloud {
         let target = self.root.join(to);
         let metadata = std::fs::metadata(&target).expect("renamed entry");
         let mut book = self.book();
-        let id = book.id_of(to);
+        let id = (!book.without_ids).then(|| book.id_of(to));
         book.feed.push(RemoteChange {
             path: RemotePath::new(to).expect("path"),
             kind: RemoteChangeKind::Moved {
@@ -143,7 +160,7 @@ impl IdCloud {
                 .is_file()
                 .then(|| metadata.modified().ok())
                 .flatten(),
-            id: Some(id),
+            id,
         });
     }
 
@@ -151,7 +168,7 @@ impl IdCloud {
     fn remove(&self, path: &str) {
         std::fs::remove_file(self.root.join(path)).expect("cloud delete");
         let mut book = self.book();
-        let id = book.id_of(path);
+        let id = (!book.without_ids).then(|| book.id_of(path));
         book.forget(path);
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
@@ -161,7 +178,7 @@ impl IdCloud {
             content_hash: None,
             size_bytes: None,
             modified_at: None,
-            id: Some(id),
+            id,
         });
     }
 
@@ -171,7 +188,7 @@ impl IdCloud {
         std::fs::write(&target, body).expect("cloud file");
         let metadata = std::fs::metadata(&target).expect("new file");
         let mut book = self.book();
-        let id = book.id_of(path);
+        let id = (!book.without_ids).then(|| book.id_of(path));
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::CreatedOrModified,
@@ -180,7 +197,7 @@ impl IdCloud {
             content_hash: None,
             size_bytes: Some(metadata.len()),
             modified_at: metadata.modified().ok(),
-            id: Some(id),
+            id,
         });
     }
 
@@ -199,9 +216,8 @@ impl IdCloud {
         book.feed.clear();
     }
 
-    /// What a daemon asked of the cloud so far: uploads, downloads,
-    /// deletions, and moves.
-    fn traffic(&self) -> (usize, usize, usize, Vec<(String, String)>) {
+    /// What a daemon asked of the cloud so far.
+    fn traffic(&self) -> Traffic {
         let book = self.book();
         (
             book.uploads,
@@ -220,7 +236,10 @@ struct IdProvider {
 
 impl IdProvider {
     fn with_id(&self, mut entry: RemoteEntry) -> RemoteEntry {
-        entry.id = Some(self.cloud.book().id_of(entry.path.as_str()));
+        let mut book = self.cloud.book();
+        if !book.without_ids {
+            entry.id = Some(book.id_of(entry.path.as_str()));
+        }
         entry
     }
 }
@@ -236,7 +255,10 @@ impl TransferSession for IdSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         Ok(match self.inner.step(max_bytes)? {
             TransferStep::Completed(mut outcome) => {
-                outcome.remote_id = Some(self.cloud.book().id_of(&self.path));
+                let mut book = self.cloud.book();
+                if !book.without_ids {
+                    outcome.remote_id = Some(book.id_of(&self.path));
+                }
                 TransferStep::Completed(outcome)
             }
             step => step,
@@ -325,11 +347,26 @@ impl Provider for IdProvider {
         to: &RemotePath,
         op_id: &str,
     ) -> Result<(), ProviderError> {
+        let fault = self.cloud.book().next_move.take();
+        if matches!(fault, Some(MoveFault::NotMade)) {
+            return Err(ProviderError::transient("the cloud did not answer"));
+        }
         self.inner.move_object(from, to, op_id)?;
-        let mut book = self.cloud.book();
-        book.rekey(from.as_str(), to.as_str());
-        book.moves
-            .push((from.as_str().to_string(), to.as_str().to_string()));
+        let with_ids = {
+            let mut book = self.cloud.book();
+            book.rekey(from.as_str(), to.as_str());
+            book.moves
+                .push((from.as_str().to_string(), to.as_str().to_string()));
+            !book.without_ids
+        };
+        // A cloud with ids has the move in its feed, also when this
+        // daemon made it.
+        if with_ids {
+            self.cloud.announce(from.as_str(), to.as_str());
+        }
+        if fault.is_some() {
+            return Err(ProviderError::transient("the answer of the cloud was lost"));
+        }
         Ok(())
     }
     fn poll_changes(
@@ -411,9 +448,16 @@ impl Device {
     /// A device whose folder holds `files`, synced, with the ids of
     /// the files and of the folders in the index.
     fn synced(sync_mode: SyncMode, files: &[(&str, &[u8])]) -> Self {
+        Self::synced_on(sync_mode, files, false)
+    }
+
+    /// [`Self::synced`], on a cloud that has no id for its objects when
+    /// `without_ids` says so.
+    fn synced_on(sync_mode: SyncMode, files: &[(&str, &[u8])], without_ids: bool) -> Self {
         // The first sync runs in two-way: a mirror would remove what
         // only one side holds.
         let mut device = Self::new(SyncMode::TwoWay);
+        device.cloud.book().without_ids = without_ids;
         for (name, body) in files {
             let path = device.watch_root.join(name);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
@@ -550,9 +594,17 @@ impl Device {
     /// Ticks until the queue is empty and nothing is in work, with a
     /// few more ticks for what a watcher reports late.
     fn converge(&mut self) {
+        self.converge_in_steps_of(6_000);
+    }
+
+    /// [`Self::converge`] with a clock that moves `step_ms` in a tick.
+    /// A deletion waits a few seconds for the other half of a rename;
+    /// a test of that wait takes steps that are shorter than it, as a
+    /// daemon does.
+    fn converge_in_steps_of(&mut self, step_ms: u64) {
         let mut quiet_ticks = 0;
-        for _ in 0..200 {
-            let report = self.tick(6_000);
+        for _ in 0..(1_200_000 / step_ms) {
+            let report = self.tick(step_ms);
             let quiet = report.staged_executor.active_total == 0
                 && self.runtime().state_db().queue_depth().expect("depth") == 0;
             quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
@@ -1646,4 +1698,1155 @@ fn an_ignored_file_that_stays_in_a_folder_the_cloud_removed_is_kept_and_not_sent
     assert_eq!(files_under(&device.cloud.root), vec!["report.txt"]);
     assert_eq!(device.cloud.traffic(), before, "nothing was sent");
     assert_eq!(device.runtime().trash().expect("trash").list().len(), 2);
+}
+
+// A folder that this device renamed or moved goes to the cloud as one
+// move of the folder.
+
+/// What a daemon asked of the cloud since `before`: uploads,
+/// downloads, deletions, and moves.
+fn traffic_since(device: &Device, before: &Traffic) -> Traffic {
+    let (uploads, downloads, deletes, moves) = device.cloud.traffic();
+    (
+        uploads - before.0,
+        downloads - before.1,
+        deletes - before.2,
+        moves[before.3.len()..].to_vec(),
+    )
+}
+
+fn one_move(from: &str, to: &str) -> Vec<(String, String)> {
+    vec![(from.to_string(), to.to_string())]
+}
+
+#[test]
+fn a_folder_renamed_on_this_device_is_one_move_in_the_cloud() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+    let folder_id = device.cloud.book().id_of("Photos");
+    let nested_id = device.cloud.book().id_of("Photos/2026");
+
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics")),
+        "one move of the folder, and no file sent, fetched, or removed"
+    );
+    // The cloud has the same folders under the new name.
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+    );
+    assert_eq!(folders_under(&device.cloud.root), vec!["Pics", "Pics/2026"]);
+    assert_eq!(device.cloud.book().ids.get("Pics"), Some(&folder_id));
+    assert_eq!(device.cloud.book().ids.get("Pics/2026"), Some(&nested_id));
+    // The index followed, with the ids of the folders.
+    assert!(device.has_row("Pics/a.jpg") && device.has_row("Pics/2026/b.jpg"));
+    let state_db = device.runtime().state_db();
+    assert!(
+        !state_db
+            .sync_index_has_rows_under(&device.local("Photos"))
+            .expect("read")
+    );
+    assert_eq!(
+        state_db
+            .synced_folder_id(&device.local("Pics"))
+            .expect("read"),
+        Some(folder_id)
+    );
+    assert!(state_db.name_carries().expect("read").is_empty());
+    assert_eq!(state_db.failed_depth().expect("failed"), 0);
+    assert!(device.trash_is_empty());
+    assert_eq!(device.runtime().conflict_count(), 0);
+
+    // A scan of everything finds nothing to do.
+    device.scan();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+}
+
+#[test]
+fn a_folder_moved_into_a_new_folder_on_this_device_is_one_move_in_the_cloud() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+    let folder_id = device.cloud.book().id_of("Photos");
+
+    std::fs::create_dir_all(device.local("Archive/2025")).expect("new folders");
+    std::fs::rename(device.local("Photos"), device.local("Archive/2025/Photos"))
+        .expect("local move");
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Archive/2025/Photos"))
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec![
+            "Archive/2025/Photos/2026/b.jpg",
+            "Archive/2025/Photos/a.jpg",
+            "report.txt"
+        ]
+    );
+    assert_eq!(
+        device.cloud.book().ids.get("Archive/2025/Photos"),
+        Some(&folder_id)
+    );
+    assert!(device.has_row("Archive/2025/Photos/2026/b.jpg") && device.trash_is_empty());
+}
+
+#[test]
+fn a_folder_renamed_while_the_daemon_was_stopped_is_one_move_at_the_next_start() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    let folder_id = device.cloud.book().id_of("Photos");
+
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+    );
+    assert_eq!(device.cloud.book().ids.get("Pics"), Some(&folder_id));
+    assert!(device.has_row("Pics/a.jpg") && !device.has_row("Photos/a.jpg"));
+    assert!(device.trash_is_empty());
+}
+
+/// A device with a folder of twenty synced files. The evidence for a
+/// renamed folder reads the first sixteen of them.
+fn device_with_album(sync_mode: SyncMode) -> Device {
+    let files: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|n| {
+            (
+                format!("Album/p{n:02}.jpg"),
+                format!("photo number {n}").into_bytes(),
+            )
+        })
+        .collect();
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    Device::synced(sync_mode, &files)
+}
+
+/// The files that sync, with their content, as one side holds them.
+fn synced_content(root: &Path) -> Vec<(String, Vec<u8>)> {
+    files_under(root)
+        .into_iter()
+        .filter(|file| !file.contains(".DS_Store") && !file.contains("node_modules"))
+        .map(|file| {
+            let body = std::fs::read(root.join(&file)).expect("read");
+            (file, body)
+        })
+        .collect()
+}
+
+/// Both sides hold the same files with the same content, nothing went
+/// to the trash of this device, and nothing failed. Returns the files.
+fn assert_both_sides_agree(device: &Device) -> Vec<(String, Vec<u8>)> {
+    let cloud = synced_content(&device.cloud.root);
+    assert_eq!(synced_content(&device.watch_root), cloud);
+    assert!(device.trash_is_empty(), "nothing is removed on this device");
+    assert_eq!(
+        device.runtime().state_db().failed_depth().expect("failed"),
+        0
+    );
+    cloud
+}
+
+#[test]
+fn a_file_that_changed_before_the_rename_goes_up_after_the_folder_moved() {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    // The file is past the files that the evidence reads.
+    std::fs::write(device.local("Album/p19.jpg"), b"photo number 19, edited").expect("edit");
+    std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Shots")),
+        "the folder is one move, and the edit is the one file that is sent"
+    );
+    let files = assert_both_sides_agree(&device);
+    assert_eq!(files.len(), 20);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Shots/p19.jpg")).expect("cloud"),
+        b"photo number 19, edited"
+    );
+    assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+#[test]
+fn a_file_removed_before_the_rename_leaves_the_cloud_on_its_index_row() {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    std::fs::remove_file(device.local("Album/p19.jpg")).expect("removed here");
+    std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 1, one_move("Album", "Shots")),
+        "the folder is one move, and the removed file is the one deletion"
+    );
+    let files = assert_both_sides_agree(&device);
+    assert_eq!(files.len(), 19);
+    assert!(!device.cloud.root.join("Shots/p19.jpg").exists());
+    assert!(!device.has_row("Shots/p19.jpg"));
+}
+
+#[test]
+fn a_change_or_a_removal_that_the_evidence_reads_leaves_the_folder_to_its_files() {
+    for removed in [false, true] {
+        let mut device = device_with_album(SyncMode::TwoWay);
+        let before = device.cloud.traffic();
+        if removed {
+            std::fs::remove_file(device.local("Album/p03.jpg")).expect("removed here");
+        } else {
+            std::fs::write(device.local("Album/p03.jpg"), b"photo number 3, edited").expect("edit");
+        }
+        std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+        device.start();
+        device.converge();
+
+        // What is under the new name is not what the index describes,
+        // so no folder is moved. Each file that did not change is one
+        // move of its own, as before.
+        let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+        assert!(
+            !moves.contains(&("Album".to_string(), "Shots".to_string())),
+            "{moves:?}"
+        );
+        assert_eq!(moves.len(), 19, "{moves:?}");
+        assert_eq!((uploads, downloads), (usize::from(!removed), 0));
+        let files = assert_both_sides_agree(&device);
+        assert_eq!(files.len(), if removed { 19 } else { 20 });
+        assert!(
+            files.iter().all(|(file, _)| file.starts_with("Shots/")),
+            "{files:?}"
+        );
+        assert_eq!(device.runtime().conflict_count(), 0);
+    }
+}
+
+#[test]
+fn a_file_added_to_the_renamed_folder_goes_up_after_the_move() {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+    std::fs::write(device.local("Shots/zz-new.jpg"), b"a new photo").expect("new file");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Shots"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 21);
+}
+
+#[test]
+fn a_file_added_before_the_files_that_were_synced_goes_up_after_the_move_too() {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+    // The scan of the start reaches this file before the synced ones.
+    // The deletion of the old name is planned before any of them, and
+    // it pairs the two folders.
+    std::fs::write(device.local("Shots/aa-new.jpg"), b"a new photo").expect("new file");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Shots"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 21);
+}
+
+#[test]
+fn an_upload_that_makes_the_new_folder_first_leaves_the_move_to_the_files() {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    let before = device.cloud.traffic();
+    // The folder moves into a new folder, so nothing next to its old
+    // name pairs it: the first file under the new name has to. The
+    // scan reaches a file that is new before the synced ones.
+    std::fs::create_dir(device.local("Sub")).expect("new folder");
+    std::fs::rename(device.local("Album"), device.local("Sub/Shots")).expect("local move");
+    std::fs::write(device.local("Sub/Shots/aa-new.jpg"), b"a new photo").expect("new file");
+    device.start();
+    device.converge_in_steps_of(500);
+
+    // Its upload made the folder in the cloud, so the name was taken
+    // when the move of the folder came. Nothing is replaced: each
+    // synced file is one move into the folder.
+    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, downloads), (1, 0));
+    assert_eq!(moves.len(), 20, "{moves:?}");
+    assert!(!moves.contains(&("Album".to_string(), "Sub/Shots".to_string())));
+    let files = assert_both_sides_agree(&device);
+    assert_eq!(files.len(), 21);
+    assert!(files.iter().all(|(file, _)| file.starts_with("Sub/Shots/")));
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_subfolder_that_moved_out_is_a_move_of_its_own() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    let before = device.cloud.traffic();
+    let nested_id = device.cloud.book().id_of("Photos/2026");
+    std::fs::rename(device.local("Photos/2026"), device.local("Archive2026")).expect("move out");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.start();
+    device.converge();
+
+    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, downloads), (0, 0), "no file is sent or fetched");
+    assert!(
+        moves.contains(&("Photos/2026".to_string(), "Archive2026".to_string())),
+        "{moves:?}"
+    );
+    assert_eq!(
+        device.cloud.book().ids.get("Archive2026"),
+        Some(&nested_id),
+        "the cloud folder is the same one under its new place"
+    );
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(files, vec!["Archive2026/b.jpg", "Pics/a.jpg", "report.txt"]);
+}
+
+#[test]
+fn a_new_name_that_is_taken_in_the_cloud_is_merged_file_by_file() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    // While no daemon runs, another device makes a folder with the
+    // name that this device gives its own folder.
+    std::fs::create_dir_all(device.cloud.root.join("Pics/2026")).expect("cloud folder");
+    device
+        .cloud
+        .create("Pics/other.jpg", b"a photo of another device");
+    device
+        .cloud
+        .create("Pics/2026/b.jpg", b"another second photo");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    let before = device.cloud.traffic();
+    device.start();
+    device.converge();
+
+    let (_, _, _, moves) = traffic_since(&device, &before);
+    assert!(
+        !moves.contains(&("Photos".to_string(), "Pics".to_string())),
+        "the folder of the other device is not replaced: {moves:?}"
+    );
+    let files = assert_both_sides_agree(&device);
+    assert!(
+        !files.iter().any(|(file, _)| file.starts_with("Photos/")),
+        "{files:?}"
+    );
+    // Every version is on both sides, the two files of one name too.
+    for body in [
+        b"the first photo".as_slice(),
+        b"the second photo, a longer one",
+        b"a photo of another device",
+        b"another second photo",
+    ] {
+        assert!(
+            files
+                .iter()
+                .any(|(file, held)| file.starts_with("Pics/") && held == body),
+            "{} in {files:?}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+/// The intents that wait or are in work, as (kind, path).
+fn queued(device: &Device) -> Vec<(PendingIntentKind, PathBuf)> {
+    device
+        .runtime()
+        .state_db()
+        .list_queue_intents(512)
+        .expect("queue")
+        .into_iter()
+        .map(|intent| (intent.kind, intent.path))
+        .collect()
+}
+
+#[test]
+fn a_download_that_waits_under_the_old_name_follows_the_folder() {
+    // The move of the folder is owed, and the cloud did not make it
+    // yet: the first request got no answer.
+    let mut device = device_whose_folder_move_got(MoveFault::NotMade);
+    let before = device.cloud.traffic();
+    // Another device adds a file to the folder, under the name that
+    // the folder still has in the cloud. Its download is work under
+    // the old name of the folder.
+    device.cloud.book().next_move = Some(MoveFault::NotMade);
+    device.cloud.create("Photos/c.jpg", b"a third photo");
+    let download = (PendingIntentKind::Download, device.local("Photos/c.jpg"));
+    for _ in 0..40 {
+        if queued(&device).contains(&download) {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(queued(&device).contains(&download), "{:?}", queued(&device));
+    assert!(traffic_since(&device, &before).3.is_empty(), "no move yet");
+    assert!(!device.local("Photos").exists(), "nothing came back here");
+
+    device.converge();
+
+    // The download waited for the move, found nothing under the old
+    // name, and the comparison of the folder fetched the file under
+    // the new one. No file of the folder was sent again.
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 1, 0, one_move("Photos", "Pics"))
+    );
+    let files = assert_both_sides_agree(&device);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(file, _)| file.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "Pics/c.jpg", "report.txt"]
+    );
+    assert!(files.iter().any(|(_, body)| body == b"a third photo"));
+    assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+#[test]
+fn a_file_that_the_cloud_put_back_under_the_old_name_leaves_the_rename_to_the_files() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // Another device adds a file to the folder in the moment that this
+    // device renames it. Its download is planned before the rename is
+    // seen, and makes the folder on this device again, with the file.
+    device.cloud.create("Photos/c.jpg", b"a third photo");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.converge();
+
+    // A folder that is on this device under its old name was not
+    // renamed as a whole: it is not moved. What left it goes on its
+    // own, the file as one move and the folder in it as one move, and
+    // the new file stays where the cloud put it.
+    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, downloads), (0, 1));
+    let mut moves = moves;
+    moves.sort();
+    assert_eq!(
+        moves,
+        vec![
+            ("Photos/2026".to_string(), "Pics/2026".to_string()),
+            ("Photos/a.jpg".to_string(), "Pics/a.jpg".to_string()),
+        ]
+    );
+    let files = assert_both_sides_agree(&device);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(file, _)| file.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Photos/c.jpg",
+            "Pics/2026/b.jpg",
+            "Pics/a.jpg",
+            "report.txt"
+        ]
+    );
+    assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+#[test]
+fn a_folder_with_no_id_in_the_index_is_one_move_too() {
+    // A cloud with no ids at all, as a folder on a disk is.
+    let mut on_a_disk = Device::synced_on(SyncMode::TwoWay, PHOTOS, true);
+    assert!(
+        on_a_disk.cloud.book().ids.is_empty(),
+        "this cloud gives no ids"
+    );
+    on_a_disk.start();
+    on_a_disk.converge();
+    let before = on_a_disk.cloud.traffic();
+    std::fs::rename(on_a_disk.local("Photos"), on_a_disk.local("Pics")).expect("local rename");
+    on_a_disk.converge();
+    assert_eq!(
+        traffic_since(&on_a_disk, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert_eq!(assert_both_sides_agree(&on_a_disk).len(), 3);
+
+    // A cloud with ids, where the index holds the ids of the files and
+    // none for the folder: no scan listed the folder since this device
+    // made it in the cloud.
+    let mut device = Device::new(SyncMode::TwoWay);
+    for (name, body) in PHOTOS {
+        let path = device.local(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        std::fs::write(&path, body).expect("seed");
+    }
+    device.start();
+    device.converge();
+    let state_db = device.runtime().state_db();
+    assert_eq!(
+        state_db
+            .synced_folder_id(&device.local("Photos"))
+            .expect("read"),
+        None
+    );
+    assert!(
+        state_db
+            .sync_index(&device.local("Photos/a.jpg"))
+            .expect("read")
+            .is_some_and(|row| row.remote_id.is_some())
+    );
+    device.stop();
+    let before = device.cloud.traffic();
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.start();
+    device.converge();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    // The next scan that lists the folder records its id.
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    device.scan();
+    let folder_id = device.cloud.book().id_of("Pics");
+    assert_eq!(
+        device
+            .runtime()
+            .state_db()
+            .synced_folder_id(&device.local("Pics"))
+            .expect("read"),
+        Some(folder_id)
+    );
+}
+
+#[test]
+fn a_folder_renamed_to_a_name_that_is_out_of_sync_is_no_move() {
+    // An ignore rule hides the new name.
+    let mut ignored = Device::synced(SyncMode::TwoWay, PHOTOS);
+    ignored.start();
+    ignored.converge();
+    let before = ignored.cloud.traffic();
+    std::fs::rename(ignored.local("Photos"), ignored.local("node_modules")).expect("rename");
+    ignored.converge();
+    let (uploads, downloads, _, moves) = traffic_since(&ignored, &before);
+    assert_eq!((uploads, downloads, moves), (0, 0, Vec::new()));
+    assert!(ignored.local("node_modules/2026/b.jpg").exists() && ignored.trash_is_empty());
+    // As for every folder that leaves sync: its files leave the cloud,
+    // each on its index row.
+    assert_eq!(files_under(&ignored.cloud.root), vec!["report.txt"]);
+
+    // The new place is on a disk that is mounted inside the root.
+    let mut mounted = Device::synced(SyncMode::TwoWay, PHOTOS);
+    std::fs::create_dir(mounted.local("Disk")).expect("the mount point");
+    mounted.start();
+    let disk = mounted.local("Disk");
+    mounted
+        .running()
+        .runtime
+        .volumes
+        .as_mut()
+        .expect("volumes")
+        .pretend_outside(&disk);
+    mounted.converge();
+    let before = mounted.cloud.traffic();
+    std::fs::rename(mounted.local("Photos"), mounted.local("Disk/Photos")).expect("move");
+    mounted.converge();
+    let (uploads, downloads, _, moves) = traffic_since(&mounted, &before);
+    assert_eq!((uploads, downloads, moves), (0, 0, Vec::new()));
+    assert!(mounted.local("Disk/Photos/a.jpg").exists() && mounted.trash_is_empty());
+    assert_eq!(files_under(&mounted.cloud.root), vec!["report.txt"]);
+}
+
+#[test]
+fn a_disk_that_holds_a_copy_of_the_folder_is_not_its_new_name() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    // The user copies the folder to a disk, with the times of its
+    // files, mounts the disk next to the folder, and removes the
+    // folder. What is on the disk is the files of the index, at the
+    // same places.
+    for (name, _) in PHOTOS
+        .iter()
+        .filter(|(name, _)| name.starts_with("Photos/"))
+    {
+        let (from, to) = (
+            device.local(name),
+            device.local(&name.replacen("Photos", "MyDisk", 1)),
+        );
+        std::fs::create_dir_all(to.parent().expect("parent")).expect("folders");
+        std::fs::copy(&from, &to).expect("copy");
+        let modified = std::fs::metadata(&from)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        std::fs::File::options()
+            .write(true)
+            .open(&to)
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time of the copy");
+    }
+    std::fs::remove_dir_all(device.local("Photos")).expect("removed here");
+    device.start();
+    let disk = device.local("MyDisk");
+    device
+        .running()
+        .runtime
+        .volumes
+        .as_mut()
+        .expect("volumes")
+        .pretend_outside(&disk);
+    let before = device.cloud.traffic();
+    device.converge();
+
+    // A disk is no folder of the synced folder: the cloud folder does
+    // not get its name. The folder left this device, as a removal.
+    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, downloads, moves), (0, 0, Vec::new()));
+    assert_eq!(files_under(&device.cloud.root), vec!["report.txt"]);
+    assert!(device.local("MyDisk/2026/b.jpg").exists() && device.trash_is_empty());
+}
+
+/// A device that renamed its folder, ticked until the daemon asked the
+/// cloud for the move of the folder and got `fault` for an answer.
+fn device_whose_folder_move_got(fault: MoveFault) -> Device {
+    device_whose_folder_move_got_on(fault, false)
+}
+
+/// The same, on a cloud with ids or on one with none.
+fn device_whose_folder_move_got_on(fault: MoveFault, without_ids: bool) -> Device {
+    let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, without_ids);
+    device.start();
+    device.converge();
+    device.cloud.book().next_move = Some(fault);
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    for _ in 0..40 {
+        if device.cloud.book().next_move.is_none() {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(
+        device.cloud.book().next_move.is_none(),
+        "the daemon asked for the move"
+    );
+    // The plan of the move is in the state database, and the index
+    // rows are where they were.
+    assert_eq!(
+        device.runtime().state_db().name_carries().expect("read"),
+        vec![crate::state_db::NameCarry {
+            new: device.local("Pics"),
+            rows_at: device.local("Photos"),
+            cloud_at: device.local("Photos"),
+        }]
+    );
+    assert!(device.has_row("Photos/a.jpg") && !device.has_row("Pics/a.jpg"));
+    device
+}
+
+#[test]
+fn a_daemon_that_stops_before_the_move_is_made_makes_it_after_the_restart() {
+    let mut device = device_whose_folder_move_got(MoveFault::NotMade);
+    let before = device.cloud.traffic();
+    assert!(before.3.is_empty(), "nothing moved in the cloud");
+    device.stop();
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    assert!(device.has_row("Pics/a.jpg") && !device.has_row("Photos/a.jpg"));
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_daemon_that_stops_after_the_cloud_made_the_move_compares_the_files_and_sends_none() {
+    // A cloud with ids has the move in its feed, and the index rows
+    // follow the folder. A cloud with none says nothing, and the files
+    // under the new name are compared. The end is the same.
+    for without_ids in [false, true] {
+        // The cloud made the move, and the daemon died before it knew:
+        // the index rows are still under the old name.
+        let mut device =
+            device_whose_folder_move_got_on(MoveFault::MadeAndTheAnswerLost, without_ids);
+        assert_eq!(
+            files_under(&device.cloud.root),
+            vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+        );
+        let before = device.cloud.traffic();
+        device.stop();
+        device.start();
+        device.converge();
+
+        // The rows of the old name were no evidence for a deletion
+        // under the new one, and nothing moves a second time.
+        assert_eq!(
+            traffic_since(&device, &before),
+            (0, 0, 0, Vec::new()),
+            "no file is sent, fetched, or removed, and no second move is made \
+             (a cloud without ids: {without_ids})"
+        );
+        assert_eq!(assert_both_sides_agree(&device).len(), 3);
+        assert!(device.has_row("Pics/a.jpg") && device.has_row("Pics/2026/b.jpg"));
+        let state_db = device.runtime().state_db();
+        assert!(
+            !state_db
+                .sync_index_has_rows_under(&device.local("Photos"))
+                .expect("read")
+        );
+        assert!(state_db.name_carries().expect("read").is_empty());
+        assert_eq!(device.runtime().conflict_count(), 0);
+
+        device.scan();
+        assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+    }
+}
+
+#[test]
+fn the_comparison_of_the_folder_is_queued_in_the_write_that_withdraws_its_files() {
+    let (mut device, before) = device_whose_album_move_waits();
+    for _ in 0..40 {
+        if !traffic_since(&device, &before).3.is_empty() {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert_eq!(
+        traffic_since(&device, &before).3,
+        one_move("Album", "Shots")
+    );
+
+    // The tick that recorded the move: the files of the folder no
+    // longer wait one by one, and the comparison that stands for them
+    // is in the queue.
+    let queue: Vec<(PendingIntentKind, PathBuf)> = device
+        .runtime()
+        .state_db()
+        .list_queue_intents(256)
+        .expect("queue")
+        .into_iter()
+        .map(|intent| (intent.kind, intent.path))
+        .collect();
+    assert!(
+        queue.contains(&(PendingIntentKind::ReconcileSubtree, device.local("Shots"))),
+        "{queue:?}"
+    );
+    assert!(
+        !queue.iter().any(|(kind, path)| {
+            *kind != PendingIntentKind::ReconcileSubtree
+                && (path.starts_with(device.local("Shots"))
+                    || path.starts_with(device.local("Album")))
+        }),
+        "{queue:?}"
+    );
+    assert!(
+        !device.cloud.root.join("Shots/zz-new.jpg").exists(),
+        "the new file is not in the cloud yet"
+    );
+
+    // The daemon dies here. The comparison is still made.
+    device.stop();
+    device.start();
+    device.converge();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Shots"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 21);
+}
+
+/// A device whose album was renamed, with one new file in it, while no
+/// daemon ran. The daemon is started and has asked the cloud for the
+/// move of the folder one time, with no answer: the move is owed, and
+/// the rename waits in the queue file by file. Returns the device and
+/// what the cloud was asked before the start.
+fn device_whose_album_move_waits() -> (Device, Traffic) {
+    let mut device = device_with_album(SyncMode::TwoWay);
+    std::fs::rename(device.local("Album"), device.local("Shots")).expect("local rename");
+    std::fs::write(device.local("Shots/zz-new.jpg"), b"a new photo").expect("new file");
+    let before = device.cloud.traffic();
+    device.cloud.book().next_move = Some(MoveFault::NotMade);
+    device.start();
+    for _ in 0..40 {
+        if device.cloud.book().next_move.is_none() {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert!(device.cloud.book().next_move.is_none());
+    assert_eq!(
+        device.runtime().state_db().name_carries().expect("read"),
+        vec![crate::state_db::NameCarry {
+            new: device.local("Shots"),
+            rows_at: device.local("Album"),
+            cloud_at: device.local("Album"),
+        }]
+    );
+    // A deletion of the old name, and an upload for each file under
+    // the new one.
+    let waiting = queued(&device);
+    assert!(waiting.contains(&(PendingIntentKind::Delete, device.local("Album"))));
+    assert_eq!(
+        waiting
+            .iter()
+            .filter(|(kind, path)| *kind == PendingIntentKind::Upload
+                && path.starts_with(device.local("Shots")))
+            .count(),
+        21,
+        "{waiting:?}"
+    );
+    (device, before)
+}
+
+#[test]
+fn a_move_whose_record_is_not_saved_is_not_half_recorded() {
+    // How many ticks a daemon needs from there to make the move.
+    let (mut first, before) = device_whose_album_move_waits();
+    let mut ticks_to_the_move = 0;
+    while traffic_since(&first, &before).3.is_empty() {
+        first.tick(1_000);
+        ticks_to_the_move += 1;
+        assert!(ticks_to_the_move < 40, "the move is made");
+    }
+
+    let (mut device, before) = device_whose_album_move_waits();
+    for _ in 1..ticks_to_the_move {
+        device.tick(1_000);
+    }
+    assert!(traffic_since(&device, &before).3.is_empty());
+    let waiting = queued(&device);
+
+    // The tick that makes the move cannot save what it wrote, as on a
+    // full drive, and the daemon dies. The cloud made the move.
+    device.deliver_local_tree_changes();
+    device.now_ms += 1_000;
+    let now = timestamp_ms(device.now_ms);
+    let running = device.running();
+    running.clock.advance(Duration::from_millis(1_000));
+    running
+        .runtime
+        .state_db_mut()
+        .begin_batch()
+        .expect("the batch of the tick");
+    running
+        .runtime
+        .state_db_mut()
+        .fail_the_commit_of_the_open_batch();
+    let outcome = running
+        .runtime
+        .tick_with_inputs(now, ThrottleInputs::default());
+    assert!(matches!(outcome, Err(DaemonRuntimeError::TickNotSaved(_))));
+    assert_eq!(
+        traffic_since(&device, &before).3,
+        one_move("Album", "Shots")
+    );
+
+    // The index rows, the withdrawal of the waiting work, and the
+    // comparison that stands for it are one write, and none of it is
+    // there: the rows are under the old name, each intent still waits,
+    // no comparison of the folder is queued, and the move is still
+    // owed.
+    assert!(device.has_row("Album/p00.jpg") && !device.has_row("Shots/p00.jpg"));
+    let in_one_order = |mut intents: Vec<(PendingIntentKind, PathBuf)>| {
+        intents.sort_by_key(|(kind, path)| (path.clone(), format!("{kind:?}")));
+        intents
+    };
+    assert_eq!(in_one_order(queued(&device)), in_one_order(waiting));
+    assert_eq!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .len(),
+        1
+    );
+    device.stop();
+
+    // After the start, the rows of the old name are no evidence for a
+    // deletion under the new one. No second move is made, and the new
+    // file is the one file that is sent.
+    device.start();
+    device.converge();
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Shots"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 21);
+    assert!(device.has_row("Shots/p00.jpg") && device.has_row("Shots/p19.jpg"));
+    let state_db = device.runtime().state_db();
+    assert!(
+        !state_db
+            .sync_index_has_rows_under(&device.local("Album"))
+            .expect("read")
+    );
+    assert!(state_db.name_carries().expect("read").is_empty());
+}
+
+#[test]
+fn push_only_moves_the_cloud_folder_and_pull_only_sends_nothing() {
+    let mut push = device_with_photos(SyncMode::PushOnly);
+    push.start();
+    push.converge();
+    let before = push.cloud.traffic();
+    std::fs::rename(push.local("Photos"), push.local("Pics")).expect("local rename");
+    push.converge();
+    assert_eq!(
+        traffic_since(&push, &before),
+        (0, 0, 0, one_move("Photos", "Pics")),
+        "the mirror follows with one move, and sends no file again"
+    );
+    assert_eq!(
+        files_under(&push.cloud.root),
+        vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+    );
+
+    let mut pull = device_with_photos(SyncMode::PullOnly);
+    pull.start();
+    pull.converge();
+    let before = pull.cloud.traffic();
+    std::fs::rename(pull.local("Photos"), pull.local("Pics")).expect("local rename");
+    pull.converge();
+    let (uploads, _, deletes, moves) = traffic_since(&pull, &before);
+    assert_eq!((uploads, deletes, moves), (0, 0, Vec::new()));
+    assert_eq!(
+        files_under(&pull.cloud.root),
+        vec!["Photos/2026/b.jpg", "Photos/a.jpg", "report.txt"],
+        "the cloud is the source, and is not changed"
+    );
+    // The mirror puts the folder back under the name of the cloud.
+    assert_eq!(
+        synced_content(&pull.watch_root),
+        synced_content(&pull.cloud.root)
+    );
+}
+
+#[test]
+fn push_only_moves_a_folder_that_went_into_another_folder_as_one() {
+    // Nothing next to the old name pairs this folder: the first file
+    // under the new name does, at the upload gate. The planner of a
+    // mirror asks the cloud nothing before that.
+    let mut push = device_with_photos(SyncMode::PushOnly);
+    push.start();
+    push.converge();
+    let before = push.cloud.traffic();
+    std::fs::create_dir(push.local("Archive")).expect("new folder");
+    std::fs::rename(push.local("Photos"), push.local("Archive/Photos")).expect("local move");
+    push.converge();
+
+    assert_eq!(
+        traffic_since(&push, &before),
+        (0, 0, 0, one_move("Photos", "Archive/Photos"))
+    );
+    assert_eq!(
+        files_under(&push.cloud.root),
+        vec![
+            "Archive/Photos/2026/b.jpg",
+            "Archive/Photos/a.jpg",
+            "report.txt"
+        ]
+    );
+}
+
+#[test]
+fn a_folder_that_the_cloud_removed_before_the_move_is_sent_keeps_its_files() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // Another device removes the folder in the moment that this device
+    // renames it.
+    device.cloud.remove("Photos/a.jpg");
+    device.cloud.remove("Photos/2026/b.jpg");
+    std::fs::remove_dir_all(device.cloud.root.join("Photos")).expect("cloud folder");
+    device.cloud.book().forget("Photos");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.converge();
+
+    // A rename is no deletion: the files stay on this device, under
+    // their new name, and go back to the cloud. No move was made, and
+    // nothing was removed for it.
+    assert_eq!(traffic_since(&device, &before), (2, 0, 0, Vec::new()));
+    let state_db = device.runtime().state_db();
+    assert!(state_db.name_carries().expect("read").is_empty());
+    assert!(
+        !state_db
+            .sync_index_has_rows_under(&device.local("Photos"))
+            .expect("read"),
+        "no row stays for the name that both sides lost"
+    );
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(files, vec!["Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]);
+    assert_eq!(device.runtime().conflict_count(), 0);
+}
+
+#[test]
+fn a_folder_of_files_with_one_content_is_one_move() {
+    // Twenty empty files and two that are the same: the content of a
+    // file says nothing about which file it is. Its place does.
+    let mut files: Vec<(String, &[u8])> = (0..20)
+        .map(|n| (format!("Proj/pkg{n:02}/__init__.py"), b"".as_slice()))
+        .collect();
+    files.push(("Proj/LICENSE".to_string(), b"the same text"));
+    files.push(("Proj/docs/LICENSE".to_string(), b"the same text"));
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), *body))
+        .collect();
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    let before = device.cloud.traffic();
+    std::fs::rename(device.local("Proj"), device.local("Project")).expect("local rename");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("Proj", "Project"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 22);
+}
+
+#[test]
+fn a_package_among_many_with_one_empty_file_moves_as_one_folder() {
+    // Twenty folders, each with an empty file of one name. The empty
+    // file is the first of its folder that the scan reaches, and what
+    // it holds says nothing about which folder it is in. Its place
+    // does, among the folders that left this device.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for number in 0..20 {
+        files.push((format!("pkg{number:02}/__init__.py"), Vec::new()));
+        files.push((
+            format!("pkg{number:02}/module.py"),
+            format!("the code of package {number}").into_bytes(),
+        ));
+    }
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    let mut device = Device::synced(SyncMode::TwoWay, &files);
+    let before = device.cloud.traffic();
+    std::fs::create_dir(device.local("archive")).expect("new folder");
+    std::fs::rename(device.local("pkg19"), device.local("archive/pkg19")).expect("local move");
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("pkg19", "archive/pkg19"))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 40);
+}
+
+#[test]
+fn a_copy_of_a_file_made_elsewhere_takes_nothing_from_the_renamed_folder() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    let before = device.cloud.traffic();
+    let object_of_the_file = device.cloud.book().id_of("Photos/a.jpg");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    std::fs::create_dir(device.local("Other")).expect("folder");
+    std::fs::copy(device.local("Pics/a.jpg"), device.local("Other/a.jpg")).expect("copy");
+    device.start();
+    device.converge();
+
+    // The folder is one move with both of its files, and the copy is
+    // the one file that is sent. The cloud object of the file is still
+    // the file of the folder: the copy did not take it.
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Photos", "Pics"))
+    );
+    assert_eq!(
+        device.cloud.book().ids.get("Pics/a.jpg"),
+        Some(&object_of_the_file)
+    );
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(
+        files,
+        vec!["Other/a.jpg", "Pics/2026/b.jpg", "Pics/a.jpg", "report.txt"]
+    );
+    assert!(device.has_row("Pics/a.jpg") && device.has_row("Other/a.jpg"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_name_that_the_cloud_cannot_hold_is_no_move_and_holds_nothing_back() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // A backslash is a name on this device and no name of a sync path.
+    std::fs::rename(device.local("Photos"), device.local("Pics\\2026")).expect("local rename");
+    device.converge();
+
+    let (uploads, _, _, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, moves), (0, Vec::new()));
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .is_empty(),
+        "no move is owed that no intent could make"
+    );
+    assert!(device.local("Pics\\2026/a.jpg").exists() && device.trash_is_empty());
+
+    // The old name is free for the user: a file under it syncs.
+    std::fs::create_dir(device.local("Photos")).expect("folder");
+    std::fs::write(device.local("Photos/new.jpg"), b"a new photo").expect("new file");
+    device.converge();
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Photos/new.jpg")).expect("cloud"),
+        b"a new photo"
+    );
 }
