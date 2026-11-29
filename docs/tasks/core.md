@@ -581,32 +581,24 @@ a task costs a user.
       daemon in that time loses it, and a rename of that folder made
       while the daemon is stopped is applied file by file, by the ids
       of its files, with no transfer.
-- [ ] P-25 Two devices that make the same new Google Drive folder at
-      the same moment make it twice. A first contact looks for the
-      folder and then creates it, and Drive lets two folders in one
-      place have one name. Each device then syncs with its own folder,
-      and neither sees the files of the other. That holds for two
-      fresh profiles on one path since the first contact exists. Since
-      2026-11-29 a cloud folder path that the user sets for a profile,
-      and that names no folder, is a first contact too, so two devices
-      that get the same new path in the same second reach it. A look
-      for a second folder of that name after the create, as P-22 asks
-      for a file, could merge the two. Read from the code; no run
-      showed it.
-- [ ] P-41 The cloud root is made twice when two devices make it at
-      the same moment. Two devices that answer `recreate` in the same
-      moment, or that reach a new cloud folder path together, both
-      find no folder and both make one. A folder that an upload makes
-      on its way leaves a record, and the device whose folder Google
-      Drive made later merges it into the first one (`data-flow.md`
-      §The check after a Google Drive create). The cloud root is made
-      with no such record. Each device adopts its own folder, the path
-      then names the folder that Drive made first, and the other
-      device holds with a `root-replaced` question. Nothing is lost.
-      To close it: give the create of the root a record, and let the
-      device of the later folder take the first one as its root when
-      its own folder is empty. Reasoned from the code, 2026-11-29; no
-      run showed it.
+- [ ] P-25 Two devices that make the same new cloud root folder in
+      Google Drive at the same moment make it twice. A first contact
+      looks for the folder and then creates it, and Drive lets two
+      folders in one place have one name. That holds for two fresh
+      profiles on one path, for a cloud folder path that the user sets
+      and that names no folder, and for two devices that answer
+      `recreate` in the same moment. Since 2026-11-29 a folder that an
+      upload makes on its way leaves a record, and the device whose
+      folder Drive made later merges it into the first one
+      (`data-flow.md` §The check after a Google Drive create). The
+      cloud root is made with no such record. What happens now: each
+      device adopts its own folder, the path names the one that Drive
+      made first on every device, and the device of the later one
+      holds with a `root-replaced` question. Nothing is mirrored and
+      nothing is lost. To close it: give the create of the root a
+      record, and let the device of the later folder take the first
+      one as its root when its own folder is empty. Read from the
+      code; no run showed it.
 - [ ] P-42 What the check after a Google Drive create does not reach.
       In each case two objects of one name stay, the name stands for
       the one that Drive made first, and a listing asks about the name
@@ -649,12 +641,6 @@ a task costs a user.
         a second after its create. The name then stands for the first
         object, the device takes its content, and the newer save is
         in the other object, which the listing asks about.
-      - The check goes by the time that Google Drive gives an object.
-        Whether a file that goes up in chunks gets that time when its
-        last chunk lands, or when its session opens, is not measured
-        yet: the sign-in of the test account had ended. If it is the
-        time of the session, a large file can be the first one by its
-        time and land last, after the check of the other device ended.
       Found while the check was built, 2026-11-29.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
