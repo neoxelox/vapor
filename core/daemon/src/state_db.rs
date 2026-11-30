@@ -2286,6 +2286,13 @@ impl DurableStateDb {
         transaction.execute("DELETE FROM sync_folders", [])?;
         transaction.execute("DELETE FROM name_carries", [])?;
         transaction.execute("DELETE FROM name_aliases", [])?;
+        // The records of uploads that had no outcome name objects of
+        // the pair of folders before.
+        let prefix = constants::state::UPLOAD_RECORD_KEY_PREFIX;
+        transaction.execute(
+            "DELETE FROM state_entries WHERE key >= ?1 AND key < ?2",
+            params![prefix, key_after_prefix(prefix)],
+        )?;
         transaction.commit()?;
         Ok(rows)
     }

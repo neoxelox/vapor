@@ -10770,6 +10770,20 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_that_takes_another_folder_forgets_the_records_of_its_uploads() {
+        let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"lost",
+            timestamp_ms(1),
+        );
+        fixture.state_db.forget_the_sync_index().expect("forget");
+        assert!(upload_record(&fixture.state_db, &local).is_none());
+    }
+
+    #[test]
     fn a_path_with_a_line_break_gets_no_record() {
         let (mut fixture, _noted, _local) = fixture_with_the_same_content_on_both_sides(None);
         let path = fixture.local_root.join("two\nlines.txt");
