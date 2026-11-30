@@ -126,6 +126,9 @@ decides the order; this is the order by what a user loses.
   after the merge with the top-level values), L1-16 (the command does
   not say when a limit changes nothing), `core.md` E-89 (two provider
   tests fail when Tier 1 runs as root in the Linux container).
+- Left by the limit ranges of `vapor config set` (2026-11-30):
+  `core.md` E-110 (two rules between two limits warn about a file
+  that every command accepts).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
@@ -226,9 +229,8 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 
 Status: pending.
 
-- `cli.md` L5-2, L5-3, and L5-6: headless / server ergonomics
-  (Docker recipe, deployment recipes, the note of `vapor config set
-  userActivity` over SSH).
+- `cli.md` L5-2 and L5-3: headless / server ergonomics (Docker
+  recipe, deployment recipes).
 - `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
   with the app onboarding (`macos.md` O-1).
 

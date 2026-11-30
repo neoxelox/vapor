@@ -55,6 +55,22 @@ impl NativeIdleNotifier {
     pub fn has_input_signal(&self) -> bool {
         false
     }
+
+    /// Whether the daemon of the installed service reads keyboard and
+    /// pointer input: not yet on Linux.
+    pub fn installed_daemon_reads_input() -> bool {
+        false
+    }
+
+    /// A notifier with or without a graphical session, whatever this
+    /// process has.
+    #[cfg(test)]
+    pub(crate) fn with_session(gui_session: bool, user_activity: Arc<SharedUserActivity>) -> Self {
+        Self {
+            gui_session,
+            user_activity,
+        }
+    }
 }
 
 impl IdleNotifier for NativeIdleNotifier {
@@ -75,10 +91,10 @@ mod tests {
     use crate::idle::UserActivitySetting;
 
     fn notifier(gui_session: bool, setting: UserActivitySetting) -> NativeIdleNotifier {
-        NativeIdleNotifier {
+        NativeIdleNotifier::with_session(
             gui_session,
-            user_activity: Arc::new(SharedUserActivity::for_host(setting, false)),
-        }
+            Arc::new(SharedUserActivity::for_host(setting, false)),
+        )
     }
 
     #[test]

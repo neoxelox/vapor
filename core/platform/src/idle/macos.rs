@@ -58,6 +58,24 @@ impl NativeIdleNotifier {
     pub fn has_input_signal(&self) -> bool {
         self.gui_session
     }
+
+    /// Whether the daemon of the installed service reads keyboard and
+    /// pointer input. Its LaunchAgent runs in the login session of the
+    /// user (`gui/<uid>`), where the HID clock answers, whatever session
+    /// the asking process has (a shell over SSH has none).
+    pub fn installed_daemon_reads_input() -> bool {
+        true
+    }
+
+    /// A notifier with or without a window-server session, whatever
+    /// this process has.
+    #[cfg(test)]
+    pub(crate) fn with_session(gui_session: bool, user_activity: Arc<SharedUserActivity>) -> Self {
+        Self {
+            gui_session,
+            user_activity,
+        }
+    }
 }
 
 impl IdleNotifier for NativeIdleNotifier {
@@ -100,10 +118,7 @@ mod tests {
             UserActivitySetting::Always,
             false,
         ));
-        let headless = NativeIdleNotifier {
-            gui_session: false,
-            user_activity: shared.clone(),
-        };
+        let headless = NativeIdleNotifier::with_session(false, shared.clone());
         assert!(!headless.has_input_signal());
         assert_eq!(headless.idle_for(), Duration::ZERO);
         shared.set(UserActivitySetting::Never);
@@ -114,16 +129,20 @@ mod tests {
         if !gui_session_available() {
             return;
         }
-        let desktop = NativeIdleNotifier {
-            gui_session: true,
-            user_activity: Arc::new(SharedUserActivity::for_host(
+        let desktop = NativeIdleNotifier::with_session(
+            true,
+            Arc::new(SharedUserActivity::for_host(
                 UserActivitySetting::Never,
                 true,
             )),
-        };
+        );
         assert!(desktop.has_input_signal());
-        assert!(
-            desktop.idle_for() < AlwaysIdleNotifier::IDLE_FOR,
+        // The HID clock gives fractions of a second, never the exact
+        // reading that `never` gives; any other length is a real one,
+        // a weekend with no input included.
+        assert_ne!(
+            desktop.idle_for(),
+            AlwaysIdleNotifier::IDLE_FOR,
             "`never` does not replace the HID clock"
         );
     }

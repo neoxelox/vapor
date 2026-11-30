@@ -287,8 +287,9 @@ and from the same ranges, for a dotted key (`resourceLimits.cpuPercent
 0`), a whole group, and a group inside `vapor config set profiles`. A
 value outside its range that an edit by hand puts in the file reaches
 the daemon all the same: the daemon uses the nearest value inside the
-range and logs a warning that names the key, each time it reads the
-file. A running daemon applies new limits within a
+range and logs a warning that names the key, each time it works out
+the limits (at start, and when `resourceLimits`, `idleBoost`, or
+`profiles` change). A running daemon applies new limits within a
 few seconds while the profile runs: it starts no profile again for
 them. `vapor profiles list` shows the limits that a profile sets, and
 with `--json` each profile has `resourceLimits` and `idleBoost` with
@@ -361,12 +362,14 @@ file there.
 
 ### `userActivity`
 
-Who counts as someone at the device when it gives no keyboard and
-pointer signal: a Mac reached over SSH or run by a CI agent, with no
-window-server session, and every Linux and Windows device until Vapor
-reads their input. A Mac in a login session reads its own keyboard and
-pointer, and there the key changes nothing; `vapor config set` says so
-on such a device, and the daemon logs it. Default `auto`.
+Who counts as someone at the device when the daemon gives no keyboard
+and pointer signal: every Linux device, where Vapor reads no idle time
+yet, and a daemon on a Mac that runs with no window-server session
+(`vapor run` over SSH, a CI agent). The daemon of the installed service
+on a Mac runs in your login session and reads the keyboard and
+pointer, so there the key changes nothing; `vapor config set` says so
+on a Mac, and the daemon logs it. Windows reads no input yet, and the
+key changes nothing there either. Default `auto`.
 
 - `auto`: what the device reads without a signal. A device with no
   desktop counts nobody; a Linux desktop counts someone.
@@ -377,7 +380,7 @@ on such a device, and the daemon logs it. Default `auto`.
   own conditions.
 
 A running daemon applies a change within a few seconds. The daemon
-logs the setting and what it does on this device at start and at each
+logs what the setting does on this device at start and at each
 change. With `VAPOR_THROTTLE_INPUTS` set, the device's own readings are
 not used, and neither is this key.
 

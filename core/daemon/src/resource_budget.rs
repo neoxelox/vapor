@@ -461,7 +461,11 @@ impl ResourceBudget {
                     } else {
                         1.0
                     };
-                    let elapsed_equiv = self.config.ramp_up.mul_f64(fraction);
+                    // A ramp of many years has no instant this far back;
+                    // the climb then starts again from now.
+                    let elapsed_equiv =
+                        Duration::try_from_secs_f64(self.config.ramp_up.as_secs_f64() * fraction)
+                            .unwrap_or(self.config.ramp_up);
                     self.state = BoostState::RampingUp {
                         started: now_inst.checked_sub(elapsed_equiv).unwrap_or(now_inst),
                     };
@@ -689,6 +693,36 @@ mod tests {
             resolved.boost_memory_percent, resolved.memory_percent,
             "a boost ceiling below its base counts as the base"
         );
+    }
+
+    /// The longest ramp that a command takes is `u64::MAX` seconds. A
+    /// boost that resumes its climb on such a ramp keeps the daemon up.
+    #[test]
+    fn the_longest_ramp_resumes_its_climb_without_a_panic() {
+        let mut config = VaporConfig::default();
+        config.resource_limits.cpu_percent = 50;
+        config.idle_boost.cpu_percent = 50;
+        config.idle_boost.ramp_up_seconds = u64::MAX;
+        let mut budget = ResourceBudget::new(EffectiveBudgetConfig::resolve(&config));
+        let busy = ThrottleInputs {
+            system_cpu_load_percent: 95,
+            ..idle_inputs()
+        };
+        let t0 = Instant::now();
+        budget.tick(ThrottleState::Idle, &idle_inputs(), long_idle(), t0);
+        budget.tick(
+            ThrottleState::Idle,
+            &busy,
+            long_idle(),
+            t0 + Duration::from_secs(1),
+        );
+        let ceilings = budget.tick(
+            ThrottleState::Idle,
+            &idle_inputs(),
+            long_idle(),
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(ceilings.boost_state, "ramping-up");
     }
 
     #[test]

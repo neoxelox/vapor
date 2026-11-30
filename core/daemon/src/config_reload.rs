@@ -8,9 +8,9 @@
 //! `constants::config::LIVE_RELOAD_KEYS`, and the multi-profile runtime
 //! applies them within one poll interval of the file changing. So is
 //! the profile set: a profile that joins is composed and one that
-//! leaves ends. The roots, the provider, and the sync direction of a
-//! profile that runs reshape its pipeline; a change to one of those is
-//! reported in status as `restartRequired` until the daemon restarts.
+//! leaves ends, and a profile whose roots, provider, or sync direction
+//! changed ends and is composed again. Only `deviceId` waits for a
+//! restart, and status reports it as `restartRequired` until then.
 //!
 //! The poll is one `stat` per second. A file that does not parse is
 //! reported and left alone: the daemon keeps the configuration it last

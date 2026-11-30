@@ -54,6 +54,10 @@ impl NativePlatformMetricsSampler {
     /// The sampler of this host, whose user presence follows the
     /// `userActivity` setting where the host gives no input signal.
     pub fn for_current_host_with(user_activity: Arc<SharedUserActivity>) -> Self {
+        Self::with_idle(NativeIdleNotifier::for_current_host_with(user_activity))
+    }
+
+    fn with_idle(idle: NativeIdleNotifier) -> Self {
         // SAFETY: `sysconf` with a valid name has no preconditions.
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         // SAFETY: as above.
@@ -65,7 +69,7 @@ impl NativePlatformMetricsSampler {
             clock_ticks_per_second: u64::try_from(ticks).unwrap_or(100).max(1),
             page_bytes: u64::try_from(page).unwrap_or(4096).max(1),
             device_memory_bytes: device_memory_bytes(),
-            idle: NativeIdleNotifier::for_current_host_with(user_activity),
+            idle,
             state: Mutex::new(SampleState {
                 sampled_at: None,
                 cpu_ticks: None,
@@ -309,6 +313,29 @@ fn read_millidegrees(path: &std::path::Path) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User presence follows the shared setting on every Linux host,
+    /// with a graphical session or without one.
+    #[test]
+    fn user_presence_follows_the_setting() {
+        use crate::idle::UserActivitySetting;
+        for (gui_session, setting, present) in [
+            (false, UserActivitySetting::Auto, false),
+            (true, UserActivitySetting::Auto, true),
+            (false, UserActivitySetting::Always, true),
+            (true, UserActivitySetting::Never, false),
+        ] {
+            let shared = Arc::new(SharedUserActivity::for_host(setting, false));
+            let sampler = NativePlatformMetricsSampler::with_idle(
+                NativeIdleNotifier::with_session(gui_session, shared),
+            );
+            assert_eq!(
+                sampler.sample().user_active,
+                present,
+                "{setting:?} with a session {gui_session}"
+            );
+        }
+    }
 
     #[test]
     fn proc_stat_cpu_line_folds_into_the_shared_slots() {

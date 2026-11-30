@@ -322,14 +322,27 @@ impl LimitRange {
     pub fn accepts(self, value: &serde_json::Value) -> bool {
         value.is_null() || value.as_u64().is_some_and(|number| self.contains(number))
     }
+
+    /// The number that a command line gives for a field of this range,
+    /// or `None` when it is no whole number inside it. Every command
+    /// reads a typed limit with this one parser.
+    pub fn parse(self, raw: &str) -> Option<u64> {
+        raw.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|number| self.contains(*number))
+    }
 }
 
 /// The refusal of a limit value, in the same words for every command.
 /// `name` is the field as the command names it (an option, a dotted
-/// key), `takes` what it takes, `null_does` what `null` does there, and
-/// `got` the value that was given.
-pub fn limit_refusal(name: &str, takes: &str, null_does: &str, got: &str) -> String {
-    format!("{name} takes {takes}, or `null` {null_does}; got '{got}'")
+/// key), `takes` what it takes, `null_does` what `null` does there when
+/// it is accepted, and `got` the value that was given.
+pub fn limit_refusal(name: &str, takes: &str, null_does: Option<&str>, got: &str) -> String {
+    match null_does {
+        Some(null_does) => format!("{name} takes {takes}, or `null` {null_does}; got '{got}'"),
+        None => format!("{name} takes {takes}; got '{got}'"),
+    }
 }
 
 /// What `null` does to a field of a top-level group.
@@ -339,27 +352,23 @@ pub const NULL_FOLLOWS_THE_GLOBAL_VALUE: &str = "to follow the global value";
 
 /// The refusal of the first field of a `resourceLimits` or `idleBoost`
 /// group whose value is outside its range, with the field named as
-/// `prefix.field`; `None` when every limit of the group is in range.
-/// Other fields, and a value that is no object, are left to the type
-/// check.
+/// `prefix.field` and the value as JSON; `None` when every limit of the
+/// group is in range. Other fields, and a value that is no object, are
+/// left to the type check.
 pub fn group_limit_refusal(
     group: &str,
     prefix: &str,
     fields: &serde_json::Value,
-    null_does: &str,
+    null_does: Option<&str>,
 ) -> Option<String> {
     fields.as_object()?.iter().find_map(|(field, value)| {
         let range = LimitRange::of(group, field)?;
         (!range.accepts(value)).then(|| {
-            let got = match value {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
             limit_refusal(
                 &format!("{prefix}.{field}"),
                 &range.describe(),
                 null_does,
-                &got,
+                &value.to_string(),
             )
         })
     })
@@ -933,7 +942,7 @@ mod tests {
                 keys::KEY_IDLE_BOOST,
                 "profiles[2].idleBoost",
                 &serde_json::json!({ "enabled": "yes", "cpuPercent": 0 }),
-                NULL_FOLLOWS_THE_GLOBAL_VALUE,
+                Some(NULL_FOLLOWS_THE_GLOBAL_VALUE),
             )
             .as_deref(),
             Some(
@@ -942,6 +951,28 @@ mod tests {
             ),
             "a field that is no number is left to the type check"
         );
+        assert_eq!(
+            group_limit_refusal(
+                keys::KEY_RESOURCE_LIMITS,
+                keys::KEY_RESOURCE_LIMITS,
+                &serde_json::json!({ "cpuPercent": "10" }),
+                None,
+            )
+            .as_deref(),
+            Some("resourceLimits.cpuPercent takes a whole number from 1 to 100; got '\"10\"'"),
+            "a string keeps its quotes, so the refusal does not contradict itself"
+        );
+        for (raw, parsed) in [
+            ("5", Some(5)),
+            (" 05 ", Some(5)),
+            ("+5", Some(5)),
+            ("0", None),
+        ] {
+            assert_eq!(percent.parse(raw), parsed, "{raw}");
+        }
+        for raw in ["1e2", "lots", "-5", "5.0"] {
+            assert_eq!(percent.parse(raw), None, "{raw}");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use vapor_daemon::path_filter::EventPathFilterOptions;
 use vapor_daemon::resource_budget::{EffectiveBudgetConfig, ResourceBudget};
 use vapor_daemon::state_db::DurableStateDb;
 use vapor_daemon::throttle::{ThrottleCause, ThrottleController, ThrottleInputs};
+use vapor_platform::IdleNotifier;
 use vapor_platform::idle::{AlwaysIdleNotifier, idle_without_signal, user_present};
 use vapor_platform::{SharedUserActivity, UserActivitySetting};
 use vapor_shared::{SyncMode, ThrottleState, constants};
@@ -171,36 +172,103 @@ fn the_first_profile_moves_into_the_list_and_goes_on_as_it_was() {
     );
 }
 
-/// A change of `userActivity` reaches the idle source of the host at
-/// the next poll, with no restart.
+/// The idle source of a host that gives no input signal, as the native
+/// source reads it there: the shared setting decides.
+struct NoInputSignal(Arc<SharedUserActivity>);
+
+impl IdleNotifier for NoInputSignal {
+    fn idle_for(&self) -> Duration {
+        idle_without_signal(self.0.get(), AlwaysIdleNotifier::IDLE_FOR)
+    }
+}
+
+/// The idle boost of one profile as its runtime reported it at its last
+/// sample: the state and the reason.
+fn boost_of(multi: &mut MultiProfileRuntime, profile: &str) -> (String, String) {
+    let boost = multi
+        .runtime_for(profile)
+        .and_then(|runtime| runtime.resources_status())
+        .expect("the profile sampled its resources")
+        .idle_boost;
+    (boost.state, boost.reason)
+}
+
+fn tick_seconds(multi: &mut MultiProfileRuntime, clock: &ManualClock, seconds: u64) {
+    for _ in 0..seconds {
+        clock.advance(Duration::from_secs(1));
+        clock.advance_system(Duration::from_secs(1));
+        multi.tick_all(clock.now_system());
+    }
+}
+
+/// The idle source that the daemon shares reaches the profiles that run
+/// and a profile composed later, and a change of `userActivity` reaches
+/// their readings at the next poll, with no restart.
 #[test]
-fn a_user_activity_change_reaches_the_idle_source_with_no_restart() {
+fn a_user_activity_change_reaches_every_profile_with_no_restart() {
     let temp = TempDir::new().expect("temp dir");
     let clock = Arc::new(ManualClock::at_now());
+    let folder = |name: &str| {
+        let path = temp.path().join(name);
+        std::fs::create_dir_all(&path).expect("folder");
+        vapor_shared::paths::canonicalize(&path).expect("canonical")
+    };
+    let (home_local, home_cloud) = (folder("home"), folder("home-cloud"));
+    let (work_local, work_cloud) = (folder("work"), folder("work-cloud"));
+    let home = serde_json::json!({
+        "id": "default", "localRoot": home_local, "cloudRoot": home_cloud,
+    });
     let config_path = temp.path().join("vapor.json");
-    std::fs::write(&config_path, "{}\n").expect("seed config");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({ "userActivity": "always", "profiles": [home] }).to_string(),
+    )
+    .expect("seed config");
     let mut multi = daemon(&temp, &config_path, clock.clone());
     let shared = Arc::new(SharedUserActivity::for_host(
-        UserActivitySetting::Auto,
+        UserActivitySetting::Always,
         false,
     ));
-    multi.share_user_activity(shared.clone());
-    multi.tick_all(clock.now_system());
+    multi.share_user_activity(shared.clone(), Arc::new(NoInputSignal(shared.clone())));
+    tick_seconds(&mut multi, &clock, 3);
+    let user_at_the_device = "user idle for 0s";
+    let (_, reason) = boost_of(&mut multi, "default");
+    assert!(reason.contains(user_at_the_device), "{reason}");
 
-    for (step, setting) in [
-        (1, UserActivitySetting::Always),
-        (2, UserActivitySetting::Never),
-        (3, UserActivitySetting::Auto),
-    ] {
-        edit(
-            &config_path,
-            &serde_json::json!({ "userActivity": setting.as_config_value() }),
-            &clock,
-            step,
+    // A second profile joins: it is composed with the shared source.
+    let work = serde_json::json!({
+        "id": "work", "localRoot": work_local, "cloudRoot": work_cloud,
+    });
+    edit(
+        &config_path,
+        &serde_json::json!({ "userActivity": "always", "profiles": [home, work] }),
+        &clock,
+        1,
+    );
+    tick_seconds(&mut multi, &clock, 3);
+    for profile in ["default", "work"] {
+        let (_, reason) = boost_of(&mut multi, profile);
+        assert!(reason.contains(user_at_the_device), "{profile}: {reason}");
+    }
+
+    // Nobody at the device: both profiles read the always-idle time,
+    // and the boost leaves `off`.
+    edit(
+        &config_path,
+        &serde_json::json!({ "userActivity": "never", "profiles": [home, work] }),
+        &clock,
+        2,
+    );
+    tick_seconds(&mut multi, &clock, 3);
+    assert_eq!(shared.get(), UserActivitySetting::Never);
+    assert!(multi.restart_required().is_empty());
+    for profile in ["default", "work"] {
+        let (state, reason) = boost_of(&mut multi, profile);
+        assert_ne!(
+            state,
+            constants::idle_boost_state::OFF,
+            "{profile}: {reason}"
         );
-        multi.tick_all(clock.now_system());
-        assert_eq!(shared.get(), setting);
-        assert!(multi.restart_required().is_empty());
     }
 }
 

@@ -509,9 +509,10 @@ pub mod sync_mode {
 
 pub mod user_activity {
     /// Accepted `userActivity` config values. They apply on a host that
-    /// gives no input signal: a Mac with no window-server session, and
-    /// every Linux and Windows host until their input readings exist.
-    /// A host that reads its keyboard and pointer keeps that reading.
+    /// gives no input signal: a daemon on a Mac with no window-server
+    /// session, and every Linux host until its input reading exists. A
+    /// host that reads its keyboard and pointer keeps that reading, and
+    /// Windows reads neither input nor this key yet.
     ///
     /// The reading of the host: a host with no desktop counts nobody
     /// at the device, a Linux desktop counts a user.

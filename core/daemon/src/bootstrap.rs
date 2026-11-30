@@ -149,15 +149,15 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     let filter_options = EventPathFilterOptions::from_config(&config);
     let inputs_source = throttle_inputs_source();
     let static_inputs = matches!(inputs_source, ThrottleInputsSource::Static);
-    // Fixed inputs replace the idle source of the host, so nothing of
-    // this host reads the setting then.
-    let user_activity = Arc::new(match inputs_source {
-        ThrottleInputsSource::Host => {
-            vapor_platform::SharedUserActivity::for_current_host(config.user_activity)
-        }
-        ThrottleInputsSource::Static | ThrottleInputsSource::File(_) => {
-            vapor_platform::SharedUserActivity::unread(config.user_activity)
-        }
+    // Fixed inputs replace the idle source of the host, and a host with
+    // no native sampling reads no input, so nothing reads the setting
+    // then.
+    let reads_host_inputs = matches!(inputs_source, ThrottleInputsSource::Host)
+        && NativePlatformMetricsSampler::has_native_sampling();
+    let user_activity = Arc::new(if reads_host_inputs {
+        vapor_platform::SharedUserActivity::for_current_host(config.user_activity)
+    } else {
+        vapor_platform::SharedUserActivity::unread(config.user_activity)
     });
     let metrics_sampler: Arc<dyn crate::metrics::MetricsSampler> = if static_inputs {
         logging::info(
@@ -219,7 +219,12 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     runtime.enable_transfer_workers();
     runtime.set_config_problems(config_problems);
     runtime.watch_config(&config_path, config.clone());
-    runtime.share_user_activity(user_activity);
+    runtime.share_user_activity(
+        user_activity.clone(),
+        Arc::new(vapor_platform::NativeIdleNotifier::for_current_host_with(
+            user_activity,
+        )),
+    );
     match &inputs_source {
         ThrottleInputsSource::Static => {
             runtime.set_idle_notifier(Arc::new(vapor_platform::ManualIdleNotifier::new(

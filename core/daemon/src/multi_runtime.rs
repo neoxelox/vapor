@@ -380,13 +380,15 @@ impl MultiProfileRuntime {
         }
     }
 
-    /// Gives every profile runtime the idle source of this host on
-    /// `user_activity`, which the sampler of the host reads too, and
-    /// keeps the setting for a live change of `userActivity`.
-    pub fn share_user_activity(&mut self, user_activity: Arc<vapor_platform::SharedUserActivity>) {
-        self.set_idle_notifier(Arc::new(
-            vapor_platform::NativeIdleNotifier::for_current_host_with(user_activity.clone()),
-        ));
+    /// Gives every profile runtime, and every profile composed later,
+    /// `idle`, the idle source that reads `user_activity`, and keeps the
+    /// setting for a live change of `userActivity`.
+    pub fn share_user_activity(
+        &mut self,
+        user_activity: Arc<vapor_platform::SharedUserActivity>,
+        idle: Arc<dyn vapor_platform::IdleNotifier>,
+    ) {
+        self.set_idle_notifier(idle);
         self.user_activity = user_activity;
     }
 

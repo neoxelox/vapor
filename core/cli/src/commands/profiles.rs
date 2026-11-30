@@ -1017,13 +1017,7 @@ impl LimitField {
         }
         let (group, key) = self.place();
         let (value, takes) = match LimitRange::of(group, key) {
-            Some(range) => (
-                raw.parse::<u64>()
-                    .ok()
-                    .filter(|number| range.contains(*number))
-                    .map(Value::from),
-                range.describe(),
-            ),
+            Some(range) => (range.parse(raw).map(Value::from), range.describe()),
             None => (
                 match raw {
                     "on" => Some(Value::Bool(true)),
@@ -1037,7 +1031,7 @@ impl LimitField {
             ProfilesError::Invalid(limit_refusal(
                 &self.flag(),
                 &takes,
-                NULL_FOLLOWS_THE_GLOBAL_VALUE,
+                Some(NULL_FOLLOWS_THE_GLOBAL_VALUE),
                 raw,
             ))
         })
@@ -1842,10 +1836,19 @@ mod tests {
                 add(path, &storage(temp), &second, None, now()).expect("second add");
             },
         ];
-        for (index, move_into_the_list) in moves.into_iter().enumerate() {
+        let cases = [constants::provider::FILESYSTEM, constants::provider::GDRIVE]
+            .into_iter()
+            .flat_map(|provider| {
+                moves
+                    .into_iter()
+                    .enumerate()
+                    .map(move |each| (provider, each))
+            });
+        for (provider, (index, move_into_the_list)) in cases {
             let temp = TempDir::new().expect("temp");
             let path = config_path(&temp);
             let first = AddRequest {
+                provider: Some(provider.to_string()),
                 mode: Some("push-only".to_string()),
                 ..request(&temp, "home")
             };
@@ -1864,7 +1867,7 @@ mod tests {
                 );
             }
             let entry = &document["profiles"][0];
-            assert_eq!(entry["provider"], "filesystem", "move {index}");
+            assert_eq!(entry["provider"], provider, "move {index}");
             assert_eq!(entry["syncMode"], "push-only", "move {index}");
             let after = vapor_daemon::profiles::resolve_profiles(
                 &vapor_shared::config::load_from(&path).config,

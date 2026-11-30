@@ -8,10 +8,11 @@
 //! `NativeIdleNotifier` reports zero idle time, which keeps idle boost
 //! off rather than running boosted ceilings on an unmeasured host.
 //!
-//! Where the host gives no input signal (every case above but a Mac in
-//! a window-server session), the `userActivity` setting decides who
+//! Where the host gives no input signal (a Mac with no window-server
+//! session, every Linux host), the `userActivity` setting decides who
 //! counts as a user at the device. The native notifier reads it from a
-//! [`SharedUserActivity`], so a change applies at the next reading.
+//! [`SharedUserActivity`], so a change applies at the next reading. The
+//! Windows stub reads no input and no setting.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -105,7 +106,7 @@ impl SharedUserActivity {
     /// What the setting does where it is read, for the daemon log.
     pub fn effect(&self) -> &'static str {
         match (self.host_input_signal, self.get()) {
-            (None, _) => "none: the throttle inputs of this daemon are fixed",
+            (None, _) => "none: this daemon does not read the input of this host",
             (Some(true), _) => "none: this device reads its keyboard and pointer",
             (Some(false), UserActivitySetting::Auto) => {
                 "this device gives no input signal: a host with no desktop counts nobody at \
@@ -267,7 +268,7 @@ mod tests {
         assert!(
             SharedUserActivity::default()
                 .effect()
-                .contains("throttle inputs of this daemon are fixed")
+                .contains("does not read the input of this host")
         );
     }
 
@@ -281,10 +282,14 @@ mod tests {
         let notifier = NativeIdleNotifier::for_current_host_with(shared.clone());
         if notifier.has_input_signal() {
             shared.set(UserActivitySetting::Never);
-            assert!(
-                notifier.idle_for() < AlwaysIdleNotifier::IDLE_FOR,
+            assert_ne!(
+                notifier.idle_for(),
+                AlwaysIdleNotifier::IDLE_FOR,
                 "a host that reads its input keeps its reading"
             );
+            return;
+        }
+        if cfg!(target_os = "windows") {
             return;
         }
         shared.set(UserActivitySetting::Always);

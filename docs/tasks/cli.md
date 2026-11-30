@@ -62,14 +62,6 @@ stable and are never reused.
       with `vapor init` and its flags (the systemd user unit, the
       supervisor, lingering), and Docker (`vapor init --auto-launch
       off`, then `vapor run`).
-- [ ] L5-6 `vapor config set userActivity` says that the key has no
-      effect when the process of the command has a window-server
-      session. Over SSH to a Mac where a user is logged in, the command
-      has none and says nothing, while the daemon runs in the login
-      session, reads the keyboard and pointer, and ignores the key. The
-      daemon log says the truth. The command could ask the daemon, or
-      say that the key applies only where the daemon reads no input.
-      Found with the `userActivity` key, 2026-11-30.
 
 ## Distribution
 
