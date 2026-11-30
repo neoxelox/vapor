@@ -63,9 +63,6 @@ const CLOUD_POLL: Duration = Duration::from_secs(2);
 const LARGE_FILE_BYTES: usize = 24 * 1024 * 1024;
 const _: () = assert!(LARGE_FILE_BYTES > 5 * 1024 * 1024);
 
-/// What the daemon logs at each start about where its sign-ins are.
-const STORE_LINE: &str = "Sign-ins are kept in this store";
-
 const NEEDS: &[Need] = &[Need::NativeWatcher, Need::Gdrive];
 const NEEDS_UNIX: &[Need] = &[Need::NativeWatcher, Need::Gdrive, Need::Unix];
 
@@ -214,7 +211,10 @@ fn signed_in_device(ctx: &mut Ctx) -> Result<(Home, Arc<CloudSide>, usize), Fail
     let daemon = start(ctx, &home)?;
     // The daemon says at each start which store keeps its sign-ins:
     // here the program that the harness named, by its file name.
-    let store = crate::logs::last_line_containing(&home.daemon_log(), STORE_LINE);
+    let store = crate::logs::last_line_containing(
+        &home.daemon_log(),
+        crate::secret_agent::DAEMON_STORE_LINES[0],
+    );
     ensure!(
         store.as_deref().is_some_and(|line| line.contains("[INFO]")
             && line.contains("external command")

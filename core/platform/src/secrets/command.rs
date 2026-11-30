@@ -10,21 +10,32 @@
 //! Linux: the keychain or the keyring is not read and not written. A
 //! program that is missing or that fails is a store that cannot be
 //! asked ([`SecretStoreError::Unavailable`]), never a secret that is
-//! gone and never a reason to look somewhere else.
+//! gone and never a reason to look somewhere else. So is a program that
+//! does not answer within the time limit of a background process.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use vapor_shared::constants;
+use vapor_shared::logging::GlobalComponentLogger;
 
 use super::{SecretStore, SecretStoreError};
+
+/// The log of the daemon, the one process whose store has a time limit.
+static LOGGER: GlobalComponentLogger =
+    GlobalComponentLogger::new("platform", constants::runtime::DAEMON_LOG_FILE_NAME);
 
 #[derive(Debug)]
 pub struct CommandSecretStore {
     /// The program and the arguments that come before the verb, as the
     /// variable gives them: split at spaces.
     command: String,
+    /// How long one call may take. `None` when a person is at the
+    /// process, who can answer the program or stop it.
+    limit: Option<Duration>,
 }
 
 impl CommandSecretStore {
@@ -54,7 +65,16 @@ impl CommandSecretStore {
     pub fn with_command(command: &str) -> Self {
         Self {
             command: command.to_string(),
+            limit: None,
         }
+    }
+
+    /// For a background process: a program that does not answer one
+    /// call within `limit` is ended, with every process that it
+    /// started, and the store counts as one that cannot be asked.
+    pub fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.limit = Some(limit);
+        self
     }
 
     /// The file name of the program, with no folder and no argument.
@@ -87,25 +107,93 @@ impl CommandSecretStore {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| SecretStoreError::Backend(Box::new(error)))?;
-        let written = match (stdin, child.stdin.take()) {
-            (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
-            _ => Ok(()),
+        let Some(limit) = self.limit else {
+            let mut child = command.spawn().map_err(backend)?;
+            let written = match (stdin, child.stdin.take()) {
+                (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
+                _ => Ok(()),
+            };
+            // The program is waited for in every case: one that stopped
+            // before it read the whole input says why on its exit status
+            // and its standard error.
+            let output = child.wait_with_output().map_err(backend)?;
+            return with_the_input(output, written);
         };
-        // The program is waited for in every case: one that stopped
-        // before it read the whole input says why on its exit status and
-        // its standard error.
-        let output = child
-            .wait_with_output()
-            .map_err(|error| SecretStoreError::Backend(Box::new(error)))?;
-        match written {
-            Err(error) if output.status.success() => {
-                Err(SecretStoreError::Backend(Box::new(error)))
+        // A process group of its own, so that the end of the time ends
+        // every process that the program started too.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let child = command.spawn().map_err(backend)?;
+        self.wait_within(child, stdin, limit, args)
+    }
+
+    /// Waits for `child` until `limit`. Each pipe has a thread of its
+    /// own, so a program that writes more than a pipe holds, or that
+    /// reads its input late, never stops the clock.
+    fn wait_within(
+        &self,
+        mut child: Child,
+        stdin: Option<&str>,
+        limit: Duration,
+        args: &[&str],
+    ) -> Result<Output, SecretStoreError> {
+        let deadline = Instant::now() + limit;
+        let written = {
+            let (pipe, text) = (child.stdin.take(), stdin.map(str::to_owned));
+            on_a_thread(move || match (text, pipe) {
+                (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
+                _ => Ok(()),
+            })
+        };
+        let stdout = read_on_a_thread(child.stdout.take());
+        let stderr = read_on_a_thread(child.stderr.take());
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(backend)? {
+                break Some(status);
             }
-            _ => Ok(output),
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let answered = status.and_then(|status| {
+            let stdout = stdout.recv_timeout(left()).ok()?;
+            let stderr = stderr.recv_timeout(left()).ok()?;
+            let written = written.recv_timeout(left()).ok()?;
+            Some((
+                Output {
+                    status,
+                    stdout,
+                    stderr,
+                },
+                written,
+            ))
+        });
+        if let Some((output, written)) = answered {
+            return with_the_input(output, written);
         }
+        end_the_group(&mut child);
+        LOGGER.warning(
+            "The secret store did not answer in time. Vapor ended the program, and the profile \
+             waits until the store answers",
+            &[
+                ("store", self.describe()),
+                (
+                    "verb",
+                    args.first().copied().unwrap_or_default().to_string(),
+                ),
+                ("limit_seconds", limit.as_secs().to_string()),
+            ],
+        );
+        Err(backend(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "secret command `{}` did not answer within {} s and was ended",
+                self.program_name(),
+                limit.as_secs()
+            ),
+        )))
     }
 
     fn failure(&self, args: &[&str], output: &Output) -> SecretStoreError {
@@ -116,6 +204,56 @@ impl CommandSecretStore {
             String::from_utf8_lossy(&output.stderr).trim()
         ))))
     }
+}
+
+fn backend(error: std::io::Error) -> SecretStoreError {
+    SecretStoreError::Backend(Box::new(error))
+}
+
+/// `output`, unless the program took less than its whole input and still
+/// said that it succeeded.
+fn with_the_input(
+    output: Output,
+    written: std::io::Result<()>,
+) -> Result<Output, SecretStoreError> {
+    match written {
+        Err(error) if output.status.success() => Err(backend(error)),
+        _ => Ok(output),
+    }
+}
+
+fn on_a_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+}
+
+fn read_on_a_thread(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    on_a_thread(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// Ends the program and every process of its group.
+#[allow(unsafe_code)]
+fn end_the_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: `killpg` takes a process group id and a signal number
+        // and touches no memory of this process. The group is the one
+        // that the program leads (`process_group(0)` at its start).
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl SecretStore for CommandSecretStore {
@@ -311,6 +449,54 @@ pub(super) mod tests {
             "{error}"
         );
         assert!(!error.contains("hvs.fixture"), "{error}");
+    }
+
+    /// A program that does not answer in time is ended with the
+    /// process that it started, and the store could not be asked.
+    #[test]
+    fn a_program_that_does_not_answer_in_time_is_ended_with_what_it_started() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let started = temp.path().join("started.pid");
+        let store = CommandSecretStore::with_command(&shell_script(
+            &temp.path().join("hangs.sh"),
+            &format!("sleep 30 &\necho $! > \"{}\"\nwait", started.display()),
+        ))
+        .with_time_limit(Duration::from_secs(1));
+        let begun = Instant::now();
+        let error = store
+            .get("auth.default.gdrive.token")
+            .expect_err("no answer");
+        assert!(
+            matches!(error, SecretStoreError::Unavailable(_)),
+            "a program that does not answer is not a missing secret: {error}"
+        );
+        assert!(
+            error.to_string().contains("did not answer within 1 s"),
+            "{error}"
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "the call waited for the program"
+        );
+
+        // The process that the program started is gone too: a bounded
+        // wait, because the end of a killed process is not instant.
+        let started = std::fs::read_to_string(&started).expect("the pid of the sleep");
+        let gone = || {
+            Command::new("ps")
+                .args(["-o", "stat=", "-p", started.trim()])
+                .output()
+                .map(|output| {
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    state.trim().is_empty() || state.trim().starts_with('Z')
+                })
+                .unwrap_or(false)
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while !gone() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone(), "the process that the program started still runs");
     }
 
     #[test]

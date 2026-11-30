@@ -240,16 +240,9 @@ pub fn ensure_in_use(cli: &crate::cli::Cli) -> Result<(), Failure> {
     let detail = row
         .and_then(|row| row["detail"].as_str())
         .unwrap_or_default();
-    // The program is this harness: a person's own program, which the
-    // environment can hand down, is no store of a sandbox.
-    let harness = std::env::current_exe()
-        .ok()
-        .and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    if !harness.is_empty() && detail.starts_with(&format!("external command `{harness}`")) {
+    // The program is this harness: a person's own program is no store
+    // of a sandbox.
+    if detail.starts_with(&harness_store()) {
         return Ok(());
     }
     Err(Failure::new(format!(
@@ -257,6 +250,26 @@ pub fn ensure_in_use(cli: &crate::cli::Cli) -> Result<(), Failure> {
          is written"
     )))
 }
+
+/// How the product names the store of the harness: in the row of
+/// `vapor doctor` and in the line that a daemon logs at its start.
+pub fn harness_store() -> String {
+    let harness = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "vapor-e2e".to_string());
+    format!("external command `{harness}`")
+}
+
+/// The lines in which a daemon names its store at each start, with a
+/// store and with none.
+pub const DAEMON_STORE_LINES: [&str; 2] = [
+    "Sign-ins are kept in this store",
+    "This host has no store for a sign-in",
+];
 
 /// The subcommand of the harness binary that carries one request.
 pub const SECRETS_SUBCOMMAND: &str = "secrets";

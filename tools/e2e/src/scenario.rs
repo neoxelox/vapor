@@ -118,23 +118,21 @@ pub struct Ctx {
     /// The other device of each home whose cloud folder is no directory
     /// on this machine, by the label of the home.
     cloud_sides: BTreeMap<String, Arc<CloudSide>>,
-    /// The secret store of each home that signs in, by the label of
-    /// the home. It lives in this process and ends with the scenario.
+    /// The secret store of each home, by the label of the home. It
+    /// lives in this process and ends with the scenario.
     secret_stores: BTreeMap<String, crate::secret_agent::SandboxSecrets>,
 }
 
 impl Ctx {
     pub fn new(host: Host, paths: RunPaths, sandbox: Sandbox) -> Result<Self, Failure> {
         let primary = sandbox.home("primary")?;
-        let mut homes = BTreeMap::new();
-        homes.insert(primary.label.clone(), primary.clone());
-        Ok(Self {
+        let mut ctx = Self {
             host,
             paths,
             sandbox,
-            primary,
+            primary: primary.clone(),
             daemons: Vec::new(),
-            homes,
+            homes: BTreeMap::new(),
             allowed_warnings: Vec::new(),
             allowed_errors: Vec::new(),
             tolerate_failed_intents: Vec::new(),
@@ -148,7 +146,32 @@ impl Ctx {
             drive: None,
             cloud_sides: BTreeMap::new(),
             secret_stores: BTreeMap::new(),
-        })
+        };
+        let primary = ctx.with_a_store(primary)?;
+        ctx.homes.insert(primary.label.clone(), primary.clone());
+        ctx.primary = primary;
+        Ok(ctx)
+    }
+
+    /// `home` with a secret store of its own in this process, which the
+    /// product reaches as an external program. So no process of a
+    /// sandbox reaches a store of the person who runs the suite: not
+    /// their login keychain, and not a program that their environment
+    /// names. A host with no Unix sockets has no such store, and runs
+    /// no scenario that needs one.
+    fn with_a_store(&mut self, home: Home) -> Result<Home, Failure> {
+        #[cfg(unix)]
+        let home = {
+            let mut home = home;
+            let secrets = crate::secret_agent::SandboxSecrets::start()?;
+            home.extra_env.insert(
+                constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+                secrets.command()?,
+            );
+            self.secret_stores.insert(home.label.clone(), secrets);
+            home
+        };
+        Ok(home)
     }
 
     /// Gives the scenario the Google Drive side of the run.
@@ -193,17 +216,16 @@ impl Ctx {
                     .join(format!("{}-other-device", home.label)),
             )?,
         );
+        // The sign-in of this home goes to the store that the home got
+        // when it was made, in the memory of this process. No keychain
+        // and no file.
+        ensure!(
+            self.secret_stores.contains_key(&home.label),
+            "home '{}' has no secret store of the harness",
+            home.label
+        );
         let mut home = home.clone();
         home.cloud = PathBuf::from(&cloud_root);
-        // The sign-in of this home goes to a store of its own in the
-        // memory of this process, which the product reaches through
-        // the external-command store. No keychain and no file.
-        let secrets = crate::secret_agent::SandboxSecrets::start()?;
-        home.extra_env.insert(
-            constants::env::VAPOR_SECRETS_COMMAND.to_string(),
-            secrets.command()?,
-        );
-        self.secret_stores.insert(home.label.clone(), secrets);
         self.cloud_sides.insert(home.label.clone(), side.clone());
         self.register_home(home.clone());
         if home.label == self.primary.label {
@@ -266,6 +288,7 @@ impl Ctx {
             "home label {label:?} already used in this scenario"
         );
         let home = self.sandbox.home(label)?;
+        let home = self.with_a_store(home)?;
         self.homes.insert(label.to_string(), home.clone());
         Ok(home)
     }
@@ -703,6 +726,26 @@ impl Ctx {
 
         for (label, home) in self.homes.clone() {
             let log_path = home.daemon_log();
+            // Each start of a daemon names its store. A daemon with a
+            // home of the sandbox keeps its sign-ins in the store of the
+            // harness and nowhere else.
+            #[cfg(unix)]
+            if home.user_home.is_some() {
+                let harness = crate::secret_agent::harness_store();
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                for line in log.lines().filter(|line| {
+                    crate::secret_agent::DAEMON_STORE_LINES
+                        .iter()
+                        .any(|said| line.contains(said))
+                }) {
+                    if !line.contains(&harness) {
+                        findings.push(Failure::new(format!(
+                            "home '{label}': a daemon kept its sign-ins in a store that is not \
+                             the store of the harness: {line}"
+                        )));
+                    }
+                }
+            }
             if log_path.exists() {
                 let report = logs::scan(&log_path, &self.allowed_warnings, &self.allowed_errors);
                 for line in &report.errors {

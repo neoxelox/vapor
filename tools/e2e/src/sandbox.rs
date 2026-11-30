@@ -90,6 +90,9 @@ impl Home {
         // The sign-in of the test account is for the harness alone. A
         // person who exported it gives it to no process under test.
         command.env_remove(crate::drive::SIGN_IN_VARIABLE);
+        // Nor does a secret program of that person reach a sandbox: the
+        // home names the store of the harness in `extra_env`.
+        command.env_remove(constants::env::VAPOR_SECRETS_COMMAND);
         if let Some(user_home) = &self.user_home {
             pin_home(command, user_home);
         }

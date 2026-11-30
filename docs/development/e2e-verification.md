@@ -100,8 +100,15 @@ machine or CI:
   way. Only the `--full` launchd scenario keeps the real home, because
   `launchd` needs it. Two things are outside `.vapor/e2e/`, both in
   the temporary directory of the user, and neither holds data: the
-  socket of a daemon whose path would be too long, and in Google Drive
-  mode the socket of a sandbox's secret store.
+  socket of a daemon whose path would be too long, and the socket of
+  the secret store of each home.
+- No store of the person. Every home of a sandbox gets a secret store
+  of its own in the memory of the harness, which the product reaches
+  as an external program (`VAPOR_SECRETS_COMMAND`, set by the harness
+  for that home). A sandbox never reads or writes the login keychain,
+  and the variable of the person who runs the suite never reaches it.
+  A daemon logs its store at each start, and the end of a scenario
+  fails when a daemon of a sandbox names another store.
 - A failed scenario preserves its sandbox and prints diagnostics for
   every daemon it started; a green run deletes its sandboxes (keep them
   with `--keep`). Any non-zero exit preserves.
@@ -222,9 +229,9 @@ this OS), `unix`, `fifo`, `posix-mode`, `xattr`, `launchd` (with
 `case-insensitive-fs`, `case-sensitive-fs`, `disk-image` (macOS
 `hdiutil`, used to mount a case-sensitive or tiny volume),
 `non-utf8-names` (the sandbox filesystem accepts a file name that is
-not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (the
-daemon can read tokens: always on macOS, on Linux only with
-`VAPOR_SECRETS_COMMAND` or a Secret Service session).
+not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (a sandbox
+has the secret store of the harness, which needs Unix sockets: macOS
+and Linux).
 
 ## Manual sandbox
 
@@ -287,7 +294,7 @@ the default mode. It is a leg of `./scripts/release.sh`, and it is how
 an agent checks a change to the Drive provider, or to how the engine
 uses a provider's listing or feed, with no question to the owner
 (`AGENTS.md` §9.8). It was built and measured on macOS. Linux uses the
-same code and has not run it yet (`docs/tasks/core.md`).
+same code and has not run it yet.
 
 It needs three values, exported or in the gitignored `.env` of the
 checkout (`.env.example` names them):
@@ -485,9 +492,8 @@ A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
 (`--only S100 --jobs 1`). A run of the whole mode takes about 90
 seconds. The harness sends about 130 requests itself. The daemons
-under test send their own, which nothing counts yet
-(`docs/tasks/core.md`); from what a daemon does, that is a few hundred
-more for a run.
+under test send their own, which nothing counts; from what a daemon
+does, that is a few hundred more for a run.
 
 ### What it does not cover
 
@@ -497,9 +503,7 @@ more for a run.
   of Google. The answer to a rate limit is tested in Tier 1, on the
   scripted transport (`docs/architecture/testing-strategy.md`).
 - **The scenarios of the `filesystem` provider.** They write into the
-  cloud folder as a directory and stay on that provider. Moving the
-  ones that hold for every provider to `CloudSide` is open work
-  (`docs/tasks/core.md`).
+  cloud folder as a directory and stay on that provider.
 
 ### Never in CI
 

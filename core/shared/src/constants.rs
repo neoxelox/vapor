@@ -898,6 +898,14 @@ pub mod secrets {
     pub const COMMAND_VERB_SET: &str = "set";
     pub const COMMAND_VERB_DELETE: &str = "delete";
     pub const COMMAND_VERB_LIST: &str = "list";
+    /// How long the daemon waits for one answer of that program. One
+    /// that asks a password manager or an agent answers in a second or
+    /// two, so 30 s leaves room for a busy host. The daemon waits no
+    /// longer, because the worker that asks waits with it, and through
+    /// the lock of the token every other worker of the profile too. The
+    /// CLI has no limit: a person is there to answer the program or to
+    /// stop it.
+    pub const COMMAND_TIME_LIMIT_SECONDS: u64 = 30;
 }
 
 pub mod ipc {

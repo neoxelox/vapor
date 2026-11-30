@@ -206,8 +206,12 @@ keeps the login keychain and a Linux desktop the Secret Service.
   a locked keychain, and asks for no new sign-in, because a new one
   could not be stored either. The `profile:` row of `vapor doctor`
   says that it cannot tell whether the profile is signed in. The
-  daemon never uses the store of the OS in its place. A program that
-  never answers holds the profile that asked (`docs/tasks/core.md`).
+  daemon never uses the store of the OS in its place.
+- The daemon gives the program 30 seconds for one answer. Then it ends
+  the program and every process that the program started, logs one
+  WARNING that names the store and the limit, and the profile waits
+  as for a program that fails. The CLI has no limit: a person is there
+  to answer the program or to stop it.
 - The store in use is never hidden. The daemon logs it at each start
   (`Sign-ins are kept in this store`), and the `secret-store` row of
   `vapor doctor` shows it. Both name the file name of the program and

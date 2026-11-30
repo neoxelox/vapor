@@ -209,6 +209,14 @@ fn open_store_from(
         }
     }
     if let Some(command) = command {
+        // The daemon gives the program a time limit, and a person at
+        // the CLI gives it none: they answer the program or stop it.
+        let command = match access {
+            SecretAccess::Background => command.with_time_limit(std::time::Duration::from_secs(
+                vapor_shared::constants::secrets::COMMAND_TIME_LIMIT_SECONDS,
+            )),
+            SecretAccess::Interactive => command,
+        };
         return Ok(scoped(command, scope));
     }
     let native = NativeSecretStore::for_current_user()?;

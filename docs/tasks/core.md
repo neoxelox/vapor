@@ -667,17 +667,6 @@ and did not build:
       failure it removes is a dialog on the screen. Found on
       2026-11-29, when a test with a home directory of its own reached
       that write.
-- [ ] P-36 A program that `VAPOR_SECRETS_COMMAND` names is waited for
-      with no time limit. One that never answers (a GPG wrapper that
-      waits for a passphrase, a vault client on a dead socket) holds
-      the worker that asked and, through the lock of the token, every
-      other worker of that profile. An answer to a question about the
-      cloud root runs its provider calls on the tick thread, so there
-      it holds the whole daemon. The fix is a time limit after which
-      the program is stopped and the store counts as one that cannot
-      be asked. The limit is a decision for the owner: a program may
-      wait for a person on purpose. Found on 2026-11-30 by the review
-      of the secret command on macOS.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -870,7 +859,10 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       (per-user, `AtLogOn` trigger, `RestartOnFailure`) via `ITaskService`
       through the `windows` crate.
 - [ ] C6-3 `core/platform/secrets/windows.rs`: Credential Manager via
-      `keyring` or `windows` crate (`CredWriteW` / `CredReadW`).
+      `keyring` or `windows` crate (`CredWriteW` / `CredReadW`). Windows
+      also reads `VAPOR_SECRETS_COMMAND` then, as macOS and Linux do
+      (`core/platform/src/secrets/command.rs`), with a stand-in for its
+      contract test that Windows can run.
 - [ ] C6-4 `core/platform/metrics/windows.rs`: `GetSystemTimes` +
       `GetProcessTimes`, `GetSystemPowerStatus`,
       `CallNtPowerInformation(SystemPowerInformation)`, the interface
@@ -929,13 +921,6 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       is mounted at: Windows metadata carries no volume either
       (`fs_ops::volume_of_metadata`), so the two checks of the volume
       boundary are both off there.
-- [ ] C6-16 `VAPOR_SECRETS_COMMAND` on Windows. The external program
-      as the secret store (`core/platform/src/secrets/command.rs`) is
-      chosen on macOS and Linux. Windows does not read the variable,
-      and the contract test of the store runs a shell script, which
-      Windows cannot run. With it, a Windows host has a store before
-      the Credential Manager one lands. Found when the store came to
-      macOS, 2026-11-29.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -1026,12 +1011,13 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] TR-8 The Google Drive leg of the soak: the soak driver against
-      the dedicated test account, in a folder of its own for each run,
-      with the cloud side that the e2e harness has
-      (`tools/e2e/src/cloud.rs`) as its second device. The e2e half is
-      done: `./scripts/e2e.sh --provider gdrive`
-      (`docs/development/e2e-verification.md`, "Google Drive mode").
+- [ ] TR-8 The Google Drive leg of the soak. It needs the soak driver
+      (`tools/soak`) with the cloud side of the e2e harness
+      (`tools/e2e/src/cloud.rs`) as its second device, a folder of its
+      own in the test account for each run, the secret store of the
+      harness for the sign-in, and an oracle over cloud listings.
+      Hours of churn also need a budget of requests for the shared
+      account.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
@@ -1042,54 +1028,6 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] TR-18 Run the Google Drive mode of the e2e harness on Linux.
-      The sandbox store of the harness reaches the product through
-      `VAPOR_SECRETS_COMMAND` on macOS and on Linux, so nothing is
-      known to be missing there. No Linux host has run the mode: it
-      was built and measured on a Mac. Run `./scripts/e2e.sh --provider
-      gdrive` on Linux one time, fix what it shows, and take "not run
-      on Linux yet" out of `docs/development/e2e-verification.md`.
-- [ ] TR-19 A scenario for the answer to a rate limit, through the
-      real binaries. Google gives a rate limit only after a flood of
-      requests, which the shared test account cannot take, and the
-      transport checks the certificate of Google, so a proxy cannot
-      make one. It needs a stand-in for the Drive API that a daemon
-      can be sent to, and the product has no setting for that. The
-      answer is tested on the scripted transport
-      (`core/providers/src/gdrive/tests.rs`).
-- [ ] TR-20 Run on Google Drive the scenarios that hold for every
-      provider. The scenarios from before the Drive mode write into
-      the cloud folder with `std::fs` and declare the `filesystem`
-      provider. `CloudSide` (`tools/e2e/src/cloud.rs`) takes any
-      provider, so a scenario that uses it runs in both modes. Each
-      one costs requests of the shared account and seconds of a run,
-      so choose by what the Drive provider does in its own way: ids,
-      the changes feed, the trash of the account. First candidates:
-      S25 (renames and moves made on this device), S26 (a tree
-      removed), S36 (nested folders), S47 (a local rename is a move),
-      S73 (a folder renamed in the cloud while Vapor does not run).
-- [ ] TR-21 The e2e sandboxes get the `VAPOR_SECRETS_COMMAND` of the
-      person who runs the suite. A scenario that needs a secret store
-      then asks that person's own program, under the scope of the
-      sandbox. On Linux the harness counts the variable as a store on
-      purpose: a host with no desktop has no other. Since the variable
-      works on macOS too, a Mac that exports it does the same. Decide
-      whether a sandbox gets a store of the harness instead (as a
-      Google Drive scenario does), so no run reaches a store of the
-      person. Found on 2026-11-30 by the review of the Drive mode.
-- [ ] TR-24 Count the requests that a daemon sends to a cloud. The
-      e2e harness counts its own requests to Google Drive and prints
-      the sum at the end of a run. It cannot say what the daemons under
-      test sent, because the product counts none and logs no line for
-      a request. A count for each kind of request (a feed poll, a root
-      check, a listing, a transfer, a token request), kept on the
-      device only and shown by `vapor diagnostics --json`, gives that
-      figure to the suite, to the perf gate, and to the tasks about
-      the cost of a root check and of a poll. With it, S106 can also
-      prove that a daemon refreshes an access token that is past its
-      time before it sends a request, and not after Google refuses
-      one. Found on 2026-11-29: the first Drive run could give its
-      cost only as an estimate.
 - [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
       build fails the gate. `scripts/perf.sh` checks CPU and memory of
       a soak cell today and no latency. `tools/vm/workloads/latency.py`
