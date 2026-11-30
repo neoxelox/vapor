@@ -395,7 +395,7 @@ impl DriveRun {
         if let Some(reason) = why_a_drive_run_cannot_start(
             std::env::var("CI").ok().as_deref(),
             &vapor_shared::runtime_paths::vapor_directory(),
-            &e2e_root,
+            &vapor_shared::paths::canonicalize_ahead(&e2e_root),
         ) {
             return Err(Failure::new(reason));
         }
@@ -452,8 +452,13 @@ impl DriveRun {
         }
         root.ensure_cloud_root(&path)
             .map_err(|error| sign_in_refused(&error))?;
-        let folder_id = root
-            .root_identity(&path)
+        let folder_id = root.root_identity(&path);
+        // The folder is there from now on. A step below that fails
+        // drops the run, and the drop moves the folder to the trash.
+        *run.root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root);
+        let folder_id = folder_id
             .map_err(|error| sign_in_refused(&error))?
             .ok_or_else(|| Failure::new("Google Drive gave the run folder no id"))?;
         fs::create_dir_all(run_root)?;
@@ -465,9 +470,6 @@ impl DriveRun {
                 folder_id,
             })?,
         )?;
-        *run.root
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root);
         println!("[e2e] Google Drive folder of this run: /{}", run.folder);
         Ok(Arc::new(run))
     }
@@ -662,7 +664,11 @@ fn check_with(repo_root: &Path, sign_in: Option<SignIn>) -> Result<(), Failure> 
     for leak in &leaks {
         let _ = fs::remove_file(&leak.path);
     }
-    crate::sandbox::remove_tree(&run_root)?;
+    // A folder that is still in the account keeps its record, so the
+    // next run removes it.
+    if trashed.is_ok() {
+        crate::sandbox::remove_tree(&run_root)?;
+    }
     exercised?;
     trashed?;
     if let Some(leak) = leaks.first() {
@@ -769,7 +775,7 @@ pub fn sign_in(repo_root: &Path, skip_build: bool) -> Result<(), Failure> {
     if let Some(reason) = why_a_drive_run_cannot_start(
         std::env::var("CI").ok().as_deref(),
         &vapor_shared::runtime_paths::vapor_directory(),
-        &e2e_root,
+        &vapor_shared::paths::canonicalize_ahead(&e2e_root),
     ) {
         return Err(Failure::new(reason));
     }
@@ -790,6 +796,8 @@ pub fn sign_in(repo_root: &Path, skip_build: bool) -> Result<(), Failure> {
     if !skip_build {
         crate::runner::build_product(repo_root)?;
     }
+    // A stop ends the browser step, and the sandbox and its store go.
+    crate::runner::stop_on_a_signal();
     let paths = crate::runner::product_paths(repo_root, DaemonKind::CliRun)?;
     let root = e2e_root.join(crate::runner::new_run_id("sign-in"));
     let outcome = browser_sign_in(&paths.cli_bin, &root);
@@ -947,6 +955,14 @@ fn with_dotenv_line(text: &str, key: &str, value: &str) -> Result<String, Failur
 /// file keeps its mode; a new file is open to its owner alone. No copy
 /// of the old text stays.
 fn write_dotenv_line(path: &Path, key: &str, value: &str) -> Result<(), Failure> {
+    // A `.env` that is a link (a worktree that shares the one of its
+    // main checkout) stays a link: the file that it names is written.
+    let path = &if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        vapor_shared::paths::canonicalize(path)
+            .map_err(|error| Failure::new(format!("cannot follow {}: {error}", path.display())))?
+    } else {
+        path.to_path_buf()
+    };
     let old = match fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -993,10 +1009,15 @@ fn write_dotenv_line(path: &Path, key: &str, value: &str) -> Result<(), Failure>
 fn harness_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        std::process::Command::new("ps")
+        match std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
-            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("vapor-e2e"))
+        {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).contains("vapor-e2e"),
+            // A host where `ps` does not run cannot tell, and then
+            // nothing is removed.
+            Err(_) => true,
+        }
     }
     // Where the harness cannot ask, it removes nothing.
     #[cfg(not(unix))]
@@ -1057,23 +1078,41 @@ mod tests {
     /// runs it, fails here before it merges.
     #[test]
     fn no_workflow_asks_for_google_drive_mode() {
-        let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+        let github = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github");
+        let mut pending = vec![github];
         let mut read = 0;
-        for entry in fs::read_dir(&workflows).expect("the workflows").flatten() {
-            let text = fs::read_to_string(entry.path()).expect("a workflow");
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(
+                    fs::read_dir(&path)
+                        .expect("a folder of .github")
+                        .flatten()
+                        .map(|entry| entry.path()),
+                );
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("a file of .github");
             read += 1;
             for asked in [
-                "--provider gdrive",
-                "--provider=gdrive",
-                "--drive-check",
                 "drive-check",
+                "drive-sign-in",
                 SIGN_IN_VARIABLE,
+                SIGNED_IN_VARIABLE,
                 "scripts/release.sh",
             ] {
                 assert!(
                     !text.contains(asked),
                     "{} mentions {asked}: Google Drive mode never runs in CI",
-                    entry.path().display()
+                    path.display()
+                );
+            }
+            // `--provider gdrive` in any spelling: quoted, after `=`,
+            // or as a value of a matrix.
+            for line in text.lines() {
+                assert!(
+                    !(line.contains("provider") && line.contains("gdrive")),
+                    "{} asks for a provider that is Google Drive: {line}",
+                    path.display()
                 );
             }
         }
@@ -1182,6 +1221,33 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(left.contains(&".env".to_string()) && left.contains(&"fresh".to_string()));
+    }
+
+    /// A worktree whose `.env` is a link to the one of its main
+    /// checkout: the main one gets the new line, so no checkout keeps
+    /// the old sign-in, and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_dotenv_file_that_is_a_link_stays_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let main = temp.path().join("main");
+        let worktree = temp.path().join("worktree");
+        fs::create_dir_all(&main).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(main.join(".env"), "VAPOR_E2E_GDRIVE_TOKEN='fixture-old'\n").unwrap();
+        std::os::unix::fs::symlink(main.join(".env"), worktree.join(".env")).unwrap();
+
+        write_dotenv_line(&worktree.join(".env"), SIGN_IN_VARIABLE, NEW).expect("replaced");
+        assert!(
+            fs::symlink_metadata(worktree.join(".env"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(main.join(".env")).unwrap(),
+            format!("VAPOR_E2E_GDRIVE_TOKEN='{NEW}'\n")
+        );
     }
 
     #[test]

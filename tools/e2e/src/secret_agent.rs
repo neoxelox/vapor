@@ -240,7 +240,16 @@ pub fn ensure_in_use(cli: &crate::cli::Cli) -> Result<(), Failure> {
     let detail = row
         .and_then(|row| row["detail"].as_str())
         .unwrap_or_default();
-    if detail.starts_with("external command") {
+    // The program is this harness: a person's own program, which the
+    // environment can hand down, is no store of a sandbox.
+    let harness = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if !harness.is_empty() && detail.starts_with(&format!("external command `{harness}`")) {
         return Ok(());
     }
     Err(Failure::new(format!(

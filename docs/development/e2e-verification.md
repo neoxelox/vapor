@@ -328,7 +328,10 @@ scenario syncs a folder of its own inside it
 to the trash of the account, whatever the verdict: after a red run,
 after a panic, and after a SIGINT or a SIGTERM, which only ask every
 wait to end so the scenarios stop their daemons and the run cleans up.
-A second signal ends the process at once.
+A run that was stopped is red, so a gate that runs it stops too. A
+second signal ends the process at once. When the move to the trash
+fails, the run directory keeps its record (below), and the next Drive
+run removes the folder.
 
 Other people and other runs use the same account at the same time. So
 the harness never looks for folders by a pattern. It removes a folder
@@ -388,7 +391,10 @@ a file under `.vapor/e2e/`.
   as the store"). No keychain is read or written, so no dialog of the
   OS can open, and the store is gone when the scenario ends.
 - A scenario signs in as a user does: `vapor auth login --token -`,
-  with the document on the standard input of the command.
+  with the document on the standard input of the command. Before
+  that, `vapor doctor --json` must name the store of the harness
+  (`vapor-e2e`), or no sign-in is written. It runs on a runtime
+  directory with no profile, so the check itself asks no store.
 - The socket is in a folder of its own under the temporary directory
   of the user, open to that user alone. A socket path has a limit of
   about 104 bytes, and a sandbox path is over it; the product moves
@@ -400,7 +406,7 @@ every text it is about to print or to write into the report, for the
 access token and the refresh token of the account, for the secret of
 the OAuth client, and for anything with the shape of a Google token (a
 daemon gets tokens of its own from a refresh, which the harness never
-saw). A finding fails the scenario, names the file and the kind of
+saw), each also as a URL or a form body spells it. A finding fails the scenario, names the file and the kind of
 secret, never the secret, and the file is removed. At the end of the
 run the same search covers what the run leaves under `.vapor/e2e/` and
 the report. Tier 1 tests the search (`tools/e2e/src/secrets.rs`).
@@ -414,7 +420,8 @@ stays byte for byte, the file keeps its mode (a new file is open to
 its owner alone), no line of an old value stays, and no part of the
 value is printed. It then runs the check of
 `--drive-check`. It refuses in CI. A worktree takes its `.env` from
-the main clone, so run it there, or copy the line.
+the main clone, so run it there, or copy the line. A `.env` that is a
+link stays a link, and the file that it names gets the new line.
 
 ### How many at a time
 

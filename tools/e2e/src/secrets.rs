@@ -24,10 +24,12 @@ const SHORTEST_SECRET: usize = 12;
 /// its alphabet have to follow for a text to count as one. A token
 /// that the daemon got from a refresh during the run is not known to
 /// the harness, so it is found by this shape. The fixtures of the
-/// repository (`ya29.test`) are shorter.
-const SHAPES: [(&str, &str); 3] = [
+/// repository (`ya29.test`) are shorter. A refresh token is also
+/// searched for as the body of a token request spells it.
+const SHAPES: [(&str, &str); 4] = [
     ("ya29.", "a Google access token"),
     ("1//", "a Google refresh token"),
+    ("1%2F%2F", "a Google refresh token"),
     ("GOCSPX-", "a Google OAuth client secret"),
 ];
 const SHAPE_TAIL: usize = 24;
@@ -54,7 +56,8 @@ impl SecretGuard {
         Self::default()
     }
 
-    /// Adds a secret to search for. `what` names it in a finding.
+    /// Adds a secret to search for, as it is and as a URL or a form
+    /// body spells it. `what` names it in a finding.
     pub fn watch(&self, what: &str, secret: &str) {
         if secret.len() < SHORTEST_SECRET {
             return;
@@ -63,8 +66,10 @@ impl SecretGuard {
             .known
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !known.iter().any(|(_, bytes)| bytes == secret.as_bytes()) {
-            known.push((what.to_string(), secret.as_bytes().to_vec()));
+        for form in [secret.to_string(), percent_encoded(secret)] {
+            if !known.iter().any(|(_, bytes)| bytes == form.as_bytes()) {
+                known.push((what.to_string(), form.into_bytes()));
+            }
         }
     }
 
@@ -182,6 +187,19 @@ impl SecretGuard {
     }
 }
 
+/// `text` with every byte but the unreserved ones of RFC 3986 as `%XX`.
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && haystack
@@ -297,6 +315,27 @@ mod tests {
         let leaks = guard().scan_tree(sandbox.path());
         assert_eq!(leaks.len(), 1);
         assert_eq!(leaks[0].what, "a Google access token (by its shape)");
+
+        // A refresh token in the body of a token request.
+        let encoded = format!(
+            "grant_type=refresh_token&refresh_token=1%2F%2F{}",
+            "0gAbCdEf".repeat(5)
+        );
+        assert_eq!(
+            guard().scrub(&encoded).1,
+            vec!["a Google refresh token (by its shape)".to_string()]
+        );
+        let known = SecretGuard::new();
+        known.watch(
+            "the refresh token of the test account",
+            "fixture/refresh/token",
+        );
+        assert_eq!(
+            known
+                .scrub("body: refresh_token=fixture%2Frefresh%2Ftoken")
+                .1,
+            vec!["the refresh token of the test account".to_string()]
+        );
 
         // The fixtures of the repository and a path with two slashes
         // are no tokens.

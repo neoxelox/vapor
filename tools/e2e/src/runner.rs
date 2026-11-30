@@ -322,14 +322,23 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
             drive: drive.as_ref(),
         },
     );
-    let any_preserved = results.iter().any(|result| result.sandbox.is_some());
+    let mut keep_root = options.keep || results.iter().any(|result| result.sandbox.is_some());
     report.scenarios = results;
+    if crate::wait::stop_requested() {
+        // Its skips are no pass: a gate that runs this must stop.
+        report
+            .run_findings
+            .push("the run was stopped before its end".to_string());
+    }
     if let Some(drive) = &drive {
         // The folder of the run leaves the account whatever the
         // verdict. Then everything the run leaves on this machine is
         // searched for the sign-in.
         if let Err(error) = drive.finish() {
             report.run_findings.push(error.message);
+            // The record of the folder is in the run directory, and
+            // the next run removes the folder by it.
+            keep_root = true;
         }
         for place in [
             run_root.clone(),
@@ -348,7 +357,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         .unwrap_or_else(|| run_root.join("e2e-result.json"));
     // When the run root is about to be removed, the report must live
     // outside it.
-    let json_path = if !options.keep && !any_preserved && json_path.starts_with(&run_root) {
+    let json_path = if !keep_root && json_path.starts_with(&run_root) {
         e2e_root(&options.repo_root).join("last-result.json")
     } else {
         json_path
@@ -380,7 +389,7 @@ pub fn run(options: &RunOptions) -> Result<RunReport, Failure> {
         summary.seconds
     );
     println!("[e2e] report: {}", json_path.display());
-    if options.keep || any_preserved {
+    if keep_root {
         println!(
             "[e2e] sandbox preserved at {} (remove with ./scripts/clean.sh)",
             run_root.display()
@@ -513,7 +522,18 @@ fn run_one(scenario: &Scenario, run: &Run) -> ScenarioResult {
         if let Some(drive) = drive {
             ctx = ctx.with_drive(drive.clone());
         }
-        let body = (scenario.run)(&mut ctx);
+        // A scenario that panics fails as one that returns an error
+        // does: its daemons stop, and its sandbox is searched.
+        let body =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (scenario.run)(&mut ctx)))
+                .unwrap_or_else(|panic| {
+                    let text = panic
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Err(Failure::new(format!("the scenario panicked: {text}")))
+                });
         let mut failures = Vec::new();
         if let Err(error) = body {
             failures.push(error);

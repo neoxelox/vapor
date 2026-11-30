@@ -1068,6 +1068,15 @@ runners. What remains before Linux ships a surface:
       S25 (renames and moves made on this device), S26 (a tree
       removed), S36 (nested folders), S47 (a local rename is a move),
       S73 (a folder renamed in the cloud while Vapor does not run).
+- [ ] TR-21 The e2e sandboxes get the `VAPOR_SECRETS_COMMAND` of the
+      person who runs the suite. A scenario that needs a secret store
+      then asks that person's own program, under the scope of the
+      sandbox. On Linux the harness counts the variable as a store on
+      purpose: a host with no desktop has no other. Since the variable
+      works on macOS too, a Mac that exports it does the same. Decide
+      whether a sandbox gets a store of the harness instead (as a
+      Google Drive scenario does), so no run reaches a store of the
+      person. Found on 2026-11-30 by the review of the Drive mode.
 - [ ] TR-24 Count the requests that a daemon sends to a cloud. The
       e2e harness counts its own requests to Google Drive and prints
       the sum at the end of a run. It cannot say what the daemons under
