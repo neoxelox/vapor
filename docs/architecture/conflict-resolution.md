@@ -46,8 +46,11 @@ content, before it went out. The newest save goes over it, guarded, and
 holds the name on both sides (`data-flow.md` §Conflict handling). A
 copy is made when somebody else wrote (another device, or a program
 that changed or moved the file), and when no record proves the upload:
-a commit that landed in the moment the record was written, a state
-database that was set aside, a provider that keeps no tag.
+the first upload of a new file, a folder renamed before the next
+start, a file that changed while it was sent, a commit that landed in
+the moment the record was written, a state database that was set
+aside, a provider that keeps no tag (`data-flow.md` §Conflict
+handling has the list).
 
 All of this is about the content of one file. A name is another
 matter. When both sides gave one file or one folder another name or

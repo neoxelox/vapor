@@ -202,6 +202,9 @@ the change found and did not build:
   write of this device).
 - Two installs with one device id: `core.md` E-96 (a copied
   `~/.vapor` mixes up what still trusts the id).
+- One writer that still gets a copy: `core.md` E-97 (a new file, a
+  renamed folder, a file changed while it was sent, a commit inside
+  the tick of its record).
 - A case of the provider contract suite: `core.md` CT-14 (the tag of
   an upload lands with its content).
 

@@ -2822,8 +2822,18 @@ impl StagedExecutor {
         // install with no recorded outcome.
         if env.sync_mode == vapor_shared::SyncMode::TwoWay
             && let Some(content_hash) = &plan.content_hash
+            && let Err(error) =
+                record_upload(state_db, &plan.local_path, &plan.op_id, content_hash, now)
         {
-            record_upload(state_db, &plan.local_path, &plan.op_id, content_hash, now)?;
+            // The record only helps: with none, a stop after the commit
+            // keeps both versions, and the upload goes all the same.
+            crate::logging::warning(
+                "Could not record an upload before it went out",
+                &[
+                    ("path", plan.local_path.display().to_string()),
+                    ("error", error.to_string()),
+                ],
+            );
         }
         let request = UploadRequest {
             local_source: plan.local_path.clone(),
@@ -6864,9 +6874,25 @@ fn record_upload(
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     let path = path_key(local_path);
+    if path.contains('\n') {
+        // The value keeps the path on its first line. A path with a
+        // line break goes with no record, and a stop after its commit
+        // keeps both versions.
+        return Ok(());
+    }
     let mut uploads = vec![(op_id.to_string(), content_hash.to_string())];
-    if let Some((earlier, _)) = upload_record(state_db, local_path) {
-        uploads.extend(earlier);
+    if let Some((earlier, recorded_at)) = upload_record(state_db, local_path) {
+        // The entry has one time, the one of its last upload. Uploads
+        // recorded before the index row was written prove nothing, and
+        // the time of this upload must not give them back their weight.
+        let row_is_newer = state_db
+            .sync_index(local_path)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.updated_at > recorded_at);
+        if !row_is_newer {
+            uploads.extend(earlier);
+        }
     }
     uploads.truncate(constants::state::UPLOAD_RECORDS_PER_PATH);
     let mut value = constants::state::upload_record_value(&path, &uploads);
@@ -10686,6 +10712,83 @@ mod tests {
             );
             assert!(noted.writes().is_empty(), "{kind:?}: nothing was replaced");
         }
+    }
+
+    #[test]
+    fn uploads_recorded_before_the_row_do_not_come_back_with_a_later_upload() {
+        // A row written after the record (a rename moved it here, a
+        // removal of the record failed) makes the uploads of the record
+        // stale. The next upload of the path keeps only itself, so its
+        // time is no new time for the stale ones.
+        let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                &hash_hex_of_bytes(b"base"),
+                4,
+                None,
+                None,
+                "op-mine",
+                timestamp_ms(5),
+            )
+            .expect("a row written after the record");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            "op-later",
+            b"a later edit",
+            timestamp_ms(6),
+        );
+
+        let (uploads, _) = upload_record(&fixture.state_db, &local).expect("a record");
+        assert_eq!(
+            uploads,
+            vec![("op-later".to_string(), hash_hex_of_bytes(b"a later edit"))]
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert!(
+            !holds_an_unrecorded_upload_of_this_install(
+                &fixture.state_db,
+                &row,
+                Some(&lost_op_id()),
+                &hash_hex_of_bytes(b"our edit"),
+            ),
+            "the object of the stale upload proves nothing"
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_line_break_gets_no_record() {
+        let (mut fixture, _noted, _local) = fixture_with_the_same_content_on_both_sides(None);
+        let path = fixture.local_root.join("two\nlines.txt");
+        record_the_upload(
+            &mut fixture,
+            &path,
+            &lost_op_id(),
+            b"bytes",
+            timestamp_ms(1),
+        );
+        assert!(upload_record(&fixture.state_db, &path).is_none());
+        assert_eq!(
+            fixture
+                .state_db
+                .count_states_with_prefix(constants::state::UPLOAD_RECORD_KEY_PREFIX)
+                .expect("count"),
+            0,
+            "no entry is written for it"
+        );
     }
 
     #[test]

@@ -8,8 +8,9 @@ after it.
 The device is the folder of profile `default` (~/VaporDrive). It saves
 N files in turn, S saves in all, with a pause of up to --gap seconds
 between two saves, and kills `vapord` with SIGKILL K times at random
-saves. The supervisor starts a new daemon, and the saves go on while no
-daemon runs and in the seconds after the start: a kill after an upload
+saves. The supervisor starts a new daemon (after a pause of its
+crash-loop guard, the run acknowledges the pause as a user does), and
+the saves go on while no daemon runs and in the seconds after the start: a kill after an upload
 reached Drive and before the daemon recorded it is the case under test.
 
 The folder of profile `second` (~/VaporDrive2) on the same Drive folder
@@ -57,11 +58,23 @@ def kill_the_daemon():
     return True
 
 
+PAUSES = {"acknowledged": 0}
+
+
 def wait_for_a_daemon(timeout=120):
+    """Waits for the daemon that the supervisor starts. Kills in a row
+    put the supervisor's crash-loop guard on pause, as it should: the
+    run then does what a user does, `vapor service acknowledge` and a
+    start, and counts it."""
     t0 = time.time()
     while time.time() - t0 < timeout:
         if vt.daemon_pid() is not None:
             return True
+        status = vt.vapor_json("service", "status") or {}
+        if (status.get("crashLoop") or {}).get("paused"):
+            vt.vapor("service", "acknowledge")
+            vt.vapor("service", "start")
+            PAUSES["acknowledged"] += 1
         time.sleep(0.5)
     return False
 
@@ -139,6 +152,7 @@ def main():
         "files": a.files,
         "saves": a.saves,
         "kills": kills,
+        "crash_loop_pauses_acknowledged": PAUSES["acknowledged"],
         "copies_named_after_the_device": len(copies),
         "replaced_copies": len(replaced),
         "other_copies": len(other_copies),

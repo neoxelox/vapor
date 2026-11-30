@@ -486,6 +486,42 @@ and did not build:
       id of the machine (from the platform layer) next to `deviceId`,
       and derive a new device id when the two differ. Found by the
       review of the pull request, 2026-11-29.
+- [ ] E-97 Prove an unrecorded upload in the cases that still give
+      one writer a conflict copy. The engine records each `two-way`
+      upload before it goes out, and a save that follows an upload
+      whose outcome a stop left unrecorded goes over it. One writer
+      still gets a copy named after its device in these cases: the
+      first upload of a new file (the proof needs an index row, to
+      tell a stale record by its time); a path whose folder got
+      another name before the next start (the record stays under the
+      old path, and a rekey of index rows does not move it); a file
+      that changed while its upload read it (the record holds the
+      hash that the planner read); and a small file on a disk whose
+      commit landed inside the tick that wrote its record, with a stop
+      in that moment. No data is lost in any of them.
+      - The window of the last case: the record is durable at the end
+        of the tick that dispatched the upload, and a commit on a disk
+        can land before that. A kill run on the `filesystem` provider
+        (12 small files, 600 saves, 60 kills, two runs) had 120 kills:
+        none fell between a commit and the end of its record's tick,
+        and one fell between a commit and its outcome (the record
+        proved it). On Google Drive a commit lasts longer than a tick.
+        To close it, the runtime sends the upload jobs of a tick right
+        after it commits the tick.
+      - One case goes the other way: two uploads of one path both land
+        with no recorded outcome, and the object of the first one comes
+        back later with its tag (a restore). Both are newer than the
+        index row, so the record proves the restored object, and the
+        newest save goes over it. That takes two lost outcomes and a
+        restore.
+      - Records that a rekey of index rows (a folder renamed while an
+        upload had no outcome) or a removal of rows outside the
+        executor leaves behind stay in `state_entries` until the next
+        outcome of their path, one small entry each. They prove
+        nothing false: the row is newer or gone, and a folder that gets
+        its old name back finds its own upload under the old path.
+
+      Found by the review of the pull request, 2026-11-29.
 
 ## Providers
 
