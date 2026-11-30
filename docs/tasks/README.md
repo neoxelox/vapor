@@ -137,9 +137,7 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values), `core.md` E-89 (two
-  provider tests fail when Tier 1 runs as root in the Linux
-  container).
+  after the merge with the top-level values).
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
   script the Drive provider). P-25 says what the check changed for
@@ -156,6 +154,8 @@ decides the order; this is the order by what a user loses.
   removed with everything in it can send a file of this device to the
   trash before the root counts as missing; it closes before the Mac
   app).
+- Left by the slow writer into a cloud folder (2026-11-30): `core.md`
+  E-108 (nothing says that a file waits for its writer).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 

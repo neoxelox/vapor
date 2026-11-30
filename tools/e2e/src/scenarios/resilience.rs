@@ -13,7 +13,7 @@ use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
 use crate::oracle::sha256_of;
-use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, write_file};
+use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, write_file};
 use crate::scenarios::sync::start_primary;
 use crate::wait;
 use crate::{Failure, ensure};
@@ -51,6 +51,22 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: conflict_with_slow_download,
+        },
+        Scenario {
+            id: "S122",
+            name: "slow-write-into-cloud-folder",
+            proves: "a file that another program writes slowly into the cloud folder arrives on this device complete, with no conflict copy, a bounded time after the writer ends, and the daemon uses under a second of CPU while the writer writes",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: slow_write_into_cloud_folder,
+        },
+        Scenario {
+            id: "S123",
+            name: "file-grows-during-its-upload",
+            proves: "a file on this device that grows while its upload runs reaches the cloud complete, with no conflict copy, a bounded time after the writer ends",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: file_grows_during_its_upload,
         },
         Scenario {
             id: "S84",
@@ -230,6 +246,138 @@ fn bandwidth_wait_is_quiet(ctx: &mut Ctx) -> Result<(), Failure> {
     wait::wait_until(Duration::from_secs(90), "the upload to complete", || {
         sha256_of(&cloud_copy).ok() == sha256_of(&target).ok()
     })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// Appends `pieces` pieces of `piece_bytes` to `path`, with `pause`
+/// between two pieces, as a program does that writes a large file
+/// slowly. Each piece has bytes of its own, so no part of the file
+/// hashes as the whole.
+fn write_slowly(
+    path: &Path,
+    pieces: usize,
+    piece_bytes: usize,
+    pause: Duration,
+) -> Result<(), Failure> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    for index in 0..pieces {
+        let byte = u8::try_from((index * 7 + 3) % 251).unwrap_or(0);
+        file.write_all(&vec![byte; piece_bytes])?;
+        if index + 1 < pieces {
+            std::thread::sleep(pause);
+        }
+    }
+    Ok(())
+}
+
+/// Bytes the slow writers of the scenarios below write: a piece of one
+/// MiB at a time. A transfer that moved one byte a step once the file
+/// grew past the size it began with needs minutes for this on any
+/// host; whole steps take seconds.
+const SLOW_PIECE_BYTES: usize = 1024 * 1024;
+
+fn slow_write_into_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    // About ten seconds of writing, a piece each 0.15 s.
+    const PIECES: usize = 64;
+    const ARRIVES_WITHIN: Duration = Duration::from_secs(60);
+    // CPU time of the daemon while the program writes. It watches and
+    // does nothing else. A daemon that copies the file while it grows,
+    // one byte a step, used 5 s of the 10 on a loaded host.
+    const CPU_CENTISECONDS_WHILE_WRITTEN: u64 = 100;
+    let home = ctx.primary.clone();
+    let daemon = start_primary(ctx)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let pid = ctx.daemon(daemon).pid();
+
+    let source = home.cloud.join("big.bin");
+    let used_before = cpu_seconds(pid)?;
+    let started = std::time::Instant::now();
+    write_slowly(
+        &source,
+        PIECES,
+        SLOW_PIECE_BYTES,
+        Duration::from_millis(150),
+    )?;
+    let used = cpu_seconds(pid)? - used_before;
+    let written = std::time::Instant::now();
+    ctx.note(format!(
+        "daemon CPU while the writer wrote: {used:.2}s over {:.1}s",
+        written.duration_since(started).as_secs_f64()
+    ));
+
+    let target = home.local.join("big.bin");
+    let size = (PIECES * SLOW_PIECE_BYTES) as u64;
+    ctx.wait_until(ARRIVES_WITHIN, "the whole file on this device", || {
+        fs::metadata(&target).is_ok_and(|metadata| metadata.len() == size)
+    })?;
+    ctx.note(format!(
+        "the file arrived {:.1}s after the writer ended",
+        written.elapsed().as_secs_f64()
+    ));
+    ensure!(
+        sha256_of(&target)? == sha256_of(&source)?,
+        "the file on this device is not the file the program wrote"
+    );
+    // Whole centiseconds, so the comparison is on integers.
+    let centiseconds = (used * 100.0).round() as u64;
+    ensure!(
+        centiseconds < CPU_CENTISECONDS_WHILE_WRITTEN,
+        "the daemon used {used:.2}s of CPU while a program wrote a file into the cloud folder"
+    );
+    ensure!(
+        !conflict_copy_exists(&home.local, "big") && !conflict_copy_exists(&home.cloud, "big"),
+        "a file that one program wrote made a conflict copy"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn file_grows_during_its_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    // 24 MiB at once, then 64 MiB more, a piece each 0.08 s, while the
+    // upload of the first 24 MiB runs.
+    const FIRST_BYTES: usize = 24 * 1024 * 1024;
+    const PIECES: usize = 64;
+    const ARRIVES_WITHIN: Duration = Duration::from_secs(90);
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let source = home.local.join("grows.bin");
+    let target = home.cloud.join("grows.bin");
+    write_file(&source, vec![1_u8; FIRST_BYTES])?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload staging temp to appear in the cloud root",
+        || temp_file_present(&home.cloud),
+    )?;
+    ensure!(
+        !target.exists(),
+        "the upload ended before the file grew, so the run proves nothing"
+    );
+    write_slowly(&source, PIECES, SLOW_PIECE_BYTES, Duration::from_millis(80))?;
+    let written = std::time::Instant::now();
+
+    let size = (FIRST_BYTES + PIECES * SLOW_PIECE_BYTES) as u64;
+    ctx.wait_until(ARRIVES_WITHIN, "the whole file in the cloud", || {
+        fs::metadata(&target).is_ok_and(|metadata| metadata.len() == size)
+    })?;
+    ctx.note(format!(
+        "the file reached the cloud {:.1}s after the writer ended",
+        written.elapsed().as_secs_f64()
+    ));
+    ensure!(
+        sha256_of(&target)? == sha256_of(&source)?,
+        "the file in the cloud is not the file on this device"
+    );
+    ensure!(
+        !conflict_copy_exists(&home.local, "grows") && !conflict_copy_exists(&home.cloud, "grows"),
+        "a file that one program wrote made a conflict copy"
+    );
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

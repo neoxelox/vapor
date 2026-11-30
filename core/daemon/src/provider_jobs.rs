@@ -976,6 +976,11 @@ fn run_transfer(
     direction: TransferDirection,
 ) -> ProviderJobOutcome {
     let mut zero_progress_steps: u32 = 0;
+    // What the session said it had left when this job took it. A session
+    // that moves more read a source that grew under it: its steps are
+    // then sized for a payload that no longer is, and it may never end.
+    let promised = session.remaining_bytes();
+    let mut moved_in_job: u64 = 0;
     loop {
         if gates.generation.load(Ordering::SeqCst) != generation {
             session.abort();
@@ -1052,6 +1057,18 @@ fn run_transfer(
                     // moved more than its grant: the bucket pays for
                     // those bytes too.
                     charge(context, direction, bytes_transferred.saturating_sub(grant));
+                }
+                moved_in_job = moved_in_job.saturating_add(bytes_transferred);
+                if promised.is_some_and(|left| moved_in_job > left) {
+                    session.abort();
+                    return ProviderJobOutcome::TransferFailed {
+                        error: ProviderError::transient(format!(
+                            "the transfer moved {moved_in_job} bytes of the {} it had left; \
+                             its source changed while it was read",
+                            promised.unwrap_or(0)
+                        )),
+                        phase: TransferPhase::Step,
+                    };
                 }
                 if bytes_transferred == 0 {
                     zero_progress_steps += 1;
@@ -1389,6 +1406,77 @@ mod tests {
                 if error.kind == vapor_shared::ProviderErrorKind::Transient
                     && error.message.contains("no progress")
         ));
+    }
+
+    /// A session that reads a source a program still writes, and sizes
+    /// its steps by the length the source had when it began: past that
+    /// length it says one byte is left, and there is always one more.
+    /// It ends at its 64th step, so a job with no guard ends too.
+    struct SourceThatGrows {
+        began_with: u64,
+        moved: u64,
+        steps: Arc<AtomicUsize>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl TransferSession for SourceThatGrows {
+        fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+            if self.steps.fetch_add(1, Ordering::SeqCst) == 63 {
+                return Ok(TransferStep::Completed(TransferOutcome {
+                    bytes_total: self.moved,
+                    content_hash: String::new(),
+                    remote_modified_at: None,
+                    remote_id: None,
+                }));
+            }
+            self.moved += max_bytes;
+            Ok(TransferStep::Progressed {
+                bytes_transferred: max_bytes,
+            })
+        }
+        fn step_bytes(&self) -> u64 {
+            64 * 1024
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            Some(self.began_with.saturating_sub(self.moved).max(1))
+        }
+        fn abort(&mut self) {
+            self.aborted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_session_that_moves_more_than_it_had_left_fails_instead_of_running_on() {
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        let gates = TransferGates::new();
+        let steps = Arc::new(AtomicUsize::new(0));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let outcome = run_transfer(
+            &context(provider),
+            &gates,
+            gates.generation.load(Ordering::SeqCst),
+            Box::new(SourceThatGrows {
+                began_with: 256 * 1024,
+                moved: 0,
+                steps: steps.clone(),
+                aborted: aborted.clone(),
+            }),
+            TransferDirection::Download,
+        );
+        assert!(
+            matches!(
+                &outcome,
+                ProviderJobOutcome::TransferFailed { error, phase: TransferPhase::Step }
+                    if error.kind == vapor_shared::ProviderErrorKind::Transient
+            ),
+            "the job ends as a failure that is tried again"
+        );
+        // Four whole steps, then the first byte past what was left.
+        assert_eq!(steps.load(Ordering::SeqCst), 5);
+        assert!(
+            aborted.load(Ordering::SeqCst),
+            "the session's partial payload goes"
+        );
     }
 
     /// A session that sends a whole chunk whatever the grant was, as a

@@ -13,21 +13,30 @@
 //! tells the engine to run a whole-scope reconcile and re-baseline:
 //! the same convergence path a real cloud provider needs when its
 //! server-side cursor expires.
+//!
+//! A file that was written is reported when it stays the same: when
+//! its size and its modification time did not change for the quiet
+//! window that a file on this device gets. A program can write a file
+//! for minutes, and a download of a file that is not complete fetches
+//! no version of it. A file that went waits the same window, as on
+//! this device, so the two halves of a rename come together. Each poll
+//! looks at each path that waits, one stat each, so a file that a
+//! program never stops writing costs that stat and nothing else.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_platform::fs_watch::{
     FsWatcher, WatchEvent, WatchEventKind, start_native_watcher_with_error_handler,
 };
 use vapor_shared::constants;
 
-use super::{VolumeEdge, is_internal_file_name};
+use super::{FileVersion, VolumeEdge, is_internal_file_name};
 use crate::logging;
 use crate::tags::OpIdTagStore;
 use crate::{
@@ -100,6 +109,77 @@ struct FeedRing {
     /// engine re-baseline behind a whole-scope reconcile, the same
     /// answer the local side gives the same signal.
     lost_events: bool,
+    /// Paths that changed and are not reported yet, by remote path.
+    settling: BTreeMap<String, SettlingPath>,
+    /// The place in the order of the events that the next path that
+    /// starts to wait gets.
+    next_settling_order: u64,
+}
+
+/// A path of the cloud folder that changed and is not reported yet: a
+/// file that was written, or a file that went. A removal waits as a
+/// removal on this device does, so the two halves of a rename reach
+/// the engine together, which is how it pairs them.
+struct SettlingPath {
+    /// Where the first event of the path was in the order of the
+    /// events: paths that are reported in one poll keep that order.
+    order: u64,
+    remote_path: RemotePath,
+    /// The version the last look found; `None` while the path is gone.
+    seen: Option<FileVersion>,
+    /// The poll that first found the path changed, and the last one.
+    first_changed_at: SystemTime,
+    last_changed_at: SystemTime,
+    /// The time the removal carries: when the watcher saw it, or the
+    /// poll that found the file gone.
+    removed_at: Option<SystemTime>,
+    /// When a download of the file was refused because the file was
+    /// still being written.
+    refused_at: Option<SystemTime>,
+    /// The log said that the file waits for its writer.
+    told_waiting: bool,
+}
+
+/// A file that waits this long for its writer gets a line in the log,
+/// and one more when it is reported: a user who wonders why a file
+/// does not come down finds the reason there.
+const WAIT_WORTH_A_LOG_LINE: Duration = Duration::from_secs(60);
+
+/// How long after a refused download the report of its file comes: the
+/// engine makes a waiting try due at once on a new change only when
+/// the try is older than this grace. A report inside the grace would
+/// leave the download to its retry delay, which grows with each try.
+/// One second more covers the time from the refusal to the moment the
+/// engine records its try.
+const REPORT_AFTER_REFUSAL: Duration =
+    Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS + 1_000);
+
+impl SettlingPath {
+    /// Whether the path kept its state for its quiet window at `now`.
+    /// The windows are the ones of a file with no class on this device:
+    /// the short one for a file written in one go, the long one for a
+    /// file whose writes are spread over more than a second.
+    fn is_quiet(&self, now: SystemTime) -> bool {
+        let span = self
+            .last_changed_at
+            .duration_since(self.first_changed_at)
+            .unwrap_or_default();
+        let window = if span > Duration::from_millis(constants::engine::GROWING_FILE_SPAN_MILLIS) {
+            constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS
+        } else {
+            constants::engine::SETTLED_FILE_DEBOUNCE_WINDOW_MILLIS
+        };
+        now.duration_since(self.last_changed_at)
+            .is_ok_and(|quiet| quiet >= Duration::from_millis(window))
+    }
+
+    fn may_report(&self, now: SystemTime) -> bool {
+        self.is_quiet(now)
+            && self.refused_at.is_none_or(|refused| {
+                now.duration_since(refused)
+                    .is_ok_and(|since| since >= REPORT_AFTER_REFUSAL)
+            })
+    }
 }
 
 impl FeedRing {
@@ -124,6 +204,180 @@ impl FeedRing {
             self.entries.pop_front();
         }
     }
+
+    /// Takes a change that a watcher event gave. A file that was
+    /// written, or that went, waits until its path stays the same. With
+    /// no clock (a feed that a test drives with no time set) nothing can
+    /// be seen to stay the same, and nothing waits.
+    fn take(&mut self, change: RemoteChange, now: Option<SystemTime>) {
+        let state = match (&change.kind, change.size_bytes) {
+            (RemoteChangeKind::CreatedOrModified, Some(len)) => Some(Some(FileVersion {
+                len,
+                modified: change.modified_at,
+            })),
+            (RemoteChangeKind::Removed, _) => Some(None),
+            // A change whose file could not be read is reported as it
+            // is: the engine looks at the object before it acts.
+            _ => None,
+        };
+        let (Some(now), Some(seen)) = (now, state) else {
+            // A state of the path that waits is older than this change,
+            // and a report of it after this one would put the two in
+            // the wrong order.
+            self.settling.remove(change.path.as_str());
+            self.push(change);
+            return;
+        };
+        let removed_at = seen.is_none().then_some(change.observed_at);
+        match self.settling.entry(change.path.as_str().to_string()) {
+            std::collections::btree_map::Entry::Occupied(mut waiting) => {
+                let waiting = waiting.get_mut();
+                if waiting.seen != seen {
+                    waiting.seen = seen;
+                    waiting.last_changed_at = now;
+                }
+                waiting.removed_at = match (waiting.removed_at, removed_at) {
+                    (Some(before), Some(after)) => Some(before.max(after)),
+                    (_, after) => after,
+                };
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                self.next_settling_order += 1;
+                slot.insert(SettlingPath {
+                    order: self.next_settling_order,
+                    remote_path: change.path,
+                    seen,
+                    first_changed_at: now,
+                    last_changed_at: now,
+                    removed_at,
+                    refused_at: None,
+                    told_waiting: false,
+                });
+            }
+        }
+        if self.settling.len() > constants::provider::CHANGES_FEED_RING_MAX_EVENTS {
+            // As many paths as the ring holds changes: the same answer
+            // as a ring that overflows, a scan of everything.
+            logging::info(
+                "More paths of the cloud folder wait to stay the same than the feed keeps; the next poll expires the cursor",
+                &[("paths", self.settling.len().to_string())],
+            );
+            self.settling.clear();
+            self.lost_events = true;
+        }
+    }
+
+    /// Looks at each path that waits, and reports the ones that stayed
+    /// the same for their quiet window. One stat for each path.
+    fn release_settled(
+        &mut self,
+        root: &Path,
+        tags: &OpIdTagStore,
+        edge: &VolumeEdge,
+        now: SystemTime,
+    ) {
+        let mut done = Vec::new();
+        let mut reports = Vec::new();
+        for (key, waiting) in &mut self.settling {
+            let path = waiting.remote_path.to_local(root);
+            let state = match fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if metadata.file_type().is_file()
+                        && !edge.entry_is_beyond(&path, &metadata) =>
+                {
+                    Some(FileVersion::of_metadata(&metadata))
+                }
+                // A folder, a link, a pipe, or a file of a disk that
+                // was mounted over its folder: no object, as for an
+                // event.
+                Ok(_) => {
+                    done.push(key.clone());
+                    continue;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.kind() == io::ErrorKind::NotADirectory =>
+                {
+                    // A disk that was mounted over the path makes the
+                    // object under it look gone. That is no removal.
+                    if edge.path_is_beyond_now(&path) {
+                        done.push(key.clone());
+                        continue;
+                    }
+                    None
+                }
+                // Looked at again at the next poll.
+                Err(_) => continue,
+            };
+            let waited = now
+                .duration_since(waiting.first_changed_at)
+                .unwrap_or_default();
+            if state.is_some() && waited >= WAIT_WORTH_A_LOG_LINE && !waiting.told_waiting {
+                waiting.told_waiting = true;
+                logging::info(
+                    "A file in the cloud folder waits for the program that writes it; it comes down when it stays the same",
+                    &[
+                        ("path", waiting.remote_path.to_string()),
+                        ("waited_seconds", waited.as_secs().to_string()),
+                    ],
+                );
+            }
+            if state != waiting.seen {
+                waiting.removed_at = state.is_none().then_some(now);
+                waiting.seen = state;
+                waiting.last_changed_at = now;
+                continue;
+            }
+            // A clock that went back starts the window again.
+            if now < waiting.last_changed_at {
+                waiting.last_changed_at = now;
+                continue;
+            }
+            let change = match state {
+                Some(version) if waiting.may_report(now) => {
+                    if waiting.told_waiting {
+                        logging::info(
+                            "A file in the cloud folder that waited for its writer stays the same now; it comes down",
+                            &[
+                                ("path", waiting.remote_path.to_string()),
+                                ("waited_seconds", waited.as_secs().to_string()),
+                            ],
+                        );
+                    }
+                    RemoteChange {
+                        path: waiting.remote_path.clone(),
+                        kind: RemoteChangeKind::CreatedOrModified,
+                        observed_at: now,
+                        op_id: tags.read_op_id(&path),
+                        content_hash: None,
+                        size_bytes: Some(version.len),
+                        modified_at: version.modified,
+                        id: None,
+                    }
+                }
+                None if waiting.is_quiet(now) => RemoteChange {
+                    path: waiting.remote_path.clone(),
+                    kind: RemoteChangeKind::Removed,
+                    observed_at: waiting.removed_at.unwrap_or(now),
+                    op_id: None,
+                    content_hash: None,
+                    size_bytes: None,
+                    modified_at: None,
+                    id: None,
+                },
+                _ => continue,
+            };
+            reports.push((waiting.order, change));
+            done.push(key.clone());
+        }
+        for key in done {
+            self.settling.remove(&key);
+        }
+        reports.sort_by_key(|(order, _)| *order);
+        for (_, change) in reports {
+            self.push(change);
+        }
+    }
 }
 
 impl ChangesFeed {
@@ -137,6 +391,8 @@ impl ChangesFeed {
                 entries: VecDeque::new(),
                 next_sequence: 1,
                 lost_events: false,
+                settling: BTreeMap::new(),
+                next_settling_order: 0,
             }),
             poll_time: Arc::new(Mutex::new(None)),
         }
@@ -164,6 +420,30 @@ impl ChangesFeed {
                 .is_some()
                 .then(SystemTime::now)
         })
+    }
+
+    /// Whether a download of `remote_path`, which found the file at
+    /// `version`, must wait: the file waits to stay the same here, and
+    /// it changed since the last poll or within its quiet window. A
+    /// refusal is noted, so the report of the file comes when the
+    /// engine tries the download again for it.
+    pub(crate) fn refuses_while_written(
+        &self,
+        remote_path: &RemotePath,
+        version: FileVersion,
+    ) -> bool {
+        let Some(now) = self.time_of_poll() else {
+            return false;
+        };
+        let mut ring = self.ring.lock().expect("changes feed ring mutex poisoned");
+        let Some(waiting) = ring.settling.get_mut(remote_path.as_str()) else {
+            return false;
+        };
+        if waiting.seen == Some(version) && waiting.is_quiet(now) {
+            return false;
+        }
+        waiting.refused_at = Some(now);
+        true
     }
 
     pub(crate) fn ensure_native_watcher(&self, root: &Path) -> Result<(), ProviderError> {
@@ -255,72 +535,90 @@ impl ChangesFeed {
             .expect("changes feed receiver mutex poisoned");
         let mut ring = self.ring.lock().expect("changes feed ring mutex poisoned");
         let events: Vec<WatchEvent> = receiver.try_iter().collect();
+        let now = self.time_of_poll();
         // When an object that is gone now was found gone: at this poll.
         // The newest thing the watcher said in this batch is the least
         // that time can be, for a feed with no clock.
-        let Some(newest) = events.iter().map(|event| event.observed_at).max() else {
-            return;
-        };
-        let found_gone_at = self.time_of_poll().map_or(newest, |now| now.max(newest));
-        for event in events {
+        if let Some(newest) = events.iter().map(|event| event.observed_at).max() {
+            let found_gone_at = now.map_or(newest, |now| now.max(newest));
+            take_watch_events(&mut ring, root, tags, edge, events, now, found_gone_at);
+        }
+        if let Some(now) = now {
+            ring.release_settled(root, tags, edge, now);
+        }
+    }
+}
+
+/// Puts the changes of a batch of watcher events into the ring, or
+/// into the files that wait to stay the same.
+#[allow(clippy::too_many_arguments)]
+fn take_watch_events(
+    ring: &mut FeedRing,
+    root: &Path,
+    tags: &OpIdTagStore,
+    edge: &VolumeEdge,
+    events: Vec<WatchEvent>,
+    now: Option<SystemTime>,
+    found_gone_at: SystemTime,
+) {
+    for event in events {
+        logging::debug(
+            "Changes-feed watcher event",
+            &[
+                ("path", event.path.display().to_string()),
+                ("kind", format!("{:?}", event.kind)),
+            ],
+        );
+        if event.path == root && event.kind == WatchEventKind::Other {
+            // Dropped events, or the root itself changed; either
+            // way the ring may be missing changes.
+            logging::info(
+                "The cloud root watcher asked for a rescan; the next poll expires the cursor",
+                &[("root", root.display().to_string())],
+            );
+            ring.lost_events = true;
+            continue;
+        }
+        if edge.path_is_beyond(&event.path) {
+            // A disk mounted at a folder of the cloud folder: the
+            // mount point itself, or a path of the disk. Nothing
+            // there is an object of the cloud folder. A path that
+            // is not on the disk says nothing either about the
+            // object that the disk hides under the same name.
+            continue;
+        }
+        if directory_appeared(root, &event) {
+            // A directory that appeared (created, renamed in) may
+            // already hold files the watcher never reported: on
+            // inotify anything that lands before the new watch is
+            // attached, on every backend the contents of a moved
+            // tree. Report them as the changes the watcher would
+            // have delivered one by one. A tree larger than the
+            // ring rolls the cursor over, which the engine answers
+            // with a reconcile.
+            let mut reported = 0usize;
+            report_directory_files(
+                root,
+                tags,
+                edge,
+                &event.path,
+                event.observed_at,
+                &mut |change| {
+                    reported += 1;
+                    ring.take(change, now);
+                },
+            );
             logging::debug(
-                "Changes-feed watcher event",
+                "Changes-feed directory appeared; reported its files",
                 &[
                     ("path", event.path.display().to_string()),
-                    ("kind", format!("{:?}", event.kind)),
+                    ("files", reported.to_string()),
                 ],
             );
-            if event.path == root && event.kind == WatchEventKind::Other {
-                // Dropped events, or the root itself changed; either
-                // way the ring may be missing changes.
-                logging::info(
-                    "The cloud root watcher asked for a rescan; the next poll expires the cursor",
-                    &[("root", root.display().to_string())],
-                );
-                ring.lost_events = true;
-                continue;
-            }
-            if edge.path_is_beyond(&event.path) {
-                // A disk mounted at a folder of the cloud folder: the
-                // mount point itself, or a path of the disk. Nothing
-                // there is an object of the cloud folder. A path that
-                // is not on the disk says nothing either about the
-                // object that the disk hides under the same name.
-                continue;
-            }
-            if directory_appeared(root, &event) {
-                // A directory that appeared (created, renamed in) may
-                // already hold files the watcher never reported: on
-                // inotify anything that lands before the new watch is
-                // attached, on every backend the contents of a moved
-                // tree. Report them as the changes the watcher would
-                // have delivered one by one. A tree larger than the
-                // ring rolls the cursor over, which the engine answers
-                // with a reconcile.
-                let mut reported = 0usize;
-                report_directory_files(
-                    root,
-                    tags,
-                    edge,
-                    &event.path,
-                    event.observed_at,
-                    &mut |change| {
-                        reported += 1;
-                        ring.push(change);
-                    },
-                );
-                logging::debug(
-                    "Changes-feed directory appeared; reported its files",
-                    &[
-                        ("path", event.path.display().to_string()),
-                        ("files", reported.to_string()),
-                    ],
-                );
-                continue;
-            }
-            if let Some(change) = normalize_watch_event(root, tags, edge, event, found_gone_at) {
-                ring.push(change);
-            }
+            continue;
+        }
+        if let Some(change) = normalize_watch_event(root, tags, edge, event, found_gone_at) {
+            ring.take(change, now);
         }
     }
 }
@@ -699,6 +997,14 @@ mod tests {
             feed.poll(root, &tags, Some(&baseline.next_cursor), 100)
                 .expect("poll"),
         );
+        // A removal waits one quiet window, as on this device, and keeps
+        // its time.
+        assert!(page.changes.is_empty());
+        handle.set_poll_time(ts(31_000));
+        let page = expect_page(
+            feed.poll(root, &tags, Some(&page.next_cursor), 100)
+                .expect("poll"),
+        );
         assert_eq!(page.changes.len(), 1);
         assert_eq!(page.changes[0].kind, RemoteChangeKind::Removed);
         assert_eq!(page.changes[0].observed_at, ts(30_000));
@@ -708,6 +1014,12 @@ mod tests {
         handle.emit_removed(root.join("seen.txt"), ts(31_000));
         handle.emit_created(root.join("late.txt"), ts(90_000));
         handle.set_poll_time(ts(32_000));
+        let page = expect_page(
+            feed.poll(root, &tags, Some(&page.next_cursor), 100)
+                .expect("poll"),
+        );
+        assert!(page.changes.is_empty());
+        handle.set_poll_time(ts(33_000));
         let page = expect_page(
             feed.poll(root, &tags, Some(&page.next_cursor), 100)
                 .expect("poll"),
@@ -1083,5 +1395,266 @@ mod tests {
         // A file that is gone from a folder with no disk at it is a
         // removal, as before.
         assert_eq!(paths, ["gone.txt"]);
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open for append")
+            .write_all(bytes)
+            .expect("append");
+    }
+
+    /// Polls once at `at` and gives the paths and the sizes of the
+    /// changes, with the cursor to go on from.
+    fn poll_at(
+        feed: &ChangesFeed,
+        handle: &ManualFeedHandle,
+        root: &Path,
+        tags: &OpIdTagStore,
+        cursor: &str,
+        at: SystemTime,
+    ) -> (Vec<(String, RemoteChangeKind, Option<u64>)>, String) {
+        handle.set_poll_time(at);
+        let page = expect_page(feed.poll(root, tags, Some(cursor), 100).expect("poll"));
+        let changes = page
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change.path.as_str().to_string(),
+                    change.kind.clone(),
+                    change.size_bytes,
+                )
+            })
+            .collect();
+        (changes, page.next_cursor)
+    }
+
+    #[test]
+    fn a_file_that_a_program_still_writes_is_reported_once_it_stays_the_same() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("big.bin");
+
+        // A piece each second for three seconds: each poll finds the
+        // file changed, and reports nothing.
+        for second in 0..3u64 {
+            append(&file, &[7_u8; 1024]);
+            handle.emit_modified(&file, ts(second * 1_000));
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(second * 1_000));
+            assert!(changes.is_empty(), "second {second}: {changes:?}");
+            cursor = next;
+        }
+        // Writes spread over more than a second: the long window, four
+        // seconds after the last change that a poll saw.
+        for second in 3..6u64 {
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(second * 1_000));
+            assert!(changes.is_empty(), "second {second}: {changes:?}");
+            cursor = next;
+        }
+        let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(6_000));
+        assert_eq!(
+            changes,
+            vec![(
+                "big.bin".to_string(),
+                RemoteChangeKind::CreatedOrModified,
+                Some(3 * 1024)
+            )]
+        );
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &next, ts(7_000));
+        assert!(changes.is_empty(), "one report for the file: {changes:?}");
+    }
+
+    #[test]
+    fn a_file_that_waits_a_minute_for_its_writer_gets_one_line_in_the_log() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("disk.img");
+        let told = |feed: &ChangesFeed| {
+            feed.ring
+                .lock()
+                .expect("ring")
+                .settling
+                .get("disk.img")
+                .map(|waiting| waiting.told_waiting)
+        };
+        // A program writes the file at every poll, for more than a
+        // minute: each poll sees a change.
+        for second in 0..=60u64 {
+            append(&file, &[3_u8; 16]);
+            handle.emit_modified(&file, ts(second * 1_000));
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(second * 1_000));
+            assert!(changes.is_empty(), "second {second}: {changes:?}");
+            cursor = next;
+            assert_eq!(
+                told(&feed),
+                Some(second >= 60),
+                "second {second}: the log line comes at a minute of waiting"
+            );
+        }
+        // The program stops; the report comes after the long window.
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(64_000));
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(told(&feed), None, "the file no longer waits");
+    }
+
+    #[test]
+    fn a_file_written_or_renamed_in_one_go_is_reported_one_second_later() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        // A file that lands under its name whole, as a save by a rename
+        // does: it gets the short window, as on this device.
+        std::fs::write(root.join(".saving"), b"whole").expect("temp");
+        std::fs::rename(root.join(".saving"), root.join("note.txt")).expect("rename");
+        handle.emit(root.join("note.txt"), WatchEventKind::Renamed, ts(100));
+
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert!(changes.is_empty(), "{changes:?}");
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_100));
+        assert_eq!(
+            changes,
+            vec![(
+                "note.txt".to_string(),
+                RemoteChangeKind::CreatedOrModified,
+                Some(5)
+            )]
+        );
+    }
+
+    #[test]
+    fn the_two_halves_of_a_rename_are_reported_in_one_page() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::write(root.join("old.txt"), b"synced").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::rename(root.join("old.txt"), root.join("new.txt")).expect("rename");
+        handle.emit(root.join("old.txt"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("new.txt"), WatchEventKind::Renamed, ts(100));
+
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert!(changes.is_empty(), "{changes:?}");
+        // The engine pairs a removal with a new name that comes with it.
+        let (mut changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_100));
+        changes.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            changes,
+            vec![
+                (
+                    "new.txt".to_string(),
+                    RemoteChangeKind::CreatedOrModified,
+                    Some(6)
+                ),
+                ("old.txt".to_string(), RemoteChangeKind::Removed, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_goes_while_it_waits_is_reported_removed() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::write(root.join("draft.txt"), b"draft").expect("file");
+        handle.emit_created(root.join("draft.txt"), ts(0));
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        assert!(changes.is_empty());
+
+        // The watcher folded the removal into the event it already gave.
+        // The poll finds the file gone, and the removal waits one quiet
+        // window, as a removal on this device does.
+        std::fs::remove_file(root.join("draft.txt")).expect("remove");
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(500));
+        assert!(changes.is_empty(), "{changes:?}");
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_500));
+        assert_eq!(
+            changes,
+            vec![("draft.txt".to_string(), RemoteChangeKind::Removed, None)]
+        );
+    }
+
+    #[test]
+    fn after_a_refused_download_the_report_comes_when_the_engine_tries_again_at_once() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("big.bin");
+        let remote = RemotePath::new("big.bin").expect("remote path");
+        let version =
+            || FileVersion::of_metadata(&std::fs::symlink_metadata(&file).expect("metadata"));
+        append(&file, &[1_u8; 512]);
+        handle.emit_created(&file, ts(0));
+        let (_, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        cursor = next;
+        // A scan asks for the file while it is written: the download
+        // waits.
+        handle.set_poll_time(ts(400));
+        assert!(feed.refuses_while_written(&remote, version()));
+        // The file stays the same from here. Its quiet window ends at
+        // one second, and a try at that moment is not refused, so a
+        // refusal never puts off the next try.
+        handle.set_poll_time(ts(1_000));
+        assert!(!feed.refuses_while_written(&remote, version()));
+
+        // The report waits for the grace of the engine after the
+        // refusal: a report inside it would not make the waiting try
+        // due, and the try would wait for its retry delay.
+        let wake = ts(400) + REPORT_AFTER_REFUSAL;
+        let mut at = ts(1_000);
+        while at < wake {
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, at);
+            assert!(changes.is_empty(), "{at:?}: {changes:?}");
+            cursor = next;
+            at += Duration::from_secs(1);
+        }
+        handle.set_poll_time(wake);
+        let page = expect_page(feed.poll(root, &tags, Some(&cursor), 100).expect("poll"));
+        assert_eq!(page.changes.len(), 1);
+        assert_eq!(page.changes[0].observed_at, wake);
+        assert!(
+            page.changes[0]
+                .observed_at
+                .duration_since(ts(400))
+                .is_ok_and(|since| since
+                    > Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS)),
+            "the engine takes a change as a reason to try again only after its grace"
+        );
+    }
+
+    #[test]
+    fn a_download_of_a_file_that_waits_is_refused_while_the_file_changes() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("big.bin");
+        let remote = RemotePath::new("big.bin").expect("remote path");
+        append(&file, &[1_u8; 512]);
+        handle.emit_created(&file, ts(0));
+        let (_, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        // The writer goes on after the poll: the version the download
+        // found is not the one the poll saw.
+        append(&file, &[2_u8; 512]);
+        let grown = FileVersion::of_metadata(&std::fs::symlink_metadata(&file).expect("metadata"));
+        handle.set_poll_time(ts(5_000));
+        assert!(feed.refuses_while_written(&remote, grown));
+        // A file the feed does not hold is no business of the feed.
+        let other = RemotePath::new("other.bin").expect("remote path");
+        assert!(!feed.refuses_while_written(&other, grown));
     }
 }

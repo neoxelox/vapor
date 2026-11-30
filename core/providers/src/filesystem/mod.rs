@@ -1247,7 +1247,12 @@ impl Provider for FilesystemProvider {
             }
         };
 
-        let source_len = source.metadata().map(|metadata| metadata.len()).ok();
+        let began_with = FileVersion::of(&source).map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the size of upload source {}: {error}",
+                request.local_source.display()
+            ))
+        })?;
         Ok(Box::new(FilesystemUploadSession {
             source,
             temp: Some(temp),
@@ -1263,7 +1268,7 @@ impl Provider for FilesystemProvider {
             tags: self.tags.clone(),
             hasher: Sha256::new(),
             bytes_total: 0,
-            source_len,
+            began_with,
             finished: false,
         }))
     }
@@ -1295,6 +1300,29 @@ impl Provider for FilesystemProvider {
                 )));
             }
         };
+        let began_with = FileVersion::of(&source).map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the size of remote file {}: {error}",
+                request.remote_path
+            ))
+        })?;
+        // A program still writes the file. A copy now would be of a
+        // file that is not complete, and a copy at each try would read
+        // the file again and again. The feed reports the file when it
+        // stays the same, and that report starts the download.
+        if self
+            .feed
+            .refuses_while_written(&request.remote_path, began_with)
+        {
+            crate::logging::info(
+                "A download waits: the file is still being written in the cloud folder",
+                &[("path", request.remote_path.to_string())],
+            );
+            return Err(ProviderError::transient(format!(
+                "{} is still being written in the cloud folder; it comes down when it stays the same",
+                request.remote_path
+            )));
+        }
         if let Some(parent) = request.destination.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 ProviderError::transient(format!(
@@ -1310,7 +1338,6 @@ impl Provider for FilesystemProvider {
             ))
         })?;
 
-        let source_len = source.metadata().map(|metadata| metadata.len()).ok();
         Ok(Box::new(FilesystemDownloadSession {
             source,
             destination: Some(destination),
@@ -1318,7 +1345,7 @@ impl Provider for FilesystemProvider {
             remote_path: request.remote_path,
             hasher: Sha256::new(),
             bytes_total: 0,
-            source_len,
+            began_with,
             finished: false,
         }))
     }
@@ -1835,9 +1862,45 @@ struct FilesystemUploadSession {
     tags: OpIdTagStore,
     hasher: Sha256,
     bytes_total: u64,
-    /// The source's size when the upload began.
-    source_len: Option<u64>,
+    /// The source as the upload began: the version it sends.
+    began_with: FileVersion,
     finished: bool,
+}
+
+/// The size and the modification time of a file: what tells one
+/// version of it from the next. A transfer moves the version it began
+/// with, and lands nothing when the file is another version at its end.
+/// Bytes read from a file that a program writes at the same time can
+/// be old and new mixed, a version that never was on any device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileVersion {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<SystemTime>,
+}
+
+impl FileVersion {
+    fn of(file: &fs::File) -> io::Result<Self> {
+        Ok(Self::of_metadata(&file.metadata()?))
+    }
+
+    pub(crate) fn of_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
+/// The failure of a transfer whose file changed while it was read. It
+/// is routine: the file is sent again when it stays the same.
+fn changed_while_read(path: &str, side: &str) -> ProviderError {
+    crate::logging::info(
+        "A transfer landed nothing: its file changed while it was read",
+        &[("path", path.to_string()), ("side", side.to_string())],
+    );
+    ProviderError::transient(format!(
+        "{path} changed {side} while it was read; it is sent again when it stays the same"
+    ))
 }
 
 /// A failed write of an upload's temp file. A volume with no room left
@@ -2274,8 +2337,7 @@ impl TransferSession for FilesystemUploadSession {
         if matches!(self.phase, UploadPhase::VerifyingHash { .. }) {
             return None;
         }
-        self.source_len
-            .map(|len| len.saturating_sub(self.bytes_total).max(1))
+        Some(self.began_with.len.saturating_sub(self.bytes_total).max(1))
     }
 
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
@@ -2294,7 +2356,9 @@ impl TransferSession for FilesystemUploadSession {
             });
         }
 
-        let mut remaining = max_bytes;
+        // No more than the version the upload began with: a file that
+        // grows faster than it is read would otherwise never end.
+        let mut remaining = max_bytes.min(self.began_with.len.saturating_sub(self.bytes_total));
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut transferred = 0_u64;
 
@@ -2307,8 +2371,11 @@ impl TransferSession for FilesystemUploadSession {
                 ))
             })?;
             if read == 0 {
-                let outcome = self.finalize()?;
-                return Ok(TransferStep::Completed(outcome));
+                // Shorter than when the upload began.
+                return Err(changed_while_read(
+                    self.remote_path.as_str(),
+                    "on this device",
+                ));
             }
             let temp = self.temp.as_mut().expect("temp lives until finalize");
             temp.write_all(&buffer[..read])
@@ -2318,9 +2385,19 @@ impl TransferSession for FilesystemUploadSession {
             transferred += read as u64;
             remaining -= read as u64;
         }
-        Ok(TransferStep::Progressed {
-            bytes_transferred: transferred,
-        })
+        if self.bytes_total < self.began_with.len {
+            return Ok(TransferStep::Progressed {
+                bytes_transferred: transferred,
+            });
+        }
+        if FileVersion::of(&self.source).ok() != Some(self.began_with) {
+            return Err(changed_while_read(
+                self.remote_path.as_str(),
+                "on this device",
+            ));
+        }
+        let outcome = self.finalize()?;
+        Ok(TransferStep::Completed(outcome))
     }
 
     fn abort(&mut self) {
@@ -2348,20 +2425,54 @@ struct FilesystemDownloadSession {
     remote_path: RemotePath,
     hasher: Sha256,
     bytes_total: u64,
-    /// The remote file's size when the download began.
-    source_len: Option<u64>,
+    /// The remote file as the download began: the version it fetches.
+    began_with: FileVersion,
     finished: bool,
+}
+
+impl FilesystemDownloadSession {
+    /// Ends the download of a whole version: the remote file must still
+    /// be that version, or the payload is no version at all.
+    fn finish(&mut self) -> Result<TransferStep, ProviderError> {
+        if FileVersion::of(&self.source).ok() != Some(self.began_with) {
+            return Err(changed_while_read(
+                self.remote_path.as_str(),
+                "in the cloud folder",
+            ));
+        }
+        let destination = self
+            .destination
+            .take()
+            .expect("destination lives until completion");
+        vapor_platform::fs_ops::make_durable(&destination).map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot sync downloaded payload for {}: {error}",
+                self.remote_path
+            ))
+        })?;
+        // Carry the remote file's permissions onto the staged payload;
+        // the engine's rename into place preserves them.
+        copy_permissions_from_handle(&self.source, &self.destination_path);
+        self.finished = true;
+        Ok(TransferStep::Completed(TransferOutcome {
+            bytes_total: self.bytes_total,
+            content_hash: hex_encode(&std::mem::take(&mut self.hasher).finalize()),
+            remote_modified_at: self.began_with.modified,
+            remote_id: None,
+        }))
+    }
 }
 
 impl TransferSession for FilesystemDownloadSession {
     fn remaining_bytes(&self) -> Option<u64> {
-        self.source_len
-            .map(|len| len.saturating_sub(self.bytes_total).max(1))
+        Some(self.began_with.len.saturating_sub(self.bytes_total).max(1))
     }
 
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         debug_assert!(!self.finished, "step called after completion");
-        let mut remaining = max_bytes;
+        // No more than the version the download began with: a file that
+        // grows faster than it is read would otherwise never end.
+        let mut remaining = max_bytes.min(self.began_with.len.saturating_sub(self.bytes_total));
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut transferred = 0_u64;
 
@@ -2374,30 +2485,11 @@ impl TransferSession for FilesystemDownloadSession {
                 ))
             })?;
             if read == 0 {
-                let destination = self
-                    .destination
-                    .take()
-                    .expect("destination lives until completion");
-                vapor_platform::fs_ops::make_durable(&destination).map_err(|error| {
-                    ProviderError::transient(format!(
-                        "cannot sync downloaded payload for {}: {error}",
-                        self.remote_path
-                    ))
-                })?;
-                // Carry the remote file's permissions onto the staged
-                // payload; the engine's rename into place preserves them.
-                copy_permissions_from_handle(&self.source, &self.destination_path);
-                self.finished = true;
-                return Ok(TransferStep::Completed(TransferOutcome {
-                    bytes_total: self.bytes_total,
-                    content_hash: hex_encode(&std::mem::take(&mut self.hasher).finalize()),
-                    remote_modified_at: self
-                        .source
-                        .metadata()
-                        .ok()
-                        .and_then(|metadata| metadata.modified().ok()),
-                    remote_id: None,
-                }));
+                // Shorter than when the download began.
+                return Err(changed_while_read(
+                    self.remote_path.as_str(),
+                    "in the cloud folder",
+                ));
             }
             let destination = self
                 .destination
@@ -2414,9 +2506,12 @@ impl TransferSession for FilesystemDownloadSession {
             transferred += read as u64;
             remaining -= read as u64;
         }
-        Ok(TransferStep::Progressed {
-            bytes_transferred: transferred,
-        })
+        if self.bytes_total < self.began_with.len {
+            return Ok(TransferStep::Progressed {
+                bytes_transferred: transferred,
+            });
+        }
+        self.finish()
     }
 
     fn abort(&mut self) {
@@ -3078,16 +3173,21 @@ mod tests {
             .permissions();
         fs::set_permissions(cloud.join("docs"), fs::Permissions::from_mode(0o000))
             .expect("lock the folder");
+        // Root reads a folder whatever its mode says: then there is no
+        // refusal to see.
+        let readable_anyway = fs::read_dir(cloud.join("docs")).is_ok();
         let refused = provider.move_object(&from, &to, "op-move");
         fs::set_permissions(cloud.join("docs"), readable).expect("unlock");
 
-        let error = refused.expect_err("the folder cannot be read");
-        assert_eq!(
-            error.kind,
-            vapor_shared::ProviderErrorKind::Transient,
-            "{}",
-            error.message
-        );
+        if !readable_anyway {
+            let error = refused.expect_err("the folder cannot be read");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::Transient,
+                "{}",
+                error.message
+            );
+        }
         // A source that is gone is still said to be gone.
         let gone = provider
             .move_object(
@@ -3167,6 +3267,120 @@ mod tests {
         assert_eq!(
             outcome.content_hash,
             hash_hex_of_bytes(&vec![7_u8; 200_000])
+        );
+    }
+
+    /// Steps a session the way the engine does: each step asks for the
+    /// session's chunk, and never for more than the session says is
+    /// left. Gives the outcome and the budget of each step, or `None`
+    /// for the outcome when the session took more than `max_steps`.
+    fn drive_as_the_engine_does(
+        session: &mut dyn TransferSession,
+        max_steps: usize,
+    ) -> (Option<Result<TransferOutcome, ProviderError>>, Vec<u64>) {
+        let mut budgets = Vec::new();
+        while budgets.len() < max_steps {
+            let budget = session
+                .remaining_bytes()
+                .map_or(session.step_bytes(), |left| left.min(session.step_bytes()));
+            budgets.push(budget);
+            match session.step(budget) {
+                Ok(TransferStep::Progressed { .. }) => {}
+                Ok(TransferStep::Completed(outcome)) => return (Some(Ok(outcome)), budgets),
+                Err(error) => return (Some(Err(error)), budgets),
+            }
+        }
+        (None, budgets)
+    }
+
+    #[test]
+    fn a_download_whose_cloud_file_grows_while_it_is_read_ends_in_whole_steps() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let source = cloud.join("big.bin");
+        fs::write(&source, vec![1_u8; 256 * 1024]).expect("first piece");
+        let destination = dir.path().join("staging/big.bin");
+        let mut session = provider
+            .begin_download(DownloadRequest {
+                remote_path: RemotePath::new("big.bin").expect("remote path"),
+                destination: destination.clone(),
+            })
+            .expect("download session");
+        // Another program writes on while the download runs.
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("writer");
+        writer
+            .write_all(&vec![2_u8; 4 * 1024 * 1024])
+            .expect("next piece");
+
+        let (outcome, budgets) = drive_as_the_engine_does(session.as_mut(), 64);
+        let tiny = budgets.iter().filter(|budget| **budget < 64 * 1024).count();
+        assert!(
+            outcome.is_some() && tiny <= 1,
+            "the download must end in a few steps of whole chunks; {} steps, {tiny} of them \
+             under 64 KiB, the first budgets {:?}",
+            budgets.len(),
+            &budgets[..budgets.len().min(6)]
+        );
+        // What the session read is no version of the file: the file
+        // changed while it was read.
+        let error = match outcome.expect("an outcome") {
+            Ok(done) => panic!(
+                "a file that changed while it was read must not complete; it completed with {} bytes",
+                done.bytes_total
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+    }
+
+    #[test]
+    fn an_upload_whose_local_file_grows_while_it_is_read_ends_in_whole_steps_and_lands_nothing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let source = dir.path().join("big.bin");
+        fs::write(&source, vec![1_u8; 256 * 1024]).expect("first piece");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                local_source: source.clone(),
+                remote_path: RemotePath::new("big.bin").expect("remote path"),
+                op_id: "op-growing-1".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("upload session");
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("writer");
+        writer
+            .write_all(&vec![2_u8; 4 * 1024 * 1024])
+            .expect("next piece");
+
+        let (outcome, budgets) = drive_as_the_engine_does(session.as_mut(), 64);
+        let tiny = budgets.iter().filter(|budget| **budget < 64 * 1024).count();
+        assert!(
+            outcome.is_some() && tiny <= 1,
+            "the upload must end in a few steps of whole chunks; {} steps, {tiny} of them \
+             under 64 KiB, the first budgets {:?}",
+            budgets.len(),
+            &budgets[..budgets.len().min(6)]
+        );
+        let error = match outcome.expect("an outcome") {
+            Ok(done) => panic!(
+                "a file that changed while it was read must not land; it landed with {} bytes",
+                done.bytes_total
+            ),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert!(
+            !cloud.join("big.bin").exists(),
+            "no version that the device never held may reach the cloud"
         );
     }
 
@@ -3338,6 +3552,15 @@ mod tests {
             .permissions();
         fs::set_permissions(cloud.join("locked"), fs::Permissions::from_mode(0o555))
             .expect("lock the folder");
+        // Root writes into a folder whatever its mode says: then
+        // nothing is refused, and there is nothing to see.
+        let probe = cloud.join("locked/probe");
+        let writable_anyway = fs::write(&probe, b"").is_ok();
+        let _ = fs::remove_file(&probe);
+        if writable_anyway {
+            fs::set_permissions(cloud.join("locked"), writable).expect("unlock");
+            return;
+        }
         let refused: Vec<_> = (0..3).map(|_| provider.delete(&path, "op")).collect();
         fs::set_permissions(cloud.join("locked"), writable).expect("unlock");
 
