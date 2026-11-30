@@ -480,22 +480,6 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
-### Found with the limit ranges of `vapor config set` (2026-11-30)
-
-- [ ] E-110 Two rules between two limits warn about a file that every
-      command accepts. A boost ceiling below its `resourceLimits`
-      ceiling counts as equal to it, and a `rampDownSeconds` above
-      `rampUpSeconds` counts as equal to the up-ramp
-      (`EffectiveBudgetConfig::resolve` in
-      `core/daemon/src/resource_budget.rs`). The daemon logs a WARNING
-      for each at every start and every live change of the limits.
-      `vapor config set resourceLimits.cpuPercent 60` with the default
-      boost of 50 is enough. `AGENTS.md` §8.1 keeps WARNING for what a
-      user may need to act on, and the commands said nothing. Decide
-      whether such a pair is refused, said by the command, or logged
-      at INFO. `cli.md` L1-16 covers what `vapor profiles set` says.
-      Found by the review of the pull request, 2026-11-30.
-
 ## Providers
 
 - [ ] P-26 An upload that is in flight when a disk is mounted over

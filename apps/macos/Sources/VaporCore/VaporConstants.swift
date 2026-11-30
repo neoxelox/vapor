@@ -219,6 +219,14 @@ public enum VaporConstants {
     public static let userActivity = "userActivity"
   }
 
+  /// Keys of an entry of the `profiles` list that the app reads.
+  /// Mirrors `core/shared/src/constants.rs::profile::*` per AGENTS.md
+  /// §8.6.
+  public enum ProfileKeys {
+    public static let provider = "provider"
+    public static let enabled = "enabled"
+  }
+
   /// Values `vapor … --json` prints. Every value is kebab-case and every
   /// key camelCase. Mirrors the `run_state`, `throttle_state`,
   /// `reconcile_state`, and `service` modules of

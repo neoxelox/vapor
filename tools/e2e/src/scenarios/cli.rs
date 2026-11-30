@@ -112,7 +112,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S124",
             name: "config-set-refuses-a-limit-outside-its-range",
-            proves: "vapor config set refuses a limit outside its range with the words and the range of vapor profiles set, for a dotted key, a whole group, and a group inside profiles; vapor.json stays as it was, and a value inside the range still applies live to the running daemon",
+            proves: "vapor config set refuses a limit outside its range with the words and the range of vapor profiles set, for a dotted key, a whole group, and a group inside profiles; vapor.json stays as it was, and a value inside the range still applies live to the running daemon, with no warning for a pair of limits that a documented rule settles",
             needs: &[Need::NativeWatcher],
             expect: Expect::Pass,
             run: config_set_refuses_a_limit_outside_its_range,
@@ -1101,6 +1101,18 @@ fn config_set_refuses_a_limit_outside_its_range(ctx: &mut Ctx) -> Result<(), Fai
         CONVERGE_TIMEOUT,
         "the running daemon to take the CPU ceiling of 9",
         || cpu_limit() == Some(9),
+    )?;
+
+    // Two pairs that every command accepts and the daemon reads by a
+    // documented rule: a CPU ceiling above the boost ceiling, and a
+    // down-ramp longer than the up-ramp. Nothing in them asks the user
+    // to act, so the daemon logs no warning (the log check at the end).
+    cli.config_set("resourceLimits.cpuPercent", "60")?;
+    cli.config_set("idleBoost.rampDownSeconds", "60")?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to take the CPU ceiling of 60",
+        || cpu_limit() == Some(60),
     )?;
     Ok(())
 }

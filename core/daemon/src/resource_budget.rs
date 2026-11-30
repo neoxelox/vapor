@@ -231,10 +231,15 @@ impl EffectiveBudgetConfig {
 
         let ramp_up = Duration::from_secs(boost.ramp_up_seconds);
         let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds);
+        // A documented rule that every command accepts, so INFO: the
+        // user has nothing to act on.
         if ramp_down > ramp_up {
-            logging::warning(
-                "idleBoost.rampDownSeconds exceeds rampUpSeconds; clamping so activity resumption stays non-invasive",
-                &[],
+            logging::info(
+                "idleBoost.rampDownSeconds exceeds rampUpSeconds; using the up-ramp so a returning user never waits",
+                &[
+                    ("ramp_down_seconds", boost.ramp_down_seconds.to_string()),
+                    ("ramp_up_seconds", boost.ramp_up_seconds.to_string()),
+                ],
             );
             ramp_down = ramp_up;
         }
@@ -295,10 +300,12 @@ fn clamped_transfer_ceiling(configured: Option<u8>, origin: &str) -> Option<usiz
     Some(usize::try_from(effective).unwrap_or(usize::MAX))
 }
 
+/// A boost ceiling below its base counts as the base: a documented rule
+/// that every command accepts, so it is logged at INFO.
 fn ensure_boost_at_least(boost: u8, base: u8, resource: &str) -> u8 {
     if boost < base {
-        logging::warning(
-            "idleBoost ceiling below its resourceLimits base; clamped up",
+        logging::info(
+            "idleBoost ceiling below its resourceLimits base; using the base",
             &[
                 ("resource", resource.to_string()),
                 ("boost", boost.to_string()),

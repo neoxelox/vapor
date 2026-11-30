@@ -126,9 +126,6 @@ decides the order; this is the order by what a user loses.
   after the merge with the top-level values), L1-16 (the command does
   not say when a limit changes nothing), `core.md` E-89 (two provider
   tests fail when Tier 1 runs as root in the Linux container).
-- Left by the limit ranges of `vapor config set` (2026-11-30):
-  `core.md` E-110 (two rules between two limits warn about a file
-  that every command accepts).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
@@ -188,8 +185,6 @@ Status: pending and unblocked.
   display, notifications, the ignored-paths view, the state before
   the first read of the daemon, late answers to an action, and the
   two controls for auto-launch.
-- `macos.md` M3-22: the provider label shows the default after the
-  first profile moved into the `profiles` list.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe

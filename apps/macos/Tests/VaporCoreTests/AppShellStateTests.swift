@@ -16,6 +16,29 @@ func providerKindReadsThePreservedConfigKeyAndMapsDisplayNames() {
 }
 
 @Test
+func providerKindFallsBackToTheFirstEnabledProfileWhenTheTopLevelHasNone() {
+  var config = VaporConfiguration()
+  config.additionalKeys[VaporConstants.ConfigKeys.profiles] = .array([
+    .object(["id": .string("old"), "provider": .string("filesystem"), "enabled": .bool(false)]),
+    .object(["id": .string("default"), "provider": .string("gdrive")]),
+  ])
+  #expect(
+    config.providerKind == "gdrive",
+    "the first profile moved into the list takes the top-level provider with it")
+  config.additionalKeys[VaporConstants.ConfigKeys.provider] = .string("filesystem")
+  #expect(
+    config.providerKind == "filesystem",
+    "a top-level provider that a user wrote by hand still names the provider")
+  config.additionalKeys[VaporConstants.ConfigKeys.provider] = nil
+  config.additionalKeys[VaporConstants.ConfigKeys.profiles] = .array([
+    .object(["id": .string("default")])
+  ])
+  #expect(
+    config.providerKind == VaporConstants.Provider.defaultKind,
+    "an entry that sets no provider takes the default")
+}
+
+@Test
 func initialStateUsesSafeDefaults() {
   let state = AppShellState.initial
   #expect(state.syncState == .idle)

@@ -39,8 +39,8 @@ stable and are never reused.
 - [ ] L1-16 `vapor profiles set` does not say when a limit that it
       wrote changes nothing: a `resourceLimits` value above the
       top-level one, or a boost ceiling below its `resourceLimits`
-      ceiling, which the daemon counts as equal to it and logs as a
-      warning at each start. The command gives the general rule only.
+      ceiling, which the daemon counts as equal to it. The command
+      gives the general rule only.
       It needs the limits in effect (L1-14). Found with the limit
       flags of `vapor profiles set`, 2026-11-29.
 
