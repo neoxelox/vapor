@@ -613,12 +613,14 @@ a task costs a user.
         comes after the removal.
       - An object that a move makes under a name (`move_object`), and
         the copy of a replaced version, leave no record.
-      - A create whose answer did not come, when Google Drive makes
-        its object only after the next try made a second one. The
-        record of the next try takes the place of the first record,
-        and the object of the first try is the later one with nobody
-        who takes it out. Both are of this device and hold the same
-        bytes. Found by the review of the pull request.
+      - A person who puts the own object in the trash in the seconds
+        between the read of the check and its removal, or who takes it
+        out of the trash, edits it, and puts it back while a read of
+        the check is owed. The check cannot tell that removal from its
+        own, and takes the object back out of the trash when the other
+        object left the name or the object went with other bytes. The
+        file comes back on every device. Nothing is lost. Found by the
+        review of the pull request.
       - A scan of a folder in the seconds in which it is merged, or
         after a start and before the merge goes on. The path names the
         folder that stays, and the children that have not moved yet
@@ -630,6 +632,14 @@ a task costs a user.
         start. When the user removed the file in between, the other
         object is gone, and the own object comes back out of the
         trash.
+      - The device of the later object reads the name before Google
+        Drive lists the first one. Drive gives an object its time a
+        moment before the answer of its create, so the first object
+        was made before the later device had its answer. In 10 of 10
+        pairs with the test account, 2 to 132 milliseconds apart, the
+        first read showed it. If one does not, that device sees its
+        own object alone and ends its check, and the device of the
+        first object keeps its own.
       - A deletion of the first object in the seconds before the
         device of the later one made its check. The later object then
         has the name alone, so it stays, and the file comes back on
