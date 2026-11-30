@@ -4615,12 +4615,27 @@ fn continue_plan_mirror_upload(
         Ok(Some(remote_entry))
             if remote_entry.kind == vapor_providers::RemoteEntryKind::Directory =>
         {
-            compare_folder_of_a_type_clash(
-                state_db,
-                &plan.local_path,
-                now,
-                "the cloud holds a folder under this name; its folder is compared",
-            )
+            // A file here, a folder in the cloud. The walk that found
+            // them queued the removal of the folder next to this
+            // upload, and the upload waits for it. Asking for the walk
+            // again would make it queue both again, a loop with no
+            // pause for as long as the folder stays.
+            match state_db.queued_kinds_at(&plan.local_path) {
+                Ok(kinds) if kinds.contains(&PendingIntentKind::Delete) => PlanOutcome::Defer {
+                    delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
+                    reason: "waiting for the mirror to remove the cloud folder under this name",
+                },
+                Ok(_) => compare_folder_of_a_type_clash(
+                    state_db,
+                    &plan.local_path,
+                    now,
+                    "the cloud holds a folder under this name; its folder is compared",
+                ),
+                Err(error) => PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the queue at a file and folder clash: {error}"),
+                },
+            }
         }
         Ok(Some(remote_entry)) => {
             // The row says what the object holds only while the object
@@ -11006,6 +11021,62 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn a_mirror_upload_waits_for_the_removal_of_a_cloud_folder_under_its_name() {
+        // A file here, a folder in the cloud under its name: the walk
+        // queues the removal of the folder and the upload of the file.
+        // The upload waits for the removal. A walk that it asked for
+        // would queue both again, with no pause while the folder stays.
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        let local = fixture.local_root.join("doc.txt");
+        std::fs::write(&local, b"our file").expect("the file");
+        let folder = fixture.cloud_root.join("doc.txt");
+        std::fs::create_dir_all(folder.join("sub")).expect("the cloud folder");
+        std::fs::write(folder.join("sub/inner.txt"), b"theirs").expect("a child");
+
+        let upload = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal of the folder");
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(16);
+        assert_eq!(report.completed, 0, "the upload is not done");
+        assert_eq!(report.retried, 1, "the upload waits");
+        assert!(
+            !fixture
+                .state_db
+                .queued_kinds_at(&fixture.local_root)
+                .expect("queue")
+                .contains(&PendingIntentKind::ReconcileSubtree),
+            "no walk is asked for"
+        );
+
+        // Once the folder is gone, the upload that waited goes up.
+        std::fs::remove_dir_all(&folder).expect("the removal finished");
+        let mut worked = 0u64;
+        while let Some(next) = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(3_600))
+            .expect("lease")
+        {
+            worked += 1;
+            assert!(worked <= 4, "the queue must come to an end");
+            fixture
+                .executor
+                .try_start(&mut fixture.app, next, timestamp_ms(worked));
+            assert_eq!(fixture.run_to_quiescence(16).failed, 0);
+        }
+        assert_eq!(std::fs::read(&folder).expect("a file"), b"our file");
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
     }
 
     #[test]

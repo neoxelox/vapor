@@ -520,6 +520,12 @@ and did not build:
         outcome of their path, one small entry each. They prove
         nothing false: the row is newer or gone, and a folder that gets
         its old name back finds its own upload under the old path.
+      - A deletion does not read the record. When the user deletes the
+        file after such an upload, the cloud object is not the one the
+        index row recorded, so the planner of the deletion refuses it
+        and queues a download: the file comes back to the device, and
+        the next deletion goes through. Found by the review of the
+        pull request, 2026-11-30.
 
       Found by the review of the pull request, 2026-11-29.
 
