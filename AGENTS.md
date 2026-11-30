@@ -677,10 +677,10 @@ of the following:
   4 000 in the release gate; explicit cases cover the rest until their
   properties land (`docs/tasks/core.md`).
 - **Platform-trait contract tests.** Each trait's test body runs against
-  the in-memory fake and the native impl on the shipping OS (every
-  trait but `ServiceInstaller` does this today; its native round trip
-  runs in Tier E2E `--full` and in Tier VM, and the rest is open work
-  in `docs/tasks/core.md`). Catches fake-vs-native drift.
+  the in-memory fake and the native impl on the shipping OS. The native
+  `ServiceInstaller` registers real jobs, so its body runs against the
+  real launchd in a Tier VM guest and never on a contributor's Mac
+  (owner, 2026-11-29). Catches fake-vs-native drift.
 - **Bidirectional race tests**: simultaneous local/remote edits,
   rename+modify, delete/restore, loop-prevention verification.
 - **Crash / restart / recovery tests**: pre/post-restart durable
@@ -784,6 +784,8 @@ on every PR (`scripts/scope.sh`, `docs/ci/overview.md`).
   by cross-OS unit tests, and (b) a native implementation on every OS
   that currently ships a surface, exercised by the trait's contract
   test in the matching OS-specific CI job (`macos-latest` today).
+  `ServiceInstaller` runs its native contract in a Tier VM guest
+  instead, because its jobs are real (owner, 2026-11-29).
 - For OSes that do not currently ship a surface, a trait may be
   `unimplemented!()` or return neutral defaults on that OS. The stub
   must compile (so `cargo build --workspace` keeps succeeding on every

@@ -25,6 +25,7 @@ use crate::scenario::{
     Start,
 };
 use crate::scenarios::{self, install::E2E_BINARIES};
+use crate::service_contract;
 use crate::tart::{self, MIN_TART_VERSION, Tart, VM_PREFIX};
 use crate::ui::{self, DRIVER};
 
@@ -64,7 +65,7 @@ pub struct Paths {
     /// `<repo>/.vapor/vm`, removed by `./scripts/clean.sh`.
     pub vm_root: PathBuf,
     /// The directory every guest sees read-only: the installer, the
-    /// driver, and the e2e binaries.
+    /// driver, the e2e binaries, and the contract program.
     pub stage: PathBuf,
 }
 
@@ -221,8 +222,8 @@ pub fn stage(paths: &Paths) -> Result<(), Failure> {
     fs::copy(&installer, paths.stage.join(INSTALLER))?;
     stage_driver(paths)?;
 
-    // The e2e binaries are staged when they exist; the scenario that
-    // needs them says so when they do not.
+    // The e2e binaries and the contract program are staged when they
+    // exist; the scenario that needs one says so when it does not.
     let e2e = paths.stage.join("e2e");
     fs::create_dir_all(&e2e)?;
     for name in E2E_BINARIES {
@@ -230,6 +231,10 @@ pub fn stage(paths: &Paths) -> Result<(), Failure> {
         if binary.is_file() {
             fs::copy(&binary, e2e.join(name))?;
         }
+    }
+    let contract = paths.target_debug().join(service_contract::PROGRAM);
+    if contract.is_file() {
+        fs::copy(&contract, paths.stage.join(service_contract::PROGRAM))?;
     }
     Ok(())
 }

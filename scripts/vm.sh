@@ -26,6 +26,8 @@
 #                                   the prepared guests unless another
 #                                   checkout needs them; the image stays
 #
+#   ./scripts/vm.sh --help          print this text
+#
 # Run options (see `vapor-vm run --help`): --only V01,V10  --keep
 # --video  --skip-build  --json <path>  --wait <seconds>
 #
@@ -40,6 +42,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The usage text is the comment at the top of this file. It prints on
+# any host.
+for arg in "$@"; do
+  if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+    exit 0
+  fi
+done
 
 if [[ "$(uname -s 2>/dev/null || echo unknown)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
   echo "[vm] Tier VM runs macOS guests, which needs a Mac with Apple silicon."
@@ -66,6 +77,9 @@ done
 
 mkdir -p "$VM_ROOT"
 cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-vm
+# The harness reads the options before anything else is built, so an
+# option that it does not know ends here and starts nothing.
+"$VM_BIN" --repo-root "$ROOT_DIR" --check-options "$subcommand" ${args[@]+"${args[@]}"}
 
 build_driver() {
   swift build --quiet -c release \

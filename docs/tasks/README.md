@@ -138,6 +138,11 @@ decides the order; this is the order by what a user loses.
   was measured in a guest: `core.md` E-92 (a throttle state with the
   reason of another state), E-93 (an upload that waited for room
   stayed queued; seen one time).
+- Found by the CI and the review of the contract of the service
+  installer (2026-11-30): `core.md` E-111 (a cloud root that is
+  removed with everything in it can send a file of this device to the
+  trash before the root counts as missing; it closes before the Mac
+  app), CT-17 (three tests that pass without the path that they name).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
@@ -271,6 +276,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   bind mount), and a btrfs subvolume that it takes for one.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
+- `core.md` CT-16: the contract of `ServiceInstaller` against a user
+  systemd, in a container or a Linux guest.
 - `core.md` TR-10: the rest of the Linux soak.
 
 ### Wave 14: Install packages for Linux and Windows (optional)

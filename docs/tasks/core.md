@@ -415,6 +415,28 @@ a task costs a user.
       is made again, empty, and counts as the adopted root until the
       next check finds no identity in it. Found by the review of the
       pull request; read from the code.
+- [ ] E-111 A cloud root that is removed with everything in it can
+      change this device before the root counts as missing. The
+      removal reaches the changes feed of the `filesystem` provider
+      one file at a time. The deletion of a file can arrive in a poll
+      before the deletion of the root's own mark. The daemon then
+      applies that deletion on this device, and the file goes to the
+      trash. It sees the root as missing only at a later poll. A
+      missing root is never mirrored as deletions (`AGENTS.md` §1).
+      The trash keeps the file, so nothing is lost, but the device is
+      changed. Seen on 2026-11-30 in CI, on Linux, in scenario S45
+      (`cloud-root-deleted-recreate`), "this device is untouched":
+      https://github.com/neoxelox/vapor/actions/runs/46383184980/job/141726944251.
+      The daemon log of the scenario says, at 1796027934157, "Moved a
+      file Vapor removed on this device to the trash ...
+      reason=cloud-delete" for `kept.txt`, and at 1796027936413 "Cloud
+      root became unavailable". `main` passed S45 in its last five
+      runs, so the race does not show each time. A large folder makes
+      the window longer on every OS: the removal of a large tree
+      takes seconds, and the feed is polled each second. A proposal,
+      not a decision: before the daemon applies a deletion that came
+      from the cloud, it checks that the cloud root still carries its
+      identity, and it holds the profile when it does not.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
@@ -762,15 +784,6 @@ a task costs a user.
       `NSFileManager.trashItem` now, and a contract test proves the
       file is in the trash of its volume; only a person at Finder sees
       the menu item. Needs the owner, in a guest window.
-- [ ] CT-5 Run the contract of `ServiceInstaller` against a native
-      implementation in Tier 1. Every other `core/platform` trait has
-      an in-memory fake and one contract body that the fake and the
-      native implementation both run. The native `ServiceInstaller`
-      registers a real job with the service manager of the host, which
-      no test may do on a contributor's device: its round trip runs in
-      Tier E2E with `--full` on a disposable runner and in Tier VM. A
-      service manager that a test owns (a launchd domain or a systemd
-      instance of its own) would let Tier 1 run it.
 
 ### Windows (deferred, optional)
 
@@ -938,6 +951,46 @@ runners. What remains before Linux ships a surface:
       (or the Drive provider on that transport) would hold every later
       backend to the same contract. Found by the review of the pull
       request, 2026-11-26.
+- [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
+      user unit of Linux. The Tier VM program `vapor-service-contract`
+      (`tools/vm`) builds on Linux and drives the native installer
+      through the trait. It needs a Linux arm of its guard (a container
+      or a virtual machine, as `systemd-detect-virt` reports it) and a
+      host with a user systemd: a container whose first process is
+      systemd, with a user session, or a Linux guest. Read from the
+      code and not run: the point `not-installed` probably fails.
+      `systemctl --user stop` of a unit that is gone exits with an
+      error, and the trait says that a stop of a job that is not
+      installed succeeds. `vapor service uninstall` stops the daemon
+      after the uninstall, so a user meets the same error. The point
+      `environment` may fail too: systemd reads `%` and `$` in
+      `Environment=` and `ExecStart=`, and the contract gives values
+      with both.
+- [ ] CT-17 Three tests pass without the path that their names name,
+      because each starts from an in-memory installer that is not
+      installed, and `start_daemon_if_allowed` then answers
+      `NotInstalled` and starts nothing. Each one runs its path when it
+      starts from an installed job (`installed_installer()` in
+      `core/lifecycle/src/manager.rs`):
+      - `check_clears_pending_restart_bookkeeping_when_daemon_reappears`
+        (`core/lifecycle/src/manager.rs`) promises that a daemon that
+        comes back while a restart waits clears that wait. The daemon
+        never counted as started, so no restart waits
+        (`awaiting_restart` is never true), and the comments "crash 1"
+        and "crash 2" do not hold.
+      - `check_does_not_count_an_expected_stop_as_a_crash` (same file)
+        promises that a stop the user asked for counts no crash. The
+        daemon never counted as started, so the check has nothing to
+        tell from a crash.
+      - The half of
+        `an_install_registers_the_supervisor_and_replaces_a_daemon_of_another_build`
+        (`core/cli/src/commands/service.rs`) under "Auto-launch off: a
+        bootstrap installs nothing, the supervisor included" proves the
+        guard for a daemon job that is not installed, not auto-launch
+        off. With auto-launch off and the daemon job still installed, a
+        bootstrap installs and starts the supervisor.
+      Found by the review of the pull request of the contract of
+      `ServiceInstaller`, 2026-11-30; read from the code.
 - [ ] T-16 Resource-ceiling integration tests over the cross-product in
       `docs/performance/acceptance-budgets-and-benchmark-harness.md`
       (`{default, cpuPercent=5, memoryPercent=5}` x `{idle, active,

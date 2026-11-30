@@ -17,6 +17,26 @@ pub struct InMemoryServiceInstaller {
 struct InnerState {
     operations: Vec<&'static str>,
     status: ServiceStatus,
+    /// The process of the job that runs now, by a number that each
+    /// start of a process makes new.
+    process: Option<u64>,
+    processes_started: u64,
+}
+
+impl InnerState {
+    fn start_process(&mut self) {
+        self.processes_started += 1;
+        self.process = Some(self.processes_started);
+        self.status = ServiceStatus::Running;
+    }
+
+    /// The process is gone. A job that is not installed stays so.
+    fn end_process(&mut self) {
+        self.process = None;
+        if self.status != ServiceStatus::NotInstalled {
+            self.status = ServiceStatus::Stopped;
+        }
+    }
 }
 
 impl InMemoryServiceInstaller {
@@ -26,6 +46,8 @@ impl InMemoryServiceInstaller {
             inner: Mutex::new(InnerState {
                 operations: Vec::new(),
                 status: ServiceStatus::NotInstalled,
+                process: None,
+                processes_started: 0,
             }),
         }
     }
@@ -43,73 +65,88 @@ impl InMemoryServiceInstaller {
     }
 
     pub fn set_status_for_testing(&self, status: ServiceStatus) {
+        let mut inner = self.lock();
+        if status == ServiceStatus::Running {
+            if inner.process.is_none() {
+                inner.start_process();
+            }
+        } else {
+            inner.process = None;
+        }
+        inner.status = status;
+    }
+
+    /// The process of the job that runs now: a number that is new for
+    /// each process the job had.
+    pub fn process_for_testing(&self) -> Option<u64> {
+        self.lock().process
+    }
+
+    /// The process of the job ends outside the service manager, as a
+    /// crash does. A job that is kept alive gets a new one.
+    pub fn end_process_for_testing(&self) {
+        let mut inner = self.lock();
+        if self.descriptor.keep_alive && inner.process.is_some() {
+            inner.start_process();
+        } else {
+            inner.end_process();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InnerState> {
         self.inner
             .lock()
             .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = status;
     }
 
     fn record(&self, op: &'static str) {
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .operations
-            .push(op);
+        self.lock().operations.push(op);
     }
 }
 
 impl ServiceInstaller for InMemoryServiceInstaller {
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
         self.record("install");
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = ServiceStatus::Stopped;
+        let mut inner = self.lock();
+        // The same definition again keeps a job that runs.
+        if inner.status != ServiceStatus::Running {
+            inner.status = ServiceStatus::Stopped;
+        }
         Ok(())
     }
 
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
         self.record("uninstall");
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = ServiceStatus::NotInstalled;
+        let mut inner = self.lock();
+        inner.status = ServiceStatus::NotInstalled;
+        inner.process = None;
         Ok(())
     }
 
     fn start_daemon(&self) -> Result<(), ServiceInstallError> {
         self.record("start");
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = ServiceStatus::Running;
+        let mut inner = self.lock();
+        if inner.process.is_none() {
+            inner.start_process();
+        }
+        inner.status = ServiceStatus::Running;
         Ok(())
     }
 
     fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
         self.record("stop");
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = ServiceStatus::Stopped;
+        self.lock().end_process();
         Ok(())
     }
 
     fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
         self.record("kill");
-        self.inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status = ServiceStatus::Stopped;
+        self.end_process_for_testing();
         Ok(())
     }
 
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
-        Ok(self
-            .inner
-            .lock()
-            .expect("InMemoryServiceInstaller mutex poisoned")
-            .status)
+        Ok(self.lock().status)
     }
 }
 

@@ -207,12 +207,16 @@ the in-memory fake and the real native implementation on each shipping
 OS. This catches fake-vs-native drift, the single most likely source
 of "works in tests, breaks in prod".
 
-Every trait but `ServiceInstaller` has one today: its native
-implementation registers a real job with the service manager of the
-host, so its round trip runs in Tier E2E with `--full` and in Tier VM
-(`docs/tasks/core.md`). `TrashBin`, `ProxySettings`, `MountTable`,
-`FilesystemCapabilities` (the tags of a file), `IdleNotifier`,
-`PlatformMetricsSampler`, and `ProcessSupervisor` each have one body
+Every trait has one. `ServiceInstaller` runs
+`core/platform/src/service/contract.rs` against the fake in Tier 1, and
+against the native installer and the real launchd in a fresh Tier VM
+guest (scenario `V28`): its native implementation registers real jobs,
+which no test does on a contributor's Mac (owner, 2026-11-29). The
+guest program `vapor-service-contract` (`tools/vm`) refuses to run on a
+machine that is not a virtual machine. `TrashBin`, `ProxySettings`,
+`MountTable`, `FilesystemCapabilities` (the tags of a file),
+`IdleNotifier`, `PlatformMetricsSampler`, and `ProcessSupervisor` each
+have one body
 next to the trait that the fake and the native implementation run.
 `SecretStore` runs its body against the
 in-memory fake, the login keychain on macOS, and the command shim on
@@ -235,8 +239,16 @@ Trait-specific invariants:
 - `FsWatcher`: create → modify → rename → remove for a file, as the
   kinds the engine accepts for each; absolute paths under the root;
   the channel closes with the watcher.
-- `ServiceInstaller`: install → start → status=`Running` → stop →
-  uninstall round-trip; status transitions are observable.
+- `ServiceInstaller`: an install registers the job and promises no
+  start; a start runs a job that is stopped, and a second start keeps
+  its process; a stop returns when the process is gone, also for a
+  process that ignores SIGTERM; a kill ends a process that ignores
+  SIGTERM; the status follows the process; a job kept alive gets a new
+  process, and none after an uninstall; a second install keeps the job
+  and its process; the process gets the arguments, the variables, and
+  the output files of the definition exactly; an uninstall and a stop
+  of a job that is not installed succeed, and a stop after an
+  uninstall ends the process.
 - `SecretStore`: get-after-set returns the value; delete removes; list
   returns the keys we wrote.
 - `PlatformMetricsSampler`: returned values are within their declared

@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::path::PathBuf;
 
+pub mod contract;
 mod fake;
 pub use fake::InMemoryServiceInstaller;
 
@@ -96,13 +97,22 @@ impl Error for ServiceInstallError {
 }
 
 pub trait ServiceInstaller: Send + Sync {
+    /// Registers the job with the service manager. After an install
+    /// the job is registered and may or may not run: a caller that
+    /// needs it to run starts it. An install of the definition that is
+    /// already registered keeps the job and the process of a job that
+    /// runs.
     fn install_and_enable(&self) -> Result<(), ServiceInstallError>;
+    /// Removes the job from the service manager, which starts it no
+    /// more. An uninstall of a job that is not installed succeeds.
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError>;
+    /// Starts the process of an installed job. A start of a job that
+    /// runs keeps its process.
     fn start_daemon(&self) -> Result<(), ServiceInstallError>;
     /// Asks the daemon to stop and waits for its process to go. A
     /// daemon that does not go within the wait is killed, so a stop
     /// never leaves a process behind that holds the job and syncs
-    /// nothing.
+    /// nothing. A stop of a job that is not installed succeeds.
     fn stop_daemon(&self) -> Result<(), ServiceInstallError>;
     /// Ends the daemon's process at once, with no request to stop: for
     /// a daemon that holds its job and no longer answers.
