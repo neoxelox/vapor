@@ -9,11 +9,13 @@
 //! The program is also the job that it registers. Run as
 //! `vapor-service-contract job <directory> <end|hold> [arguments...]`,
 //! it writes what it got (its id, arguments, and variables) into the
-//! directory, holds a lock on that file while it lives, and waits to be
-//! ended. A lock that nobody holds is a process that is gone.
+//! directory, holds a lock on a file next to that report while it
+//! lives, and waits to be ended. A lock that nobody holds is a process
+//! that is gone. The job mode passes the same guard: only launchd in a
+//! guest starts it.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -155,7 +157,7 @@ struct JobReport {
 }
 
 /// The real service manager of this machine, with jobs that run a copy
-/// of this program each.
+/// of this program each. It exists only where [`check_machine`] passes.
 pub struct NativeHost {
     /// One directory for each job, with its executable and its reports.
     work: PathBuf,
@@ -165,12 +167,15 @@ pub struct NativeHost {
 }
 
 impl NativeHost {
-    pub fn new(work: PathBuf, program: PathBuf) -> Self {
-        Self {
+    /// Fails unless this machine is a virtual Mac, so no caller gets an
+    /// installer of real jobs on a contributor's Mac.
+    pub fn new(work: PathBuf, program: PathBuf) -> Result<Self, String> {
+        check_machine()?;
+        Ok(Self {
             work,
             program,
             jobs: Mutex::new(Vec::new()),
-        }
+        })
     }
 
     fn directory(&self, job: &Job) -> PathBuf {
@@ -211,7 +216,7 @@ impl ServiceHost for NativeHost {
     type Installer = NativeServiceInstaller;
 
     fn installer(&self, job: &Job) -> Result<Self::Installer, String> {
-        if !job.label.starts_with(LABEL_PREFIX) {
+        if !is_contract_label(&job.label) {
             return Err(format!("{} is not a label of the contract", job.label));
         }
         let directory = self.directory(job);
@@ -274,6 +279,19 @@ impl ServiceHost for NativeHost {
     }
 }
 
+/// Whether `label` names a job of the contract: the prefix and a name
+/// of lowercase letters, digits, and hyphens. The label is also a file
+/// name under `~/Library/LaunchAgents`, so a slash or `..` would reach
+/// another job's definition.
+fn is_contract_label(label: &str) -> bool {
+    label.strip_prefix(LABEL_PREFIX).is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    })
+}
+
 /// Ends a process at once, from outside the service manager.
 fn kill(pid: u32) {
     let _ = Command::new("/bin/kill")
@@ -281,8 +299,8 @@ fn kill(pid: u32) {
         .output();
 }
 
-/// The reports of the processes of a job that still live: their lock
-/// is held.
+/// The reports of the processes of a job that still live: the lock
+/// next to each one is held.
 fn live_reports(directory: &Path) -> Vec<JobReport> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
@@ -295,12 +313,12 @@ fn live_reports(directory: &Path) -> Vec<JobReport> {
                 .is_some_and(|extension| extension == "json")
         })
         .filter_map(|path| {
-            let file = File::open(&path).ok()?;
-            match file.try_lock() {
+            let lock = File::open(path.with_extension("lock")).ok()?;
+            match lock.try_lock() {
                 // Nobody holds it: the process is gone.
                 Ok(()) => None,
                 Err(TryLockError::WouldBlock) => {
-                    serde_json::from_reader::<_, JobReport>(&file).ok()
+                    serde_json::from_slice::<JobReport>(&fs::read(&path).ok()?).ok()
                 }
                 Err(TryLockError::Error(_)) => None,
             }
@@ -312,44 +330,69 @@ fn live_reports(directory: &Path) -> Vec<JobReport> {
 
 /// What a job does: says what it got, holds its lock, and waits to be
 /// ended. With `hold` it ignores the request to stop (SIGTERM), so only
-/// a kill ends it. Returns only on a failure.
+/// a kill ends it; with `end` that request ends it. Returns only on a
+/// failure.
 pub fn run_job(directory: &Path, behaviour: &str) -> String {
-    if behaviour == "hold"
-        && let Err(error) = ignore_stop()
-    {
+    let ignores_stop = match behaviour {
+        "hold" => true,
+        "end" => false,
+        other => return format!("the behaviour `{other}` is neither `end` nor `hold`"),
+    };
+    if ignores_stop && let Err(error) = ignore_stop() {
         return format!("cannot ignore SIGTERM: {error}");
     }
-    let pid = std::process::id();
     let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
     let report = JobReport {
-        pid,
+        pid: std::process::id(),
         arguments: std::env::args_os().skip(1).map(lossy).collect(),
         environment: std::env::vars_os()
             .map(|(key, value)| (lossy(key), lossy(value)))
             .collect(),
     };
-    // The report gets its name only once it is written and locked, so a
-    // reader never takes a report that is being written for a process
-    // that is gone.
-    let writing = directory.join(format!("{pid}.writing"));
-    let file = match File::create(&writing) {
-        Ok(file) => file,
-        Err(error) => return format!("cannot write {}: {error}", writing.display()),
+    let lock = match write_report(directory, &report) {
+        Ok(lock) => lock,
+        Err(failure) => return failure,
     };
-    if let Err(error) = file.lock() {
-        return format!("cannot lock {}: {error}", writing.display());
-    }
-    if let Err(error) = serde_json::to_writer(&file, &report) {
-        return format!("cannot write {}: {error}", writing.display());
-    }
-    if let Err(error) = fs::rename(&writing, directory.join(format!("{pid}.json"))) {
-        return format!("cannot name the report of {pid}: {error}");
-    }
-    // The lock lives as long as the file stays open.
-    let _lock = file;
+    // The lock lives as long as its file stays open.
+    let _lock = lock;
     loop {
         std::thread::park();
     }
+}
+
+/// Takes the lock that says that this process lives, writes the report
+/// next to it, and returns the lock. The lock is a file of its own: on
+/// Windows a lock also stops a read of the file that it is on. The
+/// report gets its name only once it is written, and only after the
+/// lock is held, so a reader never takes a report of a process that is
+/// gone or one that is half written.
+fn write_report(directory: &Path, report: &JobReport) -> Result<File, String> {
+    let lock_path = directory.join(format!("{}.lock", report.pid));
+    let lock = private_file(&lock_path)?;
+    lock.lock()
+        .map_err(|error| format!("cannot lock {}: {error}", lock_path.display()))?;
+    let writing = directory.join(format!("{}.writing", report.pid));
+    let file = private_file(&writing)?;
+    serde_json::to_writer(&file, report)
+        .map_err(|error| format!("cannot write {}: {error}", writing.display()))?;
+    fs::rename(&writing, directory.join(format!("{}.json", report.pid)))
+        .map_err(|error| format!("cannot name the report of {}: {error}", report.pid))?;
+    Ok(lock)
+}
+
+/// A new file that only its owner can read: a report holds every
+/// variable of the process.
+fn private_file(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 #[cfg(unix)]
@@ -396,17 +439,35 @@ mod tests {
             arguments: vec!["job".to_string()],
             environment: BTreeMap::from([("CONTRACT_PLAIN".to_string(), "plain".to_string())]),
         };
-        let path = directory.path().join("42.json");
-        let held = File::create(&path).expect("the report is made");
-        held.lock().expect("the report is locked");
-        serde_json::to_writer(&held, &report).expect("the report is written");
+        let held = write_report(directory.path(), &report).expect("the report is written");
 
         let live = live_reports(directory.path());
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].pid, 42);
         assert_eq!(live[0].environment["CONTRACT_PLAIN"], "plain");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(directory.path().join("42.json"))
+                .expect("the report is there")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "only the owner reads a report");
+        }
 
         drop(held);
         assert!(live_reports(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn a_label_of_the_contract_names_no_other_file() {
+        assert!(is_contract_label("sh.arn.vapor.contract.stop-holds-on"));
+        assert!(!is_contract_label("sh.arn.vapor.daemon"));
+        assert!(!is_contract_label("sh.arn.vapor.contract."));
+        assert!(!is_contract_label(
+            "sh.arn.vapor.contract./../sh.arn.vapor.daemon"
+        ));
+        assert!(!is_contract_label("sh.arn.vapor.contract.a/b"));
+        assert!(!is_contract_label("sh.arn.vapor.contract.Stop"));
     }
 }

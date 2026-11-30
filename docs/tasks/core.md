@@ -415,6 +415,28 @@ a task costs a user.
       is made again, empty, and counts as the adopted root until the
       next check finds no identity in it. Found by the review of the
       pull request; read from the code.
+- [ ] E-111 A cloud root that is removed with everything in it can
+      change this device before the root counts as missing. The
+      removal reaches the changes feed of the `filesystem` provider
+      one file at a time. The deletion of a file can arrive in a poll
+      before the deletion of the root's own mark. The daemon then
+      applies that deletion on this device, and the file goes to the
+      trash. It sees the root as missing only at a later poll. A
+      missing root is never mirrored as deletions (`AGENTS.md` §1).
+      The trash keeps the file, so nothing is lost, but the device is
+      changed. Seen on 2026-11-30 in CI, on Linux, in scenario S45
+      (`cloud-root-deleted-recreate`), "this device is untouched":
+      https://github.com/neoxelox/vapor/actions/runs/46383184980/job/141726944251.
+      The daemon log of the scenario says, at 1796027934157, "Moved a
+      file Vapor removed on this device to the trash ...
+      reason=cloud-delete" for `kept.txt`, and at 1796027936413 "Cloud
+      root became unavailable". `main` passed S45 in its last five
+      runs, so the race does not show each time. A large folder makes
+      the window longer on every OS: the removal of a large tree
+      takes seconds, and the feed is polled each second. A proposal,
+      not a decision: before the daemon applies a deletion that came
+      from the cloud, it checks that the cloud root still carries its
+      identity, and it holds the profile when it does not.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 

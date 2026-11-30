@@ -138,6 +138,10 @@ decides the order; this is the order by what a user loses.
   was measured in a guest: `core.md` E-92 (a throttle state with the
   reason of another state), E-93 (an upload that waited for room
   stayed queued; seen one time).
+- Found by the CI of the contract of the service installer
+  (2026-11-30): `core.md` E-111 (a cloud root that is removed with
+  everything in it can send a file of this device to the trash before
+  the root counts as missing). It closes before the Mac app.
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 

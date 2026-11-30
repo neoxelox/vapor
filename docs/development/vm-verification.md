@@ -403,14 +403,16 @@ that launchd still has after the run.
 Each point installs a job of its own, with a label under
 `sh.arn.vapor.contract.`, never a label of the product, and removes it
 at its end. Each job runs a copy of the program. The copy writes its
-id, its arguments, and its variables to a file, holds a lock on that
-file while it lives, and waits to be ended.
+id, its arguments, and its variables to a file that only its owner
+can read, holds a lock on a file next to it while it lives, and waits
+to be ended.
 
 The program registers real jobs, so it refuses to run unless the
 kernel reports a hypervisor (`kern.hv_vmm_present` is 1) and the
 hardware is a virtual Mac (`hw.model` starts with `VirtualMac`). It
 reads these two values before anything reaches launchd, a read of
-launchd included. A contributor's Mac reads 0 and a model such as
+launchd included, and the copy that runs as a job passes the same
+check. A contributor's Mac reads 0 and a model such as
 `Mac14,9`, so a run by hand ends with a refusal that names
 `./scripts/vm.sh --only V28`. A hosted macOS runner of CI is a virtual
 machine and passes the guard too. That is acceptable: a runner is

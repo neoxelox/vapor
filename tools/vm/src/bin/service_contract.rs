@@ -21,9 +21,12 @@ use vapor_vm::service_contract::{
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
-        // launchd starts the copies of the program this way. A job
-        // registers nothing.
+        // launchd in a guest starts the copies of the program this way.
         Some("job") if arguments.len() >= 3 => {
+            if let Err(refusal) = check_machine() {
+                eprintln!("[contract] {refusal}");
+                return ExitCode::from(2);
+            }
             let failure = run_job(Path::new(&arguments[1]), &arguments[2]);
             eprintln!("[contract] {failure}");
             ExitCode::from(2)
@@ -57,19 +60,6 @@ fn options(arguments: &[String]) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn run(work: &Path, report_path: &Path) -> ExitCode {
-    // Before anything that reaches the service manager, a read
-    // included.
-    if let Err(refusal) = check_machine() {
-        eprintln!("[contract] {refusal}");
-        return ExitCode::from(2);
-    }
-    if work.exists() {
-        eprintln!(
-            "[contract] {} exists; a run starts from a directory of its own",
-            work.display()
-        );
-        return ExitCode::from(2);
-    }
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
@@ -77,12 +67,27 @@ fn run(work: &Path, report_path: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The guard, before anything that reaches the service manager, a
+    // read included, and before the work directory is made.
+    let host = match NativeHost::new(work.to_path_buf(), program) {
+        Ok(host) => host,
+        Err(refusal) => {
+            eprintln!("[contract] {refusal}");
+            return ExitCode::from(2);
+        }
+    };
+    if work.exists() {
+        eprintln!(
+            "[contract] {} exists; a run starts from a directory of its own",
+            work.display()
+        );
+        return ExitCode::from(2);
+    }
     if let Err(error) = fs::create_dir_all(work) {
         eprintln!("[contract] cannot make {}: {error}", work.display());
         return ExitCode::from(2);
     }
 
-    let host = NativeHost::new(work.to_path_buf(), program);
     let mut points = Vec::new();
     for verdict in contract::run(&host) {
         let result = PointResult::from(&verdict);
