@@ -8,8 +8,10 @@ create).
 
   drive_twins.py seed [--files N] [--folders M] [--large MIB]
   drive_twins.py recreate
+  drive_twins.py same [--files N] [--folders M]
   <command that prints the sign-in> | drive_twins.py watch <cloud folder> [--timeout S]
   <command that prints the sign-in> | drive_twins.py before <cloud folder>
+  <command that prints the sign-in> | drive_twins.py twin <cloud folder> [count]
   <command that prints the sign-in> | drive_twins.py measure [rounds]
 
 The run with two devices, one command after the other:
@@ -31,6 +33,22 @@ sync the first one, then a second one appears that is older by its
 time and has the higher id. The name stood for the lower id before,
 and stands for the older object now. Both devices must take the
 content of the older object, and both objects must stay in Drive.
+
+`same` makes the race on purpose: Vapor is paused, one new tree is
+written into both local folders, and Vapor resumes, so both devices
+upload the same new files and folders at the same moment. `watch`
+follows it as after `recreate`.
+
+`twin` makes the later one of two on purpose, with the real API: the
+device of profile `default` uploads a new file, and the moment its
+object is in Drive, the script pauses Vapor, makes an object with the
+same content and the tag of an upload under that name, dated one
+second earlier, as a second device would, and resumes. That device must put its own object in the
+trash, and both devices must end with the object of the script. The
+script makes the second object only while the state database still
+holds the record of the check: a check that ran before saw the
+device's object alone, which is no race, and the script makes another
+pair in its place.
 
 `measure` asks Drive what the check goes by, one line of JSON for each
 figure: which time a new object gets (`created`: for one request, for a
@@ -117,6 +135,24 @@ def seed(files, folders, large_mib):
     sys.exit(0 if took is not None else 1)
 
 
+def same(files, folders):
+    sub = f"t-same-{int(time.time())}"
+    vt.vapor("pause")
+    names = []
+    for folder in range(folders):
+        for index in range(files):
+            names.append(f"{sub}/dir{folder:02d}/note_{index:03d}.md")
+    names += [f"{sub}/top_{index:03d}.txt" for index in range(files)]
+    for rel in names:
+        data = f"# {rel}\n" + "text\n" * 40
+        w(os.path.join(A, rel), data)
+        w(os.path.join(B, rel), data)
+    # Both devices see the tree before they send anything.
+    time.sleep(5)
+    vt.vapor("resume")
+    print(json.dumps({"same": sub, "files": len(names), "folders": folders + 1, "resumed_at_ms": int(time.time() * 1000)}), flush=True)
+
+
 def decisions(profile):
     """The open questions of one profile. The command lists every
     profile, and each question names its own."""
@@ -177,7 +213,11 @@ def count(root_id):
 
 
 def watch(path, timeout):
-    started, clean = time.time(), 0
+    """Reads the cloud folder every 10 seconds until, for three reads in
+    a row, no name holds two objects and the number of objects stays
+    the same: a folder that both devices still fill can be clean for a
+    moment."""
+    started, clean, last = time.time(), 0, None
     most = 0
     while time.time() - started < timeout:
         root = probe.find(path)
@@ -185,7 +225,8 @@ def watch(path, timeout):
         most = max(most, len(twice))
         print(json.dumps({"after_s": round(time.time() - started), "objects": objects, "names_twice": len(twice),
                           "folders_twice": sum(1 for t in twice if t["folders"]), "sample": twice[:5]}), flush=True)
-        clean = clean + 1 if not twice else 0
+        clean = clean + 1 if not twice and objects == last else 0
+        last = objects
         if clean >= 3:
             break
         time.sleep(10)
@@ -203,10 +244,13 @@ def watch(path, timeout):
     sys.exit(0 if not twice and local_a == local_b and not any(questions.values()) else 1)
 
 
-def create_dated(parent, name, content, created):
+def create_dated(parent, name, content, created, properties=None):
     """A create that sets the time of the object itself, as another
-    program can."""
-    headers, body = probe.multipart({"name": name, "parents": [parent], "createdTime": created}, content)
+    program can. `properties` are the app properties of the object."""
+    metadata = {"name": name, "parents": [parent], "createdTime": created}
+    if properties:
+        metadata["appProperties"] = properties
+    headers, body = probe.multipart(metadata, content)
     status, _, raw = probe.call("POST", f"{UPLOAD}/files?uploadType=multipart&fields={FIELDS}", headers, body)
     if status >= 300:
         raise RuntimeError(f"create answered {status}: {raw[:300]!r}")
@@ -258,6 +302,90 @@ def before(path):
     }
     print("verdict:", json.dumps(verdict, ensure_ascii=False), flush=True)
     sys.exit(0 if flipped is not None and len(in_drive) == 2 else 1)
+
+
+# The records of the checks that the device of profile `default` owes.
+OWED = "SELECT value FROM state_entries WHERE key >= 'provider.follow_up.' AND key < 'provider.follow_up/'"
+# The profile `default` that `vapor init` makes keeps its records in
+# the database of the runtime directory, not under `profiles/`.
+DB_DEFAULT = vt.VDIR + "/state/vapor.sqlite"
+
+
+def owed(folder_id, name):
+    """Whether the device of profile `default` still owes the check of
+    its create of `name` in `folder_id`. Each tick saves the records,
+    also while the profile is paused."""
+    tags = (f'"parentId":"{folder_id}"', f'"name":"{name}"')
+    return any(all(tag in (value or "") for tag in tags) for (value,) in vt.db_rows(OWED, db=DB_DEFAULT))
+
+
+def twin(path, count):
+    # A database that cannot be read would count every pair as checked
+    # first, and the run would make no twin.
+    if not os.path.exists(DB_DEFAULT):
+        sys.exit(f"twin: no state database of the profile default at {DB_DEFAULT}")
+    sub = f"t-twin-{int(time.time())}"
+    root = probe.find(path)
+    folder_id, made, missed, checked_first = None, {}, [], []
+    index = 0
+    while len(made) < count and index < 3 * count:
+        name = f"twin_{index:02d}.txt"
+        index += 1
+        content = f"{sub}/{name}\n".encode() * 20
+        w(os.path.join(A, sub, name), content)
+        deadline = time.time() + 120
+        own = None
+        while time.time() < deadline and own is None:
+            if folder_id is None:
+                found = named(root["id"], sub)
+                folder_id = found[0]["id"] if found else None
+            if folder_id is not None:
+                objects = named(folder_id, name)
+                own = objects[0] if objects else None
+            if own is None:
+                time.sleep(0.2)
+        if own is None:
+            missed.append(name)
+            continue
+        # A paused profile starts no poll, so its check waits. A poll
+        # that was on its way can still make the check, with the own
+        # object alone; it ends, and a tick saves its records, well
+        # inside this wait.
+        vt.vapor("pause")
+        time.sleep(10)
+        if not owed(folder_id, name):
+            # The check ran before a second object existed: the device
+            # saw its object alone, and rightly kept it. No race.
+            checked_first.append(name)
+            vt.vapor("resume")
+            continue
+        earlier = stamp_ms(own["createdTime"]) - 1000
+        created = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(earlier / 1000)) + f".{earlier % 1000:03d}Z"
+        # The tag that an upload of a second device puts on its object.
+        tag = {"vaporOpId": f"twin-script-{name}"}
+        made[name] = (own["id"], create_dated(folder_id, name, content, created, tag)["id"], content)
+        vt.vapor("resume")
+    # Until every check ended, then a moment for the downloads.
+    deadline = time.time() + 600
+    while time.time() < deadline and any(owed(folder_id, name) for name in made):
+        time.sleep(2)
+    still_owed = [name for name in made if owed(folder_id, name)]
+    time.sleep(30)
+    left, kept, devices = [], 0, 0
+    for name, (own_id, other_id, content) in made.items():
+        ids = [f["id"] for f in named(folder_id, name)]
+        if ids == [other_id]:
+            kept += 1
+        else:
+            left.append({"name": name, "objects": len(ids), "own_still_there": own_id in ids})
+        if r(os.path.join(A, sub, name)) == content and r(os.path.join(B, sub, name)) == content:
+            devices += 1
+    verdict = {"twins_made": len(made), "own_object_in_the_trash_and_the_other_kept": kept,
+               "on_both_devices_with_that_content": devices, "not_settled": left, "never_seen": missed,
+               "checked_before_a_second_object_existed": checked_first, "checks_still_owed": still_owed,
+               "open_questions": {profile: [(d.get("kind"), d.get("path")) for d in decisions(profile) or []] for profile in PROFILES}}
+    print("verdict:", json.dumps(verdict, ensure_ascii=False), flush=True)
+    sys.exit(0 if kept == len(made) == count and devices == count else 1)
 
 
 # ---------------------------------------------------------------------
@@ -425,11 +553,17 @@ def main():
     s.add_argument("--folders", type=int, default=5)
     s.add_argument("--large", type=int, default=0, help="one file of this many MiB, which goes up in chunks above 5")
     sub.add_parser("recreate")
+    sa = sub.add_parser("same")
+    sa.add_argument("--files", type=int, default=20, help="files in each folder, and at the top")
+    sa.add_argument("--folders", type=int, default=5)
     wa = sub.add_parser("watch")
     wa.add_argument("path")
     wa.add_argument("--timeout", type=int, default=1800)
     be = sub.add_parser("before")
     be.add_argument("path")
+    tw = sub.add_parser("twin")
+    tw.add_argument("path")
+    tw.add_argument("count", type=int, nargs="?", default=10)
     me = sub.add_parser("measure")
     me.add_argument("rounds", type=int, nargs="?", default=10)
     a = ap.parse_args()
@@ -437,12 +571,17 @@ def main():
         seed(a.files, a.folders, a.large)
     if a.command == "recreate":
         recreate()
+    if a.command == "same":
+        same(a.files, a.folders)
+        return
     # The ones that talk to Drive read the sign-in on stdin.
     probe.refresh(json.loads(sys.stdin.read()))
     if a.command == "watch":
         watch(a.path, a.timeout)
     if a.command == "before":
         before(a.path)
+    if a.command == "twin":
+        twin(a.path, a.count)
     measure(a.rounds)
 
 
