@@ -1085,8 +1085,11 @@ runners. What remains before Linux ships a surface:
       check, a listing, a transfer, a token request), kept on the
       device only and shown by `vapor diagnostics --json`, gives that
       figure to the suite, to the perf gate, and to the tasks about
-      the cost of a root check and of a poll. Found on 2026-11-29: the
-      first Drive run could give its cost only as an estimate.
+      the cost of a root check and of a poll. With it, S106 can also
+      prove that a daemon refreshes an access token that is past its
+      time before it sends a request, and not after Google refuses
+      one. Found on 2026-11-29: the first Drive run could give its
+      cost only as an estimate.
 - [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
       build fails the gate. `scripts/perf.sh` checks CPU and memory of
       a soak cell today and no latency. `tools/vm/workloads/latency.py`

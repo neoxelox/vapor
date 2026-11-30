@@ -9,9 +9,9 @@
 //! cloud only for what it asserts, so a run costs the account few
 //! requests.
 //!
-//! Every wait notes how long it took (`measured: ...` in the report).
-//! The budgets below come from those figures; the process document
-//! lists them.
+//! One wait of each kind notes how long it took (`measured: ...` in
+//! the report). The budgets below come from those figures; the process
+//! document lists them.
 
 use std::fs;
 use std::path::Path;
@@ -32,8 +32,9 @@ use crate::{Failure, ensure};
 // kind of wait, from full runs on a Mac with three scenarios at a
 // time, rounded up to 5 seconds. The harness doubles a budget at that
 // width, as it does for every scenario that shares a host. The samples
-// are in the process document, and every wait notes its time in the
-// report, so a budget is checked against new figures at each run.
+// are in the process document, and one wait of each kind notes its
+// time in the report, so a budget is checked against new figures at
+// each run.
 
 /// From the start of a daemon to a profile that syncs, or that says
 /// that it needs a sign-in: the sign-in is read, the cloud folder is
@@ -129,7 +130,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S106",
             name: "drive-expired-access-token-is-refreshed",
-            proves: "a daemon whose access token is past its time gets a new one from Google before its first request and syncs, with no question to the user",
+            proves: "a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(expired_access_token_is_refreshed(ctx)),
@@ -155,20 +156,28 @@ pub fn scenarios() -> Vec<Scenario> {
 
 // ----- helpers -----
 
-/// What a reader of a wait that ran out must know first. Every wait of
-/// these scenarios ends with an answer of Google Drive, which this
-/// machine does not control.
+/// What a reader of a wait that ran out must know first, when the wait
+/// ends with an answer of Google Drive, which this machine does not
+/// control.
 const A_SLOW_CLOUD: &str = "This wait depends on how fast Google Drive answers and reports a \
      change, on an account that other runs use at the same time. Its budget is three times the \
      slowest of the measured runs (docs/development/e2e-verification.md). Run the scenario \
      again by itself (--only <id> --jobs 1) before this is read as a fault of the build";
 
-/// Adds [`A_SLOW_CLOUD`] to the failure of a scenario whose wait ran
-/// out. Every other failure stays as it is.
+/// The waits that need nothing of the cloud: the watcher of this
+/// machine puts a change in the queue.
+const LOCAL_WAITS: [&str; 2] = ["intent(s) to be captured", "to reach the durable queue"];
+
+/// Adds [`A_SLOW_CLOUD`] to the failure of a scenario whose wait on the
+/// cloud ran out. Every other failure stays as it is.
 fn with_the_cloud_in_mind(outcome: Result<(), Failure>) -> Result<(), Failure> {
     outcome.map_err(|failure| {
-        if failure.message.contains("timed out after")
-            || failure.message.contains("did not settle within")
+        let ran_out = failure.message.contains("timed out after")
+            || failure.message.contains("did not settle within");
+        if ran_out
+            && !LOCAL_WAITS
+                .iter()
+                .any(|wait| failure.message.contains(wait))
         {
             Failure::new(format!("{}. {A_SLOW_CLOUD}", failure.message))
         } else {
@@ -456,13 +465,14 @@ fn folder_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud, _) = signed_in_device(ctx)?;
     let before = home.local.join("album");
     let after = home.local.join("album-2026");
-    let mark = ctx.mark();
     write_file(&before.join("one.txt"), document("one"))?;
     write_file(&before.join("two.txt"), document("two"))?;
     // A file that an ignore rule keeps out of sync. It has to move
     // with its folder.
     write_file(&before.join(".DS_Store"), b"written by the OS")?;
-    ctx.converge_from(&mark, 2, TO_THE_CLOUD)?;
+    // A new folder makes a number of intents that the watcher of each
+    // OS decides.
+    ctx.settle(TO_THE_CLOUD)?;
     wait_for_the_cloud(TO_THE_CLOUD, "the two files in the cloud folder", || {
         let listing = cloud.listing()?;
         Ok(listing.files.keys().map(String::as_str).collect::<Vec<_>>()
@@ -583,7 +593,9 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     let started = Instant::now();
     write_file(&local, &payload)?;
 
-    // The daemon says that bytes of this file are on their way.
+    // The daemon has taken the upload of this file. The intent is held
+    // by a worker (the next start says that it took it back), and the
+    // cloud has no whole file yet (checked after the kill).
     let cli = ctx.cli_for(&home);
     ctx.wait_until(
         TO_THE_CLOUD,
@@ -733,12 +745,13 @@ fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
         "library/photos/p1.txt",
         "library/photos/p2.txt",
     ];
-    let mark = ctx.mark();
     let started = Instant::now();
     for file in files {
         write_file(&home.local.join(file), document(file))?;
     }
-    ctx.converge_from(&mark, files.len() as i64, TO_THE_CLOUD)?;
+    // New folders make a number of intents that the watcher of each OS
+    // decides.
+    ctx.settle(TO_THE_CLOUD)?;
     let mut before = crate::cloud::CloudListing::default();
     wait_for_the_cloud(
         TO_THE_CLOUD,
@@ -778,10 +791,16 @@ fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     for file in files {
         let moved = file.replacen("library/", "archive/", 1);
+        let (was, is) = (before.files.get(file), after.files.get(&moved));
         ensure!(
-            after.files.get(&moved).map(|entry| &entry.id)
-                == before.files.get(file).map(|entry| &entry.id),
+            is.map(|entry| &entry.id) == was.map(|entry| &entry.id),
             "{moved} is another object than {file} was: the file was sent again"
+        );
+        // An upload of the same bytes to the same object keeps its id
+        // and changes its time.
+        ensure!(
+            is.map(|entry| entry.modified) == was.map(|entry| entry.modified),
+            "the content of {moved} changed in the cloud: the file was sent again"
         );
     }
     let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
@@ -861,7 +880,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wait_that_ran_out_says_that_it_depends_on_google_and_no_other_failure_does() {
+    fn a_wait_on_the_cloud_that_ran_out_says_that_it_depends_on_google_and_no_other_failure_does() {
         let slow = with_the_cloud_in_mind(Err(Failure::new(
             "timed out after 120s waiting for: the new cloud file on this device",
         )))
@@ -881,6 +900,16 @@ mod tests {
                 .message
                 .contains("depends on how fast Google Drive answers")
         );
+
+        // A wait of this machine alone is a fault to read at once.
+        for local in [
+            "timed out after 70s waiting for: 2 durable intent(s) to be captured on home 'primary'",
+            "timed out after 70s waiting for: the change to reach the durable queue",
+        ] {
+            let failure =
+                with_the_cloud_in_mind(Err(Failure::new(local))).expect_err("still a failure");
+            assert_eq!(failure.message, local);
+        }
 
         let wrong = with_the_cloud_in_mind(Err(Failure::new(
             "the folder under the new name is another folder",

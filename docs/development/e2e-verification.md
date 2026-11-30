@@ -435,9 +435,11 @@ harness prints how many requests it sent itself at the end of a run.
 
 ### Wait budgets
 
-The budgets of the Drive scenarios are measured, not assumed. Every
-wait of a scenario notes its time in the report (`measured: a new file
-4.4s`), so each run gives new figures.
+The budgets of the Drive scenarios are measured, not assumed. One
+wait of each kind below notes its time in the report (`measured: a
+new file 4.4s`), so each run gives new figures. The other waits of a
+scenario (a `settle`, the drain of the queue, the check of a second
+fact after the first) use the budget of their kind and note no time.
 
 The samples below are from 16 runs on a Mac with Apple silicon on
 2026-11-29, three scenarios at a time, against the test account while
@@ -618,7 +620,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S103 | with Google Drive, a file that changed on this device and in the cloud while Vapor did not run keeps both versions on both sides, and the timeline names the file |
 | S104 | with Google Drive, a daemon that is killed while a large upload is on its way sends the file again after the restart: the cloud holds it one time, byte for byte |
 | S105 | a sign-in that Google refuses holds the profile with its queue intact and names the command; a new sign-in ends the hold with no restart, and the file that waited reaches the cloud (Google Drive mode) |
-| S106 | a daemon whose access token is past its time gets a new one from Google before its first request and syncs, with no question to the user (Google Drive mode) |
+| S106 | a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user (Google Drive mode) |
 | S107 | a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user (Google Drive mode) |
 | S108 | with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed |
 | S113 | `vapor profiles set` changes the limits of one profile in `vapor.json`, and the daemon that runs takes them with no restart and without starting the profile again: a lower CPU ceiling and a boost turned off show in status, a value outside its range changes nothing, and `null` gives the profile the global values back |

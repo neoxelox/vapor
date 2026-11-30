@@ -20,11 +20,11 @@ use std::time::Duration;
 
 use vapor_providers::{
     DownloadRequest, HashAlgorithm, Provider, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemotePath, RemotePrecondition, TransferOutcome, TransferStep, UploadRequest,
+    RemotePath, RemotePrecondition, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
-use crate::Failure;
+use crate::{Failure, ensure};
 
 /// How often a call of the cloud side is tried when the cloud says
 /// that it is busy, and how long it waits between two tries. A real
@@ -40,6 +40,10 @@ pub struct CloudFile {
     pub hash: Option<String>,
     /// The id that the backend has for the object, when it has ids.
     pub id: Option<String>,
+    /// When the content last changed in the cloud. An upload changes
+    /// it, also one of the same bytes; a move of a folder above the
+    /// file does not.
+    pub modified: std::time::SystemTime,
 }
 
 /// Everything under the cloud folder.
@@ -103,11 +107,24 @@ impl CloudSide {
     /// Makes a file, or gives a file that is there new content. The
     /// folders above it are made as a device makes them. No guard: the
     /// other device writes what it has.
-    pub fn write(&self, path: &str, bytes: &[u8]) -> Result<TransferOutcome, Failure> {
+    pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
         let remote_path = Self::path(path)?;
         let source = self.scratch_file("up")?;
         fs::write(&source, bytes)?;
-        let outcome = self.patiently(&format!("write {path} in the cloud"), || {
+        let hash =
+            vapor_providers::filesystem::hash_hex_of_file_with(&source, self.hash_algorithm());
+        let outcome = self.patiently(&format!("write {path} in the cloud"), |answer_lost| {
+            // A second upload of a new file can make a second file of
+            // that name, so a write that landed is not made again.
+            if answer_lost
+                && let Ok(hash) = &hash
+                && self
+                    .provider
+                    .stat(&remote_path)?
+                    .is_some_and(|entry| entry.content_hash.as_deref() == Some(hash.as_str()))
+            {
+                return Ok(());
+            }
             let mut session = self.provider.begin_upload(UploadRequest {
                 local_source: source.clone(),
                 remote_path: remote_path.clone(),
@@ -116,8 +133,8 @@ impl CloudSide {
             })?;
             loop {
                 let budget = session.step_bytes();
-                if let TransferStep::Completed(outcome) = session.step(budget)? {
-                    return Ok(outcome);
+                if let TransferStep::Completed(_) = session.step(budget)? {
+                    return Ok(());
                 }
             }
         });
@@ -129,7 +146,7 @@ impl CloudSide {
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, Failure> {
         let remote_path = Self::path(path)?;
         let destination = self.scratch_file("down")?;
-        let fetched = self.patiently(&format!("read {path} from the cloud"), || {
+        let fetched = self.patiently(&format!("read {path} from the cloud"), |_| {
             let mut session = match self.provider.begin_download(DownloadRequest {
                 remote_path: remote_path.clone(),
                 destination: destination.clone(),
@@ -161,8 +178,12 @@ impl CloudSide {
     /// provider removes: into the trash of the cloud where it has one.
     pub fn remove(&self, path: &str) -> Result<(), Failure> {
         let remote_path = Self::path(path)?;
-        self.patiently(&format!("remove {path} in the cloud"), || {
-            self.provider.delete(&remote_path, &self.op_id())
+        self.patiently(&format!("remove {path} in the cloud"), |answer_lost| {
+            match self.provider.delete(&remote_path, &self.op_id()) {
+                // The removal that lost its answer had landed.
+                Err(error) if answer_lost && error.kind == ProviderErrorKind::NotFound => Ok(()),
+                other => other,
+            }
         })
     }
 
@@ -170,15 +191,29 @@ impl CloudSide {
     /// step: the object stays the same object.
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Failure> {
         let (source, target) = (Self::path(from)?, Self::path(to)?);
-        self.patiently(&format!("rename {from} to {to} in the cloud"), || {
-            self.provider.move_object(&source, &target, &self.op_id())
-        })
+        self.patiently(
+            &format!("rename {from} to {to} in the cloud"),
+            |answer_lost| {
+                match self.provider.move_object(&source, &target, &self.op_id()) {
+                    // The move that lost its answer had landed: the source
+                    // is gone, and the target is there.
+                    Err(error)
+                        if answer_lost
+                            && error.kind == ProviderErrorKind::NotFound
+                            && self.provider.stat(&target)?.is_some() =>
+                    {
+                        Ok(())
+                    }
+                    other => other,
+                }
+            },
+        )
     }
 
     /// What the cloud has at `path`: a file, a folder, or nothing.
     pub fn entry(&self, path: &str) -> Result<Option<RemoteEntry>, Failure> {
         let remote_path = Self::path(path)?;
-        self.patiently(&format!("look at {path} in the cloud"), || {
+        self.patiently(&format!("look at {path} in the cloud"), |_| {
             self.provider.stat(&remote_path)
         })
     }
@@ -191,12 +226,42 @@ impl CloudSide {
 
     /// Everything under the cloud folder, one request for each folder.
     pub fn listing(&self) -> Result<CloudListing, Failure> {
+        // A folder that gets another name or place while the walk runs
+        // is not where the walk looks for it. The walk then starts
+        // again, so the listing is of one moment.
+        let mut walks = 0;
+        loop {
+            walks += 1;
+            if let Some(listing) = self.walk()? {
+                return Ok(listing);
+            }
+            ensure!(
+                walks < BUSY_TRIES,
+                "could not list the cloud folder: a folder in it moved during each of {walks} \
+                 walks"
+            );
+        }
+    }
+
+    /// One walk of the cloud folder, or `None` when a folder that it
+    /// found was gone when it came to list it.
+    fn walk(&self) -> Result<Option<CloudListing>, Failure> {
         let mut listing = CloudListing::default();
         let mut pending = vec![RemotePath::root()];
         while let Some(directory) = pending.pop() {
-            let page = self.patiently("list a folder of the cloud", || {
-                self.provider.enumerate_with_unsyncable(&directory)
+            let page = self.patiently("list a folder of the cloud", |_| {
+                match self.provider.enumerate_with_unsyncable(&directory) {
+                    Err(error)
+                        if error.kind == ProviderErrorKind::NotFound && !directory.is_root() =>
+                    {
+                        Ok(None)
+                    }
+                    other => other.map(Some),
+                }
             })?;
+            let Some(page) = page else {
+                return Ok(None);
+            };
             for name in page.unsyncable {
                 listing.unsyncable.push(format!(
                     "{}{}: {}",
@@ -224,6 +289,7 @@ impl CloudSide {
                                 size: entry.size_bytes,
                                 hash: entry.content_hash,
                                 id: entry.id,
+                                modified: entry.modified_at,
                             },
                         );
                     }
@@ -231,20 +297,23 @@ impl CloudSide {
             }
         }
         listing.unsyncable.sort();
-        Ok(listing)
+        Ok(Some(listing))
     }
 
     /// Runs one call, and runs it again when the cloud says that it is
-    /// busy. Every call of the cloud side is safe to make twice.
+    /// busy. `call` learns whether an earlier try may have landed with
+    /// its answer lost (a time-out, a failure of the server), so a
+    /// change is never made twice.
     fn patiently<T>(
         &self,
         what: &str,
-        mut call: impl FnMut() -> Result<T, ProviderError>,
+        mut call: impl FnMut(bool) -> Result<T, ProviderError>,
     ) -> Result<T, Failure> {
         let mut tries = 0;
+        let mut answer_lost = false;
         loop {
             tries += 1;
-            match call() {
+            match call(answer_lost) {
                 Ok(value) => return Ok(value),
                 Err(error)
                     if tries < BUSY_TRIES
@@ -253,6 +322,9 @@ impl CloudSide {
                             ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
                         ) =>
                 {
+                    // A rate limit refuses the request; a time-out or
+                    // a failure of the server may come after it landed.
+                    answer_lost |= error.kind == ProviderErrorKind::Transient;
                     std::thread::sleep(BUSY_PAUSE);
                 }
                 Err(error) => return Err(Failure::new(format!("could not {what}: {error}"))),
