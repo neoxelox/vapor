@@ -240,13 +240,15 @@ Trait-specific invariants:
   kinds the engine accepts for each; absolute paths under the root;
   the channel closes with the watcher.
 - `ServiceInstaller`: an install registers the job and promises no
-  start; a start runs it and a second start keeps its process; a stop
-  returns when the process is gone, also for a process that ignores
-  SIGTERM; a kill ends it; the status follows the process; a job kept
-  alive gets a new process, and none after an uninstall; a second
-  install keeps the job and its process; the process gets the
-  arguments and the variables of the definition exactly; an uninstall
-  and a stop of a job that is not installed succeed.
+  start; a start runs a job that is stopped, and a second start keeps
+  its process; a stop returns when the process is gone, also for a
+  process that ignores SIGTERM; a kill ends a process that ignores
+  SIGTERM; the status follows the process; a job kept alive gets a new
+  process, and none after an uninstall; a second install keeps the job
+  and its process; the process gets the arguments, the variables, and
+  the output files of the definition exactly; an uninstall and a stop
+  of a job that is not installed succeed, and a stop after an
+  uninstall ends the process.
 - `SecretStore`: get-after-set returns the value; delete removes; list
   returns the keys we wrote.
 - `PlatformMetricsSampler`: returned values are within their declared

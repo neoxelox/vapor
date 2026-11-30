@@ -966,6 +966,31 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
+- [ ] CT-17 Three tests pass without the path that their names name,
+      because each starts from an in-memory installer that is not
+      installed, and `start_daemon_if_allowed` then answers
+      `NotInstalled` and starts nothing. Each one runs its path when it
+      starts from an installed job (`installed_installer()` in
+      `core/lifecycle/src/manager.rs`):
+      - `check_clears_pending_restart_bookkeeping_when_daemon_reappears`
+        (`core/lifecycle/src/manager.rs`) promises that a daemon that
+        comes back while a restart waits clears that wait. The daemon
+        never counted as started, so no restart waits
+        (`awaiting_restart` is never true), and the comments "crash 1"
+        and "crash 2" do not hold.
+      - `check_does_not_count_an_expected_stop_as_a_crash` (same file)
+        promises that a stop the user asked for counts no crash. The
+        daemon never counted as started, so the check has nothing to
+        tell from a crash.
+      - The half of
+        `an_install_registers_the_supervisor_and_replaces_a_daemon_of_another_build`
+        (`core/cli/src/commands/service.rs`) under "Auto-launch off: a
+        bootstrap installs nothing, the supervisor included" proves the
+        guard for a daemon job that is not installed, not auto-launch
+        off. With auto-launch off and the daemon job still installed, a
+        bootstrap installs and starts the supervisor.
+      Found by the review of the pull request of the contract of
+      `ServiceInstaller`, 2026-11-30; read from the code.
 - [ ] T-16 Resource-ceiling integration tests over the cross-product in
       `docs/performance/acceptance-budgets-and-benchmark-harness.md`
       (`{default, cpuPercent=5, memoryPercent=5}` x `{idle, active,

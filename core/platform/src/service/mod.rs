@@ -100,7 +100,8 @@ pub trait ServiceInstaller: Send + Sync {
     /// Registers the job with the service manager. After an install
     /// the job is registered and may or may not run: a caller that
     /// needs it to run starts it. An install of the definition that is
-    /// already registered keeps a job that runs.
+    /// already registered keeps the job and the process of a job that
+    /// runs.
     fn install_and_enable(&self) -> Result<(), ServiceInstallError>;
     /// Removes the job from the service manager, which starts it no
     /// more. An uninstall of a job that is not installed succeeds.

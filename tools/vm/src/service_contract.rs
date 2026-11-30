@@ -22,7 +22,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use vapor_platform::service::contract::{Job, JobProcess, LABEL_PREFIX, ServiceHost, Verdict};
+use vapor_platform::service::contract::{
+    Job, JobProcess, LABEL_PREFIX, STDERR_LINE, STDOUT_LINE, ServiceHost, Verdict,
+};
 use vapor_platform::{NativeServiceInstaller, ServiceDescriptor, ServiceInstaller, ServiceStatus};
 
 /// The name of the program, as the harness stages it.
@@ -39,6 +41,11 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// How long a point watches for something that must not happen: more
 /// than the 10 seconds after which launchd starts a job again.
 const QUIET: Duration = Duration::from_secs(15);
+
+/// The files of a job's standard output and standard error, in its
+/// directory.
+const STDOUT_FILE: &str = "stdout.log";
+const STDERR_FILE: &str = "stderr.log";
 
 // -- The guard --------------------------------------------------------
 
@@ -245,21 +252,25 @@ impl ServiceHost for NativeHost {
             executable_path: executable,
             arguments,
             environment: job.environment.clone(),
-            stdout_path: Some(directory.join("stdout.log")),
-            stderr_path: Some(directory.join("stderr.log")),
+            stdout_path: Some(directory.join(STDOUT_FILE)),
+            stderr_path: Some(directory.join(STDERR_FILE)),
             keep_alive: job.keep_alive,
         })
         .map_err(|error| error.to_string())
     }
 
     fn process(&self, job: &Job, _installer: &Self::Installer) -> Option<JobProcess> {
-        live_reports(&self.directory(job))
+        let directory = self.directory(job);
+        let output = |name: &str| fs::read_to_string(directory.join(name)).unwrap_or_default();
+        live_reports(&directory)
             .into_iter()
             .max_by_key(|report| report.pid)
             .map(|report| JobProcess {
                 id: u64::from(report.pid),
                 arguments: report.arguments,
                 environment: report.environment.into_iter().collect(),
+                stdout: output(STDOUT_FILE),
+                stderr: output(STDERR_FILE),
             })
     }
 
@@ -340,6 +351,13 @@ pub fn run_job(directory: &Path, behaviour: &str) -> String {
     };
     if ignores_stop && let Err(error) = ignore_stop() {
         return format!("cannot ignore SIGTERM: {error}");
+    }
+    // Written before the report, so a process that a point sees has
+    // written them.
+    println!("{STDOUT_LINE}");
+    eprintln!("{STDERR_LINE}");
+    if let Err(error) = std::io::Write::flush(&mut std::io::stdout()) {
+        return format!("cannot write the standard output: {error}");
     }
     let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
     let report = JobReport {

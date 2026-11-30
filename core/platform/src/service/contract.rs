@@ -26,14 +26,17 @@ pub const POINTS: [(&str, &str); 11] = [
     ("install", "an install registers the job"),
     (
         "start",
-        "a start runs the job, and a second start keeps its process",
+        "a start runs a job that is stopped, and a second start keeps its process",
     ),
     ("stop", "a stop returns when the process of the job is gone"),
     (
         "stop-holds-on",
         "a stop also ends a process that ignores the request to stop",
     ),
-    ("kill", "a kill ends the process of the job"),
+    (
+        "kill",
+        "a kill ends the process of the job, also one that ignores the request to stop",
+    ),
     (
         "status",
         "the status follows the process: a job whose process ends outside the service manager reads Stopped, and a job that is not kept alive is not started again",
@@ -48,7 +51,7 @@ pub const POINTS: [(&str, &str); 11] = [
     ),
     (
         "environment",
-        "the process of a job gets the arguments and the variables of its definition, exactly",
+        "the process of a job gets the arguments, the variables, and the output files of its definition, exactly",
     ),
     (
         "uninstall",
@@ -56,9 +59,15 @@ pub const POINTS: [(&str, &str); 11] = [
     ),
     (
         "not-installed",
-        "an uninstall and a stop of a job that is not installed succeed and leave it not installed",
+        "an uninstall and a stop of a job that is not installed succeed and leave it not installed, and a stop after an uninstall ends the process",
     ),
 ];
+
+/// The lines that the job of the contract writes to its standard
+/// output and its standard error when it starts, so a point finds them
+/// in the files that the definition names.
+pub const STDOUT_LINE: &str = "contract: standard output";
+pub const STDERR_LINE: &str = "contract: standard error";
 
 /// A job that a point installs.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,6 +101,10 @@ pub struct JobProcess {
     /// The arguments that the process got, without its own path.
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+    /// What the processes of the job wrote to the files of its standard
+    /// output and its standard error so far.
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// What the contract needs from a service manager besides the trait.
@@ -186,9 +199,16 @@ fn start<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
     let job = Job::for_point(point);
     let installer = fresh(host, &job)?;
     let outcome = (|| {
+        // A native installer starts the job at the install already, so
+        // only a start of a job that is stopped shows that a start runs
+        // it.
         let first = install_and_run(host, &job, &installer)?;
+        call("the stop", installer.stop_daemon())?;
+        goes(host, &job, &installer, "after the stop")?;
+        call("the start of the stopped job", installer.start_daemon())?;
+        let second = new_process(host, &job, &installer, &first, "the start")?;
         call("the second start", installer.start_daemon())?;
-        keeps_running(host, &job, &installer, &first, "after the second start")
+        keeps_running(host, &job, &installer, &second, "after the second start")
     })();
     finish(&installer, outcome)
 }
@@ -219,7 +239,12 @@ fn stop_holds_on<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
 }
 
 fn kill<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
-    let job = Job::for_point(point);
+    // A kill is for a daemon that no longer answers: a request to stop
+    // must not be enough.
+    let job = Job {
+        ignores_stop: true,
+        ..Job::for_point(point)
+    };
     let installer = fresh(host, &job)?;
     let outcome = (|| {
         install_and_run(host, &job, &installer)?;
@@ -250,20 +275,7 @@ fn supervisor<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
     let outcome = (|| {
         let first = install_and_run(host, &job, &installer)?;
         host.end_process(&job, &installer)?;
-        let mut last = None;
-        let restarted = within(host.patience(), || {
-            last = host.process(&job, &installer);
-            last.as_ref().is_some_and(|process| process.id != first.id)
-                && matches!(installer.status(), Ok(ServiceStatus::Running))
-        });
-        expect(restarted, || {
-            format!(
-                "timed out: the job got no new process within {} of the end of its process; it has {} and the status {}",
-                seconds(host.patience()),
-                describe_process(last.as_ref(), &first),
-                describe_status(&installer)
-            )
-        })?;
+        new_process(host, &job, &installer, &first, "the end of its process")?;
         call("the uninstall", installer.disable_and_uninstall())?;
         let status = status_of(&installer)?;
         expect(status == ServiceStatus::NotInstalled, || {
@@ -338,7 +350,18 @@ fn environment<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
                 format!("the process got {key}={got:?}, expected {value:?}")
             })?;
         }
-        Ok(())
+        expect(process.stdout.contains(STDOUT_LINE), || {
+            format!(
+                "the file of the standard output holds {:?}, not the line {STDOUT_LINE:?}",
+                process.stdout
+            )
+        })?;
+        expect(process.stderr.contains(STDERR_LINE), || {
+            format!(
+                "the file of the standard error holds {:?}, not the line {STDERR_LINE:?}",
+                process.stderr
+            )
+        })
     })();
     finish(&installer, outcome)
 }
@@ -390,6 +413,10 @@ fn not_installed<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
         install_and_run(host, &job, &installer)?;
         call("the uninstall", installer.disable_and_uninstall())?;
         call("the stop after the uninstall", installer.stop_daemon())?;
+        expect(host.process(&job, &installer).is_none(), || {
+            "when the stop that followed the uninstall returned, the process of the job still ran"
+                .to_string()
+        })?;
         still_not_installed("after the stop that followed the uninstall")
     })();
     finish(&installer, outcome)
@@ -411,13 +438,18 @@ fn fresh<H: ServiceHost>(host: &H, job: &Job) -> Result<H::Installer, String> {
     Ok(installer)
 }
 
-/// Removes the job of a point. A point that passed and leaves its job
-/// behind fails.
+/// Removes the job of a point the way the engine ends a daemon: an
+/// uninstall, then a stop, after which no process of the job is left. A
+/// point that passed and leaves its job behind fails.
 fn finish(installer: &impl ServiceInstaller, outcome: Result<(), String>) -> Result<(), String> {
     let removed = call(
         "the uninstall at the end of the point",
         installer.disable_and_uninstall(),
-    );
+    )
+    .and(call(
+        "the stop at the end of the point",
+        installer.stop_daemon(),
+    ));
     outcome?;
     removed
 }
@@ -475,6 +507,32 @@ fn keeps_running<H: ServiceHost>(
             describe_process(seen.as_ref(), first)
         )
     })
+}
+
+/// Waits within the patience of the host for a process of the job other
+/// than `first`, with the status Running, and returns it.
+fn new_process<H: ServiceHost>(
+    host: &H,
+    job: &Job,
+    installer: &H::Installer,
+    first: &JobProcess,
+    after: &str,
+) -> Result<JobProcess, String> {
+    let mut last = None;
+    let started = within(host.patience(), || {
+        last = host.process(job, installer);
+        last.as_ref().is_some_and(|process| process.id != first.id)
+            && matches!(installer.status(), Ok(ServiceStatus::Running))
+    });
+    match last {
+        Some(process) if started => Ok(process),
+        _ => Err(format!(
+            "timed out: the job got no new process within {} of {after}; it has {} and the status {}",
+            seconds(host.patience()),
+            describe_process(last.as_ref(), first),
+            describe_status(installer)
+        )),
+    }
 }
 
 /// Fails unless the job has no process and reads Stopped at once.
@@ -641,18 +699,25 @@ mod tests {
                 executable_path: PathBuf::from("/contract/job"),
                 arguments: job.arguments.clone(),
                 environment: job.environment.clone(),
-                stdout_path: None,
-                stderr_path: None,
+                stdout_path: Some(PathBuf::from("/contract/stdout.log")),
+                stderr_path: Some(PathBuf::from("/contract/stderr.log")),
                 keep_alive: job.keep_alive,
             }))
         }
 
+        /// The process gets what its definition says: the fake has no
+        /// process to ask.
         fn process(&self, _job: &Job, installer: &Self::Installer) -> Option<JobProcess> {
             let descriptor = installer.descriptor();
+            let line = |path: &Option<PathBuf>, text: &str| {
+                path.as_ref().map(|_| text.to_string()).unwrap_or_default()
+            };
             installer.process_for_testing().map(|id| JobProcess {
                 id,
                 arguments: descriptor.arguments.clone(),
                 environment: descriptor.environment.clone(),
+                stdout: line(&descriptor.stdout_path, STDOUT_LINE),
+                stderr: line(&descriptor.stderr_path, STDERR_LINE),
             })
         }
 
@@ -711,6 +776,68 @@ mod tests {
         fn quiet(&self) -> Duration {
             Duration::ZERO
         }
+    }
+
+    /// An installer whose install starts the job, as the native ones do,
+    /// and whose start does nothing.
+    struct StartDoesNothing(InMemoryServiceInstaller);
+
+    impl ServiceInstaller for StartDoesNothing {
+        fn install_and_enable(&self) -> Result<(), crate::service::ServiceInstallError> {
+            self.0.install_and_enable()?;
+            self.0.start_daemon()
+        }
+        fn disable_and_uninstall(&self) -> Result<(), crate::service::ServiceInstallError> {
+            self.0.disable_and_uninstall()
+        }
+        fn start_daemon(&self) -> Result<(), crate::service::ServiceInstallError> {
+            Ok(())
+        }
+        fn stop_daemon(&self) -> Result<(), crate::service::ServiceInstallError> {
+            self.0.stop_daemon()
+        }
+        fn kill_daemon(&self) -> Result<(), crate::service::ServiceInstallError> {
+            self.0.kill_daemon()
+        }
+        fn status(&self) -> Result<ServiceStatus, crate::service::ServiceInstallError> {
+            self.0.status()
+        }
+    }
+
+    struct StartsAtInstall;
+
+    impl ServiceHost for StartsAtInstall {
+        type Installer = StartDoesNothing;
+
+        fn installer(&self, job: &Job) -> Result<Self::Installer, String> {
+            FakeHost.installer(job).map(StartDoesNothing)
+        }
+
+        fn process(&self, job: &Job, installer: &Self::Installer) -> Option<JobProcess> {
+            FakeHost.process(job, &installer.0)
+        }
+
+        fn end_process(&self, job: &Job, installer: &Self::Installer) -> Result<(), String> {
+            FakeHost.end_process(job, &installer.0)
+        }
+
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn quiet(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    #[test]
+    fn a_start_that_does_nothing_fails_the_start_point_only() {
+        let failed: Vec<&str> = run(&StartsAtInstall)
+            .into_iter()
+            .filter(|verdict| !verdict.passed())
+            .map(|verdict| verdict.point)
+            .collect();
+        assert_eq!(failed, ["start"]);
     }
 
     #[test]
