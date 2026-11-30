@@ -113,6 +113,18 @@ enum Binding {
     Unknown,
 }
 
+/// What a lookup of a path found.
+struct Found {
+    /// The object at the path, when there is one.
+    file: Option<GdFile>,
+    /// The lookup read the object, or a folder above it, in a folder of
+    /// this device that joins the folder of its name and has not moved
+    /// into it yet ([`twins`]).
+    joined: bool,
+    /// The folders of this device that join `file`.
+    joining: Vec<String>,
+}
+
 /// Google-native objects (Docs, Sheets, Slides, shortcuts, …) other than
 /// folders. They have no byte content or md5, so they cannot sync as
 /// files: enumeration/stat/the changes feed must exclude them, otherwise
@@ -2464,12 +2476,17 @@ impl GoogleDriveProvider {
 
     /// The id of the folder at `path`: the trusted one, or the one a
     /// lookup finds, which is then trusted. `None` when there is no
-    /// folder there.
+    /// folder there, or only one that is not where the path says yet
+    /// ([`Found::joined`]).
     fn resolve_folder_id(&self, path: &RemotePath) -> Result<Option<String>, ProviderError> {
         if let Some(id) = self.trusted_folder_id(path.as_str()) {
             return Ok(Some(id));
         }
-        match self.resolve(path)? {
+        let found = self.look_up(path, false)?;
+        if found.joined {
+            return Ok(None);
+        }
+        match found.file {
             Some(file) if file.mime_type == FOLDER_MIME => {
                 self.cache_mapping(path.as_str(), &file.id);
                 self.trust_folder(path.as_str());
@@ -2477,6 +2494,27 @@ impl GoogleDriveProvider {
             }
             _ => Ok(None),
         }
+    }
+
+    /// One page of the children of the folder `folder_id` that are not
+    /// in the trash.
+    fn page_of_children(
+        &self,
+        folder_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<GdFileList, ProviderError> {
+        let query = format!(
+            "'{}' in parents and trashed = false",
+            escape_query(folder_id)
+        );
+        let mut url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS})&pageSize=1000",
+            oauth::url_encode(&query)
+        );
+        if let Some(token) = page_token {
+            url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+        }
+        self.api_json("GET", url, None)
     }
 
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
@@ -2512,27 +2550,53 @@ impl GoogleDriveProvider {
     /// Resolves a remote path to a Drive file, walking (and caching)
     /// each segment under the ensured root.
     fn resolve(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
+        Ok(self.look_up(path, false)?.file)
+    }
+
+    /// [`Self::resolve`] for a write: one through an object that is
+    /// not where its path says yet waits ([`Found::joined`]).
+    fn resolve_to_write(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
+        let found = self.look_up(path, false)?;
+        if found.joined {
+            return Err(twins::a_write_waits_for_the_merge());
+        }
+        Ok(found.file)
+    }
+
+    /// The lookup behind [`Self::resolve`]. A listing asks for the
+    /// folders that join the folder too, and those take the walk from
+    /// the root: the folders above a folder say which ones join it.
+    fn look_up(&self, path: &RemotePath, for_a_listing: bool) -> Result<Found, ProviderError> {
         let root_id = self.require_root_id()?;
         if path.is_root() {
-            return Ok(Some(GdFile {
-                id: root_id,
-                mime_type: FOLDER_MIME.to_string(),
-                ..GdFile::default()
-            }));
+            return Ok(Found {
+                file: Some(GdFile {
+                    id: root_id,
+                    mime_type: FOLDER_MIME.to_string(),
+                    ..GdFile::default()
+                }),
+                joined: false,
+                joining: Vec::new(),
+            });
         }
         let cached_id = self
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(path.as_str())
-            .cloned();
+            .cloned()
+            .filter(|_| !for_a_listing || !self.owes_a_folder_check());
         if let Some(id) = cached_id {
             let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}");
             match self.api_json::<GdFile>("GET", url, None) {
                 Ok(file)
                     if !file.trashed && self.cached_hit_still_matches(path, &file, &root_id)? =>
                 {
-                    return Ok(Some(file));
+                    return Ok(Found {
+                        file: Some(file),
+                        joined: false,
+                        joining: Vec::new(),
+                    });
                 }
                 // Trashed, renamed/moved away, or 404: the cached mapping is
                 // stale. Evict and fall through to the fresh segment walk so
@@ -2547,6 +2611,9 @@ impl GoogleDriveProvider {
         }
 
         let mut parent_id = root_id;
+        // The folders of this device that join the folder at `walked`.
+        let mut joining = Vec::new();
+        let mut joined = false;
         let mut walked = String::new();
         let segments: Vec<&str> = path.as_str().split('/').collect();
         for (index, segment) in segments.iter().enumerate() {
@@ -2554,16 +2621,46 @@ impl GoogleDriveProvider {
                 walked.push('/');
             }
             walked.push_str(segment);
-            let Some(file) = self.find_child(&parent_id, segment)? else {
-                return Ok(None);
+            let found = match self.find_child(&parent_id, segment)? {
+                Some(file) => Some(file),
+                None if joining.is_empty() => None,
+                None => match self.find_child_in(&joining, segment)? {
+                    Some(file) => {
+                        joined = true;
+                        Some(file)
+                    }
+                    // A merge can move the child into the folder
+                    // between the two reads.
+                    None => self.find_child(&parent_id, segment)?,
+                },
             };
-            self.cache_mapping(&walked, &file.id);
+            let Some(file) = found else {
+                return Ok(Found {
+                    file: None,
+                    joined,
+                    joining: Vec::new(),
+                });
+            };
+            // What a read finds in a folder that joins is not where its
+            // path says, and no cache holds it.
+            if !joined {
+                self.cache_mapping(&walked, &file.id);
+            }
+            joining = self.own_folders_that_join(&file, &joining);
             if index == segments.len() - 1 {
-                return Ok(Some(file));
+                return Ok(Found {
+                    file: Some(file),
+                    joined,
+                    joining,
+                });
             }
             parent_id = file.id;
         }
-        Ok(None)
+        Ok(Found {
+            file: None,
+            joined,
+            joining: Vec::new(),
+        })
     }
 
     /// Resolves the parent folder id for `path`, creating intermediate
@@ -2667,8 +2764,7 @@ impl GoogleDriveProvider {
         Ok(created.id)
     }
 
-    fn entry_from_file(&self, path: &RemotePath, file: &GdFile) -> RemoteEntry {
-        self.cache_mapping(path.as_str(), &file.id);
+    fn entry_from_file(path: &RemotePath, file: &GdFile) -> RemoteEntry {
         RemoteEntry {
             path: path.clone(),
             kind: if file.mime_type == FOLDER_MIME {
@@ -2988,10 +3084,10 @@ impl Provider for GoogleDriveProvider {
     ) -> Result<(), ProviderError> {
         self.no_merge_is_under_way_at(from.as_str())?;
         self.no_merge_is_under_way_at(to.as_str())?;
-        let file = self.resolve(from)?.ok_or_else(|| {
+        let file = self.resolve_to_write(from)?.ok_or_else(|| {
             ProviderError::not_found(format!("move source {from} does not exist"))
         })?;
-        if self.resolve(to)?.is_some() {
+        if self.resolve_to_write(to)?.is_some() {
             return Err(ProviderError::precondition_failed(format!(
                 "move destination {to} already exists"
             )));
@@ -3069,29 +3165,50 @@ impl Provider for GoogleDriveProvider {
         directory: &RemotePath,
     ) -> Result<crate::RemoteListing, ProviderError> {
         let mut unsyncable = Vec::new();
-        let Some(folder) = self.resolve(directory)? else {
+        let found = self.look_up(directory, true)?;
+        let Some(folder) = found.file else {
             return Err(ProviderError::not_found(format!(
                 "remote directory {directory} does not exist"
             )));
         };
+        // The folders of this device whose children go into this one and
+        // have not moved yet are read first: a child that moves in the
+        // meantime is then in one of the two reads. Between two of them
+        // one name stands for the object that every lookup finds.
+        let mut joined: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
+        for own_id in &found.joining {
+            let mut page_token: Option<String> = None;
+            loop {
+                let list = self
+                    .page_of_children(own_id, page_token.as_deref())
+                    .map_err(twins::a_joining_folder_went_away)?;
+                for file in list.files {
+                    if is_google_native_non_folder(&file.mime_type) {
+                        continue;
+                    }
+                    let Ok(child) = directory.join(&file.name) else {
+                        continue;
+                    };
+                    match joined.get(&file.name) {
+                        Some((_, other)) if names_the_path_first(other, &file).is_le() => {}
+                        _ => {
+                            joined.insert(file.name.clone(), (child, file));
+                        }
+                    }
+                }
+                match list.next_page_token {
+                    Some(token) => page_token = Some(token),
+                    None => break,
+                }
+            }
+        }
         // One entry for each name: the object that every lookup of that
         // path finds ([`names_the_path_first`]).
         let mut by_name: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
         let mut page_token: Option<String> = None;
         let now = SystemTime::now();
         loop {
-            let query = format!(
-                "'{}' in parents and trashed = false",
-                escape_query(&folder.id)
-            );
-            let mut url = format!(
-                "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS})&pageSize=1000",
-                oauth::url_encode(&query)
-            );
-            if let Some(token) = &page_token {
-                url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
-            }
-            let list: GdFileList = self.api_json("GET", url, None)?;
+            let list = self.page_of_children(&folder.id, page_token.as_deref())?;
             for file in list.files {
                 if is_google_native_non_folder(&file.mime_type) {
                     continue;
@@ -3118,7 +3235,7 @@ impl Provider for GoogleDriveProvider {
                     unsyncable.push(crate::UnsyncableRemoteName {
                         name: file.name.clone(),
                         reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
-                                 or a name that is `.` or `..`)"
+                             or a name that is `.` or `..`)"
                             .to_string(),
                     });
                     continue;
@@ -3151,8 +3268,8 @@ impl Provider for GoogleDriveProvider {
                             unsyncable.push(crate::UnsyncableRemoteName {
                                 name: kept.name.clone(),
                                 reason: "a second file in that folder has this name, and a \
-                                         device holds one file for each name; Vapor syncs the \
-                                         other one"
+                                     device holds one file for each name; Vapor syncs the \
+                                     other one"
                                     .to_string(),
                             });
                         }
@@ -3165,10 +3282,25 @@ impl Provider for GoogleDriveProvider {
                 None => break,
             }
         }
+        // What a listing reads in a folder that joins is not where its
+        // path says, and no cache holds it.
+        if !found.joined {
+            for (path, file) in by_name.values() {
+                self.cache_mapping(path.as_str(), &file.id);
+            }
+        }
         let mut entries: Vec<RemoteEntry> = by_name
             .values()
-            .map(|(path, file)| self.entry_from_file(path, file))
+            .map(|(path, file)| Self::entry_from_file(path, file))
             .collect();
+        // A name that the folder holds stands for its own object: the
+        // merge keeps that one.
+        entries.extend(
+            joined
+                .iter()
+                .filter(|(name, _)| !by_name.contains_key(*name))
+                .map(|(_, (path, file))| Self::entry_from_file(path, file)),
+        );
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(crate::RemoteListing {
@@ -3184,7 +3316,7 @@ impl Provider for GoogleDriveProvider {
             if is_google_native_non_folder(&file.mime_type) {
                 None
             } else {
-                Some(self.entry_from_file(path, &file))
+                Some(Self::entry_from_file(path, &file))
             }
         }))
     }
@@ -3205,7 +3337,7 @@ impl Provider for GoogleDriveProvider {
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         self.no_merge_is_under_way_at(request.remote_path.as_str())?;
-        let existing = self.resolve(&request.remote_path)?;
+        let existing = self.resolve_to_write(&request.remote_path)?;
         // The object can be one that this provider made a moment ago,
         // whose name is not checked yet: the name is settled first,
         // and the upload writes over the object that it stands for.
@@ -3364,7 +3496,7 @@ impl Provider for GoogleDriveProvider {
 
     fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
         self.no_merge_is_under_way_at(path.as_str())?;
-        let file = self.resolve(path)?.ok_or_else(|| {
+        let file = self.resolve_to_write(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} was already gone"))
         })?;
         // Trash, don't purge: recoverable removal fits the
@@ -3675,6 +3807,13 @@ impl Provider for GoogleDriveProvider {
                 continue;
             }
             let Some(file) = &change.file else { continue };
+            // An object that this device put in the trash as the later
+            // one of two is out of the trash again: a person took it
+            // back. Uploads go to it again.
+            self.twins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .forget_left(&file.id);
             if file.mime_type == FOLDER_MIME {
                 let path_before = self
                     .path_by_id

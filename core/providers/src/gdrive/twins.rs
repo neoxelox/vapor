@@ -247,6 +247,30 @@ pub(super) fn left_as_the_later_of_two(object: &GdFile) -> bool {
     object.trashed && property(object, TWIN_PROPERTY).is_some()
 }
 
+/// A read of a folder of this device that joins another one found no
+/// folder: its merge ended in this moment, and its children are in the
+/// folder that stays. The read is tried again, and never says that
+/// the path is empty.
+pub(super) fn a_joining_folder_went_away(error: ProviderError) -> ProviderError {
+    if error.kind == vapor_shared::ProviderErrorKind::NotFound {
+        return ProviderError::transient(
+            "a folder of this device that is merged into another one went away during the read; \
+             the call is tried again",
+        );
+    }
+    error
+}
+
+/// A write to a path that a lookup found only in a folder of this
+/// device that joins the folder of its name. The write waits until
+/// the merge moved the object into the folder that stays.
+pub(super) fn a_write_waits_for_the_merge() -> ProviderError {
+    ProviderError::transient(
+        "the object is in a folder of this device that is merged into the folder of the same \
+         name, and has not moved yet; the call is tried again",
+    )
+}
+
 /// Whether two objects of one name are a pair that two devices made
 /// at the same moment, and that the device of the later one still
 /// takes apart: two files with one content that uploads tagged, or two
@@ -485,7 +509,7 @@ impl TwinState {
         }
     }
 
-    fn forget_left(&mut self, id: &str) {
+    pub(super) fn forget_left(&mut self, id: &str) {
         self.left.retain(|known| known != id);
     }
 }
@@ -786,6 +810,17 @@ enum Step {
     Later,
 }
 
+/// What the finish of a removal found.
+enum Finish {
+    /// Nothing of the create is in the trash by a removal of this
+    /// device, or the object stays there: the removal is done.
+    Done,
+    /// The object came back out of the trash: the name holds it again.
+    PutBack,
+    /// The object is not in the trash: it is here, as Drive has it now.
+    Live(Box<GdFile>),
+}
+
 /// What became of an object that a check meant to take out.
 enum TakenOut {
     /// It is in the trash of Drive.
@@ -830,6 +865,73 @@ impl GoogleDriveProvider {
             .iter()
             .find(|(_, made)| made.record.is_a_folder() && made.record.id() == Some(id))
             .map(|(key, made)| (key.clone(), made.record.clone(), made.merge.is_some()))
+    }
+
+    /// The folders of this device whose children go into `folder`: one
+    /// that a merge empties into it, and one under its name whose check
+    /// is owed while the name stands for `folder`. `above` holds the
+    /// folders that join the folder above `folder`, where a folder of
+    /// this device inside one of them waits for its own check. Until
+    /// those children moved, a listing and a lookup of the path read
+    /// them where they are, so a scan does not take them for gone from
+    /// the cloud.
+    pub(super) fn own_folders_that_join(&self, folder: &GdFile, above: &[String]) -> Vec<String> {
+        if folder.mime_type != FOLDER_MIME {
+            return Vec::new();
+        }
+        self.twin_state()
+            .made
+            .values()
+            .filter_map(|made| {
+                let TwinRecord::NewFolder(record) = &made.record else {
+                    return None;
+                };
+                let id = record.id.as_deref().filter(|id| *id != folder.id)?;
+                let joins = folder.name == record.name
+                    && match &made.merge {
+                        Some(merge) => merge.into == folder.id,
+                        None => folder
+                            .parents
+                            .iter()
+                            .chain(above)
+                            .any(|parent| parent == &record.parent_id),
+                    };
+                joins.then(|| id.to_string())
+            })
+            .collect()
+    }
+
+    /// Whether the check of a folder that this provider made is owed.
+    pub(super) fn owes_a_folder_check(&self) -> bool {
+        self.twin_state()
+            .made
+            .values()
+            .any(|made| made.record.is_a_folder() && made.record.id().is_some())
+    }
+
+    /// The child `name` of the folders of this device in `joining`
+    /// ([`Self::own_folders_that_join`]), for a lookup that did not
+    /// find the name in the folder that they join. Between two, the one
+    /// that a name stands for wins.
+    pub(super) fn find_child_in(
+        &self,
+        joining: &[String],
+        name: &str,
+    ) -> Result<Option<GdFile>, ProviderError> {
+        let mut found: Option<GdFile> = None;
+        for own_id in joining {
+            let Some(child) = self
+                .find_child(own_id, name)
+                .map_err(a_joining_folder_went_away)?
+            else {
+                continue;
+            };
+            found = match found {
+                Some(other) if names_the_path_first(&other, &child).is_le() => Some(other),
+                _ => Some(child),
+            };
+        }
+        Ok(found)
     }
 
     /// An upload is about to write over `bound`, an object that this
@@ -1234,8 +1336,21 @@ impl GoogleDriveProvider {
             return;
         };
         let mut budget = Budget(TWIN_REQUESTS_PER_POLL);
+        // While a folder is merged, the merges keep half of the poll:
+        // a merge refuses writes under its folder for as long as it
+        // runs, and a burst of new files must not starve it.
+        let kept_for_merges = if self
+            .twin_state()
+            .made
+            .values()
+            .any(|made| made.merge.is_some())
+        {
+            TWIN_REQUESTS_PER_POLL / 2
+        } else {
+            0
+        };
         for (parent_id, names) in self.twin_checks_due(&root_id) {
-            if budget.0 == 0 {
+            if budget.0 <= kept_for_merges {
                 break;
             }
             match self.check_names(&parent_id, &names, &mut budget, false) {
@@ -1389,13 +1504,19 @@ impl GoogleDriveProvider {
         let mut left: Vec<Left> = Vec::new();
         let mut failures = Vec::new();
         for (name, named) in read {
-            // The records of the name. A merge is not checked here.
+            // The records of the name whose create has an outcome. A
+            // merge is not checked here.
             let records: Vec<(String, TwinRecord)> = {
                 let state = self.twin_state();
                 state
                     .at(parent_id, &name)
                     .into_iter()
-                    .filter(|(key, _)| state.made.get(key).is_some_and(|made| made.merge.is_none()))
+                    .filter(|(key, _)| {
+                        state
+                            .made
+                            .get(key)
+                            .is_some_and(|made| made.merge.is_none() && made.due.is_some())
+                    })
                     .collect()
             };
             // What a listing shows under the name: no Google Doc,
@@ -1412,7 +1533,14 @@ impl GoogleDriveProvider {
                 Named::TooMany => None,
                 Named::NotRead => continue,
             };
+            // An object of an earlier record came back out of the
+            // trash: the read is out of date for the records after it,
+            // and they are checked at a later poll.
+            let mut came_back = false;
             for (key, record) in records {
+                if came_back {
+                    break;
+                }
                 let verdict = match &shown {
                     Some(shown) => verdict(&record, &shown.iter().collect::<Vec<_>>()),
                     None => Verdict::Gone,
@@ -1432,7 +1560,10 @@ impl GoogleDriveProvider {
                             continue;
                         }
                         match self.finish_a_removal(&record, None) {
-                            Ok(()) => self.twin_state().end(&key),
+                            Ok(finish) => {
+                                came_back = matches!(finish, Finish::PutBack);
+                                self.twin_state().end(&key);
+                            }
                             Err(error) => failures.push((key, error)),
                         }
                     }
@@ -1470,7 +1601,7 @@ impl GoogleDriveProvider {
             }
         }
         // The read after a removal is owed, whatever else failed.
-        failures.extend(self.confirm_taken_out(parent_id, None, left));
+        failures.extend(self.confirm_taken_out(parent_id, None, left).0);
         Ok(failures)
     }
 
@@ -1490,7 +1621,7 @@ impl GoogleDriveProvider {
         &self,
         record: &TwinRecord,
         into: Option<&str>,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<Finish, ProviderError> {
         let place = record.place();
         let gone = match record.id() {
             Some(id) => self.read_object(id)?,
@@ -1506,10 +1637,13 @@ impl GoogleDriveProvider {
             },
         };
         let Some(gone) = gone else {
-            return Ok(());
+            return Ok(Finish::Done);
         };
-        if !gone.trashed || property(&gone, TWIN_PROPERTY).is_none() {
-            return Ok(());
+        if !gone.trashed {
+            return Ok(Finish::Live(Box::new(gone)));
+        }
+        if property(&gone, TWIN_PROPERTY).is_none() {
+            return Ok(Finish::Done);
         }
         // It went with other bytes, another name, or another folder
         // than the create left it with: it was never compared.
@@ -1517,7 +1651,8 @@ impl GoogleDriveProvider {
             && gone.name == place.1
             && gone.parents.first() == Some(&place.0);
         if !as_left {
-            return self.put_back(&gone.id);
+            self.put_back(&gone.id)?;
+            return Ok(Finish::PutBack);
         }
         let first_id = property(&gone, TWIN_PROPERTY)
             .unwrap_or_default()
@@ -1543,7 +1678,8 @@ impl GoogleDriveProvider {
             (None, _) => false,
         };
         if !stays {
-            return self.put_back(&gone.id);
+            self.put_back(&gone.id)?;
+            return Ok(Finish::PutBack);
         }
         self.twin_state().note_left(&gone.id);
         let path = self.the_name_is_the_other_object(
@@ -1554,7 +1690,7 @@ impl GoogleDriveProvider {
             record.is_a_folder(),
         );
         self.ask_for_a_walk(path, &gone);
-        Ok(())
+        Ok(Finish::Done)
     }
 
     /// Reads the folder `folder_id` again after objects went to the
@@ -1581,9 +1717,9 @@ impl GoogleDriveProvider {
         folder_id: &str,
         still_at: Option<(&str, &str)>,
         left: Vec<Left>,
-    ) -> (Vec<Left>, Vec<(String, ProviderError)>) {
+    ) -> (Vec<Left>, Vec<(String, ProviderError)>, Option<bool>) {
         if left.is_empty() {
-            return (left, Vec::new());
+            return (left, Vec::new(), None);
         }
         let names: Vec<String> = left.iter().map(|one| one.own.name.clone()).collect();
         // This read is owed: the budget of the poll does not stop it.
@@ -1602,7 +1738,7 @@ impl GoogleDriveProvider {
                     .into_iter()
                     .map(|one| (one.key, error.clone()))
                     .collect();
-                return (Vec::new(), failures);
+                return (Vec::new(), failures, None);
             }
         };
         let mut stay = Vec::new();
@@ -1622,19 +1758,21 @@ impl GoogleDriveProvider {
                 Err(error) => failures.push((one.key, error)),
             }
         }
-        (stay, failures)
+        (stay, failures, still_at.map(|_| into_holds))
     }
 
     /// The read after objects went to the trash as the later one of
     /// two in the folder `folder_id`, and the end of their checks. The
-    /// answer holds the records whose request failed.
+    /// answer holds the records whose request failed, and, for a
+    /// folder that is merged, whether the folder that stays was read
+    /// at its path (`None` when nothing was read).
     fn confirm_taken_out(
         &self,
         folder_id: &str,
         still_at: Option<(&str, &str)>,
         left: Vec<Left>,
-    ) -> Vec<(String, ProviderError)> {
-        let (stay, failures) = self.read_after_taking_out(folder_id, still_at, left);
+    ) -> (Vec<(String, ProviderError)>, Option<bool>) {
+        let (stay, failures, into_holds) = self.read_after_taking_out(folder_id, still_at, left);
         for one in stay {
             // The name stands for the other object, in the folder that
             // holds it: for a folder that is merged, the folder that
@@ -1653,7 +1791,7 @@ impl GoogleDriveProvider {
             self.ask_for_a_walk(path, &one.own);
             self.twin_state().end(&one.key);
         }
-        failures
+        (failures, into_holds)
     }
 
     /// Puts the object `own`, the later one of two under one name,
@@ -1820,10 +1958,24 @@ impl GoogleDriveProvider {
                 merge.path = Some(path.clone());
             }
         }
+        // Whether the folder that stays was read at its path since the
+        // last move: the pass read it, and so does the read after a
+        // removal.
+        let mut into_read = true;
         loop {
+            // The folder that stays is read again before each round
+            // that comes after moves: a person can remove it while the
+            // merge runs, and what moved into it then would go where it
+            // went. Drive lists what a folder in the trash holds as not
+            // in the trash.
             if !budget.spend() {
                 return Ok(Step::Later);
             }
+            if !into_read && self.path_of_folder(&into_id)?.as_deref() != Some(path.as_str()) {
+                self.the_merge_is_off(key, &place, Some(&path));
+                return Ok(Step::Ended);
+            }
+            into_read = false;
             let Some(children) = self.list_children(&own_id)? else {
                 // More than a page: the folder was filled by more than
                 // the first moments of an upload.
@@ -1860,8 +2012,18 @@ impl GoogleDriveProvider {
                     if !budget.spend() {
                         return Ok(Step::Later);
                     }
-                    self.finish_a_removal(&child_record, Some(&into_id))?;
-                    self.twin_state().end(&child_key);
+                    match self.finish_a_removal(&child_record, Some(&into_id))? {
+                        // A move whose answer did not come: the child
+                        // is in the folder that stays, and its check
+                        // runs there.
+                        Finish::Live(object)
+                            if object.parents.iter().any(|parent| parent == &into_id)
+                                && object.name == child_record.name() =>
+                        {
+                            self.the_record_moved(&child_key, &child_record, &into_id, &object.id);
+                        }
+                        _ => self.twin_state().end(&child_key),
+                    }
                 }
                 // What came back is listed again.
                 continue;
@@ -2005,7 +2167,17 @@ impl GoogleDriveProvider {
             }
             // The read after a removal is owed, whatever else failed,
             // and the folder that stays is read again with it.
-            let failures = self.confirm_taken_out(&into_id, Some((&into_id, &path)), left);
+            let (failures, into_holds) =
+                self.confirm_taken_out(&into_id, Some((&into_id, &path)), left);
+            match into_holds {
+                // It left its path: what this pass took out came back.
+                Some(false) => {
+                    self.the_merge_is_off(key, &place, Some(&path));
+                    return Ok(Step::Ended);
+                }
+                Some(true) => into_read = true,
+                None => {}
+            }
             if let Some(error) =
                 failed.or_else(|| failures.into_iter().next().map(|(_, error)| error))
             {

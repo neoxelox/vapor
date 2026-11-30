@@ -1879,6 +1879,7 @@ fn a_child_with_other_content_stays_and_its_folder_with_it() {
                 // `z.txt` moves. `a.txt` holds other content than the
                 // one there: it stays where it is.
                 ok(moved()),
+                ok(first_folder()),
                 // The own folder again: `a.txt` is left, and nothing
                 // can be done for it. Its name is not read a second
                 // time.
@@ -1975,6 +1976,7 @@ fn a_child_that_this_device_did_not_make_is_never_put_in_the_trash() {
                 // The two files of this device move.
                 ok(moved()),
                 ok(moved()),
+                ok(first_folder()),
                 ok(listed(&[foreign])),
                 ok(listed(&[there])),
                 // The folder stays with that child, and its token goes.
@@ -2022,6 +2024,8 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
                 ok(nothing_listed()),
                 ok(moved()),
                 ok(moved()),
+                // After moves, the folder that stays is read again.
+                ok(first_folder()),
                 ok(listed(std::slice::from_ref(&late))),
                 ok(nothing_listed()),
             ],
@@ -2032,7 +2036,7 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
     assert!(changes.is_empty(), "the merge is not at its end");
     assert_eq!(
         requests_from(&transport, before).len(),
-        10,
+        11,
         "eight requests of the poll, the read of the folder that stays, and the feed"
     );
     let moved_files = listed(&[
@@ -2051,6 +2055,7 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
                 ok(listed(std::slice::from_ref(&late))),
                 ok(moved_files),
                 ok(moved()),
+                ok(first_folder()),
                 ok(nothing_listed()),
             ],
             the_folder_goes(&token, &[]),
@@ -2082,6 +2087,7 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
                 ok(nothing_listed()),
                 ok(moved()),
                 ok(moved()),
+                ok(first_folder()),
                 ok(nothing_listed()),
             ],
             // Drive can show what a folder in the trash holds as in
@@ -2098,9 +2104,9 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
         &[],
     );
     let sent = requests_from(&transport, before);
-    assert!(sent[12].url.contains("/files/fx?"));
+    assert!(sent[13].url.contains("/files/fx?"));
     assert_eq!(
-        body_of(&sent[12]),
+        body_of(&sent[13]),
         serde_json::json!({"trashed": false, "appProperties": {"vaporTwin": null}}),
         "the folder is out of the trash again, with what came into it"
     );
@@ -2205,6 +2211,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
                 ok(moved()),
                 ok(moved()),
                 ok(moved()),
+                ok(first_folder()),
                 ok(nothing_listed()),
             ],
             the_folder_goes(&token, &[]),
@@ -2282,7 +2289,6 @@ fn a_first_folder_that_left_the_name_ends_the_merge() {
                 ok(nothing_listed()),
                 ok(moved()),
                 ok(moved()),
-                ok(nothing_listed()),
                 ok(renamed),
             ],
         ]),
@@ -2405,6 +2411,7 @@ fn a_child_that_moved_and_is_still_listed_does_not_keep_the_folder() {
                 ok(nothing_listed()),
                 ok(moved()),
                 ok(moved()),
+                ok(first_folder()),
                 // The own folder still shows `z.txt`, and the other one
                 // holds it.
                 ok(listed(&[own_z()])),
@@ -2474,6 +2481,415 @@ fn a_merge_into_a_folder_that_no_page_holds_reads_each_name_within_the_budget() 
     );
     assert!(sent[5].url.contains("name%20%3D%20%27a.txt%27"));
     assert!(sent[7].url.contains("name%20%3D%20%27z.txt%27"));
+}
+
+/// A merge that a failed move stopped: the own `a.txt` is in the
+/// trash, `z.txt` is still in the own folder, and the maps name the
+/// folder that stays.
+fn a_merge_that_stops_halfway(
+    transport: &Arc<ScriptedHttpTransport>,
+) -> (GoogleDriveProvider, Vec<String>) {
+    let (provider, token, stored) = after_a_new_folder(transport);
+    let changes = poll(
+        &provider,
+        transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(listed(&[their_a()])),
+                ok(own_a_in_the_trash()),
+                // The move of `z.txt` fails.
+                (500, String::new()),
+                // The read after the removal of `a.txt`.
+                ok(listed(&[their_a()])),
+                ok(first_folder()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    assert!(changes.is_empty(), "{changes:?}");
+    let stored = stored_after(&provider, stored);
+    assert!(
+        stored.iter().any(|record| record.contains(r#""token""#)),
+        "the merge of the folder is still owed: {stored:?}"
+    );
+    (provider, stored)
+}
+
+/// The names of a listing, each with the id of its object.
+fn names_and_ids(listing: &[RemoteEntry]) -> Vec<(String, String)> {
+    listing
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.as_str().to_string(),
+                entry.id.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_listing_during_a_merge_shows_the_children_that_have_not_moved_yet() {
+    // A scan reads the folder while the merge is half done. A child
+    // that is still in the own folder is not gone from the cloud: the
+    // device must not put its local copy in the trash.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    let before = transport.recorded_requests().len();
+    // The path of the folder, then the own folder, then the folder that
+    // stays: a child that moves between the two reads is in one of
+    // them.
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, listed(&[own_z()]));
+    transport.push_response(200, listed(&[their_a()]));
+    let listing = provider
+        .enumerate(&RemotePath::new("docs").expect("path"))
+        .expect("listing");
+    assert_eq!(
+        names_and_ids(&listing),
+        vec![
+            ("docs/a.txt".to_string(), "ya".to_string()),
+            ("docs/z.txt".to_string(), "xz".to_string()),
+        ]
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(
+        sent.len(),
+        3,
+        "the folder, the own folder, and what the folder holds"
+    );
+    assert!(
+        sent[1].url.contains("%27fx%27%20in%20parents"),
+        "{}",
+        sent[1].url
+    );
+}
+
+#[test]
+fn a_lookup_during_a_merge_finds_a_child_that_has_not_moved_yet() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    // The path of the folder names the folder that stays, which does
+    // not hold `z.txt` yet: the own folder does.
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, listed(&[own_z()]));
+    let entry = provider
+        .stat(&RemotePath::new("docs/z.txt").expect("path"))
+        .expect("lookup")
+        .expect("the file is in the cloud");
+    assert_eq!(entry.id.as_deref(), Some("xz"));
+    // A name that neither folder holds is gone. The folder that stays
+    // is read again: a merge can move the child between two reads.
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, nothing_listed());
+    assert!(
+        provider
+            .stat(&RemotePath::new("docs/gone.txt").expect("path"))
+            .expect("lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn after_a_start_a_listing_shows_what_the_later_folder_holds_before_its_check() {
+    // The daemon stopped before the check of a new folder, and the scan
+    // at the start comes before the check. The path names the folder
+    // that Drive made first; the files of this device are still in its
+    // own folder.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, two_folders(&token));
+    transport.push_response(200, listed(&[own_a(), own_z()]));
+    transport.push_response(200, listed(&[their_a()]));
+    let listing = provider
+        .enumerate(&RemotePath::new("docs").expect("path"))
+        .expect("listing");
+    // `a.txt` is in both folders: the name stands for the object in the
+    // folder that stays, which the merge keeps.
+    assert_eq!(
+        names_and_ids(&listing),
+        vec![
+            ("docs/a.txt".to_string(), "ya".to_string()),
+            ("docs/z.txt".to_string(), "xz".to_string()),
+        ]
+    );
+    assert_eq!(requests_from(&transport, before).len(), 3);
+}
+
+/// `z.txt` after the merge moved it into the folder that stays.
+fn z_in_the_folder_that_stays() -> String {
+    file("xz", "z.txt", "fy", b"content of z", "dev-x-op2", &LATER)
+}
+
+/// A save of `path` that writes over whatever is there.
+fn save_to(
+    provider: &GoogleDriveProvider,
+    path: &str,
+) -> Result<Box<dyn TransferSession>, ProviderError> {
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"a save").expect("seed");
+    provider.begin_upload(UploadRequest {
+        local_source: source,
+        remote_path: RemotePath::new(path).expect("path"),
+        op_id: "dev-x-op9".to_string(),
+        precondition: RemotePrecondition::None,
+    })
+}
+
+#[test]
+fn a_lookup_finds_a_child_that_the_merge_moves_between_two_reads() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    // The folder that stays does not hold `z.txt` yet, and the own
+    // folder holds it no more: the merge moved it between the two
+    // reads. A third read finds it.
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, listed(&[z_in_the_folder_that_stays()]));
+    let entry = provider
+        .stat(&RemotePath::new("docs/z.txt").expect("path"))
+        .expect("lookup")
+        .expect("the file is in the cloud");
+    assert_eq!(entry.id.as_deref(), Some("xz"));
+}
+
+#[test]
+fn a_listing_shows_the_first_of_two_objects_of_one_name_in_the_own_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    // Another device wrote a second `z.txt` into the own folder. A
+    // lookup of the path finds the one that Drive made first.
+    let z_first = file("wz", "z.txt", "fx", b"another z", "dev-w-op1", &FIRST);
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, listed(&[own_z(), z_first]));
+    transport.push_response(200, listed(&[their_a()]));
+    let listing = provider
+        .enumerate(&RemotePath::new("docs").expect("path"))
+        .expect("listing");
+    assert_eq!(
+        names_and_ids(&listing),
+        vec![
+            ("docs/a.txt".to_string(), "ya".to_string()),
+            ("docs/z.txt".to_string(), "wz".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_listing_whose_own_folder_went_away_is_tried_again() {
+    // A listing that took the folder for empty would make a scan take
+    // every file in it for gone from the cloud.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(404, String::new());
+    let error = provider
+        .enumerate(&RemotePath::new("docs").expect("path"))
+        .expect_err("no listing");
+    assert_eq!(error.kind, ProviderErrorKind::Transient);
+}
+
+#[test]
+fn a_rename_in_the_own_folder_during_a_merge_removes_nothing() {
+    // A lookup during the merge found `z.txt` in the own folder. Then
+    // another device renamed it there. The file is still in the cloud:
+    // the feed must not report `docs/z.txt` as removed.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, nothing_listed());
+    transport.push_response(200, listed(&[own_z()]));
+    provider
+        .stat(&RemotePath::new("docs/z.txt").expect("path"))
+        .expect("lookup")
+        .expect("the file is in the cloud");
+    let renamed = file("xz", "z2.txt", "fx", b"content of z", "dev-w-op1", &LATER);
+    let changes = poll(
+        &provider,
+        &transport,
+        // The merge waits for a later poll.
+        &[(500, String::new())],
+        &format!(r#"{{"fileId":"xz","file":{renamed}}}"#),
+        &[own_folder("token-x"), first_folder()],
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(|(_, kind)| *kind == RemoteChangeKind::Removed),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn after_a_start_a_listing_shows_what_a_later_folder_in_a_later_folder_holds() {
+    // Both devices made `docs/sub`, and this device stopped before the
+    // checks. The path names the two folders of the other device.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, docs_token, _sub_token, stored) = after_a_new_folder_in_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    let own_a = file("xa", "a.txt", "sx", b"content of a", "dev-x-op1", &LATER);
+    let their_b = file("yb", "b.txt", "sy", b"content of b", "dev-y-op2", &FIRST);
+    transport.push_response(200, two_folders(&docs_token));
+    transport.push_response(200, listed(&[their_sub()]));
+    transport.push_response(200, listed(&[own_a]));
+    transport.push_response(200, listed(&[their_b]));
+    let listing = provider
+        .enumerate(&RemotePath::new("docs/sub").expect("path"))
+        .expect("listing");
+    assert_eq!(
+        names_and_ids(&listing),
+        vec![
+            ("docs/sub/a.txt".to_string(), "xa".to_string()),
+            ("docs/sub/b.txt".to_string(), "yb".to_string()),
+        ]
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[2].url.contains("%27sx%27%20in%20parents"),
+        "{}",
+        sent[2].url
+    );
+}
+
+#[test]
+fn a_folder_that_a_lookup_finds_in_a_later_folder_takes_no_new_file() {
+    // Both devices made `docs/sub`, and this device stopped before the
+    // checks. A lookup finds `docs/sub` only in the own `docs`. A new
+    // file under it waits for the merge: it must not go into the own
+    // `sub`, which is not where the path says, nor into a third `sub`.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, docs_token, sub_token, stored) = after_a_new_folder_in_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    let walk = |last: String| {
+        transport.push_response(200, two_folders(&docs_token));
+        transport.push_response(200, nothing_listed());
+        transport.push_response(200, listed(&[own_sub(&sub_token)]));
+        transport.push_response(200, last);
+    };
+    // Two lookups find `a.txt` there; neither makes the path trusted.
+    for _ in 0..2 {
+        walk(listed(&[file(
+            "xa",
+            "a.txt",
+            "sx",
+            b"content of a",
+            "dev-x-op1",
+            &LATER,
+        )]));
+        let entry = provider
+            .stat(&RemotePath::new("docs/sub/a.txt").expect("path"))
+            .expect("lookup")
+            .expect("the file is in the cloud");
+        assert_eq!(entry.id.as_deref(), Some("xa"));
+    }
+    walk(nothing_listed());
+    let error = save_to(&provider, "docs/sub/new.txt")
+        .err()
+        .expect("the save waits");
+    assert_eq!(error.kind, ProviderErrorKind::Transient);
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 12);
+    assert!(sent.iter().all(|request| request.method == "GET"));
+}
+
+#[test]
+fn a_write_to_an_object_in_a_later_folder_waits_for_the_merge() {
+    // This device stopped before the check of `docs`, and another
+    // device put `b.txt` into the own folder. A write to it waits until
+    // the merge moved it into the folder that stays: a save into the
+    // own folder would stay there if that folder were kept.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    let look_up_b = || {
+        transport.push_response(200, two_folders(&token));
+        transport.push_response(200, nothing_listed());
+        transport.push_response(
+            200,
+            listed(&[file("wb", "b.txt", "fx", b"v1", "dev-w-op1", &LATER)]),
+        );
+    };
+    let b = RemotePath::new("docs/b.txt").expect("path");
+    look_up_b();
+    let saved = save_to(&provider, "docs/b.txt")
+        .err()
+        .expect("the save waits");
+    look_up_b();
+    let removed = provider
+        .delete(&b, "dev-x-op9")
+        .expect_err("the removal waits");
+    look_up_b();
+    let moved = provider
+        .move_object(&b, &RemotePath::new("c.txt").expect("path"), "dev-x-op9")
+        .expect_err("the move waits");
+    for error in [saved, removed, moved] {
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
+    }
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 9);
+    assert!(sent.iter().all(|request| request.method == "GET"));
+}
+
+#[test]
+fn a_file_with_the_name_of_a_later_folder_takes_nothing_from_it() {
+    // Another device made a file `docs` first. The own folder of that
+    // name joins no file.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &stored);
+    let before = transport.recorded_requests().len();
+    let their_file = file("fy", "docs", ROOT, b"plain", "dev-y-op1", &FIRST);
+    transport.push_response(200, listed(&[their_file, own_folder(&token)]));
+    transport.push_response(200, nothing_listed());
+    assert!(
+        provider
+            .stat(&RemotePath::new("docs/z.txt").expect("path"))
+            .expect("lookup")
+            .is_none()
+    );
+    assert_eq!(requests_from(&transport, before).len(), 2);
+}
+
+#[test]
+fn a_folder_that_stays_under_another_name_takes_nothing_from_the_merge() {
+    // A person renamed the folder that stays during the merge. The own
+    // folder joins the name `docs`, not the folder under its new name.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    let before = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        listed(&[folder("fy", "docs-old", ROOT, "token-y", &FIRST)]),
+    );
+    transport.push_response(200, listed(&[their_a()]));
+    let listing = provider
+        .enumerate(&RemotePath::new("docs-old").expect("path"))
+        .expect("listing");
+    assert_eq!(
+        names_and_ids(&listing),
+        vec![("docs-old/a.txt".to_string(), "ya".to_string())]
+    );
+    assert_eq!(requests_from(&transport, before).len(), 2);
 }
 
 /// What the tests of a folder in a folder start from: this device made
@@ -2787,6 +3203,7 @@ fn a_folder_removal_that_failed_after_its_request_is_finished_by_the_next_pass()
                     ok(nothing_listed()),
                     ok(moved()),
                     ok(moved()),
+                    ok(first_folder()),
                     ok(nothing_listed()),
                     ok(first_folder()),
                     ok(folder_in_the_trash(&token)),
@@ -2902,6 +3319,7 @@ fn a_child_removal_that_did_not_see_its_end_is_finished_before_the_folder_goes()
                 // The own `a.txt` by its id, and the other one.
                 ok(own_a_in_the_trash()),
                 ok(their_a()),
+                ok(first_folder()),
                 ok(nothing_listed()),
             ],
             the_folder_goes(&token, &[("xa", true)]),
@@ -2944,6 +3362,7 @@ fn a_folder_that_a_person_renamed_before_it_went_comes_back() {
                 ok(nothing_listed()),
                 ok(moved()),
                 ok(moved()),
+                ok(first_folder()),
                 ok(nothing_listed()),
                 ok(first_folder()),
                 // The answer of the request shows the folder as it
@@ -3626,6 +4045,17 @@ fn an_upload_is_refused_into_an_object_that_this_device_put_in_the_trash() {
         super::super::twins::OpenUpload::begin(&provider.twins, Some("a-theirs"), None).is_ok(),
         "the object that keeps the name takes uploads"
     );
+    // A person takes it back out of the trash. The feed shows it, and
+    // uploads go to it again.
+    let back_out = own("x-own", &LATER);
+    poll(
+        &provider,
+        &transport,
+        &[],
+        &format!(r#"{{"fileId":"x-own","file":{back_out}}}"#),
+        &[listed(&[theirs("a-theirs", &FIRST), back_out.clone()])],
+    );
+    assert!(super::super::twins::OpenUpload::begin(&provider.twins, Some("x-own"), None).is_ok());
 }
 
 #[test]
@@ -3712,7 +4142,7 @@ fn two_creates_of_one_name_each_keep_their_check() {
         &provider,
         &transport,
         &[
-            ok(listed(&[x2])),
+            ok(listed(std::slice::from_ref(&x2))),
             ok(own_in_the_trash("x1", "a-theirs")),
             (404, String::new()),
             ok(r#"{"id":"x1","trashed":false}"#.to_string()),
@@ -3723,5 +4153,185 @@ fn two_creates_of_one_name_each_keep_their_check() {
     let sent = requests_from(&transport, before);
     assert!(sent[3].url.contains("/files/x1?"));
     assert_eq!(body_of(&sent[3])["trashed"], false);
+    // The read of the name is out of date now: `x2` is checked at the
+    // next poll, with both objects under the name. `x1` was made first
+    // and has the same content, so `x2` goes.
+    let stored = stored_after(&provider, stored);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let x2_in_the_trash = file_in_the_trash("x2", "n.txt", ROOT, b"same bytes", "dev-x-op2", "x1");
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x1", &LATER), x2])),
+            ok(x2_in_the_trash),
+            ok(listed(&[own("x1", &LATER)])),
+        ],
+        "",
+        &[],
+    );
+    let sent = requests_from(&transport, before);
+    assert!(sent[1].url.contains("/files/x2?"));
+    assert_eq!(body_of(&sent[1])["trashed"], true);
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn a_merge_ends_when_the_read_after_a_removal_finds_the_folder_that_stays_gone() {
+    // A person removes the folder that stays in the moment of a pass.
+    // The read after the removal of the own `a.txt` finds it gone: the
+    // own `a.txt` comes back, and nothing more moves.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    let gone = first_folder().replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&token))],
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_a(), own_z()])),
+                ok(listed(&[their_a()])),
+                ok(own_a_in_the_trash()),
+                ok(moved()),
+                ok(listed(&[their_a()])),
+                ok(gone),
+                ok(r#"{"id":"xa","trashed":false}"#.to_string()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    let writes: Vec<HttpRequest> = requests_from(&transport, before)
+        .into_iter()
+        .filter(|request| request.method != "GET")
+        .collect();
+    assert_eq!(writes.len(), 3, "the removal, one move, and the way back");
+    assert!(writes[2].url.contains("/files/xa?"));
+    assert_eq!(body_of(&writes[2])["trashed"], false);
+    let stored = stored_after(&provider, stored);
+    assert!(
+        !stored.iter().any(|record| record.contains("newFolder")),
+        "the merge ended: {stored:?}"
+    );
+}
+
+#[test]
+fn a_move_whose_answer_did_not_come_keeps_the_check_of_its_file() {
+    // The move of the own `a.txt` into the folder that stays landed,
+    // and its answer did not come. The next pass finds the file there,
+    // and its check moves with it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    for answer in [
+        two_folders(&token),
+        own_folder(&token),
+        first_folder(),
+        listed(&[own_a(), own_z()]),
+        nothing_listed(),
+    ] {
+        transport.push_response(200, answer);
+    }
+    transport.push_transport_error("the connection broke");
+    transport.push_response(200, r#"{"newStartPageToken":"next","changes":[]}"#);
+    provider.poll_changes(Some("token"), 100).expect("poll");
+    let stored = stored_after(&provider, stored);
+
+    let a_in_the_first_folder = in_the_first_folder("xa", "a.txt", b"content of a", "dev-x-op1");
+    poll(
+        &provider,
+        &transport,
+        &answers(&[
+            a_pass(&token),
+            vec![
+                ok(listed(&[own_z()])),
+                // `a.txt` by its id: in the folder that stays.
+                ok(a_in_the_first_folder.clone()),
+                ok(first_folder()),
+                ok(listed(&[own_z()])),
+                ok(listed(&[a_in_the_first_folder])),
+                ok(moved()),
+                ok(first_folder()),
+                ok(nothing_listed()),
+            ],
+            the_folder_goes(&token, &[]),
+        ]),
+        "",
+        &[],
+    );
+    let stored = stored_after(&provider, stored);
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(
+        stored
+            .iter()
+            .all(|record| record.contains(r#""parentId":"fy""#)),
+        "both files are checked in the folder that stays: {stored:?}"
+    );
+    assert!(stored.iter().any(|record| record.contains("a.txt")));
+}
+
+#[test]
+fn a_check_that_fails_twenty_times_takes_its_object_out_of_the_trash_and_ends() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    let refused = || {
+        (
+            403,
+            r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#.to_string(),
+        )
+    };
+    // The own object went to the trash, and the read after it is
+    // refused for good.
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            refused(),
+        ],
+        "",
+        &[],
+    );
+    for _ in 1..19 {
+        poll(
+            &provider,
+            &transport,
+            &[
+                ok(listed(&[theirs("a-theirs", &FIRST)])),
+                ok(own_in_the_trash("x-own", "a-theirs")),
+                refused(),
+            ],
+            "",
+            &[],
+        );
+    }
+    let stored = stored_after(&provider, stored);
+    assert_eq!(
+        stored.len(),
+        1,
+        "nineteen failures: the check is still owed"
+    );
+    let before = transport.recorded_requests().len();
+    poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            refused(),
+            // The twentieth: the object is read, and taken back out.
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+        ],
+        "",
+        &[],
+    );
+    let sent = requests_from(&transport, before);
+    assert!(sent[4].url.contains("/files/x-own?"));
+    assert_eq!(body_of(&sent[4])["trashed"], false);
     assert!(stored_after(&provider, stored).is_empty());
 }
