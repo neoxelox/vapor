@@ -667,6 +667,17 @@ and did not build:
       failure it removes is a dialog on the screen. Found on
       2026-11-29, when a test with a home directory of its own reached
       that write.
+- [ ] P-36 A program that `VAPOR_SECRETS_COMMAND` names is waited for
+      with no time limit. One that never answers (a GPG wrapper that
+      waits for a passphrase, a vault client on a dead socket) holds
+      the worker that asked and, through the lock of the token, every
+      other worker of that profile. An answer to a question about the
+      cloud root runs its provider calls on the tick thread, so there
+      it holds the whole daemon. The fix is a time limit after which
+      the program is stopped and the store counts as one that cannot
+      be asked. The limit is a decision for the owner: a program may
+      wait for a person on purpose. Found on 2026-11-30 by the review
+      of the secret command on macOS.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the

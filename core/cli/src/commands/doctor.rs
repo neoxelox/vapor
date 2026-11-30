@@ -351,8 +351,23 @@ fn check_profile(
         // open a keychain dialog.
         let token_name =
             vapor_daemon::profiles::secret_key(&profile.id, &profile.provider_kind, "token");
-        let signed_in = secrets
-            .is_some_and(|store| store.list().is_ok_and(|names| names.contains(&token_name)));
+        let signed_in = match secrets.map(|store| store.list()) {
+            Some(Ok(names)) => names.contains(&token_name),
+            // A store that does not answer says nothing of the sign-in:
+            // the profile waits for the store, and a new sign-in would
+            // not help.
+            Some(Err(error)) => {
+                return DoctorCheck {
+                    name,
+                    status: DoctorCheckStatus::Warning,
+                    detail: format!(
+                        "cannot tell whether {} is signed in: {error}",
+                        profile.provider_kind
+                    ),
+                };
+            }
+            None => false,
+        };
         if !signed_in {
             return DoctorCheck {
                 name,
@@ -719,6 +734,28 @@ mod tests {
         let typo = by_name("profile:typo");
         assert_eq!(typo.status, DoctorCheckStatus::Failure);
         assert!(typo.detail.contains("\"mirror\""), "{}", typo.detail);
+
+        // A store that does not answer is not a profile that is signed
+        // out: a new sign-in would not help.
+        let unanswering = vapor_platform::CommandSecretStore::with_command("/nonexistent/keeper");
+        let checks = check_profiles(&load, Some(&unanswering));
+        let drive = checks
+            .iter()
+            .find(|check| check.name == "profile:drive")
+            .expect("profile:drive");
+        assert_eq!(drive.status, DoctorCheckStatus::Warning);
+        assert!(
+            drive
+                .detail
+                .starts_with("cannot tell whether gdrive is signed in: "),
+            "{}",
+            drive.detail
+        );
+        assert!(
+            !drive.detail.contains("vapor auth login"),
+            "{}",
+            drive.detail
+        );
     }
 
     #[cfg(unix)]
@@ -942,23 +979,21 @@ mod tests {
 
         // A program that the user named: its file name and the variable,
         // never its arguments.
-        let named = vapor_platform::CommandSecretStore::named_by(Some(
+        let command = vapor_platform::CommandSecretStore::with_command(
             "/opt/tools/vault-wrapper --token hvs.fixture",
-        ));
-        if let Some(command) = named {
-            let row = check_secret_store(Ok(Box::new(command)));
-            assert_eq!(row.status, DoctorCheckStatus::Ok);
-            assert_eq!(
-                row.detail,
-                "external command `vault-wrapper` (VAPOR_SECRETS_COMMAND); tokens persist \
-                 across restarts"
-            );
-            let rendered = serde_json::to_value(&row).expect("serialize");
-            assert_eq!(rendered["name"], "secret-store");
-            assert_eq!(rendered["status"], "ok");
-            assert_eq!(rendered["detail"], row.detail);
-            assert!(!rendered.to_string().contains("hvs.fixture"));
-        }
+        );
+        let row = check_secret_store(Ok(Box::new(command)));
+        assert_eq!(row.status, DoctorCheckStatus::Ok);
+        assert_eq!(
+            row.detail,
+            "external command `vault-wrapper` (VAPOR_SECRETS_COMMAND); tokens persist across \
+             restarts"
+        );
+        let rendered = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(rendered["name"], "secret-store");
+        assert_eq!(rendered["status"], "ok");
+        assert_eq!(rendered["detail"], row.detail);
+        assert!(!rendered.to_string().contains("hvs.fixture"));
 
         // A store that keeps nothing past the process, and no store.
         let memory = check_secret_store(Ok(Box::new(vapor_platform::InMemorySecretStore::new())));

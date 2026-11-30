@@ -606,22 +606,8 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
             .collect()
     };
 
-    let added = run(
-        &[
-            "profiles",
-            "add",
-            "--provider",
-            "gdrive",
-            "--local",
-            &home.path().join("local").to_string_lossy(),
-            "--cloud",
-            "/Vapor",
-        ],
-        None,
-    );
-    assert!(added.status.success(), "{}", stderr(&added));
-
-    // Before any secret is written: which store is in use.
+    // Before any profile and any secret: which store is in use. With no
+    // profile, doctor asks the store nothing.
     let doctor = run(&["doctor", "--json"], None);
     let report = json(&doctor);
     let row = report["checks"]
@@ -639,6 +625,21 @@ fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
         !stdout(&doctor).contains("team-a"),
         "doctor shows an argument of the command"
     );
+
+    let added = run(
+        &[
+            "profiles",
+            "add",
+            "--provider",
+            "gdrive",
+            "--local",
+            &home.path().join("local").to_string_lossy(),
+            "--cloud",
+            "/Vapor",
+        ],
+        None,
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
 
     let token = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
     let login = run(

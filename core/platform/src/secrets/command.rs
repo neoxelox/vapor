@@ -90,15 +90,22 @@ impl CommandSecretStore {
         let mut child = command
             .spawn()
             .map_err(|error| SecretStoreError::Backend(Box::new(error)))?;
-        if let Some(text) = stdin
-            && let Some(mut pipe) = child.stdin.take()
-        {
-            pipe.write_all(text.as_bytes())
-                .map_err(|error| SecretStoreError::Backend(Box::new(error)))?;
-        }
-        child
+        let written = match (stdin, child.stdin.take()) {
+            (Some(text), Some(mut pipe)) => pipe.write_all(text.as_bytes()),
+            _ => Ok(()),
+        };
+        // The program is waited for in every case: one that stopped
+        // before it read the whole input says why on its exit status and
+        // its standard error.
+        let output = child
             .wait_with_output()
-            .map_err(|error| SecretStoreError::Backend(Box::new(error)))
+            .map_err(|error| SecretStoreError::Backend(Box::new(error)))?;
+        match written {
+            Err(error) if output.status.success() => {
+                Err(SecretStoreError::Backend(Box::new(error)))
+            }
+            _ => Ok(output),
+        }
     }
 
     fn failure(&self, args: &[&str], output: &Output) -> SecretStoreError {
@@ -261,6 +268,13 @@ pub(super) mod tests {
         );
         assert!(error.to_string().contains("the vault is sealed"));
         assert!(broken.set(name, "value").is_err());
+        // One that stops before it reads a value larger than a pipe
+        // holds: the write breaks, and the reason is still its own.
+        let error = broken
+            .set(name, &"x".repeat(1 << 20))
+            .expect_err("the program failed")
+            .to_string();
+        assert!(error.contains("the vault is sealed"), "{error}");
 
         // "Not found" is exit 1 with no output, and only that.
         let empty = tempfile::TempDir::new().expect("temp");
@@ -282,8 +296,21 @@ pub(super) mod tests {
             "external command `vault-wrapper` (VAPOR_SECRETS_COMMAND)"
         );
         // A failure names the program the same way.
-        let error = store.set("name", "value").expect_err("no such program");
-        assert!(!error.to_string().contains("hvs.fixture"));
+        let temp = tempfile::TempDir::new().expect("temp");
+        let program = shell_script(
+            &temp.path().join("vault-wrapper"),
+            "echo 'the vault is sealed' >&2\nexit 3",
+        );
+        let store = CommandSecretStore::with_command(&format!("{program} --token hvs.fixture"));
+        let error = store
+            .set("name", "value")
+            .expect_err("the program failed")
+            .to_string();
+        assert!(
+            error.contains("`vault-wrapper`") && error.contains("the vault is sealed"),
+            "{error}"
+        );
+        assert!(!error.contains("hvs.fixture"), "{error}");
     }
 
     #[test]

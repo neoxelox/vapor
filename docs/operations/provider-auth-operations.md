@@ -181,8 +181,9 @@ keeps the login keychain and a Linux desktop the Secret Service.
 - The program is called with four verbs: `<command> get <name>` prints
   the secret, `<command> set <name>` reads it on standard input,
   `<command> delete <name>` removes it, `<command> list` prints one
-  name per line. Exit 1 means not found. A `pass` wrapper is a few
-  lines of shell. The value of the variable is split at spaces: the
+  name per line. Exit 1 with no output means not found, so a program
+  that fails exits with another code. A `pass` wrapper is a few lines
+  of shell. The value of the variable is split at spaces: the
   first word is the program, and the others go before the verb. A
   secret is never an argument.
 - The daemon and the CLI both call it, so it must work without a
@@ -203,8 +204,10 @@ keeps the login keychain and a Linux desktop the Secret Service.
   program that is missing or that fails is a store that cannot be
   asked: the profile waits with that reason in `vapor status`, as with
   a locked keychain, and asks for no new sign-in, because a new one
-  could not be stored either. The daemon never uses the store of the
-  OS in its place.
+  could not be stored either. The `profile:` row of `vapor doctor`
+  says that it cannot tell whether the profile is signed in. The
+  daemon never uses the store of the OS in its place. A program that
+  never answers holds the profile that asked (`docs/tasks/core.md`).
 - The store in use is never hidden. The daemon logs it at each start
   (`Sign-ins are kept in this store`), and the `secret-store` row of
   `vapor doctor` shows it. Both name the file name of the program and

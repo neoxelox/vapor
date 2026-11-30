@@ -203,13 +203,26 @@ impl Drop for SandboxSecrets {
 
 /// Fails unless the product behind `cli` says that its secrets are in
 /// an external program, which for a sandbox is this store. Asked
-/// before every sign-in: `vapor doctor` reads no secret, and a product
-/// that went to the store of the OS instead would wait on a dialog of
-/// the system when it writes one.
+/// before every sign-in: a product that went to the store of the OS
+/// instead would wait on a dialog of the system when it writes one.
+///
+/// `vapor doctor` runs on a runtime directory with no profile. With a
+/// profile that needs a sign-in it would list the store, and the store
+/// is what is not proved yet. The choice of the store depends on the
+/// environment only, so the answer holds for the home of `cli`.
 pub fn ensure_in_use(cli: &crate::cli::Cli) -> Result<(), Failure> {
     let mut command = std::process::Command::new(&cli.bin);
     command.args(["doctor", "--json"]);
     cli.home.apply_env(&mut command);
+    let unconfigured = cli.home.dir.with_file_name(format!(
+        "{}-store-check",
+        cli.home
+            .dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    command.env(vapor_shared::constants::env::VAPOR_DIR, &unconfigured);
     let finished = crate::process::run_bounded(
         command,
         None,

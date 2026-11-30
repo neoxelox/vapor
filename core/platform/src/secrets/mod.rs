@@ -110,8 +110,8 @@ pub const HELPER_DELETE: &str = "delete";
 
 /// Runs one helper request in this process: `arguments` are what
 /// follows [`HELPER_COMMAND`], and `input` is where the value of a
-/// `set` comes from. The store is the native one with no scope added:
-/// the caller scoped the name already.
+/// `set` comes from. The store has no scope added: the caller scoped
+/// the name already.
 pub fn run_helper(
     arguments: &[String],
     input: &mut dyn std::io::Read,
@@ -124,11 +124,24 @@ pub fn run_helper(
         }
         other => (other.to_vec(), None),
     };
-    let store = match namespace {
-        Some(namespace) => NativeSecretStore::helper_store(namespace)?,
-        None => NativeSecretStore::for_current_user()?,
-    };
-    serve_helper_request(&store, &request, input)
+    let store = helper_store(CommandSecretStore::from_environment(), namespace)?;
+    serve_helper_request(store.as_ref(), &request, input)
+}
+
+/// The store that a helper request writes to. A command that the user
+/// named is the store here too, as in [`open_store`]: the helper never
+/// writes a secret into the keychain while the variable names a program.
+fn helper_store(
+    command: Option<CommandSecretStore>,
+    namespace: Option<&str>,
+) -> Result<Box<dyn SecretStore>, SecretStoreError> {
+    if let Some(command) = command {
+        return Ok(Box::new(command));
+    }
+    Ok(match namespace {
+        Some(namespace) => Box::new(NativeSecretStore::helper_store(namespace)?),
+        None => Box::new(NativeSecretStore::for_current_user()?),
+    })
 }
 
 fn serve_helper_request(
@@ -500,6 +513,29 @@ mod tests {
                 .expect_err("no program"),
             SecretStoreError::Unavailable(_)
         ));
+    }
+
+    /// `vapord secret set` writes to the named command too. The store is
+    /// checked by its name before anything is written, so a build that
+    /// picked the keychain fails here and writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_request_goes_to_the_named_command() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let command =
+            CommandSecretStore::with_command(&command::tests::file_backed_command(temp.path()));
+        let store = helper_store(Some(command), Some("sh.arn.vapor.test")).expect("a store");
+        assert_eq!(
+            store.describe(),
+            "external command `keeper.sh` (VAPOR_SECRETS_COMMAND)"
+        );
+        let request = vec![HELPER_SET.to_string(), "token".to_string()];
+        serve_helper_request(store.as_ref(), &request, &mut "s3cret".as_bytes()).expect("set");
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("secrets").join("token"))
+                .expect("the command has it"),
+            "s3cret"
+        );
     }
 
     /// The native store runs the same contract against the real login
