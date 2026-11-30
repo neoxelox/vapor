@@ -149,6 +149,16 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     let filter_options = EventPathFilterOptions::from_config(&config);
     let inputs_source = throttle_inputs_source();
     let static_inputs = matches!(inputs_source, ThrottleInputsSource::Static);
+    // Fixed inputs replace the idle source of the host, so nothing of
+    // this host reads the setting then.
+    let user_activity = Arc::new(match inputs_source {
+        ThrottleInputsSource::Host => {
+            vapor_platform::SharedUserActivity::for_current_host(config.user_activity)
+        }
+        ThrottleInputsSource::Static | ThrottleInputsSource::File(_) => {
+            vapor_platform::SharedUserActivity::unread(config.user_activity)
+        }
+    });
     let metrics_sampler: Arc<dyn crate::metrics::MetricsSampler> = if static_inputs {
         logging::info(
             "Throttle inputs are static by request: neutral defaults and zero idle time",
@@ -167,19 +177,30 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     } else if NativePlatformMetricsSampler::has_native_sampling() {
         logging::info(
             "Throttle inputs come from the host",
-            &[(
-                "inputs",
-                NativePlatformMetricsSampler::input_sources().to_string(),
-            )],
+            &[
+                (
+                    "inputs",
+                    NativePlatformMetricsSampler::input_sources().to_string(),
+                ),
+                (
+                    "user_activity",
+                    config.user_activity.as_config_value().to_string(),
+                ),
+                ("user_activity_effect", user_activity.effect().to_string()),
+            ],
         );
-        Arc::new(NativePlatformMetricsSampler::for_current_host())
+        Arc::new(NativePlatformMetricsSampler::for_current_host_with(
+            user_activity.clone(),
+        ))
     } else {
         logging::warning(
             "Throttle inputs are static placeholders on this OS: battery, thermal and CPU \
              pressure will not throttle the daemon, and idle boost stays off",
             &[],
         );
-        Arc::new(NativePlatformMetricsSampler::for_current_host())
+        Arc::new(NativePlatformMetricsSampler::for_current_host_with(
+            user_activity.clone(),
+        ))
     };
 
     let budget_config = crate::resource_budget::EffectiveBudgetConfig::resolve(&config);
@@ -198,6 +219,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     runtime.enable_transfer_workers();
     runtime.set_config_problems(config_problems);
     runtime.watch_config(&config_path, config.clone());
+    runtime.share_user_activity(user_activity);
     match &inputs_source {
         ThrottleInputsSource::Static => {
             runtime.set_idle_notifier(Arc::new(vapor_platform::ManualIdleNotifier::new(

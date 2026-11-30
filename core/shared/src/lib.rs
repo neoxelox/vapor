@@ -318,6 +318,53 @@ impl SyncMode {
     }
 }
 
+/// The `userActivity` setting: who counts as a user at the device on a
+/// host that gives no input signal. See `constants::user_activity`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UserActivitySetting {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl UserActivitySetting {
+    pub fn as_config_value(self) -> &'static str {
+        match self {
+            Self::Auto => crate::constants::user_activity::AUTO,
+            Self::Always => crate::constants::user_activity::ALWAYS,
+            Self::Never => crate::constants::user_activity::NEVER,
+        }
+    }
+
+    pub fn from_config_value(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            v if v == crate::constants::user_activity::AUTO => Some(Self::Auto),
+            v if v == crate::constants::user_activity::ALWAYS => Some(Self::Always),
+            v if v == crate::constants::user_activity::NEVER => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+impl serde::Serialize for UserActivitySetting {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_config_value())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for UserActivitySetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_config_value(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "expected one of [{}], got '{raw}'",
+                crate::constants::user_activity::ALL.join(", ")
+            ))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub run_state: RunState,

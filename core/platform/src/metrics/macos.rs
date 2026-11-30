@@ -13,13 +13,13 @@
 use std::ffi::{c_char, c_void};
 use std::mem::{self, MaybeUninit};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vapor_shared::{ThermalPressure, ThrottleInputs, constants};
 
 use super::{PlatformMetricsSampler, cpu_percentages};
-use crate::idle::{IdleNotifier, NativeIdleNotifier};
+use crate::idle::{IdleNotifier, NativeIdleNotifier, SharedUserActivity, user_present};
 
 const HOST_CPU_LOAD_INFO: i32 = 3;
 const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
@@ -68,6 +68,12 @@ struct SampleState {
 
 impl NativePlatformMetricsSampler {
     pub fn for_current_host() -> Self {
+        Self::for_current_host_with(Arc::default())
+    }
+
+    /// The sampler of this host, whose user presence follows the
+    /// `userActivity` setting where the host gives no input signal.
+    pub fn for_current_host_with(user_activity: Arc<SharedUserActivity>) -> Self {
         // SAFETY: `mach_host_self` has no preconditions; the port it
         // returns is kept for the sampler's lifetime rather than
         // re-acquired (and leaked) every second.
@@ -78,7 +84,7 @@ impl NativePlatformMetricsSampler {
             host,
             cpus: u32::try_from(cpus).unwrap_or(1).max(1),
             device_memory_bytes: device_memory_bytes(),
-            idle: NativeIdleNotifier::for_current_host(),
+            idle: NativeIdleNotifier::for_current_host_with(user_activity),
             state: Mutex::new(SampleState {
                 sampled_at: None,
                 cpu_ticks: None,
@@ -136,9 +142,7 @@ impl NativePlatformMetricsSampler {
         inputs.vapor_memory_bytes = resident_bytes();
         inputs.device_memory_bytes = self.device_memory_bytes;
         inputs.link_speed_kbps = link_speed_kbps();
-        inputs.user_active = self.idle.has_gui_session()
-            && self.idle.idle_for()
-                < Duration::from_millis(constants::engine::USER_ACTIVE_INPUT_WINDOW_MILLIS);
+        inputs.user_active = user_present(self.idle.idle_for());
 
         state.inputs = inputs;
         state.sampled_at = Some(now);

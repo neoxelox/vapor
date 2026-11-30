@@ -109,6 +109,30 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: profile_limits_apply_live,
         },
+        Scenario {
+            id: "S124",
+            name: "config-set-refuses-a-limit-outside-its-range",
+            proves: "vapor config set refuses a limit outside its range with the words and the range of vapor profiles set, for a dotted key, a whole group, and a group inside profiles; vapor.json stays as it was, and the running daemon keeps its ceiling and logs no clamp; a value inside the range still applies live",
+            needs: &[Need::NativeWatcher],
+            expect: Expect::Pass,
+            run: config_set_refuses_a_limit_outside_its_range,
+        },
+        Scenario {
+            id: "S125",
+            name: "first-profile-moves-with-its-provider-and-mode",
+            proves: "the command that moves the first profile into the profiles list takes the top-level provider and syncMode out of vapor.json with the roots, so the entry is the one place for them; config get syncMode says that no profile uses its value; the running daemon keeps the profile running with no new one-way question, and the mirror goes on syncing",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: first_profile_moves_with_its_provider_and_mode,
+        },
+        Scenario {
+            id: "S126",
+            name: "user-activity-applies-live",
+            proves: "userActivity takes auto, always, and never and refuses another value; a running daemon on the host's own inputs applies a change with no restart and logs what it does on this host; where the host gives no input signal, always holds sync at throttled and never at suspended",
+            needs: &[Need::NativeWatcher],
+            expect: Expect::Pass,
+            run: user_activity_applies_live,
+        },
     ]
 }
 
@@ -1006,5 +1030,289 @@ fn profile_limits_apply_live(ctx: &mut Ctx) -> Result<(), Failure> {
         "the daemon started the profile again when a limit was taken away"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn config_set_refuses_a_limit_outside_its_range(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    let global = constants::resource_limits::DEFAULT_CPU_PERCENT;
+    let cpu_limit = || {
+        cli.status()
+            .and_then(|status| status.resources)
+            .map(|resources| resources.cpu.limit_percent)
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the daemon to start with the global CPU ceiling",
+        || cpu_limit() == Some(global),
+    )?;
+    let before = fs::read_to_string(home.config_path())?;
+    let percent = "takes a whole number from 1 to 100";
+    let cases: [(&str, &str, &str); 5] = [
+        ("resourceLimits.cpuPercent", "0", percent),
+        ("resourceLimits.cpuPercent", "200", percent),
+        (
+            "idleBoost.rampUpSeconds",
+            "0",
+            "takes a whole number of seconds, 1 or more",
+        ),
+        ("resourceLimits", r#"{"cpuPercent": 0}"#, percent),
+        (
+            "profiles",
+            r#"[{"id": "default", "resourceLimits": {"cpuPercent": 200}}]"#,
+            percent,
+        ),
+    ];
+    for (key, value, takes) in cases {
+        let refused = cli.run(&["config", "set", key, value])?;
+        ensure!(
+            refused.code == Some(1) && refused.stderr.contains(takes),
+            "config set {key} {value} was not refused with its range: {}",
+            refused.combined()
+        );
+        ensure!(
+            fs::read_to_string(home.config_path())? == before,
+            "a refused config set {key} {value} changed vapor.json"
+        );
+    }
+    // `vapor profiles set` refuses the same value in the same words.
+    let refused = cli.run(&[
+        "profiles",
+        "set",
+        "default",
+        "--resource-limits-cpu-percent",
+        "200",
+    ])?;
+    ensure!(
+        refused.code == Some(1) && refused.stderr.contains(percent),
+        "profiles set did not refuse 200 percent in the same words: {}",
+        refused.combined()
+    );
+
+    // A value inside the range applies live, and nothing was clamped.
+    let said = cli.config_set("resourceLimits.cpuPercent", "9")?;
+    ensure!(
+        said.contains("within a few seconds"),
+        "config set did not say the limit applies live: {said}"
+    );
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to take the CPU ceiling of 9",
+        || cpu_limit() == Some(9),
+    )?;
+    ensure!(
+        !logs::contains(&home.daemon_log(), "outside its range"),
+        "the daemon clamped a value that config set wrote"
+    );
+    Ok(())
+}
+
+/// The keys of the top level of `vapor.json` that belong to the first
+/// profile while it is the implicit one.
+const SCOPE_KEYS: [&str; 4] = [
+    constants::config::KEY_PROVIDER,
+    constants::config::KEY_SYNC_MODE,
+    constants::config::KEY_LOCAL_ROOT,
+    constants::config::KEY_CLOUD_ROOT,
+];
+
+fn first_profile_moves_with_its_provider_and_mode(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let cli = ctx.cli();
+    // The first profile of an install, as `vapor profiles add` writes
+    // it: the top-level keys, a mirror that the daemon asks about.
+    cli.ok(&[
+        "profiles",
+        "add",
+        "--local",
+        &home.local.to_string_lossy(),
+        "--cloud",
+        &home.cloud.to_string_lossy(),
+        "--mode",
+        constants::sync_mode::PUSH_ONLY,
+    ])?;
+    cli.config_set(
+        "resourceLimits",
+        &format!(
+            "{{\"concurrentTransfers\": {}}}",
+            crate::scenario::SANDBOX_CONCURRENT_TRANSFERS
+        ),
+    )?;
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.config_path())?)?;
+    ensure!(
+        SCOPE_KEYS.iter().all(|key| written.get(key).is_some()),
+        "the first add writes the top-level keys: {written}"
+    );
+    ctx.start_daemon_confirming_one_way()?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("before.txt"), "before the move\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("before.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let profile_events = || -> Result<usize, Failure> {
+        let timeline = cli.json(&["timeline", "--json"])?;
+        Ok(timeline["entries"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry["kind"] == constants::timeline::KIND_PROFILE)
+                    .count()
+            })
+            .unwrap_or(0))
+    };
+    let events_before = profile_events()?;
+
+    // The move: a name needs an entry of the list.
+    cli.ok(&["profiles", "rename", "default", "Home"])?;
+    let moved: serde_json::Value = serde_json::from_str(&fs::read_to_string(home.config_path())?)?;
+    for key in SCOPE_KEYS {
+        ensure!(
+            moved.get(key).is_none(),
+            "{key} stayed at the top level after the move: {moved}"
+        );
+    }
+    let entry = &moved["profiles"][0];
+    ensure!(
+        entry["provider"] == constants::provider::FILESYSTEM
+            && entry["syncMode"] == constants::sync_mode::PUSH_ONLY
+            && entry["localRoot"].is_string()
+            && entry["cloudRoot"].is_string(),
+        "the entry holds the provider, the mode, and the roots: {entry}"
+    );
+    let got = cli.run(&["config", "get", "syncMode"])?;
+    ensure!(
+        got.success()
+            && got.stdout.trim() == constants::sync_mode::DEFAULT
+            && got.stderr.contains("no profile uses this value"),
+        "config get syncMode does not say that every profile sets its own: {}",
+        got.combined()
+    );
+
+    // The daemon that runs takes the new name, starts nothing again,
+    // and asks no new question about the mirror.
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to take the new name",
+        || {
+            cli.status()
+                .is_some_and(|status| status.profiles.iter().any(|profile| profile.name == "Home"))
+        },
+    )?;
+    let status = cli
+        .status()
+        .ok_or_else(|| Failure::new("status did not answer after the move"))?;
+    ensure!(
+        status.restart_required.is_none() && status.decisions == 0,
+        "the move asks for a restart or a decision: {:?}, {} decisions",
+        status.restart_required,
+        status.decisions
+    );
+    ensure!(
+        profile_events()? == events_before,
+        "the daemon started the profile again for the move"
+    );
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the move\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn user_activity_applies_live(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The host's own throttle inputs: the setting is read only by the
+    // idle source of the host.
+    let mut home = ctx.primary.clone();
+    home.extra_env.insert(
+        constants::env::VAPOR_THROTTLE_INPUTS.to_string(),
+        constants::engine::THROTTLE_INPUTS_HOST.to_string(),
+    );
+    ctx.register_home(home.clone());
+    let cli = ctx.cli_for(&home);
+    ensure!(
+        cli.config_get("userActivity")? == constants::user_activity::DEFAULT,
+        "userActivity does not read as auto before it is set"
+    );
+    let refused = cli.run(&["config", "set", "userActivity", "sometimes"])?;
+    ensure!(
+        refused.code == Some(1) && refused.stderr.contains("auto, always, never"),
+        "an unknown userActivity was not refused with the three values: {}",
+        refused.combined()
+    );
+    ctx.configure_scope(&home)?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, true)?;
+    let log = home.daemon_log();
+    let started = logs::last_line_containing(&log, "Throttle inputs come from the host")
+        .ok_or_else(|| Failure::new("the daemon did not say that it reads the host's inputs"))?;
+    ensure!(
+        started.contains("user_activity=auto"),
+        "the start line does not name the setting: {started}"
+    );
+
+    let said = cli.config_set("userActivity", constants::user_activity::ALWAYS)?;
+    ensure!(
+        said.contains("within a few seconds"),
+        "config set did not say userActivity applies live: {said}"
+    );
+    let mut applied = String::new();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to apply userActivity always",
+        || {
+            applied = logs::last_line_containing(&log, "Applied the user activity setting")
+                .unwrap_or_default();
+            applied.contains("setting=always")
+        },
+    )?;
+    ensure!(
+        cli.status()
+            .is_some_and(|status| status.restart_required.is_none()),
+        "userActivity asked for a restart"
+    );
+
+    if applied.contains("reads its keyboard and pointer") {
+        // A host that reads its own input keeps that reading, and both
+        // the command and the daemon say so.
+        ensure!(
+            said.contains("has no effect on this device"),
+            "config set did not say that the value changes nothing here: {said}"
+        );
+    } else {
+        // No input signal: a user counts as present, so sync runs at
+        // the pace of a user at the keyboard, and never stops.
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "always to hold the throttle at throttled",
+            || {
+                cli.status().is_some_and(|status| {
+                    status.throttle.state == constants::throttle_state::THROTTLED
+                })
+            },
+        )?;
+        ensure!(
+            !said.contains("has no effect on this device"),
+            "config set said the value changes nothing on a host with no input signal: {said}"
+        );
+    }
+
+    cli.config_set("userActivity", constants::user_activity::NEVER)?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to apply userActivity never",
+        || {
+            logs::last_line_containing(&log, "Applied the user activity setting")
+                .is_some_and(|line| line.contains("setting=never"))
+        },
+    )?;
+    ensure!(
+        cli.status()
+            .is_some_and(|status| status.throttle.state != constants::throttle_state::SUSPENDED),
+        "a user activity setting stopped sync"
+    );
     Ok(())
 }

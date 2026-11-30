@@ -3,7 +3,8 @@
 //! The daemon composes its pipeline from the configuration once, at
 //! start. Some settings can change under a running daemon without
 //! recomposing anything: resource ceilings, idle boost, ignore toggles
-//! and rules, and the timeline length. Those are
+//! and rules, the timeline length, and who counts as a user at the
+//! device. Those are
 //! `constants::config::LIVE_RELOAD_KEYS`, and the multi-profile runtime
 //! applies them within one poll interval of the file changing. So is
 //! the profile set: a profile that joins is composed and one that
@@ -78,6 +79,10 @@ pub fn diff(applied: &VaporConfig, fresh: &VaporConfig) -> ConfigChange {
     );
     live(applied.idle_boost != fresh.idle_boost, keys::KEY_IDLE_BOOST);
     live(applied.trash != fresh.trash, keys::KEY_TRASH);
+    live(
+        applied.user_activity != fresh.user_activity,
+        keys::KEY_USER_ACTIVITY,
+    );
     live(applied.local_root != fresh.local_root, keys::KEY_LOCAL_ROOT);
     live(applied.cloud_root != fresh.cloud_root, keys::KEY_CLOUD_ROOT);
     live(applied.provider != fresh.provider, keys::KEY_PROVIDER);
@@ -200,6 +205,7 @@ mod tests {
         fresh.provider = "gdrive".to_string();
         fresh.language = "es".to_string();
         fresh.trash.retention_days = 14;
+        fresh.user_activity = vapor_shared::UserActivitySetting::Always;
         let change = diff(&applied, &fresh);
         assert_eq!(
             change.live,
@@ -207,6 +213,7 @@ mod tests {
                 constants::config::KEY_PRE_IGNORE_RULES,
                 constants::config::KEY_RESOURCE_LIMITS,
                 constants::config::KEY_TRASH,
+                constants::config::KEY_USER_ACTIVITY,
                 constants::config::KEY_PROVIDER,
             ]
         );
@@ -336,6 +343,43 @@ mod tests {
         assert_eq!(change.live, vec![constants::config::KEY_TIMELINE_LIMIT]);
         assert_eq!(fresh.timeline_limit, 42);
         assert_eq!(fresh.post_ignore_rules, vec!["private/"]);
+    }
+
+    #[test]
+    fn a_user_activity_change_is_live_and_a_value_it_does_not_know_keeps_the_applied_one() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(&path, "{}\n", epoch);
+        let mut reloader = ConfigReloader::new(&path, VaporConfig::default());
+        let start = Instant::now();
+
+        write_at(
+            &path,
+            "{\"userActivity\": \"always\"}\n",
+            epoch + Duration::from_secs(10),
+        );
+        let (change, fresh) = reloader.poll(start).expect("a change");
+        assert_eq!(change.live, vec![constants::config::KEY_USER_ACTIVITY]);
+        assert!(change.restart.is_empty());
+        assert_eq!(
+            fresh.user_activity,
+            vapor_shared::UserActivitySetting::Always
+        );
+
+        write_at(
+            &path,
+            "{\"userActivity\": \"sometimes\"}\n",
+            epoch + Duration::from_secs(20),
+        );
+        assert!(
+            reloader.poll(start + Duration::from_secs(2)).is_none(),
+            "a value the build does not know keeps the applied one"
+        );
+        assert_eq!(
+            reloader.applied().user_activity,
+            vapor_shared::UserActivitySetting::Always
+        );
     }
 
     #[test]

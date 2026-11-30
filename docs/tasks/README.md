@@ -107,9 +107,7 @@ decides the order; this is the order by what a user loses.
 - Left by the review of that pull request (2026-11-29): `core.md`
   P-24 (the purge
   of the trash of a cloud folder runs only with the changes poll),
-  C6-14 (`vapor run` on Windows), `cli.md` L1-13 (the top-level
-  `provider` and `syncMode` after the first profile moved into the
-  list).
+  C6-14 (`vapor run` on Windows).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
   E-69 (an answer about the cloud root calls the provider on the tick
   thread), E-70 (another spelling of the adopted cloud folder path
@@ -125,9 +123,8 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values), L1-15 (`vapor config
-  set` takes a limit outside its range), L1-16 (the command does not
-  say when a limit changes nothing), `core.md` E-89 (two provider
+  after the merge with the top-level values), L1-16 (the command does
+  not say when a limit changes nothing), `core.md` E-89 (two provider
   tests fail when Tier 1 runs as root in the Linux container).
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
@@ -188,6 +185,8 @@ Status: pending and unblocked.
   display, notifications, the ignored-paths view, the state before
   the first read of the daemon, late answers to an action, and the
   two controls for auto-launch.
+- `macos.md` M3-22: the provider label shows the default after the
+  first profile moved into the `profiles` list.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe
@@ -227,8 +226,9 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 
 Status: pending.
 
-- `cli.md` L5-1 … L5-3: headless / server ergonomics
-  (`--user-activity`, Docker recipe, deployment recipes).
+- `cli.md` L5-2, L5-3, and L5-6: headless / server ergonomics
+  (Docker recipe, deployment recipes, the note of `vapor config set
+  userActivity` over SSH).
 - `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
   with the app onboarding (`macos.md` O-1).
 

@@ -7,9 +7,18 @@
 //! query is wired. Windows is not a shipping surface yet; its
 //! `NativeIdleNotifier` reports zero idle time, which keeps idle boost
 //! off rather than running boosted ceilings on an unmeasured host.
+//!
+//! Where the host gives no input signal (every case above but a Mac in
+//! a window-server session), the `userActivity` setting decides who
+//! counts as a user at the device. The native notifier reads it from a
+//! [`SharedUserActivity`], so a change applies at the next reading.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
+
+pub use vapor_shared::UserActivitySetting;
+use vapor_shared::constants;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -46,6 +55,109 @@ pub trait IdleNotifier: Send + Sync {
             UserActivity::Active
         }
     }
+}
+
+/// The `userActivity` setting as every idle source of one daemon reads
+/// it. The daemon sets it at start and on each live change.
+#[derive(Debug)]
+pub struct SharedUserActivity {
+    setting: AtomicU8,
+    /// Whether a host source reads the setting, and if so whether the
+    /// host gives an input signal of its own. `None` when the throttle
+    /// inputs of the daemon are fixed and nothing reads it.
+    host_input_signal: Option<bool>,
+}
+
+impl SharedUserActivity {
+    /// The setting for the idle sources of this host.
+    pub fn for_current_host(setting: UserActivitySetting) -> Self {
+        Self::for_host(
+            setting,
+            NativeIdleNotifier::for_current_host().has_input_signal(),
+        )
+    }
+
+    /// The setting for a host that gives an input signal or not.
+    pub fn for_host(setting: UserActivitySetting, input_signal: bool) -> Self {
+        Self {
+            setting: AtomicU8::new(encode(setting)),
+            host_input_signal: Some(input_signal),
+        }
+    }
+
+    /// The setting of a daemon whose throttle inputs are fixed: no
+    /// source of this host reads it.
+    pub fn unread(setting: UserActivitySetting) -> Self {
+        Self {
+            setting: AtomicU8::new(encode(setting)),
+            host_input_signal: None,
+        }
+    }
+
+    pub fn get(&self) -> UserActivitySetting {
+        decode(self.setting.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, setting: UserActivitySetting) {
+        self.setting.store(encode(setting), Ordering::Relaxed);
+    }
+
+    /// What the setting does where it is read, for the daemon log.
+    pub fn effect(&self) -> &'static str {
+        match (self.host_input_signal, self.get()) {
+            (None, _) => "none: the throttle inputs of this daemon are fixed",
+            (Some(true), _) => "none: this device reads its keyboard and pointer",
+            (Some(false), UserActivitySetting::Auto) => {
+                "this device gives no input signal: a host with no desktop counts nobody at \
+                 the device, a Linux desktop counts a user"
+            }
+            (Some(false), UserActivitySetting::Always) => {
+                "a user counts as present at all times: sync runs slower and idle boost stays off"
+            }
+            (Some(false), UserActivitySetting::Never) => {
+                "nobody counts as present: idle boost may run"
+            }
+        }
+    }
+}
+
+impl Default for SharedUserActivity {
+    fn default() -> Self {
+        Self::unread(UserActivitySetting::default())
+    }
+}
+
+fn encode(setting: UserActivitySetting) -> u8 {
+    match setting {
+        UserActivitySetting::Auto => 0,
+        UserActivitySetting::Always => 1,
+        UserActivitySetting::Never => 2,
+    }
+}
+
+fn decode(value: u8) -> UserActivitySetting {
+    match value {
+        1 => UserActivitySetting::Always,
+        2 => UserActivitySetting::Never,
+        _ => UserActivitySetting::Auto,
+    }
+}
+
+/// The idle time of a host that gives no input signal: `always` counts
+/// a user at the device, `never` counts nobody, and `auto` keeps what
+/// the host reads without a signal.
+pub fn idle_without_signal(setting: UserActivitySetting, host_reading: Duration) -> Duration {
+    match setting {
+        UserActivitySetting::Auto => host_reading,
+        UserActivitySetting::Always => Duration::ZERO,
+        UserActivitySetting::Never => AlwaysIdleNotifier::IDLE_FOR,
+    }
+}
+
+/// Whether an idle time means a user at the device, for the throttle:
+/// input inside the last `USER_ACTIVE_INPUT_WINDOW_MILLIS`.
+pub fn user_present(idle_for: Duration) -> bool {
+    idle_for < Duration::from_millis(constants::engine::USER_ACTIVE_INPUT_WINDOW_MILLIS)
 }
 
 /// Reports the user as always-idle. Headless / CLI default.
@@ -119,6 +231,66 @@ mod tests {
     #[test]
     fn the_native_notifier_satisfies_the_contract() {
         exercise_contract(&NativeIdleNotifier::for_current_host());
+    }
+
+    /// On a host with no input signal, `always` counts a user at the
+    /// device at every reading, `never` counts nobody, and `auto` keeps
+    /// what the host reads. A change applies at the next reading.
+    #[test]
+    fn the_setting_gives_the_reading_of_a_host_with_no_input_signal() {
+        for host_reading in [Duration::ZERO, AlwaysIdleNotifier::IDLE_FOR] {
+            assert_eq!(
+                idle_without_signal(UserActivitySetting::Auto, host_reading),
+                host_reading
+            );
+            let always = idle_without_signal(UserActivitySetting::Always, host_reading);
+            assert!(user_present(always), "always: a user at the device");
+            let never = idle_without_signal(UserActivitySetting::Never, host_reading);
+            assert!(!user_present(never), "never: nobody at the device");
+            assert_eq!(never, AlwaysIdleNotifier::IDLE_FOR);
+        }
+        assert!(!user_present(Duration::from_millis(
+            constants::engine::USER_ACTIVE_INPUT_WINDOW_MILLIS
+        )));
+
+        let shared = SharedUserActivity::for_host(UserActivitySetting::Always, false);
+        assert_eq!(shared.get(), UserActivitySetting::Always);
+        assert!(shared.effect().starts_with("a user counts as present"));
+        shared.set(UserActivitySetting::Never);
+        assert_eq!(shared.get(), UserActivitySetting::Never);
+        assert!(shared.effect().starts_with("nobody counts as present"));
+        let with_signal = SharedUserActivity::for_host(UserActivitySetting::Never, true);
+        assert_eq!(
+            with_signal.effect(),
+            "none: this device reads its keyboard and pointer"
+        );
+        assert!(
+            SharedUserActivity::default()
+                .effect()
+                .contains("throttle inputs of this daemon are fixed")
+        );
+    }
+
+    /// The native notifier takes a change of the shared setting at its
+    /// next reading, wherever the host gives no input signal.
+    #[test]
+    fn the_native_notifier_reads_the_shared_setting() {
+        let shared = std::sync::Arc::new(SharedUserActivity::for_current_host(
+            UserActivitySetting::Auto,
+        ));
+        let notifier = NativeIdleNotifier::for_current_host_with(shared.clone());
+        if notifier.has_input_signal() {
+            shared.set(UserActivitySetting::Never);
+            assert!(
+                notifier.idle_for() < AlwaysIdleNotifier::IDLE_FOR,
+                "a host that reads its input keeps its reading"
+            );
+            return;
+        }
+        shared.set(UserActivitySetting::Always);
+        assert_eq!(notifier.idle_for(), Duration::ZERO);
+        shared.set(UserActivitySetting::Never);
+        assert_eq!(notifier.idle_for(), AlwaysIdleNotifier::IDLE_FOR);
     }
 
     #[test]

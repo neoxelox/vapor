@@ -226,15 +226,22 @@ User-idle duration, polled on the throttle cadence.
 
 | OS | Source | Status |
 |---|---|---|
-| macOS | `CGEventSourceSecondsSinceLastEventType` on the HID system state | Shipped. Without a window-server session (SSH, CI agents) the notifier reports the headless always-idle reading, decided once at construction. |
-| Windows | `GetLastInputInfo` | Planned. Reports zero idle time today so idle boost stays off. |
-| Linux | `DISPLAY` / `WAYLAND_DISPLAY` presence | Shipped as far as it goes: a host without a graphical session is always idle (idle boost may run on a server or in a container); a desktop reports zero idle time so idle boost stays off while someone may be typing. |
+| macOS | `CGEventSourceSecondsSinceLastEventType` on the HID system state | Shipped. Without a window-server session (SSH, CI agents) the host gives no input signal, decided once at construction, and `userActivity` gives the reading. |
+| Windows | `GetLastInputInfo` | Planned. No input signal today: `userActivity` gives the reading, and `auto` reports zero idle time so idle boost stays off. |
+| Linux | `DISPLAY` / `WAYLAND_DISPLAY` presence | Shipped as far as it goes. No input signal, so `userActivity` gives the reading. With `auto`, a host without a graphical session is always idle (idle boost may run on a server or in a container), and a desktop reports zero idle time so idle boost stays off while someone may be typing. |
 | Linux (X11) | `XScreenSaverQueryInfo` | Planned. |
 | Linux (Wayland) | `org.freedesktop.ScreenSaver` / `ext-idle-notify-v1` | Planned. |
 | Headless | Always-idle | CLI and server default. |
 
-A CLI flag to force always-idle or never-idle is planned and not
-implemented.
+Where the host gives no input signal, the `userActivity` key of
+`vapor.json` decides: `always` reads zero idle time (a user at the
+device), `never` reads the always-idle time, and `auto` keeps the
+reading of the host above. The daemon shares the setting with the
+native notifier and the native metrics sampler through one
+`SharedUserActivity`, which a live change of the key sets, so the next
+reading follows it. The sampler's `user_active` is the same reading
+against the 30 s input window. A host that reads its input ignores the
+key. `docs/product/configuration.md` describes the key.
 
 ### `FilesystemCapabilities`
 

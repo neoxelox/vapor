@@ -26,6 +26,9 @@ pub enum ConfigError {
     Io(io::Error),
     Parse(String),
     UnknownKey(String),
+    /// A limit outside its range, in the words `vapor profiles set`
+    /// uses for it.
+    OutOfRange(String),
 }
 
 impl Display for ConfigError {
@@ -34,6 +37,7 @@ impl Display for ConfigError {
             Self::Io(error) => write!(f, "config I/O error: {error}"),
             Self::Parse(reason) => write!(f, "config parse error: {reason}"),
             Self::UnknownKey(key) => write!(f, "config key '{key}' is not recognized"),
+            Self::OutOfRange(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -95,21 +99,39 @@ pub fn apply_hint(key: &str, value: &str) -> String {
         hint.push('\n');
         hint.push_str(&warning);
     }
+    if key == constants::config::KEY_USER_ACTIVITY
+        && vapor_platform::NativeIdleNotifier::for_current_host().has_input_signal()
+    {
+        hint.push('\n');
+        hint.push_str(USER_ACTIVITY_HAS_NO_EFFECT);
+    }
     hint
 }
 
+/// What `config set userActivity` adds on a device that reads its
+/// keyboard and pointer, where the key changes nothing.
+const USER_ACTIVITY_HAS_NO_EFFECT: &str = "userActivity has no effect on this device: it reads \
+     its keyboard and pointer. It applies on a device with no such signal, such as a server.";
+
 /// What `config get` adds, on stderr, for a key that profiles set for
 /// themselves (the folders, the provider, the mode). The top-level
-/// value that stdout carries is then not the value of those profiles,
-/// and with no top-level value stdout is an empty line.
+/// value that stdout carries is then not the value of those profiles:
+/// it is the value of a profile that sets none, and with no such value
+/// stdout is an empty line.
 pub fn get_hint(path: &Path, key: &str) -> Option<String> {
     let with_their_own = profiles_with_their_own(path, key);
     if with_their_own.is_empty() {
         return None;
     }
+    let names = with_their_own.join(", ");
+    if with_their_own.len() == profile_entries(path).len() {
+        return Some(format!(
+            "no profile uses this value: each one sets its own {key} ({names}), and the value \
+             is for a profile that sets none. See them with: vapor profiles list"
+        ));
+    }
     Some(format!(
-        "{key} is set in the entry of each of these profiles: {}. See them with: vapor profiles list",
-        with_their_own.join(", ")
+        "{key} is set in the entry of each of these profiles: {names}. See them with: vapor profiles list"
     ))
 }
 
@@ -289,7 +311,7 @@ fn parse_value_for_key(key: &str, raw: &str) -> Result<Value, ConfigError> {
     use constants::config::{
         KEY_AUTO_LAUNCH, KEY_IDLE_BOOST, KEY_POST_IGNORE_RULES, KEY_PRE_IGNORE_RULES, KEY_PROFILES,
         KEY_PROVIDER, KEY_RESOURCE_LIMITS, KEY_SYNC_MODE, KEY_TIMELINE_LIMIT, KEY_TRASH,
-        KEY_USE_GITIGNORE, KEY_USE_VAPORIGNORE,
+        KEY_USE_GITIGNORE, KEY_USE_VAPORIGNORE, KEY_USER_ACTIVITY,
     };
     if matches!(
         key,
@@ -330,6 +352,9 @@ fn parse_value_for_key(key: &str, raw: &str) -> Result<Value, ConfigError> {
     }
     if key == KEY_SYNC_MODE {
         return parse_enum_value(key, raw, constants::sync_mode::ALL);
+    }
+    if key == KEY_USER_ACTIVITY {
+        return parse_enum_value(key, raw, constants::user_activity::ALL);
     }
     if matches!(key, KEY_PRE_IGNORE_RULES | KEY_POST_IGNORE_RULES) {
         return parse_json_value::<Vec<String>>(
@@ -382,6 +407,9 @@ fn parse_json_value<T: serde::de::DeserializeOwned>(
             "expected {shape} for '{key}', got '{raw}' ({error})"
         ))
     })?;
+    if let Some(refusal) = limit_out_of_range(key, &value) {
+        return Err(ConfigError::OutOfRange(refusal));
+    }
     serde_json::from_value::<T>(value.clone())
         .map_err(|error| ConfigError::Parse(format!("'{key}' is not {shape}: {error}")))?;
     let unknown = vapor_shared::config::unknown_nested_keys(key, &value);
@@ -392,6 +420,39 @@ fn parse_json_value<T: serde::de::DeserializeOwned>(
         )));
     }
     Ok(value)
+}
+
+/// The refusal of the first limit outside its range in a value written
+/// for `key`: a `resourceLimits` or `idleBoost` group, or the two groups
+/// of each entry of `profiles`. The ranges are the ones `vapor profiles
+/// set` refuses with, and the daemon clamps with.
+fn limit_out_of_range(key: &str, value: &Value) -> Option<String> {
+    use constants::config as keys;
+    use vapor_shared::config::{
+        NULL_FOLLOWS_THE_GLOBAL_VALUE, NULL_TAKES_THE_DEFAULT, group_limit_refusal,
+    };
+    match key {
+        keys::KEY_RESOURCE_LIMITS | keys::KEY_IDLE_BOOST => {
+            group_limit_refusal(key, key, value, NULL_TAKES_THE_DEFAULT)
+        }
+        keys::KEY_PROFILES => value
+            .as_array()?
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                [keys::KEY_RESOURCE_LIMITS, keys::KEY_IDLE_BOOST]
+                    .into_iter()
+                    .find_map(|group| {
+                        group_limit_refusal(
+                            group,
+                            &format!("{key}[{index}].{group}"),
+                            entry.get(group)?,
+                            NULL_FOLLOWS_THE_GLOBAL_VALUE,
+                        )
+                    })
+            }),
+        _ => None,
+    }
 }
 
 /// Enum-typed keys reject unknown values with the accepted list,
@@ -463,8 +524,8 @@ mod tests {
         assert_eq!(
             get_hint(&path, "syncMode").as_deref(),
             Some(
-                "syncMode is set in the entry of each of these profiles: default. \
-                 See them with: vapor profiles list"
+                "no profile uses this value: each one sets its own syncMode (default), and \
+                 the value is for a profile that sets none. See them with: vapor profiles list"
             )
         );
         assert_eq!(get_hint(&path, "timelineLimit"), None);
@@ -489,6 +550,13 @@ mod tests {
         let hint = set_hint(&path, "syncMode", "push-only");
         assert!(hint.contains("applies it within a few seconds"), "{hint}");
         assert!(hint.contains("Not changed: default."), "{hint}");
+        assert_eq!(
+            get_hint(&path, "syncMode").as_deref(),
+            Some(
+                "syncMode is set in the entry of each of these profiles: default. \
+                 See them with: vapor profiles list"
+            )
+        );
 
         // A key that no profile sets for itself.
         assert_eq!(
@@ -555,6 +623,163 @@ mod tests {
         assert!(error.to_string().contains("profiles"), "{error}");
         let error = set(&path, "idleBoost", r#"{"enabled": "yes"}"#).expect_err("wrong type");
         assert!(matches!(error, ConfigError::Parse(_)));
+    }
+
+    /// `config set` refuses each limit that `vapor profiles set`
+    /// refuses, from the same table and in the same words, and writes
+    /// nothing then: the daemon would clamp the value, and the file
+    /// would say one thing while the daemon does another.
+    #[test]
+    fn a_limit_outside_its_range_is_refused_and_nothing_is_written() {
+        use vapor_shared::config::{
+            NULL_FOLLOWS_THE_GLOBAL_VALUE, NULL_TAKES_THE_DEFAULT, limit_refusal,
+        };
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        set(&path, "resourceLimits", r#"{"cpuPercent": 10}"#).expect("a value in range");
+        let before = fs::read_to_string(&path).expect("file");
+        let percent = "a whole number from 1 to 100";
+        let ramp = "a whole number of seconds, 1 or more";
+        let cases = [
+            (
+                "resourceLimits.cpuPercent",
+                "0",
+                "resourceLimits.cpuPercent",
+                percent,
+                "0",
+            ),
+            (
+                "resourceLimits.cpuPercent",
+                "200",
+                "resourceLimits.cpuPercent",
+                percent,
+                "200",
+            ),
+            (
+                "resourceLimits.cpuPercent",
+                "lots",
+                "resourceLimits.cpuPercent",
+                percent,
+                "lots",
+            ),
+            (
+                "resourceLimits.concurrentTransfers",
+                "17",
+                "resourceLimits.concurrentTransfers",
+                "a whole number from 1 to 16",
+                "17",
+            ),
+            (
+                "idleBoost.rampUpSeconds",
+                "0",
+                "idleBoost.rampUpSeconds",
+                ramp,
+                "0",
+            ),
+            (
+                "idleBoost.headroomCpuPercent",
+                "-5",
+                "idleBoost.headroomCpuPercent",
+                percent,
+                "-5",
+            ),
+            (
+                "resourceLimits",
+                r#"{"memoryPercent": 0}"#,
+                "resourceLimits.memoryPercent",
+                percent,
+                "0",
+            ),
+        ];
+        for (key, value, name, takes, got) in cases {
+            let error = set(&path, key, value).expect_err(key);
+            assert_eq!(
+                error.to_string(),
+                limit_refusal(name, takes, NULL_TAKES_THE_DEFAULT, got),
+                "{key} {value}"
+            );
+        }
+        for (profiles, name, takes, got) in [
+            (
+                r#"[{"id": "work", "resourceLimits": {"cpuPercent": 200}}]"#,
+                "profiles[0].resourceLimits.cpuPercent",
+                percent,
+                "200",
+            ),
+            (
+                r#"[{"id": "home"}, {"id": "work", "idleBoost": {"rampUpSeconds": 0}}]"#,
+                "profiles[1].idleBoost.rampUpSeconds",
+                ramp,
+                "0",
+            ),
+        ] {
+            let error = set(&path, "profiles", profiles).expect_err(profiles);
+            assert_eq!(
+                error.to_string(),
+                limit_refusal(name, takes, NULL_FOLLOWS_THE_GLOBAL_VALUE, got)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&path).expect("file"),
+            before,
+            "a refused value writes nothing"
+        );
+
+        // The ends of a range are in it, and `null` still takes a field
+        // away.
+        set(&path, "resourceLimits.cpuPercent", "100").expect("the top of the range");
+        set(&path, "idleBoost.rampUpSeconds", "1").expect("the shortest ramp");
+        set(&path, "idleBoost.minIdleSeconds", "0").expect("no wait");
+        set(
+            &path,
+            "profiles",
+            r#"[{"id": "work", "resourceLimits": {"cpuPercent": 1, "memoryPercent": null}}]"#,
+        )
+        .expect("a profile limit in range");
+        set(&path, "resourceLimits.cpuPercent", "null").expect("unset");
+        assert_eq!(
+            get(&path, "resourceLimits.cpuPercent").expect("get"),
+            Some(constants::resource_limits::DEFAULT_CPU_PERCENT.to_string())
+        );
+    }
+
+    #[test]
+    fn user_activity_takes_its_three_values_and_applies_live() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        assert_eq!(
+            get(&path, "userActivity").expect("get"),
+            Some("auto".to_string())
+        );
+        for value in ["always", "never", "auto"] {
+            set(&path, "userActivity", value).expect(value);
+            assert_eq!(
+                get(&path, "userActivity").expect("get").as_deref(),
+                Some(value)
+            );
+        }
+        let error = set(&path, "userActivity", "sometimes").expect_err("unknown value");
+        assert_eq!(
+            error.to_string(),
+            "config parse error: expected one of [auto, always, never] for 'userActivity', \
+             got 'sometimes'"
+        );
+        assert_eq!(
+            get(&path, "userActivity").expect("get").as_deref(),
+            Some("auto")
+        );
+        let hint = apply_hint("userActivity", "always");
+        assert!(
+            hint.starts_with(
+                "userActivity saved; a running daemon applies it within a few seconds"
+            ),
+            "{hint}"
+        );
+        assert_eq!(
+            hint.contains(USER_ACTIVITY_HAS_NO_EFFECT),
+            vapor_platform::NativeIdleNotifier::for_current_host().has_input_signal(),
+            "the hint says when this device reads its own input: {hint}"
+        );
     }
 
     #[test]

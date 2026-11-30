@@ -512,7 +512,6 @@ fn read_document(config_path: &Path) -> Result<Map<String, Value>, ProfilesError
 
 fn plan(
     existing: &[ResolvedProfile],
-    top_provider: &str,
     request: &AddRequest,
 ) -> Result<PlannedProfile, ProfilesError> {
     let invalid = |reason: String| Err(ProfilesError::Invalid(reason));
@@ -533,10 +532,13 @@ fn plan(
     if existing.iter().any(|profile| profile.id == id) {
         return invalid(format!("a profile with the id '{id}' exists already"));
     }
+    // The entry gets the provider and the mode it is given, or the
+    // compiled defaults: a value at the top level is the default of an
+    // entry that sets none, and the entry that `add` writes sets both.
     let provider = request
         .provider
         .clone()
-        .unwrap_or_else(|| top_provider.to_string());
+        .unwrap_or_else(|| constants::provider::DEFAULT.to_string());
     let provider = known_provider(&provider)?;
     let mode_text = request
         .mode
@@ -697,7 +699,7 @@ fn plan_on_disk(config_path: &Path, request: &AddRequest) -> Result<PlanOnDisk, 
         return Err(ProfilesError::UnreadableConfig(problems.join("; ")));
     }
     let existing = vapor_daemon::profiles::resolve_profiles(&load.config);
-    let planned = plan(&existing, &load.config.provider, request)?;
+    let planned = plan(&existing, request)?;
     Ok(PlanOnDisk {
         planned,
         document,
@@ -765,7 +767,9 @@ fn write_profile(
 /// no list whose top-level roots name the implicit `default` profile
 /// gives a list with that profile in it: only an entry of the list can
 /// stand next to another profile, or carry a name or an `enabled` of
-/// its own.
+/// its own. The entry takes the roots, the provider, and the mode of
+/// that profile, and they leave the top level in the same write, so the
+/// entry is the one place that holds them.
 fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) -> Vec<Value> {
     use constants::config as keys;
     let mut list = match document.remove(keys::KEY_PROFILES) {
@@ -787,10 +791,18 @@ fn take_profile_list(document: &mut Map<String, Value>, config: &VaporConfig) ->
             implicit[keys::KEY_CLOUD_ROOT] = json!(cloud);
         }
         list.push(implicit);
-        // The roots belong to that profile now; left at the top level
-        // they would be inherited by every profile that sets none.
-        document.remove(keys::KEY_LOCAL_ROOT);
-        document.remove(keys::KEY_CLOUD_ROOT);
+        // They belong to that profile now. Left at the top level, the
+        // roots would be inherited by every profile that sets none, and
+        // a provider and a mode that no profile reads would stay in the
+        // file for `vapor config get` to print.
+        for key in [
+            keys::KEY_LOCAL_ROOT,
+            keys::KEY_CLOUD_ROOT,
+            keys::KEY_PROVIDER,
+            keys::KEY_SYNC_MODE,
+        ] {
+            document.remove(key);
+        }
     }
     list
 }
@@ -925,16 +937,6 @@ pub enum LimitField {
     BoostRampDownSeconds,
 }
 
-/// What a limit takes as its value.
-enum LimitValue {
-    /// A whole number between the two, both included.
-    Between(u64, u64),
-    /// A whole number of seconds, this many or more.
-    SecondsFrom(u64),
-    /// `on` or `off`.
-    Switch,
-}
-
 /// The value that takes a limit away from a profile, so that the
 /// profile follows the global value. `vapor config set` takes the same
 /// word for one field of a group.
@@ -980,31 +982,6 @@ impl LimitField {
         }
     }
 
-    fn takes(self) -> LimitValue {
-        use constants::resource_limits as limits;
-        match self {
-            Self::CpuPercent
-            | Self::MemoryPercent
-            | Self::BandwidthPercent
-            | Self::BoostCpuPercent
-            | Self::BoostMemoryPercent
-            | Self::BoostBandwidthPercent
-            | Self::BoostHeadroomCpuPercent => LimitValue::Between(
-                u64::from(limits::MIN_PERCENT),
-                u64::from(limits::MAX_PERCENT),
-            ),
-            Self::ConcurrentTransfers => LimitValue::Between(
-                limits::MIN_CONCURRENT_TRANSFERS as u64,
-                limits::MAX_CONCURRENT_TRANSFERS as u64,
-            ),
-            Self::BoostEnabled => LimitValue::Switch,
-            Self::BoostMinIdleSeconds => LimitValue::SecondsFrom(0),
-            Self::BoostRampUpSeconds | Self::BoostRampDownSeconds => {
-                LimitValue::SecondsFrom(constants::idle_boost::MIN_RAMP_SECONDS)
-            }
-        }
-    }
-
     /// The key as `vapor config` names it: `resourceLimits.cpuPercent`.
     pub fn dotted_key(self) -> String {
         let (group, key) = self.place();
@@ -1033,23 +1010,21 @@ impl LimitField {
     /// daemon would clamp it, and the file would then say one thing and
     /// the daemon do another.
     fn parse(self, raw: &str) -> Result<Option<Value>, ProfilesError> {
+        use vapor_shared::config::{LimitRange, NULL_FOLLOWS_THE_GLOBAL_VALUE, limit_refusal};
         let raw = raw.trim();
         if raw == FOLLOW_GLOBAL {
             return Ok(None);
         }
-        let number = raw.parse::<u64>().ok();
-        let (value, takes) = match self.takes() {
-            LimitValue::Between(least, most) => (
-                number
-                    .filter(|number| (least..=most).contains(number))
+        let (group, key) = self.place();
+        let (value, takes) = match LimitRange::of(group, key) {
+            Some(range) => (
+                raw.parse::<u64>()
+                    .ok()
+                    .filter(|number| range.contains(*number))
                     .map(Value::from),
-                format!("a whole number from {least} to {most}"),
+                range.describe(),
             ),
-            LimitValue::SecondsFrom(least) => (
-                number.filter(|number| *number >= least).map(Value::from),
-                format!("a whole number of seconds, {least} or more"),
-            ),
-            LimitValue::Switch => (
+            None => (
                 match raw {
                     "on" => Some(Value::Bool(true)),
                     "off" => Some(Value::Bool(false)),
@@ -1059,9 +1034,11 @@ impl LimitField {
             ),
         };
         value.map(Some).ok_or_else(|| {
-            ProfilesError::Invalid(format!(
-                "{} takes {takes}, or `{FOLLOW_GLOBAL}` to follow the global value; got '{raw}'",
-                self.flag()
+            ProfilesError::Invalid(limit_refusal(
+                &self.flag(),
+                &takes,
+                NULL_FOLLOWS_THE_GLOBAL_VALUE,
+                raw,
             ))
         })
     }
@@ -1827,9 +1804,128 @@ mod tests {
         );
         let document: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        assert!(
-            document.get("localRoot").is_none(),
-            "the first profile's roots moved into its entry"
+        for key in ["localRoot", "cloudRoot", "provider", "syncMode"] {
+            assert!(
+                document.get(key).is_none(),
+                "{key} moved into the entry of the first profile: {document}"
+            );
+        }
+        assert_eq!(document["profiles"][0]["provider"], "filesystem");
+        assert_eq!(document["profiles"][0]["syncMode"], "two-way");
+    }
+
+    /// The command that moves the first profile into the list takes its
+    /// provider and its mode with it: the entry is the one place that
+    /// holds them, the profile stays as it was, and `vapor config get`
+    /// says that no profile uses the value it prints.
+    #[test]
+    fn the_move_into_the_list_takes_the_provider_and_the_mode_out_of_the_top_level() {
+        let moves: [fn(&Path, &TempDir); 4] = [
+            |path, _| {
+                change(path, "default", &Change::Disable).expect("disable");
+            },
+            |path, _| {
+                change(path, "default", &Change::Rename("Home".to_string())).expect("rename");
+            },
+            |path, _| {
+                let limits = Settings {
+                    limits: vec![(LimitField::CpuPercent, "5".to_string())],
+                    ..Settings::default()
+                };
+                change(path, "default", &Change::Set(limits)).expect("set");
+            },
+            |path, temp| {
+                let second = AddRequest {
+                    id: Some("work".to_string()),
+                    ..request(temp, "work")
+                };
+                add(path, &storage(temp), &second, None, now()).expect("second add");
+            },
+        ];
+        for (index, move_into_the_list) in moves.into_iter().enumerate() {
+            let temp = TempDir::new().expect("temp");
+            let path = config_path(&temp);
+            let first = AddRequest {
+                mode: Some("push-only".to_string()),
+                ..request(&temp, "home")
+            };
+            add(&path, &storage(&temp), &first, None, now()).expect("first");
+            let before = vapor_daemon::profiles::resolve_profiles(
+                &vapor_shared::config::load_from(&path).config,
+            );
+
+            move_into_the_list(&path, &temp);
+
+            let document = document(&path);
+            for key in ["localRoot", "cloudRoot", "provider", "syncMode"] {
+                assert!(
+                    document.get(key).is_none(),
+                    "move {index}: {key} left the top level: {document}"
+                );
+            }
+            let entry = &document["profiles"][0];
+            assert_eq!(entry["provider"], "filesystem", "move {index}");
+            assert_eq!(entry["syncMode"], "push-only", "move {index}");
+            let after = vapor_daemon::profiles::resolve_profiles(
+                &vapor_shared::config::load_from(&path).config,
+            );
+            assert_eq!(
+                (&after[0].provider_kind, &after[0].scope),
+                (&before[0].provider_kind, &before[0].scope),
+                "move {index}: the profile syncs what it synced"
+            );
+            assert_eq!(
+                crate::commands::config::get(&path, "syncMode").expect("get"),
+                Some("two-way".to_string()),
+                "move {index}: the value of a profile that sets none"
+            );
+            let note = crate::commands::config::get_hint(&path, "syncMode").expect("a note");
+            assert!(
+                note.contains("no profile uses this value"),
+                "move {index}: {note}"
+            );
+        }
+    }
+
+    /// A value at the top level that a user wrote next to a list is the
+    /// default of an entry that sets none, and `add` leaves it. The
+    /// entry that `add` writes sets the provider it is given, or the
+    /// compiled default, as it does for the mode.
+    #[test]
+    fn a_top_level_value_written_by_hand_stays_and_add_takes_the_compiled_default() {
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        let home = request(&temp, "home");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "provider": "gdrive",
+                "syncMode": "pull-only",
+                "profiles": [{
+                    "id": "home",
+                    "provider": "filesystem",
+                    "localRoot": home.local,
+                    "cloudRoot": home.cloud,
+                }],
+            })
+            .to_string(),
+        )
+        .expect("seed");
+        let second = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&temp, "work")
+        };
+        let outcome = add(&path, &storage(&temp), &second, None, now()).expect("add");
+        assert_eq!(outcome.profile.provider, "filesystem");
+        assert_eq!(outcome.profile.sync_mode, "two-way");
+
+        let document = document(&path);
+        assert_eq!(document["provider"], "gdrive", "{document}");
+        assert_eq!(document["syncMode"], "pull-only", "{document}");
+        let listed = list(&path);
+        assert_eq!(
+            listed.profiles[0].sync_mode, "pull-only",
+            "the entry that sets no mode takes the one at the top level"
         );
     }
 

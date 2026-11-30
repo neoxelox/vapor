@@ -22,7 +22,7 @@
 
 use std::time::{Duration, Instant};
 
-use vapor_shared::config::{ResourceLimitsConfig, VaporConfig};
+use vapor_shared::config::{IdleBoostConfig, LimitRange, ResourceLimitsConfig, VaporConfig};
 use vapor_shared::{ThrottleInputs, ThrottleState, constants};
 
 use crate::logging;
@@ -48,21 +48,87 @@ pub struct EffectiveBudgetConfig {
 
 impl EffectiveBudgetConfig {
     /// Resolves the daemon-wide budget from the configuration: clamp
-    /// every percent into `1..=100` with a
-    /// classified warning, MIN-lower profile overrides, clamp boost
+    /// every field into its range (`vapor_shared::config::LimitRange`)
+    /// with a warning, MIN-lower profile overrides, clamp boost
     /// ceilings up to at least their base ceiling, and bound the
-    /// down-ramp by the up-ramp.
+    /// down-ramp by the up-ramp. Runs when the configuration is read,
+    /// at start and at a live change, so each warning is logged once
+    /// for each read.
     pub fn resolve(config: &VaporConfig) -> Self {
-        let mut limits = clamp_limits(&config.resource_limits, "top-level");
-        let mut boost = config.idle_boost.clone();
-        let mut boost_enabled = boost.enabled;
+        use constants::{config as keys, idle_boost as boost_keys, resource_limits as limit_keys};
+        const TOP_LEVEL: &str = "top-level";
+        let limit = |field: &str, value: u8, origin: &str| -> u8 {
+            clamped_percent(keys::KEY_RESOURCE_LIMITS, field, value, origin)
+        };
+        let boost_field = |field: &str, value: u8, origin: &str| -> u8 {
+            clamped_percent(keys::KEY_IDLE_BOOST, field, value, origin)
+        };
+        let boost_seconds = |field: &str, value: u64, origin: &str| -> u64 {
+            clamped(keys::KEY_IDLE_BOOST, field, value, origin)
+        };
+        let top_limits = &config.resource_limits;
+        let mut limits = ResourceLimitsConfig {
+            cpu_percent: limit(
+                limit_keys::KEY_CPU_PERCENT,
+                top_limits.cpu_percent,
+                TOP_LEVEL,
+            ),
+            memory_percent: limit(
+                limit_keys::KEY_MEMORY_PERCENT,
+                top_limits.memory_percent,
+                TOP_LEVEL,
+            ),
+            bandwidth_percent: limit(
+                limit_keys::KEY_BANDWIDTH_PERCENT,
+                top_limits.bandwidth_percent,
+                TOP_LEVEL,
+            ),
+            concurrent_transfers: top_limits.concurrent_transfers,
+        };
         let mut concurrent_transfers =
-            clamp_transfer_ceiling(config.resource_limits.concurrent_transfers, "top-level");
+            clamped_transfer_ceiling(top_limits.concurrent_transfers, TOP_LEVEL);
+        let top_boost = &config.idle_boost;
+        let mut boost = IdleBoostConfig {
+            enabled: top_boost.enabled,
+            min_idle_seconds: top_boost.min_idle_seconds,
+            cpu_percent: boost_field(
+                boost_keys::KEY_CPU_PERCENT,
+                top_boost.cpu_percent,
+                TOP_LEVEL,
+            ),
+            memory_percent: boost_field(
+                boost_keys::KEY_MEMORY_PERCENT,
+                top_boost.memory_percent,
+                TOP_LEVEL,
+            ),
+            bandwidth_percent: boost_field(
+                boost_keys::KEY_BANDWIDTH_PERCENT,
+                top_boost.bandwidth_percent,
+                TOP_LEVEL,
+            ),
+            headroom_cpu_percent: boost_field(
+                boost_keys::KEY_HEADROOM_CPU_PERCENT,
+                top_boost.headroom_cpu_percent,
+                TOP_LEVEL,
+            ),
+            ramp_up_seconds: boost_seconds(
+                boost_keys::KEY_RAMP_UP_SECONDS,
+                top_boost.ramp_up_seconds,
+                TOP_LEVEL,
+            ),
+            ramp_down_seconds: boost_seconds(
+                boost_keys::KEY_RAMP_DOWN_SECONDS,
+                top_boost.ramp_down_seconds,
+                TOP_LEVEL,
+            ),
+        };
+        let mut boost_enabled = boost.enabled;
 
         for profile in &config.profiles {
             if !profile.enabled.unwrap_or(true) {
                 continue;
             }
+            let origin = profile.id.as_str();
             // Only the values a profile names take part: a profile that
             // sets one ceiling must not drag the others down to defaults.
             if let Some(profile_limits) = &profile.resource_limits {
@@ -70,24 +136,24 @@ impl EffectiveBudgetConfig {
                     limits.cpu_percent =
                         limits
                             .cpu_percent
-                            .min(clamp_percent(cpu, "cpuPercent", &profile.id));
+                            .min(limit(limit_keys::KEY_CPU_PERCENT, cpu, origin));
                 }
                 if let Some(memory) = profile_limits.memory_percent {
-                    limits.memory_percent = limits.memory_percent.min(clamp_percent(
+                    limits.memory_percent = limits.memory_percent.min(limit(
+                        limit_keys::KEY_MEMORY_PERCENT,
                         memory,
-                        "memoryPercent",
-                        &profile.id,
+                        origin,
                     ));
                 }
                 if let Some(bandwidth) = profile_limits.bandwidth_percent {
-                    limits.bandwidth_percent = limits.bandwidth_percent.min(clamp_percent(
+                    limits.bandwidth_percent = limits.bandwidth_percent.min(limit(
+                        limit_keys::KEY_BANDWIDTH_PERCENT,
                         bandwidth,
-                        "bandwidthPercent",
-                        &profile.id,
+                        origin,
                     ));
                 }
                 if let Some(profile_ceiling) =
-                    clamp_transfer_ceiling(profile_limits.concurrent_transfers, &profile.id)
+                    clamped_transfer_ceiling(profile_limits.concurrent_transfers, origin)
                 {
                     // Ceilings are MIN-lowered like the percent limits: a
                     // profile can only tighten the daemon-wide value.
@@ -105,25 +171,49 @@ impl EffectiveBudgetConfig {
                     boost_enabled = false;
                 }
                 if let Some(value) = profile_boost.cpu_percent {
-                    boost.cpu_percent = boost.cpu_percent.min(value);
+                    boost.cpu_percent = boost.cpu_percent.min(boost_field(
+                        boost_keys::KEY_CPU_PERCENT,
+                        value,
+                        origin,
+                    ));
                 }
                 if let Some(value) = profile_boost.memory_percent {
-                    boost.memory_percent = boost.memory_percent.min(value);
+                    boost.memory_percent = boost.memory_percent.min(boost_field(
+                        boost_keys::KEY_MEMORY_PERCENT,
+                        value,
+                        origin,
+                    ));
                 }
                 if let Some(value) = profile_boost.bandwidth_percent {
-                    boost.bandwidth_percent = boost.bandwidth_percent.min(value);
+                    boost.bandwidth_percent = boost.bandwidth_percent.min(boost_field(
+                        boost_keys::KEY_BANDWIDTH_PERCENT,
+                        value,
+                        origin,
+                    ));
                 }
                 if let Some(value) = profile_boost.headroom_cpu_percent {
-                    boost.headroom_cpu_percent = boost.headroom_cpu_percent.min(value);
+                    boost.headroom_cpu_percent = boost.headroom_cpu_percent.min(boost_field(
+                        boost_keys::KEY_HEADROOM_CPU_PERCENT,
+                        value,
+                        origin,
+                    ));
                 }
                 if let Some(value) = profile_boost.min_idle_seconds {
                     boost.min_idle_seconds = boost.min_idle_seconds.max(value);
                 }
                 if let Some(value) = profile_boost.ramp_up_seconds {
-                    boost.ramp_up_seconds = boost.ramp_up_seconds.max(value);
+                    boost.ramp_up_seconds = boost.ramp_up_seconds.max(boost_seconds(
+                        boost_keys::KEY_RAMP_UP_SECONDS,
+                        value,
+                        origin,
+                    ));
                 }
                 if let Some(value) = profile_boost.ramp_down_seconds {
-                    boost.ramp_down_seconds = boost.ramp_down_seconds.min(value);
+                    boost.ramp_down_seconds = boost.ramp_down_seconds.min(boost_seconds(
+                        boost_keys::KEY_RAMP_DOWN_SECONDS,
+                        value,
+                        origin,
+                    ));
                 }
             }
         }
@@ -139,9 +229,8 @@ impl EffectiveBudgetConfig {
             "bandwidth",
         );
 
-        let shortest = constants::idle_boost::MIN_RAMP_SECONDS;
-        let ramp_up = Duration::from_secs(boost.ramp_up_seconds.max(shortest));
-        let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds.max(shortest));
+        let ramp_up = Duration::from_secs(boost.ramp_up_seconds);
+        let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds);
         if ramp_down > ramp_up {
             logging::warning(
                 "idleBoost.rampDownSeconds exceeds rampUpSeconds; clamping so activity resumption stays non-invasive",
@@ -157,83 +246,53 @@ impl EffectiveBudgetConfig {
             concurrent_transfers,
             boost_enabled,
             min_idle: Duration::from_secs(boost.min_idle_seconds),
-            boost_cpu_percent: boost_cpu.clamp(1, 100),
-            boost_memory_percent: boost_memory.clamp(1, 100),
-            boost_bandwidth_percent: boost_bandwidth.clamp(1, 100),
-            headroom_cpu_percent: boost.headroom_cpu_percent.clamp(1, 100),
+            boost_cpu_percent: boost_cpu,
+            boost_memory_percent: boost_memory,
+            boost_bandwidth_percent: boost_bandwidth,
+            headroom_cpu_percent: boost.headroom_cpu_percent,
             ramp_up,
             ramp_down,
         }
     }
 }
 
-/// Clamps a configured transfer-concurrency ceiling into the accepted
-/// range with a logged warning; `None` passes through (automatic).
-fn clamp_transfer_ceiling(configured: Option<u8>, source: &str) -> Option<usize> {
-    let configured = configured? as usize;
-    let clamped = configured.clamp(
-        constants::resource_limits::MIN_CONCURRENT_TRANSFERS,
-        constants::resource_limits::MAX_CONCURRENT_TRANSFERS,
-    );
-    if clamped != configured {
+/// `value` of `group.field` inside its range, with a warning when the
+/// file holds a value outside it. Only an edit by hand writes one: the
+/// commands refuse it.
+fn clamped(group: &str, field: &str, value: u64, origin: &str) -> u64 {
+    let Some(range) = LimitRange::of(group, field) else {
+        return value;
+    };
+    let effective = range.clamp(value);
+    if effective != value {
         logging::warning(
-            "Clamped resourceLimits.concurrentTransfers into the accepted range",
-            &[
-                ("source", source.to_string()),
-                ("configured", configured.to_string()),
-                ("effective", clamped.to_string()),
-            ],
-        );
-    }
-    Some(clamped)
-}
-
-fn clamp_percent(value: u8, key: &str, origin: &str) -> u8 {
-    let clamped = value.clamp(
-        constants::resource_limits::MIN_PERCENT,
-        constants::resource_limits::MAX_PERCENT,
-    );
-    if clamped != value {
-        logging::warning(
-            "resourceLimits value out of range; clamped",
+            "A limit in vapor.json is outside its range; using the nearest value inside it",
             &[
                 ("origin", origin.to_string()),
-                ("key", key.to_string()),
+                ("key", format!("{group}.{field}")),
                 ("configured", value.to_string()),
-                ("effective", clamped.to_string()),
+                ("effective", effective.to_string()),
             ],
         );
     }
-    clamped
+    effective
 }
 
-fn clamp_limits(limits: &ResourceLimitsConfig, origin: &str) -> ResourceLimitsConfig {
-    let clamp = |value: u8, key: &str| -> u8 {
-        let clamped = value.clamp(
-            constants::resource_limits::MIN_PERCENT,
-            constants::resource_limits::MAX_PERCENT,
-        );
-        if clamped != value {
-            logging::warning(
-                "resourceLimits value out of range; clamped",
-                &[
-                    ("origin", origin.to_string()),
-                    ("key", key.to_string()),
-                    ("configured", value.to_string()),
-                    ("clamped", clamped.to_string()),
-                ],
-            );
-        }
-        clamped
-    };
-    ResourceLimitsConfig {
-        cpu_percent: clamp(limits.cpu_percent, "cpuPercent"),
-        memory_percent: clamp(limits.memory_percent, "memoryPercent"),
-        bandwidth_percent: clamp(limits.bandwidth_percent, "bandwidthPercent"),
-        // Clamped separately (`clamp_transfer_ceiling`); passed through
-        // here so callers holding the clamped struct keep the raw value.
-        concurrent_transfers: limits.concurrent_transfers,
-    }
+fn clamped_percent(group: &str, field: &str, value: u8, origin: &str) -> u8 {
+    u8::try_from(clamped(group, field, u64::from(value), origin)).unwrap_or(u8::MAX)
+}
+
+/// A configured transfer-concurrency ceiling inside its range; `None`
+/// passes through (automatic).
+fn clamped_transfer_ceiling(configured: Option<u8>, origin: &str) -> Option<usize> {
+    let configured = u64::from(configured?);
+    let effective = clamped(
+        constants::config::KEY_RESOURCE_LIMITS,
+        constants::resource_limits::KEY_CONCURRENT_TRANSFERS,
+        configured,
+        origin,
+    );
+    Some(usize::try_from(effective).unwrap_or(usize::MAX))
 }
 
 fn ensure_boost_at_least(boost: u8, base: u8, resource: &str) -> u8 {
@@ -590,6 +649,46 @@ mod tests {
         let resolved = EffectiveBudgetConfig::resolve(&config);
         assert_eq!(resolved.cpu_percent, 1);
         assert_eq!(resolved.bandwidth_percent, 100);
+    }
+
+    /// A hand edit can write a value outside the range that the commands
+    /// refuse; the daemon takes the nearest value inside the same range,
+    /// for every limit, at the top level and in a profile.
+    #[test]
+    fn every_limit_outside_its_range_is_clamped_by_the_shared_table() {
+        let mut config = VaporConfig::default();
+        config.resource_limits.concurrent_transfers = Some(40);
+        config.idle_boost.cpu_percent = 200;
+        config.idle_boost.headroom_cpu_percent = 0;
+        config.idle_boost.ramp_up_seconds = 0;
+        config.idle_boost.ramp_down_seconds = 0;
+        let resolved = EffectiveBudgetConfig::resolve(&config);
+        assert_eq!(resolved.concurrent_transfers, Some(16));
+        assert_eq!(resolved.boost_cpu_percent, 100);
+        assert_eq!(resolved.headroom_cpu_percent, 1);
+        assert_eq!(resolved.ramp_up, Duration::from_secs(1));
+        assert_eq!(resolved.ramp_down, Duration::from_secs(1));
+
+        config.profiles = vec![ProfileConfig {
+            id: "work".to_string(),
+            resource_limits: Some(vapor_shared::config::ResourceLimitsOverride {
+                cpu_percent: Some(0),
+                concurrent_transfers: Some(0),
+                ..Default::default()
+            }),
+            idle_boost: Some(vapor_shared::config::IdleBoostOverride {
+                memory_percent: Some(0),
+                ..Default::default()
+            }),
+            ..ProfileConfig::default()
+        }];
+        let resolved = EffectiveBudgetConfig::resolve(&config);
+        assert_eq!(resolved.cpu_percent, 1);
+        assert_eq!(resolved.concurrent_transfers, Some(1));
+        assert_eq!(
+            resolved.boost_memory_percent, resolved.memory_percent,
+            "a boost ceiling below its base counts as the base"
+        );
     }
 
     #[test]

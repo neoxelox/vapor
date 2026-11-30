@@ -115,6 +115,16 @@ decision waits; the sign-in notice has a Sign In button.
       waits), then give the app the wait of the CLI. With several
       profiles on hold the waits add up today, one after the other.
       Found by the review of the pull request, 2026-11-24.
+- [ ] M3-22 The provider label after the first profile moved into
+      the `profiles` list. The command that moves it (`vapor profiles
+      add` of a second profile, or `disable`, `rename`, `set` of the
+      first one) takes the top-level `provider` out of `vapor.json`,
+      and the entry holds it. The app reads only the top-level key
+      (`VaporConfiguration.providerKind`), so it then shows the
+      default, "Filesystem", also for a Google Drive profile. Fix: when
+      the top-level key is absent, take the `provider` of the first
+      enabled entry of `profiles`, with a logic test of the view model.
+      Found with the move of the profile keys, 2026-11-30.
 - [ ] M3-19 "Start Vapor at login" set to off stops sync at once. On
       macOS the removal of a launchd job ends its process, so the
       toggle stops the daemon while the app stays open, and
