@@ -2983,27 +2983,33 @@ impl DaemonRuntime {
     }
 
     /// Keeps what the last probe of the cloud root said of the secret
-    /// store. While the profile waits for a sign-in, the run reason
-    /// follows it: a store that cannot be asked says how to make it
-    /// answer, and a store that answers again leaves the ask for a
-    /// sign-in.
+    /// store. A store that cannot be asked says how to make it answer,
+    /// and one that answers again leaves the ask for a sign-in. The
+    /// caller shows the reason once the outcome is applied, so a hold
+    /// that the outcome ends never shows it.
     fn note_store_answer(&mut self, outcome: &CloudRootOutcome) {
-        let unavailable = match outcome {
+        self.store_unavailable = match outcome {
             CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
             _ => None,
         };
-        if unavailable != self.store_unavailable {
-            self.store_unavailable = unavailable;
-            if self.sign_in_hold {
-                self.restore_run_state_after_root_recovery("cloud root checked");
-            }
-        }
     }
 
-    /// Holds the profile because the provider refused the sign-in (an
-    /// expired or revoked token, no token at all). Admission and the
-    /// changes poll stop; the root check keeps probing, and the first
-    /// probe that gets through releases the hold.
+    /// Shows the sign-in reason while the profile waits for a sign-in.
+    /// A pause stays a pause, and a reason that is shown already is not
+    /// written again, so each check of the root can call it.
+    fn show_sign_in_reason(&mut self) {
+        let Some(reason) = self.sign_in_reason() else {
+            return;
+        };
+        let shown = self.app.snapshot();
+        if shown.run_state == RunState::Paused
+            || (shown.run_state == RunState::Error && shown.reason == reason)
+        {
+            return;
+        }
+        self.app.set_run_state(RunState::Error, reason);
+    }
+
     /// The cloud had no room for an upload. The first time, the user is
     /// told (a WARNING, the timeline, the run reason); each later
     /// failure only keeps the state alive.
@@ -3064,11 +3070,20 @@ impl DaemonRuntime {
         self.restore_run_state_after_root_recovery("the cloud has room again");
     }
 
+    /// Holds the profile because the provider refused the sign-in (an
+    /// expired or revoked token, no token at all). Admission and the
+    /// changes poll stop; the root check keeps probing, and the first
+    /// probe that gets through releases the hold.
     fn mark_sign_in_required(&mut self, message: &str, now: SystemTime) {
         if self.sign_in_hold {
             return;
         }
         self.sign_in_hold = true;
+        // A refusal is newer than what an earlier check of the root said
+        // of the store: the store answered, or the cloud refused the
+        // tokens in memory. The next check says again if it cannot be
+        // asked.
+        self.store_unavailable = None;
         // The sign-in that comes next can be for another account, where
         // the path names another folder: the probe after it has the
         // provider take the root again. A probe on its way read the
@@ -3087,11 +3102,7 @@ impl DaemonRuntime {
                 ("error", message.to_string()),
             ],
         );
-        if self.app.snapshot().run_state != RunState::Paused
-            && let Some(reason) = self.sign_in_reason()
-        {
-            self.app.set_run_state(RunState::Error, reason);
-        }
+        self.show_sign_in_reason();
         if let Some(timeline) = &self.timeline {
             timeline.push(
                 constants::timeline::KIND_SIGN_IN,
@@ -3400,15 +3411,20 @@ impl DaemonRuntime {
             _ => None,
         };
         self.note_store_answer(&outcome);
-        // A probe that read the root got through with the sign-in.
+        // A probe that read the root got through with the sign-in. The
+        // run state is derived again, because a hold of the root that
+        // is on already does not set it. A pause stays: the end of the
+        // pause derives it.
         if matches!(
             outcome,
             CloudRootOutcome::Missing
                 | CloudRootOutcome::Replaced { .. }
                 | CloudRootOutcome::Answered { .. }
                 | CloudRootOutcome::NewPlaceIsFree
-        ) {
-            self.release_sign_in_hold(now);
+        ) && self.release_sign_in_hold(now)
+            && self.app.snapshot().run_state != RunState::Paused
+        {
+            self.restore_run_state_after_root_recovery("signed in again");
         }
         match outcome {
             CloudRootOutcome::Answered { identity } => match answer {
@@ -3563,6 +3579,8 @@ impl DaemonRuntime {
                 self.mark_sign_in_required(&message, now);
             }
         }
+        // At each check: one that ended early shows it at the next.
+        self.show_sign_in_reason();
         Ok(())
     }
 
@@ -4503,6 +4521,7 @@ impl DaemonRuntime {
                     self.mark_cloud_root_unavailable("the cloud root changed", now);
                 }
             }
+            self.show_sign_in_reason();
         }
         Ok(())
     }
@@ -9073,6 +9092,162 @@ mod tests {
         assert!(
             sign_in_lines.is_empty(),
             "the wait went on, so nothing about the sign-in changed: {sign_in_lines:?}"
+        );
+    }
+
+    /// A check of the root found the store locked while nothing waited
+    /// for a sign-in. A refusal that comes later, from a poll or a
+    /// transfer, asks for the sign-in: the store answered since.
+    #[test]
+    fn a_refusal_after_a_locked_store_asks_for_the_sign_in() {
+        let (mut fixture, _signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        assert!(!fixture.runtime.sign_in_required());
+        fixture
+            .runtime
+            .note_store_answer(&CloudRootOutcome::StoreUnavailable(
+                "the sign-in of profile 'default' cannot be read now: \
+                 the login keychain is locked"
+                    .to_string(),
+            ));
+        fixture.runtime.mark_sign_in_required(
+            "authorization is no longer valid (invalid_grant)",
+            timestamp_ms(fixture.now_ms),
+        );
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("Vapor needs to sign in"), "{reason}");
+    }
+
+    /// A sign-in given while the profile waits for its missing cloud
+    /// root ends the ask for a sign-in: the run reason is the wait for
+    /// the root again.
+    #[test]
+    fn a_sign_in_while_the_cloud_root_is_missing_shows_the_wait_for_the_root() {
+        use crate::root_identity::RootSide;
+        let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Cloud).is_some()
+        }));
+
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.sign_in_required()));
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("Vapor needs to sign in"), "{reason}");
+
+        // The user signs in. The root is still missing.
+        signed_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| !fixture.runtime.sign_in_required()));
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(
+            reason.contains("is missing"),
+            "the wait for the root shows again: {reason}"
+        );
+    }
+
+    /// The same sign-in, given while the user paused: the pause stays,
+    /// and the end of the pause shows the wait for the root.
+    #[test]
+    fn a_sign_in_while_the_cloud_root_is_missing_keeps_a_pause() {
+        use crate::root_identity::RootSide;
+        let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Cloud).is_some()
+        }));
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.sign_in_required()));
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.app().snapshot().run_state == RunState::Paused
+        }));
+
+        // The user signs in. The root is still missing.
+        signed_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| !fixture.runtime.sign_in_required()));
+        let snapshot = fixture.runtime.app().snapshot().clone();
+        assert_eq!(snapshot.run_state, RunState::Paused, "{}", snapshot.reason);
+
+        control.request_resume();
+        fixture.tick(1_000);
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("is missing"), "{reason}");
+    }
+
+    /// The check of a root that is ready. A profile that lost its
+    /// sign-in while it ran waits on while its store cannot be asked,
+    /// and the run reason follows the store. A pause stays a pause.
+    #[test]
+    fn a_store_that_cannot_be_asked_while_the_root_is_ready_keeps_the_wait_and_the_pause() {
+        use crate::root_identity::RootSide;
+        const UNREADABLE: &str = "the sign-in of profile 'default' cannot be read now: \
+             the login keychain is locked";
+        let signed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root_calls = Arc::new(RootCalls::default());
+        let (switch, calls) = (signed_out.clone(), root_calls.clone());
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: switch,
+                    downloads_fail: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: Arc::default(),
+                    listings_held: Arc::default(),
+                    root_calls: calls,
+                })
+            },
+        );
+        fixture.tick(6_000);
+        let lock = |message: Option<&str>| {
+            *root_calls.store_away.lock().expect("store") = message.map(str::to_string);
+        };
+        let reason =
+            |fixture: &BidirectionalFixture| fixture.runtime.app().snapshot().reason.clone();
+
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.sign_in_required()));
+        lock(Some(UNREADABLE));
+        assert!(
+            fixture.tick_until(1_000, |fixture| reason(fixture) == UNREADABLE),
+            "the reason says how to make the store answer: {}",
+            reason(&fixture)
+        );
+        assert!(fixture.runtime.sign_in_required());
+        lock(None);
+        assert!(
+            fixture.tick_until(1_000, |fixture| reason(fixture)
+                .contains("Vapor needs to sign in")),
+            "the ask for a sign-in is back: {}",
+            reason(&fixture)
+        );
+
+        // The local root goes away, and the user pauses. The keychain
+        // locks again.
+        std::fs::remove_dir_all(&fixture.watch_root).expect("remove the local root");
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Local).is_some()
+        }));
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.app().snapshot().run_state == RunState::Paused
+        }));
+        lock(Some(UNREADABLE));
+        for _ in 0..40 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Paused,
+            "{}",
+            reason(&fixture)
         );
     }
 
