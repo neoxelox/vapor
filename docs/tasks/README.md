@@ -194,6 +194,9 @@ build, by what a user loses:
   saved under a folder whose capitals changed in the cloud goes to the
   trash or makes a second cloud folder), E-136 (both sides change the
   capitals of a folder while an upload runs under it).
+- A folder that is renamed on this device while a file in it
+  downloads: `core.md` E-137 (the folder ends in two parts on both
+  sides, and the file comes down two times).
 
 ### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
 
