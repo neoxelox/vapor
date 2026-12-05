@@ -186,7 +186,28 @@ pub fn open_store(access: SecretAccess) -> Result<Box<dyn SecretStore>, SecretSt
         CommandSecretStore::from_environment(),
         access,
         vapor_shared::runtime_paths::secrets_scope(),
+        COMMANDS_HAVE_A_TIME_LIMIT
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| {
+                std::time::Duration::from_secs(
+                    vapor_shared::constants::secrets::COMMAND_TIME_LIMIT_SECONDS,
+                )
+            }),
     )
+}
+
+/// Whether a program that `VAPOR_SECRETS_COMMAND` names gets a time
+/// limit in this process. The daemon sets it at its start; a CLI never
+/// does, also when it opens the store as the daemon does.
+static COMMANDS_HAVE_A_TIME_LIMIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// For the daemon, at its start: from then on a program that
+/// `VAPOR_SECRETS_COMMAND` names gets
+/// [`COMMAND_TIME_LIMIT_SECONDS`](vapor_shared::constants::secrets::COMMAND_TIME_LIMIT_SECONDS)
+/// for each answer. No person is there to answer it or to stop it.
+pub fn limit_secret_commands() {
+    COMMANDS_HAVE_A_TIME_LIMIT.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// [`open_store`] with what it reads from the process in hand.
@@ -201,6 +222,7 @@ fn open_store_from(
     command: Option<CommandSecretStore>,
     access: SecretAccess,
     scope: Option<String>,
+    limit: Option<std::time::Duration>,
 ) -> Result<Box<dyn SecretStore>, SecretStoreError> {
     fn scoped<S: SecretStore + 'static>(store: S, scope: Option<String>) -> Box<dyn SecretStore> {
         match scope {
@@ -209,13 +231,9 @@ fn open_store_from(
         }
     }
     if let Some(command) = command {
-        // The daemon gives the program a time limit, and a person at
-        // the CLI gives it none: they answer the program or stop it.
-        let command = match access {
-            SecretAccess::Background => command.with_time_limit(std::time::Duration::from_secs(
-                vapor_shared::constants::secrets::COMMAND_TIME_LIMIT_SECONDS,
-            )),
-            SecretAccess::Interactive => command,
+        let command = match limit {
+            Some(limit) => command.with_time_limit(limit),
+            None => command,
         };
         return Ok(scoped(command, scope));
     }
@@ -469,13 +487,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_named_command_is_the_store_and_the_store_of_the_os_is_not_used() {
-        for access in [SecretAccess::Background, SecretAccess::Interactive] {
+        // The daemon calls the program with a time limit, and a CLI
+        // with none: the contract holds both ways.
+        let limit = Some(std::time::Duration::from_secs(30));
+        for (access, limit) in [
+            (SecretAccess::Background, limit),
+            (SecretAccess::Interactive, None),
+        ] {
             let temp = tempfile::TempDir::new().expect("temp");
             let command = command::tests::file_backed_command(temp.path());
             let store = open_store_from(
                 CommandSecretStore::named_by(Some(&command)),
                 access,
                 Some("dir-0123456789abcdef".to_string()),
+                limit,
             )
             .expect("a store");
             assert_eq!(
@@ -508,6 +533,7 @@ mod tests {
         let store = open_store_from(
             CommandSecretStore::named_by(Some("/nonexistent/vapor-keeper")),
             SecretAccess::Background,
+            None,
             None,
         )
         .expect("the store is the command, working or not");

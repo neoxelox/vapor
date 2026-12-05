@@ -67,6 +67,8 @@ impl From<DaemonRuntimeError> for BootstrapError {
 /// signal arrives (or the runtime fails terminally).
 pub fn run_daemon() -> Result<(), BootstrapError> {
     install_shutdown_signal_handlers();
+    // No person is at the daemon to answer a secret program that waits.
+    vapor_platform::secrets::limit_secret_commands();
 
     // Exactly one daemon per vapor_dir: a second instance would race the
     // first on the durable queue and steal its IPC socket.

@@ -208,10 +208,13 @@ keeps the login keychain and a Linux desktop the Secret Service.
   says that it cannot tell whether the profile is signed in. The
   daemon never uses the store of the OS in its place.
 - The daemon gives the program 30 seconds for one answer. Then it ends
-  the program and every process that the program started, logs one
-  WARNING that names the store and the limit, and the profile waits
-  as for a program that fails. The CLI has no limit: a person is there
-  to answer the program or to stop it.
+  the program and every process of its process group, and the call
+  fails as for a program that fails: a profile that holds its tokens
+  in memory goes on with them, and one that needs the store waits. The
+  daemon logs one WARNING that names the store and the limit, and logs
+  it again only after the program answered. A CLI command has no
+  limit, `vapor init` included: a person is there to answer the
+  program or to stop it.
 - The store in use is never hidden. The daemon logs it at each start
   (`Sign-ins are kept in this store`), and the `secret-store` row of
   `vapor doctor` shows it. Both name the file name of the program and

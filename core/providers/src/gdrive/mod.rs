@@ -253,7 +253,11 @@ impl TokenManager {
         if look.due.is_some_and(|due| now < due) {
             return Ok(Some(tokens));
         }
-        match self.secrets.get(&self.config.token_secret_name()) {
+        let answer = self.secrets.get(&self.config.token_secret_name());
+        // The next look counts from the answer. A store that took its
+        // whole time limit to fail is not asked again at once.
+        let answered = std::time::Instant::now();
+        match answer {
             Err(vapor_platform::SecretStoreError::NotFound(_)) => match look.missing_since {
                 // The store said so before, and says so still: the user
                 // signed this profile out.
@@ -273,7 +277,7 @@ impl TokenManager {
                 }
             },
             Ok(raw) => {
-                look.due = Some(now + look.check);
+                look.due = Some(answered + look.check);
                 look.missing_since = None;
                 match serde_json::from_str::<StoredTokens>(&raw) {
                     // Another sign-in: the next read takes it.
@@ -288,7 +292,7 @@ impl TokenManager {
             // The store did not answer (a locked keychain). It did not
             // say that the sign-in is gone.
             Err(_) => {
-                look.due = Some(now + look.check);
+                look.due = Some(answered + look.check);
                 Ok(Some(tokens))
             }
         }

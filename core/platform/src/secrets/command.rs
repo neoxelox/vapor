@@ -16,6 +16,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,9 @@ pub struct CommandSecretStore {
     /// How long one call may take. `None` when a person is at the
     /// process, who can answer the program or stop it.
     limit: Option<Duration>,
+    /// Whether the last call ran out of time: the warning is logged one
+    /// time for each spell of a program that does not answer.
+    out_of_time: AtomicBool,
 }
 
 impl CommandSecretStore {
@@ -66,6 +70,7 @@ impl CommandSecretStore {
         Self {
             command: command.to_string(),
             limit: None,
+            out_of_time: AtomicBool::new(false),
         }
     }
 
@@ -147,45 +152,53 @@ impl CommandSecretStore {
         };
         let stdout = read_on_a_thread(child.stdout.take());
         let stderr = read_on_a_thread(child.stderr.take());
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(backend)? {
-                break Some(status);
+        // The program is not reaped until the end: until then its pid
+        // and the id of its group are its own.
+        let mut ended = false;
+        while !ended && Instant::now() < deadline {
+            ended = has_ended(&mut child).map_err(backend)?;
+            if !ended {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        }
         let left = || deadline.saturating_duration_since(Instant::now());
-        let answered = status.and_then(|status| {
-            let stdout = stdout.recv_timeout(left()).ok()?;
-            let stderr = stderr.recv_timeout(left()).ok()?;
-            let written = written.recv_timeout(left()).ok()?;
-            Some((
+        let answered = ended
+            .then(|| {
+                let stdout = stdout.recv_timeout(left()).ok()?;
+                let stderr = stderr.recv_timeout(left()).ok()?;
+                let written = written.recv_timeout(left()).ok()?;
+                Some((stdout, stderr, written))
+            })
+            .flatten();
+        if let Some((stdout, stderr, written)) = answered {
+            let status = child.wait().map_err(backend)?;
+            self.out_of_time.store(false, Ordering::Relaxed);
+            return with_the_input(
                 Output {
                     status,
                     stdout,
                     stderr,
                 },
                 written,
-            ))
-        });
-        if let Some((output, written)) = answered {
-            return with_the_input(output, written);
+            );
         }
+        // The program ended and a process of its group still holds a
+        // pipe, or it did not end: the whole group ends.
         end_the_group(&mut child);
-        LOGGER.warning(
-            "The secret store did not answer in time. Vapor ended the program, and the profile \
-             waits until the store answers",
-            &[
-                ("store", self.describe()),
-                (
-                    "verb",
-                    args.first().copied().unwrap_or_default().to_string(),
-                ),
-                ("limit_seconds", limit.as_secs().to_string()),
-            ],
-        );
+        if !self.out_of_time.swap(true, Ordering::Relaxed) {
+            LOGGER.warning(
+                "The secret store did not answer in time. Vapor ended the program, and asks \
+                 again later; this is logged again only after the store answered",
+                &[
+                    ("store", self.describe()),
+                    (
+                        "verb",
+                        args.first().copied().unwrap_or_default().to_string(),
+                    ),
+                    ("limit_seconds", limit.as_secs().to_string()),
+                ],
+            );
+        }
         Err(backend(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!(
@@ -240,14 +253,41 @@ fn read_on_a_thread(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<
     })
 }
 
-/// Ends the program and every process of its group.
+/// Whether the program has ended, without reaping it: a process that is
+/// not reaped keeps its pid, so the id of its group cannot name another
+/// process when [`end_the_group`] runs.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn has_ended(child: &mut Child) -> std::io::Result<bool> {
+    let id = libc::id_t::from(child.id());
+    // SAFETY: `info` is a zeroed `siginfo_t` that lives through the
+    // call, and `waitid` writes into it only. `WNOWAIT` leaves the
+    // program unreaped for `Child::wait`. With `WNOHANG` and no change
+    // of state, the pid that `waitid` leaves in `info` is 0.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, id, &mut info, options) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.si_pid() != 0)
+    }
+}
+
+#[cfg(not(unix))]
+fn has_ended(child: &mut Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+/// Ends the program and every process of its group, then reaps it.
 #[allow(unsafe_code)]
 fn end_the_group(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` takes a process group id and a signal number
-        // and touches no memory of this process. The group is the one
-        // that the program leads (`process_group(0)` at its start).
+        // and touches no memory of this process. The program leads the
+        // group (`process_group(0)` at its start), and it is not reaped
+        // yet, so the id names its group and no other.
         unsafe {
             libc::killpg(group, libc::SIGKILL);
         }
@@ -461,7 +501,7 @@ pub(super) mod tests {
             &temp.path().join("hangs.sh"),
             &format!("sleep 30 &\necho $! > \"{}\"\nwait", started.display()),
         ))
-        .with_time_limit(Duration::from_secs(1));
+        .with_time_limit(Duration::from_secs(3));
         let begun = Instant::now();
         let error = store
             .get("auth.default.gdrive.token")
@@ -471,7 +511,7 @@ pub(super) mod tests {
             "a program that does not answer is not a missing secret: {error}"
         );
         assert!(
-            error.to_string().contains("did not answer within 1 s"),
+            error.to_string().contains("did not answer within 3 s"),
             "{error}"
         );
         assert!(
@@ -479,12 +519,50 @@ pub(super) mod tests {
             "the call waited for the program"
         );
 
-        // The process that the program started is gone too: a bounded
-        // wait, because the end of a killed process is not instant.
-        let started = std::fs::read_to_string(&started).expect("the pid of the sleep");
+        assert!(
+            has_ended_within_seconds(&started, 5),
+            "the process that the program started still runs"
+        );
+    }
+
+    /// A program that answers and ends, and leaves a process of its
+    /// group with its output: the answer never completes, so the call
+    /// runs out of time, and that process ends too.
+    #[test]
+    fn a_process_that_holds_the_answer_after_the_program_ended_is_ended() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let started = temp.path().join("started.pid");
+        let store = CommandSecretStore::with_command(&shell_script(
+            &temp.path().join("leaves.sh"),
+            &format!(
+                "sleep 30 &\necho $! > \"{}\"\necho the-value",
+                started.display()
+            ),
+        ))
+        .with_time_limit(Duration::from_secs(3));
+        let error = store
+            .get("auth.default.gdrive.token")
+            .expect_err("the answer never ends");
+        assert!(matches!(error, SecretStoreError::Unavailable(_)), "{error}");
+        assert!(
+            has_ended_within_seconds(&started, 5),
+            "the process that held the answer still runs"
+        );
+    }
+
+    /// Whether the process whose pid is in the file `pid_file` ends
+    /// within `seconds`: a bounded wait, because the end of a killed
+    /// process is not instant.
+    fn has_ended_within_seconds(pid_file: &Path, seconds: u64) -> bool {
+        let pid = std::fs::read_to_string(pid_file).expect("the pid of the process");
+        let pid: u32 = pid
+            .trim()
+            .parse()
+            .expect("the program wrote the pid before the limit");
+        let pid = pid.to_string();
         let gone = || {
             Command::new("ps")
-                .args(["-o", "stat=", "-p", started.trim()])
+                .args(["-o", "stat=", "-p", &pid])
                 .output()
                 .map(|output| {
                     let state = String::from_utf8_lossy(&output.stdout);
@@ -492,11 +570,11 @@ pub(super) mod tests {
                 })
                 .unwrap_or(false)
         };
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(seconds);
         while !gone() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(gone(), "the process that the program started still runs");
+        gone()
     }
 
     #[test]
