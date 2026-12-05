@@ -385,9 +385,20 @@ suite uses them. Its `README.md` says how.
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
+| V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key. |
+| V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
 
 The app reads the daemon's state on a 30-second timer, so a scenario
 that waits for a state on the screen waits up to one read.
+
+### The service of another install
+
+Every install of an account uses the same two launchd labels. `V31`
+and `V32` register the jobs of a second runtime directory, or run the
+CLI with a `HOME` that is not the home of the account, and assert that
+the real jobs keep their plists, their process, and their place in
+launchd. Only a guest may run them: the commands of these scenarios
+would change the jobs of the install of a contributor's Mac.
 
 ### The contract of `ServiceInstaller`
 

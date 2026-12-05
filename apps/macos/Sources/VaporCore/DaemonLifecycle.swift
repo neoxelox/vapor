@@ -317,6 +317,9 @@ public final class DaemonLifecycleManager: @unchecked Sendable {
     try stateQueue.sync {
       let result = try launchAgentController.bootstrap()
       if result == .unchanged {
+        // The key is off. A terminal can turn it off with the app
+        // closed, and only the app can remove its own login item.
+        unregisterLoginItemIfAvailable()
         logger.debug("Lifecycle bootstrap was a no-op (auto-launch disabled)")
         return result
       }

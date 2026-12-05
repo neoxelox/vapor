@@ -90,9 +90,10 @@ pub trait InitHost {
     /// Registers the background service and starts the daemon. `Ok`
     /// may carry a line for the user.
     fn install_service(&mut self, linger: Option<bool>) -> Result<Option<String>, String>;
-    /// Records that Vapor does not start at login. Installs nothing
-    /// and removes nothing.
-    fn decline_service(&mut self) -> Result<(), String>;
+    /// Records that Vapor does not start at login, and removes the
+    /// jobs of this install that are registered. `Ok` may carry a line
+    /// for the user: what stayed, and why.
+    fn decline_service(&mut self) -> Result<Option<String>, String>;
     /// A line for the user, shown as the run goes.
     fn note(&mut self, line: &str);
 }
@@ -574,25 +575,21 @@ fn service_step(
     host: &mut dyn InitHost,
 ) -> Result<InitStep, InitError> {
     let step = |state, detail| InitStep::new(names::STEP_SERVICE, state, detail);
-    // True whatever the service manager holds: an explicit no looks at
-    // nothing, so it cannot say that no service is registered.
-    let off = || {
-        step(
-            names::STATE_OFF,
-            Some(
-                "auto-launch is off: `vapor run` runs the daemon by hand, and `vapor service \
-                 uninstall` removes a service that is registered"
-                    .to_string(),
-            ),
-        )
+    // A no turns auto-launch off: the key, and the jobs of this install
+    // that are registered.
+    let decline = |host: &mut dyn InitHost| match host.decline_service() {
+        Ok(note) => {
+            let mut detail = "auto-launch is off: `vapor run` runs the daemon by hand".to_string();
+            if let Some(note) = note {
+                detail.push_str("; ");
+                detail.push_str(&note);
+            }
+            step(names::STATE_OFF, Some(detail))
+        }
+        Err(reason) => step(names::STATE_FAILED, Some(reason)),
     };
-    // An explicit no is recorded and nothing is looked at: the service
-    // stays as it is, installed or not.
     if request.auto_launch == Some(false) {
-        return Ok(match host.decline_service() {
-            Ok(()) => off(),
-            Err(reason) => step(names::STATE_FAILED, Some(reason)),
-        });
+        return Ok(decline(host));
     }
     let wanted = match host.service() {
         ServiceState::Installed => return Ok(step(names::STATE_DONE, None)),
@@ -600,8 +597,8 @@ fn service_step(
             return Ok(step(names::STATE_UNAVAILABLE, Some(reason)));
         }
         // The user said no in an earlier run, and is not asked again.
-        // Only an explicit yes changes it.
-        ServiceState::Off if request.auto_launch != Some(true) => return Ok(off()),
+        // The service follows the key; only an explicit yes changes it.
+        ServiceState::Off if request.auto_launch != Some(true) => return Ok(decline(host)),
         ServiceState::Off => true,
         ServiceState::NotInstalled => match (request.auto_launch, prompter) {
             (Some(answer), _) => answer,
@@ -616,10 +613,7 @@ fn service_step(
         },
     };
     if !wanted {
-        return Ok(match host.decline_service() {
-            Ok(()) => off(),
-            Err(reason) => step(names::STATE_FAILED, Some(reason)),
-        });
+        return Ok(decline(host));
     }
     Ok(match host.install_service(request.linger) {
         Ok(detail) => step(names::STATE_DONE, detail),
@@ -690,10 +684,10 @@ mod tests {
             self.install.clone()
         }
 
-        fn decline_service(&mut self) -> Result<(), String> {
+        fn decline_service(&mut self) -> Result<Option<String>, String> {
             self.calls.push("decline".to_string());
             self.service = ServiceState::Off;
-            Ok(())
+            Ok(None)
         }
 
         fn note(&mut self, line: &str) {
@@ -1149,7 +1143,8 @@ mod tests {
         assert_eq!(report.steps[2].state, "off");
         assert_eq!(host.calls, ["folder filesystem default", "decline"]);
 
-        // A later run on a terminal does not ask again.
+        // A later run on a terminal does not ask again, and the service
+        // follows the key.
         host.calls.clear();
         let mut answers = Answers::new(&[]);
         let report = install
@@ -1157,7 +1152,7 @@ mod tests {
             .expect("second run");
         assert_eq!(report.steps[2].state, "off");
         assert!(answers.asked.is_empty(), "{:?}", answers.asked);
-        assert_eq!(host.calls, ["service"]);
+        assert_eq!(host.calls, ["service", "decline"]);
 
         // An explicit yes installs.
         host.calls.clear();

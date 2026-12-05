@@ -37,9 +37,28 @@ public enum VaporPaths {
         .appendingPathComponent(VaporConstants.Runtime.vaporDirectoryName, isDirectory: true)
     }
 
-    return fileManager.homeDirectoryForCurrentUser
-      .appendingPathComponent(VaporConstants.Runtime.vaporDirectoryName, isDirectory: true)
+    #if DEBUG
+      // A debug build never ships: with nothing set it uses the `.vapor`
+      // of the checkout that built it, never the one of the real install.
+      return checkoutDirectoryURL()
+        .appendingPathComponent(VaporConstants.Runtime.vaporDirectoryName, isDirectory: true)
+    #else
+      return fileManager.homeDirectoryForCurrentUser
+        .appendingPathComponent(VaporConstants.Runtime.vaporDirectoryName, isDirectory: true)
+    #endif
   }
+
+  #if DEBUG
+    /// The checkout that built this debug build, from the path of this
+    /// file. The path is compiled into debug builds only.
+    static func checkoutDirectoryURL() -> URL {
+      var url = URL(fileURLWithPath: #filePath)
+      for _ in 0..<5 {
+        url.deleteLastPathComponent()
+      }
+      return url
+    }
+  #endif
 
   public static func logsDirectoryURL(vaporDirectoryURL: URL) -> URL {
     vaporDirectoryURL.appendingPathComponent(logsDirectoryName, isDirectory: true)

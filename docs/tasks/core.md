@@ -1040,13 +1040,15 @@ runners. What remains before Linux ships a surface:
       2026-11-29, and the soak never runs it: the workload renames and
       moves files and removes whole folders, and never gives a folder
       another name or place.
-- [ ] PT-8 Ten figures of the perf gate have no budget: `new-file-down`,
+- [ ] PT-8 Eleven figures of the perf gate have no budget: `new-file-down`,
       `edit-down`, `file-5mb-down`, `rename-down`, `delete-down`,
       `in-use-new-file-down`, `catch-up-pause`, `remote-apply-8k`,
-      `large-file-down`, and `large-file-down-ratio`. Since 2026-12-05
-      the changes feed of a cloud folder on a disk reports a file when
-      it stays the same, so each change in the cloud folder reaches
-      this device about one second later, and their old rounds left
+      `large-file-down`, `large-file-down-ratio`, and
+      `supervisor-restart`. Since 2026-12-05 the changes feed of a
+      cloud folder on a disk reports a file when it stays the same, so
+      each change in the cloud folder reaches this device about one
+      second later, and the supervisor looks again soon after it
+      restarts the daemon. Their old rounds left
       `tools/soak/src/perf/budgets.json`. Measure them with three
       rounds on `main`, on a runner of the class `github-macos-arm64`
       (3 CPUs), after the change to when a deletion in the cloud folder
@@ -1104,6 +1106,16 @@ is not counted as open work (`README.md`).
       product setting that sends a daemon to a stand-in Drive API.
       The risk: such a setting can send the tokens to another
       address. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] TR-28 Remap the registry path in the release build of every
+      platform, and check each package for it. Fact: about 230 panic
+      locations of dependencies (regex, rustls, ring) in `vapord` and
+      `vapor` hold the path of the cargo registry of the build machine,
+      `$HOME/.cargo/registry/src/...`. A release that users get is
+      built in CI, so its paths are the ones of the runner; a package
+      that a contributor builds holds the contributor's home. The idea:
+      `--remap-path-prefix`, or `trim-paths` where cargo has it stable.
+      Found with `strings` on a release package while the path of the
+      checkout was checked, 2026-12-05.
 - [ ] P-47 A count for each kind of request in `vapor diagnostics
       --json`. With it, the token refresh scenario of the Drive leg
       (S106) can prove that the refresh comes before the first

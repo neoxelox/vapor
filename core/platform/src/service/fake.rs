@@ -21,6 +21,11 @@ struct InnerState {
     /// start of a process makes new.
     process: Option<u64>,
     processes_started: u64,
+    /// The environment of the definition that is installed, when it is
+    /// not the one of the descriptor: a job that another install wrote.
+    other_definition: Option<Vec<(String, String)>>,
+    /// The service manager holds the job, and its definition is gone.
+    definition_lost: bool,
 }
 
 impl InnerState {
@@ -48,6 +53,8 @@ impl InMemoryServiceInstaller {
                 status: ServiceStatus::NotInstalled,
                 process: None,
                 processes_started: 0,
+                other_definition: None,
+                definition_lost: false,
             }),
         }
     }
@@ -74,6 +81,26 @@ impl InMemoryServiceInstaller {
             inner.process = None;
         }
         inner.status = status;
+    }
+
+    /// The job is installed from a definition with `environment`, as
+    /// another install writes it, and its process runs.
+    pub fn install_other_definition_for_testing(&self, environment: Vec<(String, String)>) {
+        let mut inner = self.lock();
+        inner.other_definition = Some(environment);
+        inner.definition_lost = false;
+        if inner.process.is_none() {
+            inner.start_process();
+        }
+    }
+
+    /// The definition of the installed job leaves the disk, and the
+    /// service manager keeps the job.
+    pub fn lose_definition_for_testing(&self) {
+        let mut inner = self.lock();
+        if inner.status != ServiceStatus::NotInstalled {
+            inner.definition_lost = true;
+        }
     }
 
     /// The process of the job that runs now: a number that is new for
@@ -108,6 +135,8 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
         self.record("install");
         let mut inner = self.lock();
+        inner.other_definition = None;
+        inner.definition_lost = false;
         // The same definition again keeps a job that runs.
         if inner.status != ServiceStatus::Running {
             inner.status = ServiceStatus::Stopped;
@@ -118,6 +147,11 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
         self.record("uninstall");
         let mut inner = self.lock();
+        // An uninstall finds the job by its definition.
+        if inner.definition_lost {
+            return Ok(());
+        }
+        inner.other_definition = None;
         inner.status = ServiceStatus::NotInstalled;
         inner.process = None;
         Ok(())
@@ -146,15 +180,31 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     }
 
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
-        Ok(self.lock().status)
+        let inner = self.lock();
+        // The native installers read the definition first.
+        Ok(if inner.definition_lost {
+            ServiceStatus::NotInstalled
+        } else {
+            inner.status
+        })
     }
 
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
-        Ok(if self.lock().status == ServiceStatus::NotInstalled {
-            Vec::new()
-        } else {
-            self.descriptor.environment.clone()
-        })
+        let inner = self.lock();
+        Ok(
+            if inner.status == ServiceStatus::NotInstalled || inner.definition_lost {
+                Vec::new()
+            } else {
+                inner
+                    .other_definition
+                    .clone()
+                    .unwrap_or_else(|| self.descriptor.environment.clone())
+            },
+        )
+    }
+
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+        Ok(self.lock().definition_lost)
     }
 }
 

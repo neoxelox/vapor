@@ -258,6 +258,7 @@ public enum VaporConstants {
     public static let stopped = "stopped"
     public static let running = "running"
     public static let crashLoopPaused = "crash-loop-paused"
+    public static let notReached = "not-reached"
   }
 
   public enum ServiceResult {
@@ -276,6 +277,7 @@ public enum VaporConstants {
     public static let stoppedExpected = "stopped-expected"
     public static let restartDeferred = "restart-deferred"
     public static let crashLoopPaused = "crash-loop-paused"
+    public static let notReached = "not-reached"
   }
 
   /// Accepted `syncMode` values. Mirrors

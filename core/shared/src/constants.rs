@@ -795,6 +795,8 @@ pub mod doctor {
     pub const CHECK_VAPORD_BINARY: &str = "vapord-binary";
     pub const CHECK_SECRET_STORE: &str = "secret-store";
     pub const CHECK_THROTTLE_INPUTS: &str = "throttle-inputs";
+    /// Whether `autoLaunch` and the jobs of this install agree.
+    pub const CHECK_AUTO_LAUNCH: &str = "auto-launch";
     pub const CHECK_LAUNCH_AGENT: &str = "launch-agent";
     pub const CHECK_SYSTEMD_UNIT: &str = "systemd-unit";
     /// Linux, on a host where no desktop keeps a session open: whether
@@ -865,6 +867,9 @@ pub mod service {
     pub const STATUS_STOPPED: &str = "stopped";
     pub const STATUS_RUNNING: &str = "running";
     pub const STATUS_CRASH_LOOP_PAUSED: &str = "crash-loop-paused";
+    /// The service manager was not reached: `HOME` is not the home of
+    /// the account. `note` says why. Also a `health` value.
+    pub const STATUS_NOT_REACHED: &str = "not-reached";
 
     /// `result` of `bootstrap`, `install`, `uninstall`, `start`, `stop`,
     /// `restart`, and `acknowledge`.
@@ -883,6 +888,7 @@ pub mod service {
     pub const HEALTH_RESTARTED_AFTER_CRASH: &str = "restarted-after-crash";
     pub const HEALTH_RESTART_DEFERRED: &str = "restart-deferred";
     pub const HEALTH_CRASH_LOOP_PAUSED: &str = "crash-loop-paused";
+    pub const HEALTH_NOT_REACHED: &str = "not-reached";
 }
 
 pub mod secrets {

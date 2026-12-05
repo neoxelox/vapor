@@ -21,9 +21,15 @@ Tasks: `docs/tasks/core.md`.
   temp-file-then-rename so the Swift `VaporConfigurationStore` and the
   Rust CLI can share one file.
 - `DaemonLifecycleManager`: orchestrator (`bootstrap_if_needed`,
-  `set_auto_launch_enabled`,
-  `register_unexpected_daemon_exit`, `start_daemon_if_allowed`,
-  `stop_daemon_for_termination`, `acknowledge_crash_loop_pause`).
+  `register_for_auto_launch`, `unregister_for_auto_launch`,
+  `record_auto_launch`, `register_unexpected_daemon_exit`,
+  `start_daemon_if_allowed`, `stop_daemon_for_termination`,
+  `acknowledge_crash_loop_pause`). The service half and the key are
+  separate calls: the CLI writes the key last, once the service agrees.
+- `OwnedInstaller`: a `ServiceInstaller` bound to the runtime directory
+  of one install. A job of another install, or one whose install cannot
+  be proven, refuses every write and runs no command of the service
+  manager.
 
 ## Why this crate exists
 
@@ -36,6 +42,7 @@ never reimplements a lifecycle decision.
 ## Status
 
 `vapor service install | uninstall | bootstrap | start | stop | restart |
-status | check | acknowledge` all drive `DaemonLifecycleManager`, and the
-macOS app calls those commands with `--json`; the Swift crash-loop guard
-is gone. Durable crash-loop state lives at `<vapor_dir>/state/lifecycle.json`.
+status | check | acknowledge`, `vapor config set autoLaunch`, and `vapor
+init` all drive `DaemonLifecycleManager`, and the macOS app calls the
+`service` commands with `--json`. Durable crash-loop state lives at
+`<vapor_dir>/state/lifecycle.json`.

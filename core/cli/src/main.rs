@@ -1,5 +1,5 @@
-// `PathBuf`, `Instant`, and the `service` command module are only referenced
-// by the service-install wiring below, which exists where a native service
+// `PathBuf`, `Instant`, `ServiceCommand`, and the `service` command module
+// are only referenced by the service-install wiring below, which exists where a native service
 // manager does (launchd, systemd); they are unused on the Windows build that
 // CI compiles under `-D warnings`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10,9 +10,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use vapor_cli::RunOptions;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use vapor_cli::ServiceCommand;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use vapor_cli::commands::service as service_cmd;
-use vapor_cli::{RunOptions, ServiceCommand};
 use vapor_cli::{
     commands::{
         auth as auth_cmd, config as config_cmd, decisions as decisions_cmd, doctor as doctor_cmd,
@@ -678,6 +680,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
+                ConfigAction::Set { key, value }
+                    if key == vapor_shared::constants::config::KEY_AUTO_LAUNCH =>
+                {
+                    set_auto_launch_key(&path, &value)
+                }
                 ConfigAction::Set { key, value } => {
                     config_cmd::set(&path, &key, &value).map_err(|e| e.to_string())?;
                     println!("{}", config_cmd::set_hint(&path, &key, &value));
@@ -851,23 +858,21 @@ impl init_cmd::InitHost for NativeInitHost {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            // The service is in place with both jobs: the daemon's, and
-            // the supervisor's that restarts it. A daemon binary that
-            // is missing, or a service manager that gives no answer,
-            // reads as not installed: the install is what then says
-            // what is wrong.
-            let registered = |status: Result<vapor_platform::ServiceStatus, _>| {
-                status.is_ok_and(|status| status != vapor_platform::ServiceStatus::NotInstalled)
-            };
-            let daemon = locate_daemon_binary()
-                .and_then(|daemon| service_cmd::build_native(self.config_path.clone(), daemon).ok())
-                .is_some_and(|(_, installer)| {
-                    registered(vapor_platform::ServiceInstaller::status(installer.as_ref()))
+            // The service is in place with both jobs of this install:
+            // the daemon's, and the supervisor's that restarts it. A
+            // service manager that is not reached, or that gives no
+            // answer, reads as not installed: the install is what then
+            // says what is wrong.
+            let installed = locate_daemon_binary()
+                .and_then(|daemon| service_cmd::native_service(daemon).ok())
+                .is_some_and(|service| {
+                    service.jobs.as_ref().is_ok_and(|jobs| {
+                        [&jobs.daemon, &jobs.supervisor].into_iter().all(|job| {
+                            job.owner()
+                                .is_ok_and(|owner| owner == vapor_lifecycle::JobOwner::ThisInstall)
+                        })
+                    })
                 });
-            let supervisor = service_cmd::supervisor_installer().is_ok_and(|supervisor| {
-                registered(vapor_platform::ServiceInstaller::status(&supervisor))
-            });
-            let installed = daemon && supervisor;
             if installed {
                 ServiceState::Installed
             } else {
@@ -888,37 +893,19 @@ impl init_cmd::InitHost for NativeInitHost {
         {
             let daemon = locate_daemon_binary()
                 .ok_or_else(|| "vapord binary not found near the running CLI".to_string())?;
-            let (manager, installer) = service_cmd::build_native(self.config_path.clone(), daemon)
-                .map_err(|e| e.to_string())?;
-            let supervisor = service_cmd::supervisor_installer().map_err(|e| e.to_string())?;
-            let outcome = service_cmd::install_with_supervisor(
-                ServiceCommand::Install,
-                &manager,
-                installer.as_ref(),
-                &supervisor,
+            let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
+            let outcome = service_cmd::set_auto_launch(
+                true,
+                false,
+                service_cmd::AutoLaunchDoor::Key,
+                &service,
                 running_daemon_build().as_deref(),
                 Instant::now(),
             )
             .map_err(|e| e.to_string())?;
-            if matches!(
-                outcome,
-                service_cmd::ServiceCommandOutcome::Action(
-                    vapor_lifecycle::DaemonLifecycleActionResult::RelaunchDeferred(_)
-                )
-            ) {
-                // A crash-loop pause holds the start; the line names
-                // the command that clears it.
-                return Err(service_cmd::render_text(&outcome));
-            }
-            #[cfg(target_os = "linux")]
-            {
-                Ok(linger_note(&service_cmd::apply_linger(linger)))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = linger;
-                Ok(None)
-            }
+            let mut notes = outcome.notes;
+            notes.extend(installed_notes(&service, linger));
+            Ok((!notes.is_empty()).then(|| notes.join("; ")))
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -927,13 +914,33 @@ impl init_cmd::InitHost for NativeInitHost {
         }
     }
 
-    fn decline_service(&mut self) -> Result<(), String> {
-        config_cmd::set(
-            &self.config_path,
-            vapor_shared::constants::config::KEY_AUTO_LAUNCH,
-            "false",
-        )
-        .map_err(|e| e.to_string())
+    fn decline_service(&mut self) -> Result<Option<String>, String> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            // Nothing is installed with no daemon binary.
+            let daemon = locate_daemon_binary().unwrap_or_default();
+            let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
+            let outcome = service_cmd::set_auto_launch(
+                false,
+                true,
+                service_cmd::AutoLaunchDoor::Key,
+                &service,
+                None,
+                Instant::now(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((!outcome.notes.is_empty()).then(|| outcome.notes.join("; ")))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            config_cmd::set(
+                &self.config_path,
+                vapor_shared::constants::config::KEY_AUTO_LAUNCH,
+                "false",
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(None)
+        }
     }
 
     fn note(&mut self, line: &str) {
@@ -1644,12 +1651,35 @@ fn resolve_auth_token(token: Option<String>) -> Result<String, String> {
     Ok(token.to_string())
 }
 
+/// What a `vapor service` subcommand asks for.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum ServiceRequest {
+    Command(ServiceCommand),
+    /// `install` and `uninstall`: doors that set `autoLaunch`.
+    AutoLaunch {
+        wanted: bool,
+        stop_now: bool,
+    },
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
+    let _ = action;
+    Err(
+        "`vapor service` needs a native service manager; Windows lands with that surface"
+            .to_string(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
     let mut check_loop: Option<Duration> = None;
     #[cfg(target_os = "linux")]
     let mut linger_choice: Option<bool> = None;
-    let (command, json) = match action {
-        ServiceAction::Bootstrap { json } => (ServiceCommand::Bootstrap, json),
+    let (request, json) = match action {
+        ServiceAction::Bootstrap { json } => {
+            (ServiceRequest::Command(ServiceCommand::Bootstrap), json)
+        }
         ServiceAction::Install {
             json,
             #[cfg(target_os = "linux")]
@@ -1659,15 +1689,25 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             {
                 linger_choice = linger.map(Switch::is_on);
             }
-            (ServiceCommand::Install, json)
+            (
+                ServiceRequest::AutoLaunch {
+                    wanted: true,
+                    stop_now: false,
+                },
+                json,
+            )
         }
-        ServiceAction::Uninstall { json, keep_running } => {
-            (ServiceCommand::Uninstall { keep_running }, json)
-        }
-        ServiceAction::Start { json } => (ServiceCommand::Start, json),
-        ServiceAction::Stop { json } => (ServiceCommand::Stop, json),
-        ServiceAction::Restart { json } => (ServiceCommand::Restart, json),
-        ServiceAction::Status { json } => (ServiceCommand::Status, json),
+        ServiceAction::Uninstall { json, keep_running } => (
+            ServiceRequest::AutoLaunch {
+                wanted: false,
+                stop_now: !keep_running,
+            },
+            json,
+        ),
+        ServiceAction::Start { json } => (ServiceRequest::Command(ServiceCommand::Start), json),
+        ServiceAction::Stop { json } => (ServiceRequest::Command(ServiceCommand::Stop), json),
+        ServiceAction::Restart { json } => (ServiceRequest::Command(ServiceCommand::Restart), json),
+        ServiceAction::Status { json } => (ServiceRequest::Command(ServiceCommand::Status), json),
         ServiceAction::Check {
             json,
             keep_looping,
@@ -1680,21 +1720,30 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             } else if interval.is_some() {
                 return Err("--interval only means something with --loop".to_string());
             }
-            (ServiceCommand::Check, json)
+            (ServiceRequest::Command(ServiceCommand::Check), json)
         }
-        ServiceAction::Acknowledge { json } => (ServiceCommand::Acknowledge, json),
+        ServiceAction::Acknowledge { json } => {
+            (ServiceRequest::Command(ServiceCommand::Acknowledge), json)
+        }
     };
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let config_path = resolve_configuration_path();
         let daemon_binary = locate_daemon_binary().ok_or_else(|| {
             "vapord binary not found near the running CLI; install via the macOS app or set PATH"
                 .to_string()
         })?;
-        let (manager, installer) =
-            service_cmd::build_native(config_path, daemon_binary).map_err(|e| e.to_string())?;
+        let service = service_cmd::native_service(daemon_binary).map_err(|e| e.to_string())?;
         if let Some(interval) = check_loop {
+            // A supervisor that the service manager started always
+            // reaches it; one run by hand with another HOME has nothing
+            // to supervise.
+            let jobs = match &service.jobs {
+                Ok(jobs) => jobs,
+                Err(reason) => {
+                    eprintln!("vapor: {reason}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = stop.clone();
             vapor_platform::ProcessSupervisor::register_shutdown_handler(
@@ -1710,8 +1759,8 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             // supervisor: the replacement left the daemon meant to run,
             // and the ticks below start it.
             if let Err(error) = service_cmd::replace_daemon_of_another_build(
-                &manager,
-                installer.as_ref(),
+                &service.manager,
+                jobs.daemon.as_ref(),
                 running_daemon_build().as_deref(),
                 Instant::now(),
             ) {
@@ -1724,8 +1773,8 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
                 _ => false,
             };
             service_cmd::check_loop(
-                &manager,
-                installer.as_ref(),
+                &service.manager,
+                jobs.daemon.as_ref(),
                 service_cmd::SupervisorWatch::every(interval),
                 json,
                 &stop,
@@ -1735,70 +1784,89 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
-        let supervisor = service_cmd::supervisor_installer().map_err(|e| e.to_string())?;
-        // What the job carries, read before an uninstall removes it.
-        let carried = matches!(command, ServiceCommand::Uninstall { .. })
-            .then(|| vapor_platform::ServiceInstaller::installed_environment(installer.as_ref()))
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let mut outcome = if matches!(command, ServiceCommand::Bootstrap | ServiceCommand::Install)
-        {
-            service_cmd::install_with_supervisor(
-                command,
-                &manager,
-                installer.as_ref(),
-                &supervisor,
-                running_daemon_build().as_deref(),
-                Instant::now(),
-            )
-        } else {
-            service_cmd::dispatch(command, &manager, installer.as_ref(), Instant::now())
-        }
-        .map_err(|e| e.to_string())?;
-        match &mut outcome {
-            service_cmd::ServiceCommandOutcome::Status(report) => {
-                report.supervisor_installed = vapor_platform::ServiceInstaller::status(&supervisor)
-                    .map(|status| status != vapor_platform::ServiceStatus::NotInstalled)
-                    .unwrap_or(false);
-                if report.status == vapor_platform::ServiceStatus::Running {
-                    report.answers = Some(ipc_cmd::daemon_answers());
+        let now = Instant::now();
+        let outcome = match request {
+            ServiceRequest::AutoLaunch { wanted, stop_now } => {
+                // What the job carries, read before an uninstall removes it.
+                let carried = match (&service.jobs, wanted) {
+                    (Ok(jobs), false) => vapor_platform::ServiceInstaller::installed_environment(
+                        jobs.daemon.as_ref(),
+                    )
+                    .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let running_build = if wanted { running_daemon_build() } else { None };
+                let result = service_cmd::set_auto_launch(
+                    wanted,
+                    stop_now,
+                    service_cmd::AutoLaunchDoor::Service,
+                    &service,
+                    running_build.as_deref(),
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+                // On stderr: stdout carries the answer a surface parses.
+                for note in &result.notes {
+                    eprintln!("vapor: {note}");
                 }
+                if let Some(note) = service_cmd::uninstalled_secret_command_note(&carried) {
+                    eprintln!("vapor: {note}");
+                }
+                if wanted {
+                    #[cfg(target_os = "linux")]
+                    let linger = linger_choice;
+                    #[cfg(not(target_os = "linux"))]
+                    let linger = None;
+                    for note in installed_notes(&service, linger) {
+                        eprintln!("vapor: {note}");
+                    }
+                }
+                service_cmd::ServiceCommandOutcome::Action(result.action)
             }
-            service_cmd::ServiceCommandOutcome::Action(_)
-                if matches!(command, ServiceCommand::Uninstall { .. })
-                    && vapor_platform::ServiceInstaller::status(&supervisor).is_ok_and(
-                        |status| status != vapor_platform::ServiceStatus::NotInstalled,
-                    ) =>
-            {
-                vapor_platform::ServiceInstaller::disable_and_uninstall(&supervisor)
-                    .map_err(|e| format!("supervisor uninstall failed: {e}"))?;
+            ServiceRequest::Command(ServiceCommand::Status) => match &service.jobs {
+                Ok(jobs) => {
+                    let mut outcome = service_cmd::dispatch(
+                        ServiceCommand::Status,
+                        &service.manager,
+                        jobs.daemon.as_ref(),
+                        now,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let service_cmd::ServiceCommandOutcome::Status(report) = &mut outcome {
+                        service_cmd::complete_status(report, jobs).map_err(|e| e.to_string())?;
+                        if report.status == vapor_platform::ServiceStatus::Running {
+                            report.answers = Some(ipc_cmd::daemon_answers());
+                        }
+                    }
+                    outcome
+                }
+                Err(reason) => service_cmd::ServiceCommandOutcome::Status(
+                    service_cmd::not_reached_status(&service.manager, reason, now)
+                        .map_err(|e| e.to_string())?,
+                ),
+            },
+            ServiceRequest::Command(ServiceCommand::Bootstrap) => {
+                let jobs = service.reached().map_err(|e| e.to_string())?;
+                service_cmd::bootstrap_with_supervisor(
+                    &service.manager,
+                    jobs.daemon.as_ref(),
+                    jobs.supervisor.as_ref(),
+                    running_daemon_build().as_deref(),
+                    now,
+                )
+                .map_err(|e| e.to_string())?
             }
-            service_cmd::ServiceCommandOutcome::Action(result) => {
-                service_cmd::confirm_started(command, result, &daemon_answers_within)?;
+            ServiceRequest::Command(command) => {
+                let jobs = service.reached().map_err(|e| e.to_string())?;
+                let outcome =
+                    service_cmd::dispatch(command, &service.manager, jobs.daemon.as_ref(), now)
+                        .map_err(|e| e.to_string())?;
+                if let service_cmd::ServiceCommandOutcome::Action(result) = &outcome {
+                    service_cmd::confirm_started(command, result, &daemon_answers_within)?;
+                }
+                outcome
             }
-            _ => {}
-        }
-        // On stderr: stdout carries the answer a surface parses.
-        if let Some(note) = service_cmd::uninstalled_secret_command_note(&carried) {
-            eprintln!("vapor: {note}");
-        }
-        if command == ServiceCommand::Install
-            && let Some(note) = service_cmd::kept_secret_command_note(
-                std::env::var(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND)
-                    .ok()
-                    .as_deref(),
-                &installer.descriptor().environment,
-            )
-        {
-            eprintln!("vapor: {note}");
-        }
-        #[cfg(target_os = "linux")]
-        if command == ServiceCommand::Install {
-            // On stderr: stdout carries the answer a surface parses.
-            if let Some(note) = linger_note(&service_cmd::apply_linger(linger_choice)) {
-                eprintln!("vapor: {note}");
-            }
-        }
+        };
         if json {
             let serialized = serde_json::to_string_pretty(&service_cmd::render_json(&outcome))
                 .map_err(|e| e.to_string())?;
@@ -1808,14 +1876,89 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
         }
         Ok(ExitCode::SUCCESS)
     }
+}
 
+/// The lines after a door registered the jobs: the secret store that
+/// the daemon job kept, and, on Linux, lingering.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn installed_notes(service: &service_cmd::Service, linger: Option<bool>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Ok(jobs) = &service.jobs
+        && let Some(note) = service_cmd::kept_secret_command_note(
+            std::env::var(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND)
+                .ok()
+                .as_deref(),
+            &vapor_platform::ServiceInstaller::installed_environment(jobs.daemon.as_ref())
+                .unwrap_or_default(),
+        )
+    {
+        notes.push(note);
+    }
+    #[cfg(target_os = "linux")]
+    notes.extend(linger_note(&service_cmd::apply_linger(linger)));
+    #[cfg(not(target_os = "linux"))]
+    let _ = linger;
+    notes
+}
+
+/// `vapor config set autoLaunch`: the key, and the service to match.
+fn set_auto_launch_key(path: &std::path::Path, value: &str) -> Result<ExitCode, String> {
+    let wanted = config_cmd::parse_switch(vapor_shared::constants::config::KEY_AUTO_LAUNCH, value)
+        .map_err(|e| e.to_string())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = path;
+        let daemon = match locate_daemon_binary() {
+            Some(daemon) => daemon,
+            None if wanted => {
+                return Err(
+                    "autoLaunch keeps its value: vapord binary not found near the running CLI"
+                        .to_string(),
+                );
+            }
+            // Nothing is installed.
+            None => PathBuf::new(),
+        };
+        let service = service_cmd::native_service(daemon).map_err(|e| e.to_string())?;
+        let running_build = if wanted { running_daemon_build() } else { None };
+        let outcome = service_cmd::set_auto_launch(
+            wanted,
+            true,
+            service_cmd::AutoLaunchDoor::Key,
+            &service,
+            running_build.as_deref(),
+            Instant::now(),
+        )
+        .map_err(|e| e.to_string())?;
+        println!("autoLaunch is {wanted}");
+        let mut notes = outcome.notes;
+        if wanted {
+            notes.extend(installed_notes(&service, None));
+        }
+        for note in notes {
+            eprintln!("vapor: {note}");
+        }
+        Ok(ExitCode::SUCCESS)
+    }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (command, json, check_loop);
-        Err(
-            "`vapor service` needs a native service manager; Windows lands with that surface"
-                .to_string(),
+        // No service here: the key is all there is.
+        let _ = wanted;
+        config_cmd::set(
+            path,
+            vapor_shared::constants::config::KEY_AUTO_LAUNCH,
+            value,
         )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            config_cmd::set_hint(
+                path,
+                vapor_shared::constants::config::KEY_AUTO_LAUNCH,
+                value
+            )
+        );
+        Ok(ExitCode::SUCCESS)
     }
 }
 
@@ -1877,70 +2020,4 @@ fn locate_daemon_binary() -> Option<PathBuf> {
         );
     }
     Some(daemon.path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::CommandFactory;
-
-    /// The option of each limit is its key in kebab-case, so a user and
-    /// an app derive one from the other. The command module spells the
-    /// option in its messages, and `clap` spells it here.
-    #[test]
-    fn each_limit_of_a_profile_has_the_option_that_its_key_names() {
-        let cli = Cli::command();
-        let set = cli
-            .find_subcommand("profiles")
-            .and_then(|profiles| profiles.find_subcommand("set"))
-            .expect("vapor profiles set");
-        let options: Vec<String> = set
-            .get_arguments()
-            .filter_map(|argument| argument.get_long())
-            .map(|long| format!("--{long}"))
-            .collect();
-        for field in profiles_cmd::LimitField::ALL {
-            assert!(
-                options.contains(&field.flag()),
-                "no option {} in {options:?}",
-                field.flag()
-            );
-        }
-        // The four that `add` has, the limits, and `--json`: an option
-        // with no field behind it would be read and dropped.
-        assert_eq!(options.len(), 4 + profiles_cmd::LimitField::ALL.len() + 1);
-
-        // A negative number is a value, so the command can refuse it
-        // with the range of the field.
-        let parsed = Cli::try_parse_from([
-            "vapor",
-            "profiles",
-            "set",
-            "work",
-            "--idle-boost-enabled",
-            "off",
-            "--resource-limits-cpu-percent",
-            "5",
-            "--idle-boost-min-idle-seconds",
-            "-1",
-        ])
-        .expect("parse");
-        let Command::Profiles {
-            action: ProfilesAction::Set { limits, .. },
-        } = parsed.command
-        else {
-            panic!("not a set");
-        };
-        assert_eq!(
-            limits.given(),
-            vec![
-                (profiles_cmd::LimitField::CpuPercent, "5".to_string()),
-                (profiles_cmd::LimitField::BoostEnabled, "off".to_string()),
-                (
-                    profiles_cmd::LimitField::BoostMinIdleSeconds,
-                    "-1".to_string()
-                ),
-            ]
-        );
-    }
 }

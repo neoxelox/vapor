@@ -46,21 +46,26 @@ public enum VaporBuildInfo {
     Bundle.main.object(forInfoDictionaryKey: key) as? String
   }
 
+  /// The `VERSION` file of the checkout, for a debug build that runs
+  /// with no packaged Info.plist. A release build never compiles in the
+  /// path of the checkout: the repository is public.
   private static func loadVersionFromRepository() -> String? {
-    let versionURL = repositoryRootURL().appendingPathComponent("VERSION")
-    guard let contents = try? String(contentsOf: versionURL, encoding: .utf8) else {
+    #if DEBUG
+      return versionInRepository()
+    #else
       return nil
-    }
-
-    let version = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-    return version.isEmpty ? nil : version
+    #endif
   }
 
-  private static func repositoryRootURL() -> URL {
-    var url = URL(fileURLWithPath: #filePath)
-    for _ in 0..<5 {
-      url.deleteLastPathComponent()
+  #if DEBUG
+    private static func versionInRepository() -> String? {
+      let versionURL = VaporPaths.checkoutDirectoryURL().appendingPathComponent("VERSION")
+      guard let contents = try? String(contentsOf: versionURL, encoding: .utf8) else {
+        return nil
+      }
+
+      let version = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+      return version.isEmpty ? nil : version
     }
-    return url
-  }
+  #endif
 }

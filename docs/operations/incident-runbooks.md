@@ -36,7 +36,8 @@ Mitigation:
 1. Read the last ERROR line and the panic message of the last run.
 2. Run `vapor doctor`. It checks the runtime directory, the daemon
    binary, each profile with its folders, the secret store, the OAuth
-   client, and the service definition.
+   client, the service definition, and whether `autoLaunch` agrees
+   with the service.
 3. Fix the cause when it is in the environment (a folder the daemon
    may not read, a full disk under the runtime directory).
 4. Run `vapor service acknowledge`. The pause ends and restarts resume.
