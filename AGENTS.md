@@ -363,10 +363,13 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     TODO task under `docs/tasks/`.
   - A finding is fixed where it is found. A bug or an improvement
     that a change finds, and that is related to that change, is fixed
-    in the same change, with no task of its own. A finding that the
-    change cannot hold goes under `docs/tasks/` in that change set and
-    into the report: a TODO task when it must be done, a BACKLOG entry
-    when it is an idea (owner, 2026-12-05).
+    in the same change, with no task of its own. In a coordinated
+    build, a finding outside the functions that a stage changes is
+    fixed in a small pull request of its own right after, so that an
+    open pull request does not grow (owner, 2026-12-05). A finding
+    that the change cannot hold goes under `docs/tasks/` in that
+    change set and into the report: a TODO task when it must be done,
+    a BACKLOG entry when it is an idea (owner, 2026-12-05).
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.
