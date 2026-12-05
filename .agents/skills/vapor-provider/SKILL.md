@@ -77,9 +77,17 @@ Full checklist with acceptance criteria:
   transient, not report progress. Uploads honour `RemotePrecondition`
   (keep-both safety). A backend whose `HashEquals` is a check followed
   by a write keeps any version the write replaced unseen as a
-  `~conflict-replaced-<ms>` copy (`provider-onboarding.md`). A completed
-  upload reports the hash of the bytes the backend stored, checked
-  against the hash of what was sent.
+  `~conflict-replaced-<ms>` copy (`provider-onboarding.md`). An upload
+  names the hash that the engine planned to send
+  (`UploadRequest::planned_hash`), and a backend commits only bytes
+  with that hash: it hashes each byte one time as it sends it,
+  compares before the step that commits, and fails with
+  `SourceChanged` on a difference, with nothing landed. A part that
+  the store did not take goes again from memory, never from a second
+  read of the file. A completed upload reports the hash of what the
+  backend holds: the checksum of the store when it reports one, also
+  when it is not the hash of what was sent. The backend does not
+  compare the two. The engine does.
 - **Follow-ups.** Work that a backend still owes after a write (the
   check for a replaced version on Google Drive) must outlive the
   daemon. `take_follow_up_changes` gives the engine one record of text
@@ -104,7 +112,13 @@ Full checklist with acceptance criteria:
   is read later, on a worker. The call can come more than once for
   one write, so one write must never get its work twice. No call
   comes for bytes that another device or another program put there.
-  The default does nothing.
+  The default does nothing. A new file has no index row, so it has a
+  call of its own: `note_unrecorded_create(path, content_hash, op_id)`,
+  one for each upload that the engine recorded for the path and whose
+  outcome it never stored. It comes whatever object the path names,
+  and also for an upload that made no object. A backend that owes
+  work after a create starts it there, one time for one upload, and
+  not for an upload that it ran itself in this daemon.
 - **Root identity and moves.** `root_identity` reports a stable
   identity for the cloud root (a marker file the provider writes at
   `adopt_root`, or the backend's folder id) and never creates the root;
@@ -124,8 +138,9 @@ Full checklist with acceptance criteria:
   `Permanent`). The retry policy never parses messages. Authentication
   errors name the command the user must run. `StorageFull` is "the
   cloud has no room": uploads wait and downloads go on. `SourceChanged`
-  is "the file changed while it was read": the transfer waits with no
-  attempt spent until the file stays the same.
+  is "the file changed while it was read, or it is not the file that
+  the upload was planned for": the transfer waits with no attempt
+  spent until the file stays the same.
 - **Secrets.** Tokens only through `vapor_platform::SecretStore`, opened
   with `open_store` so the runtime directory's scope applies, keyed
   `auth.<profile>.<provider>.token`; never in `vapor.json`, the state DB,
@@ -141,8 +156,12 @@ Full checklist with acceptance criteria:
   resumption, ranged downloads, cursor expiry). No test touches the
   network. A backend with follow-ups tests a stop of the daemon: a new
   provider that takes the records back ends the work with the result
-  it has with no stop, and a new provider that is told of a write
-  with no recorded outcome does the work of that write one time. A
+  it has with no stop, and a new provider that is told of a write or
+  of a create with no recorded outcome does the work of it one time.
+  An upload whose file is not what the request planned sends nothing
+  that commits, in each form that the backend sends a file in. A test
+  of another crate runs a provider on the scripted transport through
+  the `scripted-transport` feature, under `[dev-dependencies]` only. A
   backend with ids tests a start: a new provider
   that got its ids back reports a renamed folder and a renamed file
   with both paths, and a removal by its path.

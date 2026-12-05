@@ -24,6 +24,25 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
   source "$ROOT_DIR/scripts/dotenv.sh"
   vapor_load_build_env "$ROOT_DIR"
   vapor_report_build_env "rust-build"
+
+  # The scripted transport is a test double of the Google Drive
+  # provider. A feature of the providers crate compiles it, and only
+  # the tests of another crate may turn that feature on. The build
+  # that ships resolves its features without the edges of the tests,
+  # so the feature must be off in that graph.
+  shipped_providers="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --workspace \
+    -e no-dev --prefix none -f '{p} [{f}]' | grep '^vapor-providers ' | sort -u || true)"
+  if [[ -z "$shipped_providers" ]]; then
+    echo "[rust-build] vapor-providers is not in the build that ships: the check of its features found nothing." >&2
+    exit 1
+  fi
+  if grep -q 'scripted-transport' <<<"$shipped_providers"; then
+    echo "[rust-build] The build that ships compiles the scripted transport, a test double:" >&2
+    echo "$shipped_providers" >&2
+    echo "[rust-build] Turn the scripted-transport feature on under [dev-dependencies] only." >&2
+    exit 1
+  fi
+
   echo "[rust-build] cargo build --workspace --release"
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
 

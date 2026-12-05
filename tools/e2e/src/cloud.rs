@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use vapor_providers::{
-    DownloadRequest, HashAlgorithm, Provider, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemotePath, RemotePrecondition, TransferStep, UploadRequest,
+    DownloadRequest, HashAlgorithm, PlannedHash, Provider, ProviderError, RemoteEntry,
+    RemoteEntryKind, RemotePath, RemotePrecondition, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -111,13 +111,16 @@ impl CloudSide {
         let remote_path = Self::path(path)?;
         let source = self.scratch_file("up")?;
         fs::write(&source, bytes)?;
+        // A provider lands only bytes with the hash that the request
+        // names, so the write names the hash of what it sends.
         let hash =
-            vapor_providers::filesystem::hash_hex_of_file_with(&source, self.hash_algorithm());
+            vapor_providers::filesystem::hash_hex_of_file_with(&source, self.hash_algorithm())?;
+        let planned_hash = PlannedHash::new(hash.clone())
+            .ok_or_else(|| Failure::new(format!("{hash:?} is no hash of a file")))?;
         let outcome = self.patiently(&format!("write {path} in the cloud"), |answer_lost| {
             // A second upload of a new file can make a second file of
             // that name, so a write that landed is not made again.
             if answer_lost
-                && let Ok(hash) = &hash
                 && self
                     .provider
                     .stat(&remote_path)?
@@ -126,6 +129,7 @@ impl CloudSide {
                 return Ok(());
             }
             let mut session = self.provider.begin_upload(UploadRequest {
+                planned_hash: planned_hash.clone(),
                 local_source: source.clone(),
                 remote_path: remote_path.clone(),
                 op_id: self.op_id(),

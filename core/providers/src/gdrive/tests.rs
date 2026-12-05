@@ -38,6 +38,14 @@ fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
     provider
 }
 
+/// The hash that the engine plans for an upload to Drive: the MD5 of
+/// the file as it is now. A source that is not there has the hash of
+/// no bytes, for the tests that never come to read it.
+fn planned_hash(source: &std::path::Path) -> PlannedHash {
+    PlannedHash::new(md5_hex_of_bytes(&std::fs::read(source).unwrap_or_default()))
+        .expect("an MD5 in hex")
+}
+
 fn ensured_provider(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
     // ensure: find "Vapor" under root (exists).
     transport.push_response(
@@ -167,6 +175,7 @@ fn small_upload_goes_multipart_and_reports_the_drive_md5() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("small.txt").expect("path"),
             op_id: "dev-op1".to_string(),
@@ -217,6 +226,7 @@ fn multipart_upload_reverifies_hash_precondition_and_aborts_on_drift() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-race".to_string(),
@@ -279,6 +289,7 @@ fn resumable_upload_reverifies_hash_precondition_before_the_final_chunk() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op-race2".to_string(),
@@ -357,6 +368,7 @@ fn a_resumable_upload_whose_final_answer_has_no_checksum_reports_the_hash_of_its
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op3".to_string(),
@@ -374,6 +386,542 @@ fn a_resumable_upload_whose_final_answer_has_no_checksum_reports_the_hash_of_its
         md5_hex_of_bytes(&content),
         "an empty hash in the sync index makes the next edit of the file impossible to upload"
     );
+}
+
+/// Writes other bytes into a file and leaves its size and its
+/// modification time as they were: a save that no look at the size
+/// and the time can see.
+fn rewrite_unseen(path: &std::path::Path, offset: u64, bytes: &[u8]) {
+    use std::io::Write;
+    let time = std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .expect("the time of the file");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open");
+    file.seek(std::io::SeekFrom::Start(offset)).expect("seek");
+    file.write_all(bytes).expect("write");
+    file.set_modified(time).expect("the time as it was");
+}
+
+/// The size of the chunks that the tests of the upload gate ask for.
+const GATE_CHUNK: u64 = 4 * CHUNK_GRANULARITY;
+
+/// A file of more than the largest upload of one request, where each
+/// part of it has other bytes.
+fn a_file_of_many_chunks(scratch: &tempfile::TempDir) -> (std::path::PathBuf, Vec<u8>) {
+    let content: Vec<u8> = (0..(SIMPLE_UPLOAD_MAX_BYTES + CHUNK_GRANULARITY))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let source = scratch.path().join("big.bin");
+    std::fs::write(&source, &content).expect("seed");
+    (source, content)
+}
+
+/// Opens the session of a new file of many chunks, planned as the file
+/// is now.
+fn an_open_chunked_upload(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    source: &std::path::Path,
+) -> Box<dyn TransferSession> {
+    transport.push_response(200, r#"{"files":[]}"#); // the name is free
+    transport.push_response_with_headers(
+        200,
+        "",
+        vec![(
+            "Location".to_string(),
+            "https://upload.example/session-gate".to_string(),
+        )],
+    );
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned_hash(source),
+            local_source: source.to_path_buf(),
+            remote_path: RemotePath::new("big.bin").expect("path"),
+            op_id: "dev-op-gate".to_string(),
+            precondition: RemotePrecondition::None,
+        })
+        .expect("session");
+    assert!(matches!(
+        session.step(GATE_CHUNK).expect("the session opens"),
+        TransferStep::Progressed {
+            bytes_transferred: 0
+        }
+    ));
+    session
+}
+
+/// The chunks that went to an upload session: the range and the bytes
+/// of each one.
+fn chunks_sent(transport: &ScriptedHttpTransport) -> Vec<(String, Arc<Vec<u8>>)> {
+    transport
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.method == "PUT")
+        .map(|request| {
+            let range = request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Content-Range")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default();
+            (range, request.body)
+        })
+        .collect()
+}
+
+/// What Drive holds after the chunks of a session: each chunk goes at
+/// the offset of its range, over what was there.
+fn what_drive_holds(sent: &[(String, Arc<Vec<u8>>)]) -> Vec<u8> {
+    let mut held = Vec::new();
+    for (range, bytes) in sent {
+        let start: usize = range
+            .trim_start_matches("bytes ")
+            .split('-')
+            .next()
+            .and_then(|start| start.parse().ok())
+            .expect("the start of a range");
+        assert!(start <= held.len(), "a chunk left a gap: {range}");
+        held.truncate(start);
+        held.extend_from_slice(bytes);
+    }
+    held
+}
+
+fn acknowledged_up_to(transport: &ScriptedHttpTransport, bytes: u64) {
+    transport.push_response_with_headers(
+        308,
+        "",
+        vec![("Range".to_string(), format!("bytes=0-{}", bytes - 1))],
+    );
+}
+
+fn moved(step: TransferStep) -> u64 {
+    match step {
+        TransferStep::Progressed { bytes_transferred } => bytes_transferred,
+        TransferStep::Completed(_) => panic!("the upload ended early"),
+    }
+}
+
+/// Sends the chunks that are left, each one acknowledged whole, and
+/// gives the outcome of the upload.
+fn send_the_rest(
+    session: &mut Box<dyn TransferSession>,
+    transport: &ScriptedHttpTransport,
+    content: &[u8],
+) -> TransferOutcome {
+    loop {
+        let left = session
+            .remaining_bytes()
+            .expect("an upload knows what is left");
+        if left <= GATE_CHUNK {
+            transport.push_response(
+                200,
+                format!(
+                    r#"{{"id":"big","md5Checksum":"{}"}}"#,
+                    md5_hex_of_bytes(content)
+                ),
+            );
+        } else {
+            transport.push_response(308, "");
+        }
+        if let TransferStep::Completed(outcome) = session.step(GATE_CHUNK).expect("a chunk") {
+            return outcome;
+        }
+    }
+}
+
+#[test]
+fn a_small_upload_whose_file_is_not_the_planned_one_sends_nothing() {
+    // A new file, and an overwrite: neither one sends a request after
+    // the file was read, and neither one leaves work for later.
+    for existing in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let source = scratch.path().join("note.txt");
+        std::fs::write(&source, b"the planned bytes").expect("seed");
+        let planned = planned_hash(&source);
+        // Saved again after the engine read it, with the same size and
+        // the same time.
+        rewrite_unseen(&source, 0, b"another save here");
+        let precondition = if existing {
+            transport.push_response(
+                200,
+                r#"{"files":[{"id":"note-id","name":"note.txt","mimeType":"text/plain","size":"4","md5Checksum":"base-md5"}]}"#,
+            );
+            RemotePrecondition::HashEquals("base-md5".to_string())
+        } else {
+            transport.push_response(200, r#"{"files":[]}"#);
+            RemotePrecondition::Absent
+        };
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned,
+                local_source: source,
+                remote_path: RemotePath::new("note.txt").expect("path"),
+                op_id: "dev-op-small".to_string(),
+                precondition,
+            })
+            .expect("session");
+        let before = transport.recorded_requests().len();
+        let error = session.step(u64::MAX).expect_err("not the planned bytes");
+        assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{error:?}");
+        assert_eq!(
+            transport.recorded_requests().len(),
+            before,
+            "no request goes out for bytes that were not planned"
+        );
+        drop(session);
+        assert!(
+            started_records(&provider).is_empty(),
+            "no check of an overwrite and no check of a new name is owed"
+        );
+    }
+}
+
+#[test]
+fn a_chunked_upload_whose_file_changed_unseen_sends_no_last_chunk() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    transport.push_response(308, "");
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("chunk 1")),
+        GATE_CHUNK
+    );
+    // A save of a part that the session did not read yet, which the
+    // look at the size and the time cannot see.
+    rewrite_unseen(&source, 2 * GATE_CHUNK, &[0xEE; 64]);
+    let total = content.len() as u64;
+    let error = loop {
+        if session.remaining_bytes().expect("left") > GATE_CHUNK {
+            transport.push_response(308, "");
+        }
+        match session.step(GATE_CHUNK) {
+            Ok(step) => assert_eq!(moved(step), GATE_CHUNK),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{error:?}");
+    let sent = chunks_sent(&transport);
+    assert!(
+        !sent
+            .iter()
+            .any(|(range, _)| range.contains(&format!("-{}/", total - 1))),
+        "the chunk that makes the object must not go out: {:?}",
+        sent.iter().map(|(range, _)| range).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        what_drive_holds(&sent).len() as u64,
+        total - CHUNK_GRANULARITY
+    );
+    drop(session);
+    assert!(
+        started_records(&provider).is_empty(),
+        "no check of a new name is owed"
+    );
+}
+
+#[test]
+fn a_chunked_upload_stops_at_the_next_step_when_its_file_has_another_size_or_time() {
+    for grows in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let (source, _) = a_file_of_many_chunks(&scratch);
+        let mut session = an_open_chunked_upload(&provider, &transport, &source);
+        transport.push_response(308, "");
+        assert_eq!(
+            moved(session.step(GATE_CHUNK).expect("chunk 1")),
+            GATE_CHUNK
+        );
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("open");
+        if grows {
+            use std::io::Write;
+            (&file).write_all(b"more").expect("append");
+        } else {
+            // The same bytes with a later time: the file was saved.
+            let time = file.metadata().expect("meta").modified().expect("time");
+            file.set_modified(time + Duration::from_secs(5))
+                .expect("a later time");
+        }
+        let error = session.step(GATE_CHUNK).expect_err("another version");
+        assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{error:?}");
+        assert_eq!(
+            chunks_sent(&transport).len(),
+            1,
+            "no more bytes of a version that cannot land"
+        );
+    }
+}
+
+#[test]
+fn a_chunk_that_drive_acknowledged_whole_is_not_read_from_the_file_again() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    acknowledged_up_to(&transport, GATE_CHUNK);
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("chunk 1")),
+        GATE_CHUNK
+    );
+    // A second read of the part that Drive has would hash these bytes
+    // and refuse the commit.
+    rewrite_unseen(&source, 0, &vec![0xEE; GATE_CHUNK as usize]);
+
+    let outcome = send_the_rest(&mut session, &transport, &content);
+
+    assert_eq!(outcome.content_hash, md5_hex_of_bytes(&content));
+    let sent = chunks_sent(&transport);
+    assert_eq!(
+        sent[1].0,
+        format!(
+            "bytes {}-{}/{}",
+            GATE_CHUNK,
+            2 * GATE_CHUNK - 1,
+            content.len()
+        )
+    );
+    assert!(
+        what_drive_holds(&sent) == content,
+        "Drive holds the bytes that the engine planned to send"
+    );
+}
+
+#[test]
+fn the_end_of_a_chunk_that_drive_took_in_part_goes_again_from_memory() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    let taken = GATE_CHUNK / 2;
+    acknowledged_up_to(&transport, taken);
+    assert_eq!(moved(session.step(GATE_CHUNK).expect("chunk 1")), taken);
+    // The part of the chunk that Drive did not take is saved again. A
+    // session that read it a second time would send these bytes.
+    rewrite_unseen(&source, taken, &vec![0xEE; (GATE_CHUNK - taken) as usize]);
+    transport.push_response(308, "");
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("the end of chunk 1")),
+        GATE_CHUNK - taken
+    );
+
+    let outcome = send_the_rest(&mut session, &transport, &content);
+
+    assert_eq!(outcome.content_hash, md5_hex_of_bytes(&content));
+    let sent = chunks_sent(&transport);
+    assert_eq!(
+        sent[1].0,
+        format!("bytes {}-{}/{}", taken, GATE_CHUNK - 1, content.len())
+    );
+    assert!(
+        sent[1].1.as_slice() == &content[taken as usize..GATE_CHUNK as usize],
+        "the bytes that go again are the bytes that were hashed"
+    );
+    assert!(
+        what_drive_holds(&sent) == content,
+        "Drive holds the bytes that the engine planned to send"
+    );
+}
+
+#[test]
+fn a_chunk_end_of_an_odd_size_takes_new_bytes_up_to_a_whole_unit() {
+    // Drive wants each chunk but the last as a multiple of its unit.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    let taken = 1_000;
+    acknowledged_up_to(&transport, taken);
+    assert_eq!(moved(session.step(GATE_CHUNK).expect("chunk 1")), taken);
+    rewrite_unseen(&source, taken, &vec![0xEE; (GATE_CHUNK - taken) as usize]);
+    transport.push_response(308, "");
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("the end of chunk 1")),
+        GATE_CHUNK
+    );
+
+    let outcome = send_the_rest(&mut session, &transport, &content);
+
+    assert_eq!(outcome.content_hash, md5_hex_of_bytes(&content));
+    let sent = chunks_sent(&transport);
+    assert_eq!(
+        sent[1].0,
+        format!(
+            "bytes {}-{}/{}",
+            taken,
+            taken + GATE_CHUNK - 1,
+            content.len()
+        )
+    );
+    assert!(
+        what_drive_holds(&sent) == content,
+        "Drive holds the bytes that the engine planned to send"
+    );
+}
+
+#[test]
+fn a_session_in_which_drive_holds_less_than_it_acknowledged_ends_there() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    acknowledged_up_to(&transport, GATE_CHUNK);
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("chunk 1")),
+        GATE_CHUNK
+    );
+    // The answer to the second chunk says that Drive holds less than
+    // the first chunk. Those bytes are not in memory any more, and the
+    // file is not read a second time.
+    rewrite_unseen(&source, 0, &vec![0xEE; GATE_CHUNK as usize]);
+    acknowledged_up_to(&transport, CHUNK_GRANULARITY);
+    let error = session.step(GATE_CHUNK).expect_err("the session ends");
+    assert_eq!(error.kind, ProviderErrorKind::Transient, "{error:?}");
+    let sent = chunks_sent(&transport);
+    assert_eq!(sent.len(), 2, "no chunk after the answer");
+    assert!(
+        what_drive_holds(&sent) == content[..2 * GATE_CHUNK as usize],
+        "no byte of the second save went out"
+    );
+}
+
+/// The addresses of the sessions that the provider gave back to Drive.
+fn sessions_given_back(transport: &ScriptedHttpTransport) -> Vec<String> {
+    transport
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| request.method == "DELETE")
+        .map(|request| request.url)
+        .collect()
+}
+
+#[test]
+fn an_upload_that_gives_its_session_up_ends_the_session_at_drive() {
+    // Drive keeps an open session, with its bytes, for a week. Each way
+    // in which an upload gives its session up sends one DELETE of the
+    // address. The answer decides nothing: Drive answers 499, and with
+    // no answer at all the upload fails as it does with one.
+    for (way, drive_answers) in [
+        ("another time", true),
+        ("other bytes", true),
+        ("fewer bytes at Drive", true),
+        ("another time", false),
+    ] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let (source, _) = a_file_of_many_chunks(&scratch);
+        let mut session = an_open_chunked_upload(&provider, &transport, &source);
+        transport.push_response(308, "");
+        assert_eq!(
+            moved(session.step(GATE_CHUNK).expect("chunk 1")),
+            GATE_CHUNK
+        );
+        assert!(
+            sessions_given_back(&transport).is_empty(),
+            "{way}: a session that goes on stays open"
+        );
+        let answer_the_delete = || {
+            if drive_answers {
+                transport.push_response(499, r#"{"error":{"code":499}}"#);
+            }
+        };
+        let (error, expected) = match way {
+            "another time" => {
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&source)
+                    .expect("open");
+                let time = file.metadata().expect("meta").modified().expect("time");
+                file.set_modified(time + Duration::from_secs(5))
+                    .expect("a later time");
+                answer_the_delete();
+                (
+                    session.step(GATE_CHUNK).expect_err("another version"),
+                    ProviderErrorKind::SourceChanged,
+                )
+            }
+            "other bytes" => {
+                rewrite_unseen(&source, 2 * GATE_CHUNK, &[0xEE; 64]);
+                let error = loop {
+                    if session.remaining_bytes().expect("left") > GATE_CHUNK {
+                        transport.push_response(308, "");
+                    } else {
+                        answer_the_delete();
+                    }
+                    match session.step(GATE_CHUNK) {
+                        Ok(step) => assert_eq!(moved(step), GATE_CHUNK),
+                        Err(error) => break error,
+                    }
+                };
+                (error, ProviderErrorKind::SourceChanged)
+            }
+            _ => {
+                acknowledged_up_to(&transport, CHUNK_GRANULARITY);
+                answer_the_delete();
+                (
+                    session.step(GATE_CHUNK).expect_err("the session ends"),
+                    ProviderErrorKind::Transient,
+                )
+            }
+        };
+        assert_eq!(error.kind, expected, "{way}: {error:?}");
+        assert_eq!(
+            sessions_given_back(&transport),
+            vec!["https://upload.example/session-gate".to_string()],
+            "{way}: one DELETE of the address of the session"
+        );
+        let last = transport
+            .recorded_requests()
+            .pop()
+            .expect("the last request");
+        assert_eq!(last.method, "DELETE", "{way}: nothing goes out after it");
+        assert!(last.body.is_empty(), "{way}");
+        assert!(
+            last.headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value.starts_with("Bearer ")),
+            "{way}: the DELETE is signed as the chunks are"
+        );
+    }
+}
+
+#[test]
+fn an_upload_in_one_request_has_no_session_to_give_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("small.txt");
+    std::fs::write(&source, b"the bytes that were planned").expect("seed");
+    let planned = planned_hash(&source);
+    std::fs::write(&source, b"the bytes of a later save!!").expect("save again");
+    transport.push_response(200, r#"{"files":[]}"#); // the name is free
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned,
+            local_source: source,
+            remote_path: RemotePath::new("small.txt").expect("path"),
+            op_id: "dev-op-small".to_string(),
+            precondition: RemotePrecondition::None,
+        })
+        .expect("session");
+    let error = session.step(GATE_CHUNK).expect_err("not the planned bytes");
+    assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{error:?}");
+    assert!(sessions_given_back(&transport).is_empty());
 }
 
 #[test]
@@ -528,8 +1076,12 @@ fn a_folder_that_a_request_confirmed_is_not_looked_up_again_until_the_feed_repor
     assert_eq!(provider.ensure_parent_id(&sibling).expect("third"), "id-b2");
 }
 
+/// The transfer reports what the object holds, and the engine compares
+/// that with the hash it planned to send. A provider that failed the
+/// transfer here would leave the engine with an object it knows
+/// nothing of.
 #[test]
-fn an_upload_that_drive_stored_with_another_checksum_fails_and_is_sent_again() {
+fn an_upload_reports_the_checksum_that_drive_stored_also_when_it_is_another() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
     transport.push_response(200, r#"{"files":[]}"#); // resolve absent
@@ -554,6 +1106,7 @@ fn an_upload_that_drive_stored_with_another_checksum_fails_and_is_sent_again() {
     .expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op9".to_string(),
@@ -562,10 +1115,12 @@ fn an_upload_that_drive_stored_with_another_checksum_fails_and_is_sent_again() {
         .expect("session");
     session.step(SIMPLE_UPLOAD_MAX_BYTES).expect("initiate");
     session.step(SIMPLE_UPLOAD_MAX_BYTES).expect("chunk 1");
-    let error = session
-        .step(u64::MAX)
-        .expect_err("a checksum that differs is not a completed upload");
-    assert_eq!(error.kind, ProviderErrorKind::Transient, "{error:?}");
+    let TransferStep::Completed(outcome) = session.step(u64::MAX).expect("the object is there")
+    else {
+        panic!("the last chunk ends the upload");
+    };
+    assert_eq!(outcome.content_hash, "0123456789abcdef");
+    assert_eq!(outcome.remote_id.as_deref(), Some("big"));
 }
 
 #[test]
@@ -593,6 +1148,7 @@ fn large_upload_is_resumable_with_content_range_chunks() {
 
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op2".to_string(),
@@ -2533,6 +3089,7 @@ fn upload_precondition_absent_fails_when_the_target_exists() {
     std::fs::write(&source, b"x").expect("seed");
     let error = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("taken.txt").expect("path"),
             op_id: "op".to_string(),
@@ -2905,6 +3462,7 @@ fn landed_overwrite(provider: &GoogleDriveProvider, transport: &ScriptedHttpTran
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -3081,6 +3639,7 @@ fn overwrite_again(
     std::fs::write(&source, content).expect("seed");
     provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: op_id.to_string(),
@@ -3257,6 +3816,7 @@ fn a_commit_whose_answer_is_lost_still_gets_its_check() {
     std::fs::write(&source, b"our edit").expect("seed");
     let error = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -3701,6 +4261,7 @@ fn a_commit_whose_answer_is_lost_leaves_a_check_that_survives_a_stop() {
     std::fs::write(&source, b"our edit").expect("seed");
     let failed = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -4275,6 +4836,7 @@ fn a_write_that_a_stored_check_names_gets_no_second_check_from_the_call() {
     std::fs::write(&source, b"our edit").expect("seed");
     let failed = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -4914,6 +5476,7 @@ fn landed_overwrite_in_a_folder(
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("notes/doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -5541,6 +6104,7 @@ fn overwrite_with_a_dated_look(
     std::fs::write(&source, b"our edit").expect("seed");
     provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -5805,6 +6369,7 @@ fn the_last_chunk_of_a_resumable_upload_reports_its_check_before_it_goes_out() {
     std::fs::write(&source, &content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op-big".to_string(),
@@ -6022,6 +6587,7 @@ fn resumable_overwrite(
     std::fs::write(&source, &content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("big.bin").expect("path"),
             op_id: "dev-op-big".to_string(),
@@ -6072,8 +6638,8 @@ fn the_last_chunk_of_a_resumable_upload_closes_its_record_on_every_outcome() {
     assert_eq!(check_of(&held[0]).looked_at_ms, None);
 
     // Drive answers that it stored other bytes than the upload sent.
-    // The transfer fails and is sent again, and the write landed all
-    // the same: the check is owed for the bytes that Drive holds.
+    // The transfer reports them, and the write landed: the check is
+    // owed for the bytes that Drive holds.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
     let (step, sent) = resumable_overwrite(
@@ -6084,10 +6650,10 @@ fn the_last_chunk_of_a_resumable_upload_closes_its_record_on_every_outcome() {
             r#"{"id":"big-id","md5Checksum":"other-bytes-md5"}"#.to_string(),
         ),
     );
-    assert_eq!(
-        step.expect_err("other bytes").kind,
-        ProviderErrorKind::Transient
-    );
+    let TransferStep::Completed(outcome) = step.expect("the object is there") else {
+        panic!("the last chunk ends the upload");
+    };
+    assert_eq!(outcome.content_hash, "other-bytes-md5");
     let held = started_records(&provider);
     assert_eq!(held.len(), 1, "the write landed: its check is owed");
     assert_eq!(check_of(&held[0]).own_md5, "other-bytes-md5");
@@ -6148,6 +6714,7 @@ fn a_step_that_never_came_to_an_outcome_hands_its_record_to_the_line() {
     std::fs::write(&source, b"our edit").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("doc.txt").expect("path"),
             op_id: "dev-op-doc".to_string(),
@@ -6197,6 +6764,7 @@ fn a_check_that_waits_goes_behind_the_checks_of_other_files() {
     std::fs::write(&source, b"our edit").expect("seed");
     let step = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("other.txt").expect("path"),
             op_id: "dev-op-other".to_string(),

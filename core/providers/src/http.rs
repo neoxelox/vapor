@@ -3,8 +3,8 @@
 //! Cloud providers perform their network I/O through this seam so the
 //! whole provider stack is testable offline (`AGENTS.md §9.1`: never
 //! contact the real Internet in tests). Production uses the
-//! `ureq`-backed [`NativeHttpTransport`]; this crate's tests script a
-//! `ScriptedHttpTransport`.
+//! `ureq`-backed [`NativeHttpTransport`]; tests script a
+//! `ScriptedHttpTransport`, which a build has only for its tests.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -610,12 +610,15 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scripted-transport"))]
 pub use scripted::ScriptedHttpTransport;
 
-/// The scripted transport, a test double: compiled for this crate's
-/// tests only, so the shipped library carries no fake.
-#[cfg(test)]
+/// The scripted transport, a test double. It is compiled for the tests
+/// of this crate, and for the tests of a crate that turns on the
+/// `scripted-transport` feature under its `[dev-dependencies]`. No
+/// build that ships turns the feature on, so the shipped library
+/// carries no fake.
+#[cfg(any(test, feature = "scripted-transport"))]
 mod scripted {
     use std::collections::VecDeque;
     use std::sync::Mutex;

@@ -43,10 +43,10 @@ use vapor_platform::SecretStore;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport};
 use crate::{
-    ChangesPoll, DownloadRequest, FollowUpChange, HashAlgorithm, Provider, ProviderCapabilities,
-    ProviderError, RemoteChange, RemoteChangeKind, RemoteChangesPage, RemoteEntry, RemoteEntryKind,
-    RemoteIdentity, RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep,
-    UploadRequest, logging,
+    ChangesPoll, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash, Provider,
+    ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind, RemoteChangesPage,
+    RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath, RemotePrecondition, TransferOutcome,
+    TransferSession, TransferStep, UploadRequest, logging,
 };
 use oauth::StoredTokens;
 
@@ -3340,6 +3340,12 @@ impl Provider for GoogleDriveProvider {
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        // This run knows the upload from here on: a create that it
+        // sends leaves its own record.
+        self.twins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_upload(&request.op_id);
         self.no_merge_is_under_way_at(request.remote_path.as_str())?;
         let existing = self.resolve_to_write(&request.remote_path)?;
         // The object can be one that this provider made a moment ago,
@@ -3416,10 +3422,12 @@ impl Provider for GoogleDriveProvider {
                 ProviderError::transient(format!("cannot open upload source: {error}"))
             }
         })?;
-        let total_bytes = source
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let began_with = source.metadata().map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the size of the upload source: {error}"
+            ))
+        })?;
+        let total_bytes = began_with.len();
 
         let overwritten = existing
             .as_ref()
@@ -3446,7 +3454,10 @@ impl Provider for GoogleDriveProvider {
             chunk_hint: self.chunk_hint.clone(),
             precondition: request.precondition.clone(),
             hasher: Md5::new(),
-            hashed_bytes: 0,
+            read_bytes: 0,
+            unacknowledged: None,
+            planned_hash: request.planned_hash.clone(),
+            began_modified: began_with.modified().ok(),
             replaced: self.replaced.clone(),
             own_writes: self.own_writes.clone(),
             op_id: request.op_id.clone(),
@@ -3680,6 +3691,27 @@ impl Provider for GoogleDriveProvider {
             work: ReplacedWork::Check,
             attempts: 0,
         });
+    }
+
+    fn note_unrecorded_create(&self, path: &RemotePath, content_hash: &str, op_id: &str) {
+        // With no cloud root, no lookup found the path that the daemon
+        // speaks of.
+        let Some(root_id) = self
+            .root_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        // The lookup that showed the daemon the path confirmed the id
+        // of its folder in most cases. The poll reads it when not: this
+        // call makes no request.
+        let parent_id = match path.parent() {
+            Some(parent) if !parent.is_root() => self.trusted_folder_id(parent.as_str()),
+            _ => Some(root_id.clone()),
+        };
+        self.owe_the_check_of_a_told_create(&root_id, parent_id, path, content_hash, op_id);
     }
 
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
@@ -4103,7 +4135,7 @@ impl ProviderHandle {
         method: &'static str,
         url: String,
         headers: Vec<(String, String)>,
-        body: Vec<u8>,
+        body: impl Into<Arc<Vec<u8>>>,
     ) -> Result<HttpResponse, ProviderError> {
         execute_authed_with(&self.tokens, method, url, headers, body)
     }
@@ -4119,12 +4151,12 @@ fn execute_authed_with(
     method: &'static str,
     url: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: impl Into<Arc<Vec<u8>>>,
 ) -> Result<HttpResponse, ProviderError> {
     let mut attempt = 0;
-    // Shared with the one retry after a 401, never copied: a body is up
-    // to one upload chunk.
-    let body = Arc::new(body);
+    // Shared with the one retry after a 401 and with a caller that
+    // keeps the bytes, never copied: a body is up to one upload chunk.
+    let body: Arc<Vec<u8>> = body.into();
     loop {
         let token = tokens.access_token()?;
         let mut all_headers = headers.clone();
@@ -4173,14 +4205,27 @@ struct GdriveUploadSession {
     /// before the committing request: begin_upload's one-time check is a
     /// check-then-act across the whole (possibly long) transfer.
     precondition: RemotePrecondition,
-    /// MD5 of the bytes of a resumable upload, taken as the chunks go
-    /// out. It is the content hash when Drive's final answer carries
-    /// none, so the sync index never records an empty one.
+    /// MD5 of the bytes of a resumable upload, taken as the session
+    /// reads them from the file: each byte one time, in order. Every
+    /// byte that Drive gets is one of them, so the digest at the last
+    /// chunk is the digest of what Drive will hold, and the commit
+    /// goes out only when it is the planned hash. It is also the
+    /// content hash when Drive's final answer carries none.
     hasher: Md5,
-    /// How far into the file `hasher` has read. A chunk that Drive
-    /// acknowledged only in part is sent again from the acknowledged
-    /// offset, and those bytes must not be hashed twice.
-    hashed_bytes: u64,
+    /// How far into the file the session has read. The bytes before
+    /// `sent_bytes` are with Drive, and the bytes from there to here
+    /// are in `unacknowledged`.
+    read_bytes: u64,
+    /// The end of a chunk that Drive acknowledged in part. It goes out
+    /// again from memory and is never read from the file a second
+    /// time: a second read could give other bytes than the ones that
+    /// were hashed. At most one chunk, between two steps.
+    unacknowledged: Option<Vec<u8>>,
+    /// What the file held when the engine planned the upload.
+    planned_hash: PlannedHash,
+    /// The modification time of the file as the upload began. Its size
+    /// then is `total_bytes`.
+    began_modified: Option<SystemTime>,
     /// Where a guarded overwrite that landed leaves the check for a
     /// version it replaced ([`ReplacedWork`]).
     replaced: Arc<Mutex<ReplacedState>>,
@@ -4519,14 +4564,128 @@ impl GdriveUploadSession {
     /// The hash of the bytes of a resumable upload, when the session
     /// has read every one of them.
     fn hash_of_every_byte(&self) -> Option<String> {
-        (self.hashed_bytes == self.total_bytes).then(|| hex_encode(&self.hasher.clone().finalize()))
+        (self.read_bytes == self.total_bytes).then(|| hex_encode(&self.hasher.clone().finalize()))
+    }
+
+    /// The failure of an upload whose file is not the file that the
+    /// engine planned to send. Nothing was committed: the request that
+    /// commits did not go out. It is routine, and the file is sent
+    /// again when it stays the same.
+    fn the_source_changed(&mut self, when: &str) -> ProviderError {
+        self.give_the_session_back();
+        self.state = UploadState::Done;
+        self.unacknowledged = None;
+        logging::info(
+            "An upload landed nothing: its file changed after the upload was planned",
+            &[("when", when.to_string())],
+        );
+        ProviderError::new(
+            vapor_shared::ProviderErrorKind::SourceChanged,
+            format!(
+                "the file changed on this device {when}; it is sent again when it stays the same"
+            ),
+        )
+    }
+
+    /// Ends the upload session at Drive when this upload gives it up.
+    /// Drive keeps an open session, with the bytes that it holds, for
+    /// a week. One request, from the worker that runs the step. Its
+    /// answer changes nothing: a session that Drive does not end now
+    /// ends by itself. The address of a session lets its holder write
+    /// the file, so it goes into no log.
+    fn give_the_session_back(&self) {
+        let UploadState::Resumable { session_url } = &self.state else {
+            return;
+        };
+        let answer = match self.handle().execute_authed(
+            "DELETE",
+            session_url.clone(),
+            Vec::new(),
+            Vec::new(),
+        ) {
+            Ok(response) => response.status.to_string(),
+            Err(error) => format!("none: {:?}", error.kind),
+        };
+        logging::info(
+            "Gave an upload session back to Google Drive",
+            &[("answer", answer)],
+        );
+    }
+
+    /// An early way out, before more bytes go to Drive: the file has
+    /// another size or another modification time than when the upload
+    /// began, so what is still to send belongs to a version that the
+    /// upload cannot land. This saves the rest of a transfer. It is
+    /// not the check that decides: a save that keeps the size and the
+    /// time passes here and is stopped by the hash before the commit.
+    fn stop_if_the_file_is_another_version(&mut self) -> Result<(), ProviderError> {
+        let now = self.source.metadata().map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the size of the upload source: {error}"
+            ))
+        })?;
+        if now.len() != self.total_bytes || now.modified().ok() != self.began_modified {
+            return Err(self.the_source_changed("while it was sent"));
+        }
+        Ok(())
+    }
+
+    /// The next chunk of a resumable upload, which starts at
+    /// `sent_bytes`: the end of a chunk that Drive took in part, from
+    /// memory, or new bytes of the file. A byte of the file is read one
+    /// time and hashed as it is read.
+    fn next_chunk(&mut self, max_bytes: u64) -> Result<Arc<Vec<u8>>, ProviderError> {
+        let (mut chunk, wanted) = match self.unacknowledged.take() {
+            // Every chunk but the last is a multiple of the chunk
+            // granularity, so an end that is not one takes new bytes of
+            // the file up to the next multiple.
+            Some(held) => {
+                let over = held.len() as u64 % CHUNK_GRANULARITY;
+                let wanted = (CHUNK_GRANULARITY - over) % CHUNK_GRANULARITY;
+                (held, wanted)
+            }
+            None => (Vec::new(), self.chunk_size(max_bytes)),
+        };
+        let new_len = wanted.min(self.total_bytes - self.read_bytes) as usize;
+        if new_len > 0 {
+            let held_len = chunk.len();
+            chunk.resize(held_len + new_len, 0);
+            if let Err(error) = self
+                .source
+                .seek(std::io::SeekFrom::Start(self.read_bytes))
+                .and_then(|_| self.source.read_exact(&mut chunk[held_len..]))
+            {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    // Shorter than when the upload began.
+                    return Err(self.the_source_changed("while it was sent"));
+                }
+                return Err(ProviderError::transient(format!(
+                    "cannot read upload chunk: {error}"
+                )));
+            }
+            self.hasher.update(&chunk[held_len..]);
+            self.read_bytes += new_len as u64;
+        }
+        Ok(Arc::new(chunk))
     }
 
     fn simple_multipart(&mut self) -> Result<TransferOutcome, ProviderError> {
+        // One byte more than the file had when the upload began, at
+        // most: a file that grew since is not read into memory whole.
         let mut content = Vec::with_capacity(self.total_bytes as usize);
-        self.source.read_to_end(&mut content).map_err(|error| {
-            ProviderError::transient(format!("cannot read upload source: {error}"))
-        })?;
+        (&mut self.source)
+            .take(self.total_bytes + 1)
+            .read_to_end(&mut content)
+            .map_err(|error| {
+                ProviderError::transient(format!("cannot read upload source: {error}"))
+            })?;
+        // The bytes in memory are what the one request would commit.
+        // They go out only when they are what the engine planned to
+        // send, and no request of this step went out before.
+        let content_md5 = md5_hex_of_bytes(&content);
+        if !self.planned_hash.is(&content_md5) {
+            return Err(self.the_source_changed("after its upload was planned"));
+        }
         // A fixed boundary corrupts (or bounces with 400) any file whose
         // bytes contain the delimiter line. Generate a random per-request
         // boundary and, defensively, regenerate until it does not occur in
@@ -4542,7 +4701,6 @@ impl GdriveUploadSession {
         body.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
         // The body holds the bytes now; the file's own copy is not kept
         // for the length of the request.
-        let content_md5 = md5_hex_of_bytes(&content);
         drop(content);
 
         let (method, url): (&'static str, String) = match &self.file_id {
@@ -4692,6 +4850,7 @@ impl TransferSession for GdriveUploadSession {
                 if self.total_bytes <= SIMPLE_UPLOAD_MAX_BYTES {
                     return Ok(TransferStep::Completed(self.simple_multipart()?));
                 }
+                self.stop_if_the_file_is_another_version()?;
                 let session_url = self.initiate_resumable()?;
                 self.state = UploadState::Resumable { session_url };
                 Ok(TransferStep::Progressed {
@@ -4700,35 +4859,33 @@ impl TransferSession for GdriveUploadSession {
             }
             UploadState::Resumable { session_url } => {
                 let session_url = session_url.clone();
-                let remaining = self.total_bytes - self.sent_bytes;
-                let chunk_len = self.chunk_size(max_bytes).min(remaining);
-                let mut chunk = vec![0_u8; chunk_len as usize];
-                self.source
-                    .seek(std::io::SeekFrom::Start(self.sent_bytes))
-                    .and_then(|_| self.source.read_exact(&mut chunk))
-                    .map_err(|error| {
-                        ProviderError::transient(format!("cannot read upload chunk: {error}"))
-                    })?;
-                // Each byte is hashed one time, in order.
+                self.stop_if_the_file_is_another_version()?;
+                let chunk = self.next_chunk(max_bytes)?;
+                let chunk_len = chunk.len() as u64;
                 let chunk_end = self.sent_bytes + chunk_len;
-                if chunk_end > self.hashed_bytes {
-                    let already_hashed = (self.hashed_bytes - self.sent_bytes) as usize;
-                    self.hasher.update(&chunk[already_hashed..]);
-                    self.hashed_bytes = chunk_end;
-                }
-
-                let range_end = self.sent_bytes + chunk_len - 1;
-                // The resumable update only materializes when the final chunk
-                // commits, so re-verify the precondition immediately before it:
-                // begin_upload's check could be arbitrarily stale by now.
-                let commits = range_end + 1 == self.total_bytes;
+                // Drive makes the object when the last byte arrives.
+                let commits = chunk_end == self.total_bytes;
                 if commits {
+                    // Every byte was read and hashed one time, and every
+                    // byte that Drive holds is one of them. The request
+                    // that commits goes out only when they are the bytes
+                    // that the engine planned to send.
+                    let sent = match self.hash_of_every_byte() {
+                        Some(sent) if self.planned_hash.is(&sent) => sent,
+                        // The same words as for one request: the
+                        // hash stopped it, not the look at the size
+                        // and the time.
+                        _ => {
+                            return Err(self.the_source_changed("after its upload was planned"));
+                        }
+                    };
+                    // The resumable update only materializes when the final chunk
+                    // commits, so re-verify the precondition immediately before it:
+                    // begin_upload's check could be arbitrarily stale by now.
                     self.the_name_still_stands_for_the_target()?;
                     self.reverify_precondition_before_commit()?;
-                    if let Some(sent) = self.hash_of_every_byte() {
-                        self.report_the_check_before_the_commit(&sent);
-                        self.report_the_new_file(&sent);
-                    }
+                    self.report_the_check_before_the_commit(&sent);
+                    self.report_the_new_file(&sent);
                 }
                 let response = match self.handle().execute_authed(
                     "PUT",
@@ -4737,10 +4894,12 @@ impl TransferSession for GdriveUploadSession {
                         "Content-Range".to_string(),
                         format!(
                             "bytes {}-{}/{}",
-                            self.sent_bytes, range_end, self.total_bytes
+                            self.sent_bytes,
+                            chunk_end - 1,
+                            self.total_bytes
                         ),
                     )],
-                    chunk,
+                    Arc::clone(&chunk),
                 ) {
                     Ok(response) => response,
                     Err(error) => {
@@ -4755,59 +4914,62 @@ impl TransferSession for GdriveUploadSession {
                     }
                 };
                 match response.status {
-                    // 308: chunk accepted, upload incomplete. Trust the
-                    // server's `Range: bytes=0-N` header (the authoritative
-                    // committed offset) over the local counter: if the
-                    // server acknowledged fewer bytes than we sent, resume
-                    // from there instead of leaving a gap that the next PUT
-                    // would reject.
+                    // 308: Drive has a part of the upload and made no
+                    // object. Its `Range: bytes=0-N` header says how far
+                    // it holds the bytes, and that offset is the truth,
+                    // not the local counter.
                     308 => {
                         // Drive took a part of the last chunk and
                         // committed nothing: the chunk that ends the
                         // upload reports its check again.
                         self.end_the_check_before_the_commit();
                         self.the_new_file_was_refused();
-                        let acked = response
+                        let acknowledged = response
                             .header("Range")
                             .and_then(parse_resumable_range_end)
                             .map(|last| last + 1)
-                            .unwrap_or(self.sent_bytes + chunk_len);
-                        let advanced = acked.min(self.total_bytes);
-                        let bytes_transferred = advanced.saturating_sub(self.sent_bytes);
-                        self.sent_bytes = advanced;
+                            .unwrap_or(chunk_end)
+                            .min(chunk_end);
+                        if acknowledged < self.sent_bytes {
+                            // Drive holds less than it acknowledged
+                            // before. Those bytes are no longer in
+                            // memory, and a second read of the file can
+                            // give other bytes than the ones that were
+                            // hashed, so the session ends here.
+                            self.give_the_session_back();
+                            self.state = UploadState::Done;
+                            return Err(ProviderError::transient(
+                                "Google Drive holds fewer bytes of the upload than it acknowledged \
+                                 before; the upload starts again",
+                            ));
+                        }
+                        let taken = acknowledged - self.sent_bytes;
+                        if taken < chunk_len {
+                            self.unacknowledged = Some(chunk[taken as usize..].to_vec());
+                        }
+                        self.sent_bytes = acknowledged;
                         self.grow_chunk_hint();
-                        Ok(TransferStep::Progressed { bytes_transferred })
+                        Ok(TransferStep::Progressed {
+                            bytes_transferred: taken,
+                        })
                     }
                     200 | 201 => {
-                        self.sent_bytes += chunk_len;
+                        self.sent_bytes = chunk_end;
                         self.state = UploadState::Done;
                         let file: GdFile =
                             serde_json::from_slice(&response.body).unwrap_or_default();
-                        // The hash of the bytes this session sent, when
-                        // it read every one of them.
-                        let sent_hash = (self.hashed_bytes == self.total_bytes)
-                            .then(|| hex_encode(&std::mem::take(&mut self.hasher).finalize()));
                         let remote_id = self.written_file_id(&file);
-                        let stored_hash = file.md5_checksum.filter(|checksum| !checksum.is_empty());
-                        // A completed upload is a verified upload: what
-                        // Drive stored is what was sent. A difference
-                        // fails the transfer, and the retry sends the
-                        // file again.
-                        if let (Some(sent), Some(stored)) = (&sent_hash, &stored_hash)
-                            && !sent.eq_ignore_ascii_case(stored)
-                        {
-                            // The write landed all the same, with
-                            // these bytes under the tag of this
-                            // upload: what it replaced unseen needs
-                            // its check.
-                            let stored = stored.clone();
-                            self.check_for_a_replaced_version(&stored);
-                            self.the_new_file_landed(remote_id.as_deref(), &stored);
-                            return Err(ProviderError::transient(
-                                "Google Drive stored other bytes than the upload sent",
-                            ));
-                        }
-                        let content_hash = stored_hash.or(sent_hash).unwrap_or_default();
+                        // The hash that Drive reports for the object is
+                        // what the transfer reports, also when it is not
+                        // the hash of the bytes that were sent: the
+                        // object is there, and the engine must know what
+                        // it holds. The hash of the bytes that were sent
+                        // stands in when the answer carries none.
+                        let content_hash = file
+                            .md5_checksum
+                            .filter(|checksum| !checksum.is_empty())
+                            .or_else(|| self.hash_of_every_byte())
+                            .unwrap_or_default();
                         self.check_for_a_replaced_version(&content_hash);
                         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
                         Ok(TransferStep::Completed(TransferOutcome {

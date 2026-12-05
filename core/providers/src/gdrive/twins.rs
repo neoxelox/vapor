@@ -97,6 +97,14 @@ pub(super) struct NewFile {
     /// another name or in another folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    /// The path of the file, for a create that the daemon told this
+    /// provider of from its own record
+    /// ([`crate::Provider::note_unrecorded_create`]): no run of this
+    /// provider stored a record of it. The upload can have made no
+    /// object. `parent_id` is empty until this provider knows the
+    /// folder of the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told_at: Option<String>,
 }
 
 /// A folder that an upload of this device made on its way.
@@ -168,8 +176,24 @@ impl TwinRecord {
         matches!(self, Self::NewFolder(_))
     }
 
-    /// The same create in the folder `parent_id`: its object moved
-    /// there.
+    /// The path of a create that the daemon told this provider of.
+    fn told_at(&self) -> Option<&str> {
+        match self {
+            Self::NewFile(file) => file.told_at.as_deref(),
+            Self::NewFolder(_) => None,
+        }
+    }
+
+    /// The tag of the upload that made the file.
+    fn upload(&self) -> Option<&str> {
+        match self {
+            Self::NewFile(file) => Some(&file.op_id),
+            Self::NewFolder(_) => None,
+        }
+    }
+
+    /// The same create with its object in the folder `parent_id`: the
+    /// object moved there, or the folder of its path was read.
     fn moved_into(&self, parent_id: &str) -> Self {
         let mut moved = self.clone();
         match &mut moved {
@@ -377,6 +401,12 @@ fn text_of(record: &TwinRecord) -> String {
 /// ([`TwinState::left`]).
 const LEFT_MAX: usize = 4096;
 
+/// How many uploads this provider remembers
+/// ([`TwinState::known_uploads`]). An upload that fell out and that
+/// the daemon tells of gets a check that it does not need: one read of
+/// its name.
+const KNOWN_UPLOADS_MAX: usize = 4096;
+
 /// The creates of this provider whose checks are owed, and what its
 /// uploads write into at this moment. One lock holds all of it, so a
 /// check never takes an object out that an upload writes into, and an
@@ -414,6 +444,11 @@ pub(super) struct TwinState {
     pub(super) wait: Option<Duration>,
     /// The time in the last record that this provider made.
     last_made_at_ms: u64,
+    /// The tags of the uploads that this run knows, newest last: it
+    /// began the upload, took the record of its create back, or was
+    /// told of it. A create that the daemon tells of is new only when
+    /// its upload is not here.
+    known_uploads: VecDeque<String>,
     /// Whether the last poll stopped at its budget with work left.
     more_work_waits: bool,
     /// Set when an object left that a listing can have asked the user
@@ -498,6 +533,19 @@ impl TwinState {
                 None => other.due.is_some() && other.record.made_at_ms() < made.record.made_at_ms(),
             }
         })
+    }
+
+    /// Notes an upload of this run, or one of an earlier run that this
+    /// run knows of. `false` when it was here already.
+    pub(super) fn note_upload(&mut self, op_id: &str) -> bool {
+        if self.known_uploads.iter().any(|known| known == op_id) {
+            return false;
+        }
+        self.known_uploads.push_back(op_id.to_string());
+        while self.known_uploads.len() > KNOWN_UPLOADS_MAX {
+            self.known_uploads.pop_front();
+        }
+        true
     }
 
     fn note_left(&mut self, id: &str) {
@@ -636,6 +684,7 @@ impl NewObjectReport {
                 // The report gives the record its time.
                 made_at_ms: 0,
                 id: None,
+                told_at: None,
             }),
         ))
     }
@@ -1033,6 +1082,9 @@ impl GoogleDriveProvider {
         }
         let mut state = self.twin_state();
         state.last_made_at_ms = state.last_made_at_ms.max(parsed.made_at_ms());
+        if let Some(op_id) = parsed.upload() {
+            state.note_upload(op_id);
+        }
         // The text is kept as it came: the daemon finds its entry by
         // it.
         state.made.entry(record).or_insert_with(|| Made {
@@ -1040,6 +1092,100 @@ impl GoogleDriveProvider {
             ..Made::new(parsed)
         });
         Ok(())
+    }
+
+    /// Owes the check of a create that the daemon tells of from its
+    /// own record: the upload `op_id` was to make a file with the
+    /// content `md5` at `path`, and no run stored what became of it.
+    /// `parent_id` is the folder of the path when this provider knows
+    /// it; a poll reads it when not. An upload that this run knows has
+    /// its record already, or sent no create: nothing is owed for it.
+    pub(super) fn owe_the_check_of_a_told_create(
+        &self,
+        root_id: &str,
+        parent_id: Option<String>,
+        path: &RemotePath,
+        md5: &str,
+        op_id: &str,
+    ) {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        if md5.is_empty() || op_id.is_empty() {
+            return;
+        }
+        let mut state = self.twin_state();
+        if !state.note_upload(op_id) {
+            return;
+        }
+        let record = TwinRecord::NewFile(NewFile {
+            root_id: root_id.to_string(),
+            parent_id: parent_id.unwrap_or_default(),
+            name: name.to_string(),
+            md5: md5.to_string(),
+            op_id: op_id.to_string(),
+            made_at_ms: state.next_made_at_ms(),
+            id: None,
+            told_at: Some(path.as_str().to_string()),
+        });
+        let key = text_of(&record);
+        let due = Instant::now() + state.wait();
+        state.changes.push(FollowUpChange::Started(key.clone()));
+        state.made.insert(
+            key,
+            Made {
+                due: Some(due),
+                ..Made::new(record)
+            },
+        );
+    }
+
+    /// Reads the folder of each create that the daemon told of when
+    /// this provider did not know that folder. The id is in memory
+    /// after most lookups of the path, and costs no request then.
+    fn place_the_told_creates(&self, budget: &mut Budget) {
+        let now = Instant::now();
+        let waiting: Vec<(String, TwinRecord)> = self
+            .twin_state()
+            .made
+            .iter()
+            .filter(|(_, made)| {
+                made.record.parent_id().is_empty() && made.due.is_some_and(|due| due <= now)
+            })
+            .map(|(key, made)| (key.clone(), made.record.clone()))
+            .collect();
+        for (key, record) in waiting {
+            let folder = record
+                .told_at()
+                .and_then(|path| RemotePath::new(path).ok())
+                .and_then(|path| path.parent());
+            let folder_id = match folder {
+                Some(folder) if !folder.is_root() => {
+                    let known = self.trusted_folder_id(folder.as_str());
+                    if known.is_none() && !budget.spend() {
+                        return;
+                    }
+                    match known.map_or_else(|| self.resolve_folder_id(&folder), |id| Ok(Some(id))) {
+                        Ok(folder_id) => folder_id,
+                        Err(error) => {
+                            self.a_twin_check_failed(std::slice::from_ref(&key), &error);
+                            continue;
+                        }
+                    }
+                }
+                Some(_) => Some(record.root_id().to_string()),
+                None => None,
+            };
+            let mut state = self.twin_state();
+            match folder_id {
+                Some(folder_id) => {
+                    state.replace(&key, record.moved_into(&folder_id));
+                }
+                // No folder is at the path, so no object of the create
+                // is under the path either.
+                None => state.end(&key),
+            }
+        }
     }
 
     /// The changes that the work here asks the engine for: a walk of
@@ -1336,6 +1482,7 @@ impl GoogleDriveProvider {
             return;
         };
         let mut budget = Budget(TWIN_REQUESTS_PER_POLL);
+        self.place_the_told_creates(&mut budget);
         // While a folder is merged, the merges keep half of the poll:
         // a merge refuses writes under its folder for as long as it
         // runs, and a burst of new files must not starve it.
@@ -1421,6 +1568,9 @@ impl GoogleDriveProvider {
         for made in state.made.values() {
             if made.merge.is_none()
                 && made.due.is_some_and(|due| due <= now)
+                // A create that the daemon told of, whose folder is
+                // not read yet.
+                && !made.record.parent_id().is_empty()
                 && !state.waits_for_its_folder(made)
             {
                 due.entry(made.record.parent_id().to_string())
@@ -1550,6 +1700,13 @@ impl GoogleDriveProvider {
                 }
                 match verdict {
                     Verdict::KeepsTheName | Verdict::Differs => self.twin_state().end(&key),
+                    // The daemon told of this create from its own
+                    // record, and the upload of that record can have
+                    // made no object. No removal of this device ran
+                    // from this record, so nothing is to finish.
+                    Verdict::Gone if record.told_at().is_some() && record.id().is_none() => {
+                        self.twin_state().end(&key);
+                    }
                     Verdict::Gone => {
                         // Not under the name. A removal that did not
                         // come to its end can have put it in the

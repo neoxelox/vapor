@@ -611,23 +611,6 @@ provider, and `two-way`, on an idle device.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-42 A daemon that is killed in the tick of a Google Drive create
-      stores no record of it, so the check after the create never
-      runs. When another device made the same name first, the later
-      object stays next to that one, and the listing asks the user
-      about the name after 10 minutes. The engine has no call that
-      hands the provider a create with no recorded outcome:
-      `note_unrecorded_write` needs an index row, and a new file has
-      none. Proof: `a_create_whose_record_a_kill_lost_leaves_its_pair`
-      in `core/providers/src/gdrive/tests/twins.rs` holds the outcome
-      of today. With the assertion that the next run reads the name,
-      it fails: "no request read the folder of n.txt, where this
-      device made the later object", and the only request is the
-      changes feed. To close it: the engine is to write a record
-      before each upload and to take over the cloud object from it
-      after a kill. At that moment it can tell the provider that the
-      object is its own and was never checked. Found while the check
-      was built, 2026-11-29.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check
@@ -797,26 +780,6 @@ provider, and `two-way`, on an idle device.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
-- [ ] P-46 Commit only the bytes that the planner hashed. The engine
-      records the hash that the planner read for each `two-way`
-      upload, and the proof of an upload whose outcome a stop left
-      unrecorded needs the cloud object to hold those bytes. A
-      provider sends the file as it is when the upload reads it. A
-      file that changes after the hash lands other bytes. The
-      `filesystem` provider commits the version that it found when the
-      upload began: its check of the size and the time stops a change
-      made during the read, and does not see one made before the
-      upload began. Google Drive lands the bytes that it read, a mix
-      of two versions when the file changed during the read, and
-      reports the MD5 of that mix. The record then proves nothing: one
-      writer gets a conflict copy after a stop, and a deletion of the
-      file after the stop brings it back. To close it, `UploadRequest`
-      carries the planned hash, and no provider commits other bytes:
-      the upload fails with `SourceChanged`, and the next plan reads
-      the file again. An executor test that writes the file between
-      the hash and the upload, and loses the answer of that upload,
-      fails today (`one writer gets no copy`). Found by the review of
-      the pull request, 2026-11-30.
 
 ## Platform layer
 
@@ -994,17 +957,6 @@ runners. What remains before Linux ships a surface:
       Tier 1 test of the live profile set runs every provider call on
       the tick thread. Found by the review of the pull request,
       2026-11-24.
-- [ ] CT-15 A daemon test cannot build a Google Drive provider on the
-      scripted transport. `ScriptedHttpTransport` is compiled for the
-      tests of the providers crate only
-      (`core/providers/src/http.rs`), so no test of another crate can
-      script Drive. What the engine does with an answer of the Drive
-      provider is tested on other providers and on fakes: for one,
-      that the object under a path is another one now. To close it:
-      show the scripted transport to the tests of other crates, behind
-      a feature that no shipping build turns on, and add daemon tests
-      that run the Drive provider on it. Found while the check after a
-      Google Drive create was built, 2026-11-29.
 - [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
       user unit of Linux. The Tier VM program `vapor-service-contract`
       (`tools/vm`) builds on Linux and drives the native installer
@@ -1167,3 +1119,23 @@ is not counted as open work (`README.md`).
       runtime directory was copied to another device and gives the
       copy a new device id. Found by the review of the pull request,
       2026-11-29.
+- [ ] P-48 Check a new Google Drive folder whose record a kill lost.
+      An upload makes the folders of its path on its way, and the
+      check after a create takes the later one of two folders of one
+      name out (`docs/architecture/data-flow.md` §The check after a
+      Google Drive create). The record of such a folder is in the
+      provider only: the engine records the uploads of files. A
+      daemon that is killed in the tick in which the folder is made
+      has stored no record of it, so the next run does not check its
+      name. When another device made the same folder in that moment,
+      both folders stay, the path names the one that Drive made first
+      on every device, and the listing asks the user about the name
+      after 10 minutes. Nothing is lost. It takes the kill and the
+      second device together. Read from the code; no run showed it.
+      The token that a folder carries (`vaporMade`) is random, so a
+      start cannot find the folders of this device by it. The idea: a
+      folder also carries a property that names the device and the
+      profile that made it, as a file carries its op-id. A start then
+      searches Drive for the folders with that property, and checks
+      each one that has no record. Found while the create with no
+      record was built, 2026-12-05.

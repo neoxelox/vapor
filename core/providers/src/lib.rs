@@ -250,6 +250,32 @@ pub enum RemotePrecondition {
     HashEquals(String),
 }
 
+/// The content hash that the engine read from a file before it asked
+/// for the upload of that file, in the provider's [`HashAlgorithm`],
+/// hex-encoded. It is never empty and holds hex digits only, so a hash
+/// that is missing cannot compare as equal to one that is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedHash(String);
+
+impl PlannedHash {
+    /// `None` for a text that is no hex digest: an empty one, or one
+    /// with another character in it.
+    pub fn new(hex: impl Into<String>) -> Option<Self> {
+        let hex = hex.into();
+        (!hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(Self(hex))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `sent` is this hash: the digest of the bytes that an
+    /// upload is about to commit, hex-encoded.
+    pub fn is(&self, sent: &str) -> bool {
+        self.0.eq_ignore_ascii_case(sent)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadRequest {
     /// Absolute local file the provider reads from.
@@ -260,6 +286,13 @@ pub struct UploadRequest {
     /// object when `supports_op_id_tags` (loop prevention).
     pub op_id: String,
     pub precondition: RemotePrecondition,
+    /// What the file held when the engine planned the upload. The
+    /// provider commits these bytes and no others: it hashes what it
+    /// sends, and an upload whose bytes have another hash lands
+    /// nothing and fails with [`ProviderErrorKind::SourceChanged`]. The
+    /// file is read one time, by the upload; the check is of those
+    /// bytes, not of a second read.
+    pub planned_hash: PlannedHash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -700,7 +733,8 @@ pub trait Provider: Send + Sync {
     /// engine makes no call for an object with the tag of another
     /// device or with no tag, and none for a path whose index row is
     /// missing or holds no hash: with no base, nothing can have been
-    /// replaced.
+    /// replaced. A path with no row gets
+    /// [`Self::note_unrecorded_create`].
     ///
     /// The engine calls this on its tick thread. The call reads and
     /// writes memory only: no request, no file. What needs a request
@@ -719,6 +753,38 @@ pub trait Provider: Send + Sync {
         op_id: &str,
     ) {
         let _ = (path, base_hash, content_hash, op_id);
+    }
+
+    /// Tells the provider about an upload of this device to `path`
+    /// whose outcome the engine never recorded, for a path that has no
+    /// index row: the upload was to make the object. The engine wrote
+    /// `content_hash` and `op_id` down before the upload went out, and
+    /// a daemon stopped before it stored an outcome. The upload can
+    /// have made an object, and it can have made none.
+    ///
+    /// The object under `path` is not always that object. On a backend
+    /// where two objects can have one name, the path can name the
+    /// object that another device made first, and the object of this
+    /// upload is then next to it. So the engine goes by its own
+    /// record, and the call says nothing about what the path holds
+    /// now.
+    ///
+    /// A backend that owes work after a create takes this call as that
+    /// create ([`Self::take_follow_up_changes`]). The call comes when
+    /// the engine looks at the path for an upload, and when it has
+    /// applied a download of it, one time for each upload that the
+    /// record of the path holds. It can come again for one upload
+    /// until the index records the path, so a second call starts no
+    /// second piece of work. An upload that made no object ends its
+    /// work at the first look.
+    ///
+    /// The engine calls this on its tick thread, as it calls
+    /// [`Self::note_unrecorded_write`]: memory only, no request, no
+    /// file. `content_hash` is in [`Self::content_hash_algorithm`].
+    ///
+    /// The default is for a backend that owes nothing after a create.
+    fn note_unrecorded_create(&self, path: &RemotePath, content_hash: &str, op_id: &str) {
+        let _ = (path, content_hash, op_id);
     }
 
     /// Takes back the ids that the engine stored for the synced files
@@ -1015,6 +1081,7 @@ mod tests {
                     remote_path: path.clone(),
                     op_id: "op".to_string(),
                     precondition: RemotePrecondition::None,
+                    planned_hash: PlannedHash::new("00").expect("a hash"),
                 })
                 .is_err()
         );
@@ -1030,12 +1097,26 @@ mod tests {
                 remote_path: RemotePath::new("docs/source.txt").expect("remote path"),
                 op_id: "op-1".to_string(),
                 precondition: RemotePrecondition::None,
+                planned_hash: PlannedHash::new("00").expect("a hash"),
             })
             .expect("stub upload session");
         match session.step(1024).expect("step") {
             TransferStep::Completed(outcome) => assert_eq!(outcome.bytes_total, 0),
             other => panic!("expected immediate completion, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_planned_hash_is_never_empty_and_never_equal_to_a_missing_one() {
+        assert!(PlannedHash::new("").is_none(), "an empty text is no hash");
+        assert!(PlannedHash::new("not hex").is_none());
+        let planned = PlannedHash::new("00AbcDef").expect("a hash");
+        assert!(
+            planned.is("00abcdef"),
+            "the case of a digit is no difference"
+        );
+        assert!(!planned.is(""), "a digest that is missing is not this hash");
+        assert!(!planned.is("00abcde"));
     }
 
     #[test]

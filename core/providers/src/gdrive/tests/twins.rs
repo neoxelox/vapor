@@ -109,6 +109,7 @@ fn make_file(
     std::fs::write(&source, content).expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new(path).expect("path"),
             op_id: op_id.to_string(),
@@ -915,6 +916,7 @@ fn save_again(
     let source = scratch.path().join("source");
     std::fs::write(&source, b"a newer save").expect("seed");
     provider.begin_upload(UploadRequest {
+        planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new("n.txt").expect("path"),
         op_id: "dev-x-op2".to_string(),
@@ -1182,6 +1184,7 @@ fn a_create_that_drive_refused_leaves_no_record() {
     std::fs::write(&source, b"same bytes").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
             op_id: "dev-x-op1".to_string(),
@@ -1208,6 +1211,7 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
     std::fs::write(&source, b"same bytes").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
             op_id: "dev-x-op1".to_string(),
@@ -1239,21 +1243,222 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
     assert!(stored_after(&provider, stored).is_empty());
 }
 
+/// What the daemon tells a provider when its own record holds the
+/// upload `op_id` of `n.txt` and no index row records the path.
+fn told_of_the_create(provider: &GoogleDriveProvider, op_id: &str) {
+    provider.note_unrecorded_create(
+        &RemotePath::new("n.txt").expect("path"),
+        &md5_hex_of_bytes(b"same bytes"),
+        op_id,
+    );
+}
+
 #[test]
-fn a_create_whose_record_a_kill_lost_leaves_its_pair() {
-    // A gap, held here so that its fix changes this test: a daemon that
-    // is killed in the tick of a create stores no record, and the engine
-    // has no call that hands the provider a create with no recorded
-    // outcome. The next run never reads the name, so the later object
-    // stays next to the first one, and the listing asks about the name
-    // after the grace.
+fn a_create_whose_record_a_kill_lost_is_checked_when_the_daemon_tells_of_it() {
+    // A daemon that is killed in the tick of a create stores no record
+    // of it, and the next run reads no name on its own.
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, _stored) = after_a_create(&transport, "x-own");
     drop(provider);
     let provider = provider_after_a_stop(&transport, &[]);
     check_at_the_next_poll(&provider);
-    // The poll reads the feed and nothing else.
     assert!(poll(&provider, &transport, &[], "", &[]).is_empty());
+
+    // The daemon wrote the upload down before it went out. It tells
+    // the provider when it looks at the path, and the check runs as
+    // the one of a create of this run does.
+    told_of_the_create(&provider, "dev-x-op1");
+    let stored = stored_after(&provider, Vec::new());
+    assert_eq!(stored.len(), 1, "the daemon stores the check: {stored:?}");
+    assert!(
+        !stored[0].contains("ya29") && !stored[0].contains("1//rt"),
+        "no token in what the daemon stores: {}",
+        stored[0]
+    );
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert_eq!(requests_from(&transport, before)[1].method, "PATCH");
+    assert!(stored_after(&provider, stored.clone()).is_empty());
+    drop(provider);
+
+    // The daemon stopped again before the poll: the check comes back
+    // with its record, and the daemon that tells of the upload a
+    // second time starts no second one.
+    let provider = provider_after_a_stop(&transport, &stored);
+    check_at_the_next_poll(&provider);
+    told_of_the_create(&provider, "dev-x-op1");
+    assert_eq!(stored_after(&provider, stored.clone()), stored);
+}
+
+#[test]
+fn an_upload_that_made_no_object_ends_its_check_at_the_read_of_the_name() {
+    // The daemon tells of every upload in its record, also of one that
+    // failed before its commit. The name then holds the object of
+    // another device, or nothing.
+    for named in [listed(&[theirs("a-theirs", &FIRST)]), nothing_listed()] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_after_a_stop(&transport, &[]);
+        check_at_the_next_poll(&provider);
+        told_of_the_create(&provider, "dev-x-op1");
+        let stored = stored_after(&provider, Vec::new());
+        assert_eq!(stored.len(), 1);
+        // `poll` fails on a request that has no answer here: the read
+        // of the name is the only one.
+        assert!(poll(&provider, &transport, &[ok(named)], "", &[]).is_empty());
+        assert!(stored_after(&provider, stored).is_empty());
+    }
+}
+
+#[test]
+fn a_record_of_four_uploads_costs_one_read_of_the_name_one_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, &[]);
+    check_at_the_next_poll(&provider);
+    let uploads = ["dev-x-op1", "dev-x-op2", "dev-x-op3", "dev-x-op4"];
+    for op_id in uploads {
+        told_of_the_create(&provider, op_id);
+    }
+    let stored = stored_after(&provider, Vec::new());
+    assert_eq!(stored.len(), 4, "one check for each upload: {stored:?}");
+    // The first upload made the later object of two. The other three
+    // made none.
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
+            ok(own_in_the_trash("x-own", "a-theirs")),
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(
+        sent.iter()
+            .filter(|request| request.method == "GET")
+            .count(),
+        3,
+        "one read of the name for four uploads, the read after the removal, and the feed"
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+
+    // The daemon tells of them again before the index records the
+    // path: nothing is owed a second time, and the poll reads only the
+    // feed.
+    for op_id in uploads {
+        told_of_the_create(&provider, op_id);
+    }
+    assert!(stored_after(&provider, Vec::new()).is_empty());
+    assert!(poll(&provider, &transport, &[], "", &[]).is_empty());
+}
+
+#[test]
+fn an_upload_of_this_run_is_no_news_when_the_daemon_tells_of_it() {
+    // The create of this run left its own record, and its check is
+    // owed or done. The upload that sent no create at all owes none.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, stored) = after_a_create(&transport, "x-own");
+    told_of_the_create(&provider, "dev-x-op1");
+    assert_eq!(stored_after(&provider, stored.clone()), stored);
+
+    transport.push_transport_error("the lookup of the name failed");
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("source");
+    std::fs::write(&source, b"same bytes").expect("seed");
+    let begun = provider.begin_upload(UploadRequest {
+        planned_hash: planned_hash(&source),
+        local_source: source,
+        remote_path: RemotePath::new("other.txt").expect("path"),
+        op_id: "dev-x-op2".to_string(),
+        precondition: RemotePrecondition::Absent,
+    });
+    assert!(begun.is_err(), "the upload sent no create");
+    provider.note_unrecorded_create(
+        &RemotePath::new("other.txt").expect("path"),
+        &md5_hex_of_bytes(b"same bytes"),
+        "dev-x-op2",
+    );
+    assert_eq!(stored_after(&provider, stored.clone()), stored);
+}
+
+#[test]
+fn a_create_that_the_daemon_tells_of_in_a_folder_it_does_not_know_reads_the_folder_first() {
+    let in_docs = |id: &str, op_id: &str, made: &str| {
+        file(id, "n.txt", "docs-id", b"same bytes", op_id, made)
+    };
+    let tell = |provider: &GoogleDriveProvider| {
+        provider.note_unrecorded_create(
+            &RemotePath::new("docs/n.txt").expect("path"),
+            &md5_hex_of_bytes(b"same bytes"),
+            "dev-x-op1",
+        );
+    };
+
+    // The folder is there: the poll reads its id by the path, and the
+    // name in it after that.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, &[]);
+    check_at_the_next_poll(&provider);
+    tell(&provider);
+    let stored = stored_after(&provider, Vec::new());
+    assert_eq!(stored.len(), 1);
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[folder("docs-id", "docs", ROOT, "", &LONG_AGO)])),
+            ok(listed(&[
+                in_docs("x-own", "dev-x-op1", &LATER),
+                in_docs("a-theirs", "dev-y-op7", &FIRST),
+            ])),
+            ok(file_in_the_trash(
+                "x-own",
+                "n.txt",
+                "docs-id",
+                b"same bytes",
+                "dev-x-op1",
+                "a-theirs",
+            )),
+            ok(listed(&[in_docs("a-theirs", "dev-y-op7", &FIRST)])),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("docs/n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+
+    // No folder is at the path: no object of the upload is under the
+    // path, and the check ends with that read.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, &[]);
+    check_at_the_next_poll(&provider);
+    tell(&provider);
+    let stored = stored_after(&provider, Vec::new());
+    assert!(poll(&provider, &transport, &[ok(nothing_listed())], "", &[]).is_empty());
+    assert!(stored_after(&provider, stored).is_empty());
 }
 
 #[test]
@@ -1586,6 +1791,7 @@ fn no_request_that_makes_an_object_sets_the_time_that_orders_two_objects() {
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("large.bin").expect("path"),
             op_id: "dev-x-op2".to_string(),
@@ -2147,6 +2353,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     std::fs::write(&source, b"on its way").expect("seed");
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source.clone(),
             remote_path: RemotePath::new("docs/w.txt").expect("path"),
             op_id: "dev-x-op5".to_string(),
@@ -2168,6 +2375,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     let refused = [
         provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("docs/v.txt").expect("path"),
                 op_id: "dev-x-op6".to_string(),
@@ -2344,6 +2552,7 @@ fn a_save_of_a_file_in_a_new_folder_settles_the_folder_first() {
         let source = scratch.path().join("source");
         std::fs::write(&source, b"a newer save").expect("seed");
         provider.begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/a.txt").expect("path"),
             op_id: "dev-x-op9".to_string(),
@@ -2657,6 +2866,7 @@ fn save_to(
     let source = scratch.path().join("source");
     std::fs::write(&source, b"a save").expect("seed");
     provider.begin_upload(UploadRequest {
+        planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new(path).expect("path"),
         op_id: "dev-x-op9".to_string(),
@@ -4018,6 +4228,7 @@ fn a_file_that_goes_in_chunks_reports_its_create_with_the_last_chunk() {
     );
     let mut session = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("large.bin").expect("path"),
             op_id: "dev-x-op1".to_string(),
@@ -4131,6 +4342,7 @@ fn a_save_after_a_restart_settles_the_name_of_its_new_object() {
     let before = transport.recorded_requests().len();
     provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("n.txt").expect("path"),
             op_id: "dev-x-op2".to_string(),
@@ -4179,6 +4391,7 @@ fn a_save_two_folders_deep_settles_the_folder_at_the_top_first() {
     let before = transport.recorded_requests().len();
     let error = provider
         .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/sub/a.txt").expect("path"),
             op_id: "dev-x-op9".to_string(),

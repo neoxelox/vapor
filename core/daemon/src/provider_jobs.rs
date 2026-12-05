@@ -1416,6 +1416,7 @@ mod tests {
             context(provider.clone()),
             ProviderJobKind::Upload(UploadRequest {
                 local_source: std::path::PathBuf::from("a.txt"),
+                planned_hash: vapor_providers::PlannedHash::new("00").expect("a hash"),
                 remote_path: path.clone(),
                 op_id: "op-up".to_string(),
                 precondition: vapor_providers::RemotePrecondition::None,
@@ -1464,6 +1465,7 @@ mod tests {
             context(provider.clone()),
             ProviderJobKind::Upload(UploadRequest {
                 local_source: std::path::PathBuf::from("a.txt"),
+                planned_hash: vapor_providers::PlannedHash::new("00").expect("a hash"),
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
                 op_id: "op-up".to_string(),
                 precondition: vapor_providers::RemotePrecondition::None,

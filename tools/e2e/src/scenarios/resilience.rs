@@ -71,6 +71,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: file_grows_during_its_upload,
         },
         Scenario {
+            id: "S132",
+            name: "save-in-place-during-its-upload",
+            proves: "a file that a program saves in place while its upload runs, with the size and the modification time that it had, reaches the cloud as the whole last save: no version that was never on this device lands, and no conflict copy is made",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: save_in_place_during_its_upload,
+        },
+        Scenario {
             id: "S84",
             name: "state-db-of-another-build",
             proves: "a state database that a build with another schema wrote is set aside next to itself at the start, the index is built again from both folders, and a file that left this device while the daemon was down comes back from the cloud: with no index row nothing is deleted on either side",
@@ -215,6 +223,24 @@ fn temp_file_present(directory: &Path) -> bool {
                 .to_string_lossy()
                 .starts_with(constants::provider::TEMP_FILE_PREFIX)
         })
+}
+
+/// The bytes that the upload in flight has staged in `directory`.
+fn staged_bytes(directory: &Path) -> u64 {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(constants::provider::TEMP_FILE_PREFIX)
+        })
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .max()
+        .unwrap_or(0)
 }
 
 fn throttle_bandwidth(ctx: &Ctx) -> Result<(), Failure> {
@@ -418,6 +444,66 @@ fn file_grows_during_its_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     ensure!(
         !conflict_copy_exists(&home.local, "grows") && !conflict_copy_exists(&home.cloud, "grows"),
+        "a file that one program wrote made a conflict copy"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn save_in_place_during_its_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const FILE_BYTES: usize = 3 * 1024 * 1024;
+    const PART_BYTES: usize = 64 * 1024;
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    // 2% of the capacity that the sandbox pins, about 250 KB each
+    // second: an upload of the file takes over ten seconds, so the save
+    // below is made while the upload reads the file.
+    ctx.cli()
+        .config_set("resourceLimits", r#"{"bandwidthPercent": 2}"#)?;
+    ctx.start_daemon()?;
+
+    let source = home.local.join("ledger.bin");
+    let target = home.cloud.join("ledger.bin");
+    let first_save: Vec<u8> = (0..FILE_BYTES as u32).map(|i| (i % 251) as u8).collect();
+    write_file(&source, &first_save)?;
+    let saved_at = fs::metadata(&source)?.modified()?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload to have read the start of the file",
+        || staged_bytes(&home.cloud) >= PART_BYTES as u64,
+    )?;
+
+    // A program saves two parts of the file in place, and puts the
+    // time of the file back: the start, which the upload has read, and
+    // the end, which it has not read yet. The size and the time of the
+    // file say nothing after that. Only its bytes do.
+    let mut file = fs::File::options().write(true).open(&source)?;
+    file.write_all(&[0xA5; PART_BYTES])?;
+    file.seek(SeekFrom::Start((FILE_BYTES - PART_BYTES) as u64))?;
+    file.write_all(&[0x5A; PART_BYTES])?;
+    file.sync_all()?;
+    file.set_modified(saved_at)?;
+    drop(file);
+    ensure!(
+        staged_bytes(&home.cloud) < (FILE_BYTES - PART_BYTES) as u64 && !target.exists(),
+        "the upload read the end of the file before the save, so the run proves nothing"
+    );
+
+    // What the cloud holds when the file first gets its name there.
+    ctx.wait_until(Duration::from_secs(150), "the file in the cloud", || {
+        target.exists()
+    })?;
+    ensure!(
+        sha256_of(&target)? == sha256_of(&source)?,
+        "the cloud holds a version that was never on this device: the start of one save and the end of the next"
+    );
+    ctx.cli()
+        .config_set("resourceLimits", r#"{"bandwidthPercent": 80}"#)?;
+    ensure!(
+        !conflict_copy_exists(&home.local, "ledger")
+            && !conflict_copy_exists(&home.cloud, "ledger"),
         "a file that one program wrote made a conflict copy"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;

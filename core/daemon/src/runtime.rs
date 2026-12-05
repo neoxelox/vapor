@@ -12886,6 +12886,10 @@ mod tests {
                 .expect("path");
             let mut upload = provider
                 .begin_upload(vapor_providers::UploadRequest {
+                    planned_hash: vapor_providers::PlannedHash::new(
+                        vapor_providers::filesystem::hash_hex_of_file(&local).expect("hash"),
+                    )
+                    .expect("a hash"),
                     local_source: local.clone(),
                     remote_path: remote_path.clone(),
                     op_id: "op-lost".to_string(),
@@ -15272,6 +15276,10 @@ mod tests {
             .expect("path");
         let mut upload = provider
             .begin_upload(vapor_providers::UploadRequest {
+                planned_hash: vapor_providers::PlannedHash::new(
+                    vapor_providers::filesystem::hash_hex_of_file(&local).expect("hash"),
+                )
+                .expect("a hash"),
                 local_source: local.clone(),
                 remote_path: remote_path.clone(),
                 op_id: "op-lost".to_string(),
