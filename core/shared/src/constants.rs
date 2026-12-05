@@ -102,6 +102,10 @@ pub mod state {
     pub const BLOCKED_AFTER_ATTEMPTS: u32 = 5;
     /// Blocked files `vapor status` names with their reason.
     pub const STATUS_BLOCKED_FILES_MAX: usize = 10;
+    /// Folders on another volume that `vapor status` names for one
+    /// profile; it counts them all. `vapor ignored` finds those of this
+    /// device with its own walk, and takes the others from these names.
+    pub const STATUS_OTHER_VOLUME_FOLDERS_MAX: usize = 10;
     /// A new event for a path makes a retry of that path due at once,
     /// but only when the last try is at least this old: an event that
     /// follows a failed try by seconds is most likely made by the try.

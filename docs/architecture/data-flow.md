@@ -404,6 +404,47 @@ cloud's, which undoes the rename. A backend that cannot move
 an object keeps the older route: the old name is deleted and the files
 are uploaded under the new one.
 
+A change of spelling never runs next to work under the old spelling.
+A transfer that was planned under `docs/` records its index row and the
+echo of its own write under `docs/`. If the rows went to `Docs/` while
+it ran, it would leave a row under a name that no longer exists, and
+the cloud event of its own write would name a path with no echo record:
+a change that looks like the write of another device, and a conflict
+copy of a file that nobody else touched. Three rules keep the order:
+
+- The executor has one intent in work for a path at a time, and every
+  spelling of a path is the same path there (the key of a path in work
+  is its name folded as the engine folds names). An upload of
+  `docs/big.bin` and an upload of `Docs/big.bin` go one after the
+  other; the second one plans against what the first one recorded. The
+  key folds on every volume: where the volume keeps the spellings
+  apart they are two files, and the cost is that their two transfers do
+  not overlap.
+- The move that carries a spelling to the cloud waits while work runs
+  at, under, or above the two names (a probe, a hash, an upload, a
+  download, a move, a removal), as the move of any renamed folder does.
+  Work holds the move from its plan to its end, also while it waits
+  for a worker or while the throttle holds it: it ends under the name
+  that it was planned with. An intent that waits in the queue for its
+  next try holds no move, so a file that fails each time cannot keep a
+  folder under its old name in the cloud. Queued intents under the old
+  spelling are planned after the move, against rows that already have
+  the new spelling.
+- The walk that gives a local entry the cloud's spelling waits in the
+  same way. While an intent other than a walk is in work at or under
+  the entry, the walk leaves the name as it is and queues one more walk
+  of the folder that holds the entry. That walk covers the folder and
+  all under it, which near the root is most of the scope. It is due
+  after as long as the oldest of that work has been due, at least 10
+  seconds and at most 5 minutes, so the walks get rarer while a long
+  transfer runs. The queue keeps one such walk for a folder, it is a
+  durable intent, and it runs under the throttle state as every walk
+  does. While work keeps starting under the entry, the entry keeps its
+  old spelling on this device.
+
+The echo check itself has no rule for spellings: a write is an echo
+only when its own record names it.
+
 A cloud can hold `Readme.md` next to `readme.md`; the
 local root cannot. The engine never maps a remote name whose exact
 spelling is absent locally while a differently-cased spelling is
@@ -1414,10 +1455,14 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   profile is at another path than the adopted one, every row and
   every queued intent names a path of the folder before: such an
   intent can never run, because every path of a profile is inside its
-  local root. So the queue goes with the index, and with it each open
+  local root. So the queue goes with the index, and with it the
+  failed intents, which would keep the profile in `error` for paths it
+  no longer has, each open
   question about one path, and each answer about one path that was not
   applied yet: both are recorded as withdrawn, and a withdrawn
   question never holds back the same question about that path later.
+  A file of the new folder that fails still is found again by the scan
+  that follows, and fails again on its own path.
   That happens at the answer (`reattach`,
   `recreate`), in the same write. A path that is set back before the
   answer loses nothing: the profile is composed again on its adopted
@@ -1461,6 +1506,7 @@ Bidirectional sync must prevent the daemon from re-uploading changes it just app
 - **Match on every inbound provider event.** Provider changes-feed events are matched against the cache before becoming intents. Primary correlator is the provider's `op_id` tag (xattr on filesystems that support it; a side-file fallback at `{path}.vapor-meta.json` when xattr is unavailable or write-failed). Content-hash is the fallback correlator when `op_id` is absent (e.g., third-party tool wrote the same bytes). A hit suppresses intent creation and records the suppression in diagnostics. An op-id match alone is not proof: the tag survives an in-place edit (an append, a same-size rewrite), so the change's size and mtime, which every feed reports when the backend has them, must still agree with what the transfer recorded; the durable sync index applies the same rule once the cache record has expired. Content-hash equality is positive proof on its own, and a change that carries another hash than the index is a change whatever else agrees. A change whose size and mtime are the ones the index recorded is no change, with or without an op-id: an object that no Vapor wrote has none, and a `chmod` of it changes no bytes.
 - **A download asks whether there is anything to download.** A change that passes the echo check can still carry the bytes of the last sync (a `touch`, a rewrite with the same content). When the object has the size the index recorded and a local file is at the path, the planner compares the object's hash with the index before it transfers anything. Equal content means nothing is downloaded and the local file is not rewritten; the index takes the object's new time, and a local file that changed since the last sync gets its upload queued, because that edit is the one change there is. The apply step makes the same check on the payload it holds, so an edit that waits for its upload never becomes a conflict copy under the old bytes.
 - **A rename of the daemon is recorded as a pair of paths.** A watcher reports a renamed folder as the folder that left and the folder that came, and some report each file in it. For the life of a record, an event for a path that is gone, at or under the old path, is the daemon's own. An event at or under the new path is the daemon's own when it names the renamed folder, a synced folder in it, or a file that still has the size and the time of its index row. A file under the new path that differs from its row is a change of the user and syncs. So does a folder that is new to the index. An event for an old path whose file changed around the moment of the rename queues the upload of that file under its new path.
+- **A record names its path by one spelling.** A write records its echo, and its index row, under the spelling that it was planned with. The check has no rule that folds names: a record for `docs/a.txt` says nothing about an event for `Docs/a.txt`, so a write of another device under another spelling is never taken for an echo. The order of the work keeps the two in step: a change of spelling waits for the work that runs under the old one (§Directory and symlink semantics), so no write ends under a spelling that the index left while it ran.
 - **Local watcher echoes verify the current file, never the tag alone.** The local-side twin of the cache (suppressing watcher echoes of download-applies) requires the file's *current* size and modification time to match what the daemon wrote, with no hash on the tick thread: the op-id tag survives later writes, so a tag-only match would keep suppressing genuine user edits for the record's whole TTL after a download. The record of a deletion matches by the state of the path: it suppresses the echo while the path is gone and is dropped when the path is seen again.
 - **Eviction and bounds.** TTL and max-entries are defined in `core/shared/src/constants.rs`, module `self_write_cache`, with `DEFAULT_TTL_MILLIS: u64 = 30_000`, `MIN_TTL_MILLIS: u64 = 5_000`, `MAX_ENTRIES: usize = 10_000`, `MIN_ENTRIES: usize = 1_000`. Eviction policy is LRU-on-insert; TTL expiry runs on the same 1s tick as throttle sampling. Memory-pressure floor: under memory pressure the cache may shorten TTL toward `MIN_TTL_MILLIS` and trim toward `MIN_ENTRIES`, but never below those floors (loop-prevention is a safety guarantee, not an opportunistic feature).
 - **xattr vs side-file precedence.** Writes attempt xattr first; on `ENOTSUP`/`EACCES`/`EROFS` the fallback side-file is written atomically alongside the payload. The filesystem provider writes both before the payload is renamed into place: nothing that can fail (a full disk) runs after the commit, so an object never lands untagged. Reads check xattr first, then the side-file; if both are present the xattr wins. The filesystem provider is responsible for hiding side-files from enumeration so they do not surface as independent intents.
@@ -1484,3 +1530,5 @@ Two enabled profiles may have the same local root: each sends it to its own clou
 - App queries daemon over IPC for status, queue depths, reasons (see `docs/architecture/ipc-contracts.md`).
 - App issues controls: pause/resume and reconcile (the app's Sync now) over IPC; settings go through `vapor.json`, which the daemon reloads.
 - Diagnostics expose throttle cause, retry state, conflict outcomes, current effective resource ceilings, measured utilization, and the active idle-boost state with a human-readable reason.
+- The throttle reason belongs to the state that the status shows. A relaxation inside the minimum time of a state keeps that state (§User resource budgets). While it holds, the reason is the one for which the state was entered or last kept, in the past tense, with a note that the state is held for a few more seconds. The reason of the state that comes next shows when that state does. A change of the cause, or of whether the state is held, publishes the status again at once.
+- The status says what does not sync for now, and why, besides what the queue holds. It counts the folders on another volume than their sync folder (§Directory and symlink semantics), on this device and in a cloud folder on a disk, and names the first ten: a folder of this device by its path here, a folder of the cloud side by its path in the cloud folder, never by the path that it would have on this device. A whole-scope scan counts them again; a scan of one folder counts again what is at or under that folder, so a disk that left it leaves the count. No event says that a disk came or left, so a worker also checks at the pace of the root checks (15 seconds) that each folder is still on another volume, and finds a disk mounted inside the local root by the list of the mounts; a folder whose disk left is scanned, so what the disk hid syncs then, not at the next daily scan. The check judges a folder by its device, as the walk does: a mount of a folder of the same device (a bind mount) is no disk, a folder that cannot be read keeps its place, and while the local root is held for a decision the check changes nothing. It also counts the files that wait for their writer: a file whose writes never pause as long as its quiet window, on this device in the debounce, in the cloud folder in the changes feed of the provider. Such a file has no queue row. It counts once it has waited longer than the longest quiet window (`MAX_DEBOUNCE_WINDOW_MILLIS`, 8 seconds), so a file that is written for a moment never counts, and only while its writes go on: a file that waits in the debounce for another reason (the ignore rules being read again) does not count. Both counts are read from memory on the tick thread: the debounce map, and the list of paths that the feed stores at the end of each poll (`Provider::files_waiting_for_writer`). The engine leaves out of both counts the paths that it would not sync (an ignore rule, a disk on this device), and counts no cloud file while it does not poll the feed (a pause, `Suspended`, a root that is away), because the list is then as old as the last poll. `vapor ignored` lists every folder on another volume of this device with its own walk, and the folders of the cloud side that the daemon names.

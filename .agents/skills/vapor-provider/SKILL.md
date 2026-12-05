@@ -63,6 +63,10 @@ Full checklist with acceptance criteria:
   `leaves_out_under(folder)` says whether anything at or under a
   folder is left out, for a mirror that removes the folder as a whole.
   The defaults leave nothing out.
+- **Say what the feed holds back.** A feed that waits for a file to
+  stay the same before it reports it lists the files it holds for
+  longer than the longest quiet window in `files_waiting_for_writer`,
+  from memory, for `vapor status`. The default lists none.
 - **Capabilities.** Four flags, all honest: `supports_remote_changes_feed`,
   `supports_server_side_move`, `changes_feed_is_watched` (a poll costs
   no request), and `small_transfers_share_a_commit` (one flush of a

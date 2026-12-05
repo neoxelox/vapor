@@ -171,29 +171,43 @@ this device changed). What that change found and did not build:
       new one. No file is lost. Found by the review of the folder
       move, 2026-11-29, in the pairing of a rename in the cloud. Read
       from the code; no run showed it.
-- [ ] E-130 A folder whose name changes only in its capitals while a
-      file in it uploads gets conflict copies, with one writer. On a
-      local volume that folds case, the user puts a file into a synced
-      folder and, while the upload runs, gives the folder a name that
-      differs only in capitals. Vapor moves the cloud folder to the new
-      name, and the upload lands under it. Vapor then does not take
-      that file for its own upload: it queues a download of it and
-      keeps both versions, so the file gets a conflict copy of the same
-      bytes. With more files and a later move of the folder, two more
-      things follow. A file can lose its plain name on both sides: the
-      deletion check reads the name that the conflict copy freed as a
-      file deleted on this device, and the cloud file goes to the
-      trash. And the download that the keep-both queued can land after
-      the user moved the folder, so the old folder comes back on both
-      sides with the file in it. No byte is lost: each version stays
-      in a conflict copy. A plain new name for the folder, at the same
-      moment, gave no conflict copy. Seen with the cloud folder on a
-      volume that folds case too; not checked with Google Drive.
-      Found by the soak, 2026-12-05:
-      `./scripts/soak.sh --duration 8m --seed 11 --mode two-way --load
-      mixed` stops after its first local churn phase. Shorter: a
-      synced folder of five small files, a new 24 MiB file in it, and
-      the folder renamed from `docs` to `Docs` 2 to 4 seconds later.
+- [ ] E-135 With Google Drive, a file that the user saves in a folder
+      can go to the trash of this device, or make a second cloud
+      folder, while the folder has other capitals in the cloud. The
+      condition: another device gave the folder a name in other
+      capitals (`docs` to `Docs`), a transfer runs under the folder on
+      this device, and the user saves a file under it in that time.
+      This device still names the folder `docs`, and Google Drive
+      matches names exactly, so the cloud has no object at the path
+      of the saved file. A file that was saved with no change reads
+      as a file that the cloud deleted: it goes to the trash of this
+      device, and a download brings it back after the rename. A file
+      with new content is sent, and the upload makes a second cloud
+      folder `docs` next to `Docs`. The gap was there before, for the
+      seconds from the rename in the cloud to the walk that renames
+      the local folder. Since the walk waits for the work under the
+      folder (`docs/architecture/data-flow.md` §Directory and symlink
+      semantics), the gap lasts as long as that work, and new work
+      makes it longer. Two directions of a fix. The Google Drive
+      provider holds an upload whose parent folder exists in another
+      spelling, as the filesystem provider does. Or the planner holds
+      new work under a folder whose change of spelling waits. Found
+      by the review of that wait, 2026-12-05. Read from the code; no
+      run showed it.
+- [ ] E-136 A folder that both sides give other capitals, each in its
+      own way, while an upload runs under its old name, can leave an
+      index row under a spelling that is gone. This device renames
+      `docs` to `DOCS`, the cloud renames it to `Docs`, and a file
+      under `docs/` is on its way. The walk moves the index rows to
+      the cloud's spelling with no wait for that upload (the rule for
+      a third spelling in `settle_spellings`). The check for work in
+      the way of the move to the cloud compares names exactly, so it
+      does not see work under `docs` for a move from `Docs` to
+      `DOCS`. The upload then records its row under `docs/`. A fix
+      needs both halves: the walk waits as it does for a rename that
+      only the cloud made, and the check folds the names. It needs a
+      recipe of its own first. Found by the review of that wait,
+      2026-12-05. Read from the code; no run showed it.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -241,14 +255,6 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-57 A folder on another volume is named in the daemon log only.
-      `vapor status` and `vapor ignored` do not list it, so a user who
-      asks why a folder does not sync has to read the log. The walk
-      already hands the folders to the runtime
-      (`take_other_volume_dirs`); a field of the profile status next to
-      `ignoredPaths`, and a line in `vapor ignored`, would show them.
-      It changes the IPC payload, so the app follows in the same
-      change.
 - [ ] E-62 Two Google Drive profiles on one local folder with nested
       cloud folders run for a moment before the later one is held.
       The pair is known only when each provider found the ids of the
@@ -345,12 +351,6 @@ a task costs a user.
       taken at the next start or the next change of the profile, where
       it asks as a folder that the profile did not adopt. Read from
       the code; no run showed it.
-- [ ] E-72 The failures that `vapor status` lists keep the paths of a
-      local folder that the profile left. A change of the local folder
-      drops the sync index and the queue. The rows of intents that
-      failed for good stay for 30 days, as the record of what
-      happened, and they name files that are no longer part of the
-      profile.
 - [ ] E-105 Have the provider take a cloud root without making it.
       `Provider::ensure_cloud_root` makes a folder that is missing, and
       it is the one call that makes the provider work in a root. A
@@ -417,16 +417,6 @@ a task costs a user.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
-- [ ] E-92 The status shows a throttle state with the reason of
-      another state. The daemon holds a state for 5 seconds before it
-      leaves it, and for that time it reports the held state with the
-      reason of the state that it wants next
-      (`ThrottleController::evaluate` in `core/daemon/src/throttle.rs`,
-      which says that the pairing is intended for an operator). `vapor
-      status` and the app show the two as they come: the Dashboard of
-      a Tier VM run read "Throttled" with "idle, plugged in, and cool"
-      under it. A user reads a contradiction. Decide what a held state
-      gives as its reason.
 - [ ] E-93 An upload that waited for room in the cloud folder stayed
       queued after a smaller file took its place. Seen one time, in a
       manual Tier VM guest with the `filesystem` provider, and not
@@ -442,24 +432,6 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
-### Found with a slow writer into a cloud folder (2026-11-30)
-
-- [ ] E-108 `vapor status` says nothing about a file that waits for
-      its writer, on either side. A file that a program writes in a
-      cloud folder on a disk waits in the changes feed of the
-      `filesystem` provider until its size and its time stay the same;
-      a file on this device whose writes never pause waits in the
-      debounce. Neither has a queue row, so a file that changes more
-      often than its transfer takes never lands, and the status gives
-      no reason. What exists: the log gets one INFO line when a file
-      of the cloud folder has waited 60 seconds for its writer, and one
-      when the feed reports it; a download that a scan asked for and
-      that the provider refused shows in `vapor diagnostics` with its
-      reason. The device side has no line. The status line needs a
-      Provider method that counts the paths that wait (memory only, on
-      the tick thread), the count of the debounce, both in the status
-      of the runtime, an IPC field, and its `--json` shape test.
-
 ### Left open by one writer with no conflict copy (2026-11-29)
 
 The engine records each upload of a path before it goes out, and a
@@ -468,16 +440,6 @@ save that follows an upload with no recorded outcome goes over it
 mirror sends only what the cloud does not hold. What that change found
 and did not build:
 
-- [ ] E-95 Count a mirror revert when the mirror changes the cloud. A
-      scan in `push-only` counts a revert for each upload that it
-      queues, and `vapor status` reports the count. The upload now
-      sends nothing for a file whose bytes the cloud holds, so a first
-      sync onto a folder with the same files counts each file as a
-      revert. The executor knows when an upload replaced other bytes;
-      the count could come from there. The e2e scenario S130 asserts
-      it and fails: `KNOWN-GAP S130: the mirror sent nothing, and
-      status counts 3 reverts`. Found while the mirror comparison was
-      built, 2026-11-29.
 - [ ] E-119 Delete in the cloud only the object that the probe saw. A
       deletion reads the cloud object, decides on what it read, and
       the delete job runs later. A writer that replaces the object in

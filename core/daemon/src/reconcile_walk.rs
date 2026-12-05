@@ -46,6 +46,7 @@ use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::state_db::{DurableStateDb, StateDbError};
+use crate::volumes::DiskSide;
 
 #[derive(Debug)]
 pub enum WalkError {
@@ -65,7 +66,10 @@ pub struct WalkStats {
     pub intents_enqueued: usize,
     /// Strict-mirror removals scheduled by this walk.
     pub mirror_deletes: usize,
-    /// Strict-mirror overwrites scheduled by this walk.
+    /// Strict-mirror overwrites scheduled by this walk: the downloads
+    /// of `pull-only`, and the cloud entries that `push-only` moves back
+    /// to their name on this device. An upload of `push-only` counts
+    /// where it lands, in the executor.
     pub mirror_reverts: usize,
     /// Entries on this device that an ignore rule kept out of the walk:
     /// a file, or a folder with everything under it, counted one time.
@@ -172,7 +176,7 @@ pub struct ReconcileWalker {
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
     /// mounted inside the cloud folder). Each is a path of this device.
-    other_volume_dirs: Vec<PathBuf>,
+    other_volume_dirs: Vec<(PathBuf, DiskSide)>,
     /// Which entries are on the volume of the local root. An entry on
     /// another volume is left out in both directions, as an ignored
     /// name is.
@@ -355,10 +359,9 @@ impl ReconcileWalker {
         std::mem::take(&mut self.unreadable_dirs)
     }
 
-    /// The folders this walk left for the reload of the ignore rules.
-    /// The folders this walk left out so far because they are on
-    /// another volume than the local root.
-    pub fn take_other_volume_dirs(&mut self) -> Vec<PathBuf> {
+    /// The folders this walk left out so far because a disk keeps them
+    /// out of sync, each with the side of the disk.
+    pub fn take_other_volume_dirs(&mut self) -> Vec<(PathBuf, DiskSide)> {
         std::mem::take(&mut self.other_volume_dirs)
     }
 
@@ -550,6 +553,37 @@ impl ReconcileWalker {
                     batch.push((local_path, PendingIntentKind::Rename, now));
                     pairs.remove(local_name);
                 }
+                continue;
+            }
+            // Work that runs under the spelling of this device was
+            // planned by it, and writes its index row and its echo by
+            // it when it ends. A rename made now would leave that row
+            // under a name that is gone. So the rename waits, the
+            // entry is in no comparison until then, and this folder
+            // is walked again after as long as that work has been due
+            // so far: a long transfer is not asked about each second.
+            // A clock that went back gives no such time, and the
+            // longest wait.
+            if let Some(since) = state_db.work_in_progress_since_at_or_under(&local_path)? {
+                let wait = now
+                    .duration_since(since)
+                    .unwrap_or(SPELLING_WAIT_LONGEST)
+                    .clamp(SPELLING_WAIT_SHORTEST, SPELLING_WAIT_LONGEST);
+                crate::logging::info(
+                    "A rename to the cloud's spelling of a name waits for the work that runs under it",
+                    &[
+                        ("from", local_path.display().to_string()),
+                        ("to", cloud_spelled.display().to_string()),
+                        ("walk_again_in_ms", wait.as_millis().to_string()),
+                    ],
+                );
+                batch.push((
+                    directory.to_path_buf(),
+                    PendingIntentKind::ReconcileSubtree,
+                    now + wait,
+                ));
+                pairs.remove(local_name);
+                pairs.remove(remote_name);
                 continue;
             }
             if let Err(error) = fs::rename(&local_path, &cloud_spelled) {
@@ -929,7 +963,7 @@ impl ReconcileWalker {
                 // folder holds, so nothing in it is compared: an empty
                 // answer would read as a folder that the cloud
                 // emptied.
-                self.other_volume_dirs.push(directory);
+                self.other_volume_dirs.push((directory, DiskSide::Cloud));
                 if !should_continue() {
                     break;
                 }
@@ -988,8 +1022,8 @@ impl ReconcileWalker {
             // whose cloud folder is on a disk that is mounted inside
             // the cloud folder, is not compared, so its cloud folder
             // is not listed either.
-            if self.volumes.look().path_is_outside(&directory) {
-                self.other_volume_dirs.push(directory);
+            if let Some(side) = self.volumes.look().side_of_the_disk(&directory) {
+                self.other_volume_dirs.push((directory, side));
                 continue;
             }
             let remote_dir = if directory == self.scope_root {
@@ -1051,11 +1085,11 @@ impl ReconcileWalker {
             std::collections::BTreeSet::new();
 
         let volumes = self.volumes.look();
-        if volumes.path_is_outside(directory) {
+        if let Some(side) = volumes.side_of_the_disk(directory) {
             // The folder itself is on a disk mounted inside the root (a
             // walk that an event or a cloud change asked for there).
             // Nothing in it syncs, so nothing in it is compared.
-            self.other_volume_dirs.push(directory.to_path_buf());
+            self.other_volume_dirs.push((directory.to_path_buf(), side));
             return Ok(());
         }
         // The names that the provider left out of the cloud listing: a
@@ -1069,7 +1103,8 @@ impl ReconcileWalker {
             .map(|name| as_this_folder_reads(name))
             .collect();
         for name in &left_out_in_the_cloud {
-            self.other_volume_dirs.push(directory.join(name));
+            self.other_volume_dirs
+                .push((directory.join(name), DiskSide::Cloud));
             left_out.insert(name.clone());
         }
         // An entry of this device is under such a name by the rule of
@@ -1206,7 +1241,8 @@ impl ReconcileWalker {
                     // synced through it would read as deleted here. So
                     // it is left out, with the cloud entry of its name.
                     if volumes.entry_is_outside(&entry.path(), &metadata) {
-                        self.other_volume_dirs.push(entry.path());
+                        self.other_volume_dirs
+                            .push((entry.path(), DiskSide::ThisDevice));
                         on_another_volume.insert(as_this_folder_reads(&name));
                         hidden.insert(name);
                         continue;
@@ -1396,7 +1432,6 @@ impl ReconcileWalker {
                                 }
                                 SyncMode::PushOnly => {
                                     batch.push((local_path, PendingIntentKind::Upload, now));
-                                    self.stats.mirror_reverts += 1;
                                 }
                             }
                         }
@@ -1716,6 +1751,15 @@ impl ReconcileWalker {
         Ok(())
     }
 }
+
+/// The shortest and the longest time until the walk looks again at a
+/// name whose rename on this device waits for work in flight. The walk
+/// that looks again covers the folder that holds the name and all that
+/// is under it, which near the root is most of the scope. Work that
+/// keeps starting under the name gives the shortest wait each time, so
+/// that wait is not a second or two.
+const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
+const SPELLING_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Sets aside a name that the walk cannot judge now: the provider
 /// cannot tell whether the cloud folder of the name holds what it
@@ -2351,7 +2395,10 @@ mod tests {
             .expect("walk step");
         assert!(done);
         assert_eq!(walker.stats().directories_compared, 0);
-        assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
+        assert_eq!(
+            walker.take_other_volume_dirs(),
+            vec![(inside, DiskSide::ThisDevice)]
+        );
         assert_eq!(fixture.queued_kinds(), vec![]);
     }
 
@@ -2471,7 +2518,9 @@ mod tests {
             ]
         );
         assert_eq!(stats.mirror_deletes, 1);
-        assert_eq!(stats.mirror_reverts, 1);
+        // The upload counts its revert when it lands, and only when it
+        // replaces other bytes.
+        assert_eq!(stats.mirror_reverts, 0);
     }
 
     #[test]
@@ -3961,8 +4010,8 @@ mod tests {
         assert!(done);
         assert_eq!(
             walker.take_other_volume_dirs(),
-            vec![fixture.local_root.join("docs")],
-            "the runtime names the folder, as it names one on a local disk"
+            vec![(fixture.local_root.join("docs"), DiskSide::Cloud)],
+            "the disk is in the cloud folder, not on this device"
         );
 
         // A walk that starts under the folder asks the cloud nothing.
@@ -3982,8 +4031,129 @@ mod tests {
             .expect("walk step");
         assert!(done);
         assert_eq!(walker.stats().directories_compared, 0);
-        assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
+        assert_eq!(
+            walker.take_other_volume_dirs(),
+            vec![(inside, DiskSide::Cloud)]
+        );
         assert_eq!(fixture.queued_kinds(), vec![]);
+    }
+
+    #[test]
+    fn a_spelling_of_the_cloud_waits_for_work_that_runs_under_the_local_one() {
+        let mut fixture = Fixture::with_cloud_names(CaseSensitivity::Insensitive);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // spelling to take from the cloud.
+            return;
+        }
+        // The folder is synced as `docs`, and the cloud holds it as
+        // `Docs` now.
+        let (local, cloud) = (fixture.local_root.clone(), fixture.cloud_root.clone());
+        std::fs::create_dir_all(local.join("docs")).expect("folder");
+        std::fs::write(local.join("docs/kept.txt"), b"kept").expect("file");
+        std::fs::create_dir_all(cloud.join("Docs")).expect("cloud folder");
+        std::fs::write(cloud.join("Docs/kept.txt"), b"kept").expect("cloud file");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local.join("docs/kept.txt"),
+                "hash",
+                4,
+                None,
+                Some(ts(0)),
+                "op",
+                ts(0) - std::time::Duration::from_secs(60),
+            )
+            .expect("index");
+        // A download of another file of the folder is in work. It was
+        // planned under the spelling of this device, and writes its
+        // row there when it ends.
+        fixture
+            .state_db
+            .enqueue_intent(
+                &local.join("docs/new.bin"),
+                PendingIntentKind::Download,
+                ts(0),
+            )
+            .expect("enqueue");
+        let in_work = fixture
+            .state_db
+            .lease_next_ready(ts(0))
+            .expect("lease")
+            .expect("the download");
+        let stored_names = |folder: &Path| -> Vec<String> {
+            std::fs::read_dir(folder)
+                .expect("read the folder")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let has_row = |fixture: &Fixture, name: &str| {
+            fixture
+                .state_db
+                .sync_index(&fixture.local_root.join(name))
+                .expect("row")
+                .is_some()
+        };
+
+        // Two walks while the download runs: the rename waits, nothing
+        // of the folder is compared, and one walk of the folder above
+        // is in the queue for a later time.
+        for _ in 0..2 {
+            fixture.run_walk(SyncMode::TwoWay);
+            assert_eq!(stored_names(&local), vec!["docs"], "the rename waits");
+            assert!(has_row(&fixture, "docs/kept.txt") && !has_row(&fixture, "Docs/kept.txt"));
+            let queued: Vec<_> = fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .into_iter()
+                .filter(|intent| intent.id != in_work.id)
+                .map(|intent| (intent.path, intent.kind))
+                .collect();
+            assert_eq!(
+                queued,
+                vec![(local.clone(), PendingIntentKind::ReconcileSubtree)]
+            );
+        }
+        let just_before = ts(0) + SPELLING_WAIT_SHORTEST - std::time::Duration::from_millis(1);
+        assert!(
+            fixture
+                .state_db
+                .lease_next_ready(just_before)
+                .expect("lease")
+                .is_none(),
+            "the next walk is not due at once"
+        );
+
+        // The download ended, and the walk that waited is due. It
+        // takes the spelling of the cloud, the rows follow, and it
+        // asks for no other walk.
+        assert!(
+            fixture
+                .state_db
+                .complete_leased(in_work.id)
+                .expect("complete")
+        );
+        let walk = fixture
+            .state_db
+            .lease_next_ready(ts(0) + SPELLING_WAIT_SHORTEST)
+            .expect("lease")
+            .expect("the walk that waited");
+        assert_eq!(walk.kind, PendingIntentKind::ReconcileSubtree);
+        fixture.run_walk(SyncMode::TwoWay);
+        assert!(fixture.state_db.complete_leased(walk.id).expect("complete"));
+        assert_eq!(stored_names(&local), vec!["Docs"]);
+        assert!(has_row(&fixture, "Docs/kept.txt") && !has_row(&fixture, "docs/kept.txt"));
+        assert!(
+            fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .iter()
+                .all(|intent| intent.kind != PendingIntentKind::ReconcileSubtree),
+            "no walk is asked for when no work is in the way"
+        );
     }
 
     #[test]
@@ -4120,7 +4290,7 @@ mod tests {
             assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
             assert_eq!(
                 walker.take_other_volume_dirs(),
-                vec![fixture.local_root.join("docs")],
+                vec![(fixture.local_root.join("docs"), DiskSide::Cloud)],
                 "{mode:?}"
             );
             assert!(
@@ -4176,15 +4346,16 @@ mod tests {
         );
 
         // The mirror modes compare the pair too, each in its direction.
-        for (mode, kind) in [
-            (SyncMode::PushOnly, PendingIntentKind::Upload),
-            (SyncMode::PullOnly, PendingIntentKind::Download),
+        // An upload counts its revert when it lands.
+        for (mode, kind, reverts) in [
+            (SyncMode::PushOnly, PendingIntentKind::Upload, 0),
+            (SyncMode::PullOnly, PendingIntentKind::Download, 1),
         ] {
             let mut fixture = Fixture::new();
             let path = seed_a_row_with_no_local_time(&mut fixture, ts(0));
             let stats = fixture.run_walk(mode);
             assert_eq!(fixture.queued_kinds(), vec![(path, kind)], "{mode:?}");
-            assert_eq!(stats.mirror_reverts, 1, "{mode:?}");
+            assert_eq!(stats.mirror_reverts, reverts, "{mode:?}");
         }
     }
 
@@ -4293,6 +4464,7 @@ mod tests {
             fixture.queued_kinds(),
             vec![(path, PendingIntentKind::Upload)]
         );
-        assert_eq!(stats.mirror_reverts, 1);
+        // The upload counts its revert when it lands.
+        assert_eq!(stats.mirror_reverts, 0);
     }
 }

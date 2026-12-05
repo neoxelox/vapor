@@ -186,6 +186,14 @@ pub struct DurableFailedIntentRecord {
     pub last_error: String,
 }
 
+/// What [`DurableStateDb::forget_the_local_folder`] removed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForgottenFolder {
+    pub index_rows: usize,
+    pub queued: usize,
+    pub failed: usize,
+}
+
 #[derive(Debug)]
 pub struct DurableStateDb {
     path: PathBuf,
@@ -2566,25 +2574,33 @@ impl DurableStateDb {
     }
 
     /// Forgets what the profile holds about the files of its local
-    /// folder: the sync index, every queued intent, and each open
-    /// question about one path. A profile whose local folder is at
-    /// another path starts from none of it. Each of them names a path
-    /// of the folder before: such an intent can never run, and such a
-    /// row has nothing that reads it. With no row, nothing is deleted
-    /// on either side, and the scan that follows compares each file
-    /// one time. One write. Returns the index rows and the intents
-    /// that went.
+    /// folder: the sync index, every queued intent, every intent that
+    /// failed for good, and each open question about one path. A
+    /// profile whose local folder is at another path starts from none
+    /// of it. Each of them names a path of the folder before: such an
+    /// intent can never run, a failure would be counted as one of the
+    /// new folder, and such a row has nothing that reads it. With no
+    /// row, nothing is deleted on either side, and the scan that
+    /// follows compares each file one time: a file that still fails
+    /// fails again. One write. Returns what went.
     pub fn forget_the_local_folder(
         &mut self,
         now: SystemTime,
-    ) -> Result<(usize, usize), StateDbError> {
+    ) -> Result<ForgottenFolder, StateDbError> {
         self.in_one_write(|state_db| {
-            let rows = state_db.forget_the_sync_index()?;
-            let intents = state_db
+            let index_rows = state_db.forget_the_sync_index()?;
+            let queued = state_db
                 .connection
                 .execute("DELETE FROM queue_intents", [])?;
+            let failed = state_db
+                .connection
+                .execute("DELETE FROM failed_intents", [])?;
             state_db.withdraw_path_questions(now)?;
-            Ok((rows, intents))
+            Ok(ForgottenFolder {
+                index_rows,
+                queued,
+                failed,
+            })
         })
     }
 
@@ -2783,6 +2799,37 @@ impl DurableStateDb {
             |row| row.get::<_, i64>(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Since when the oldest intent that is in work at `path` or under
+    /// it was due. `None` when no intent is in work there: an intent
+    /// that waits in the queue for its next try is not work that runs.
+    /// A comparison of a folder is left out, because it records nothing
+    /// by the path of an entry.
+    ///
+    /// The queue does not keep the time at which work began (the time
+    /// of a lease is renewed while the work runs). An intent is leased
+    /// when it is due, so the time from which it was due says how long
+    /// the work has run, or a little more.
+    pub fn work_in_progress_since_at_or_under(
+        &self,
+        path: &Path,
+    ) -> Result<Option<SystemTime>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        let due_ms = self.connection.query_row(
+            "SELECT MIN(available_at_ms) FROM queue_intents
+             WHERE state = ?1 AND kind <> ?2
+               AND (path_text = ?3 OR (path_text >= ?4 AND path_text < ?5))",
+            params![
+                STATE_LEASED,
+                intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                path_to_text(path)?,
+                lower,
+                upper
+            ],
+            |row| row.get::<_, Option<i64>>(0),
+        )?;
+        due_ms.map(millis_to_system_time).transpose()
     }
 
     /// Prunes terminally-failed intent records: those older than the
@@ -6301,6 +6348,56 @@ mod tests {
             2
         );
         assert_eq!(database.queue_depth().expect("depth"), 2);
+    }
+
+    #[test]
+    fn only_work_that_runs_under_a_folder_is_work_in_progress_there() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let photos = root.join("Photos");
+        let since = |database: &DurableStateDb| {
+            database
+                .work_in_progress_since_at_or_under(&photos)
+                .expect("read")
+        };
+        // Work that waits is not work in progress.
+        database
+            .enqueue_intent(
+                &photos.join("a.jpg"),
+                PendingIntentKind::Download,
+                timestamp_ms(5),
+            )
+            .expect("enqueue");
+        assert_eq!(since(&database), None);
+
+        // A worker has the download. A comparison of the folder, a
+        // name that only starts like the folder, and another spelling
+        // of the folder are in work too, and none of them counts.
+        for (name, kind) in [
+            ("Photos", PendingIntentKind::ReconcileSubtree),
+            ("Photos.txt", PendingIntentKind::Upload),
+            ("photos/b.jpg", PendingIntentKind::Upload),
+        ] {
+            database
+                .enqueue_intent(&root.join(name), kind, timestamp_ms(1))
+                .expect("enqueue");
+        }
+        while database
+            .lease_next_ready(timestamp_ms(9))
+            .expect("lease")
+            .is_some()
+        {}
+        assert_eq!(since(&database), Some(timestamp_ms(5)));
+
+        // The walk asks the same of one file. The work at the path
+        // itself counts, and a name that only starts like it does not.
+        let since_at = |name: &str| {
+            database
+                .work_in_progress_since_at_or_under(&root.join(name))
+                .expect("read")
+        };
+        assert_eq!(since_at("Photos/a.jpg"), Some(timestamp_ms(5)));
+        assert_eq!(since_at("Photos.tx"), None);
     }
 
     #[test]

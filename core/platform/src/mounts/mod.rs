@@ -61,7 +61,7 @@ pub enum NameRule {
 impl NameRule {
     /// Whether `path` is `prefix` or a path under it, component by
     /// component.
-    fn starts_with(self, path: &Path, prefix: &Path) -> bool {
+    pub fn starts_with(self, path: &Path, prefix: &Path) -> bool {
         let path = in_one_spelling(path);
         let prefix = in_one_spelling(prefix);
         match self {

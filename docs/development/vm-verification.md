@@ -383,6 +383,8 @@ suite uses them. Its `README.md` says how.
 | V24 `state-needs-answer` | shared | A one-way mode that the user did not confirm shows Error, the reason, and that one question waits. |
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
+| V37 `state-folder-on-another-disk` | shared | A disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why. |
+| V38 `state-file-still-written` | shared | A file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key. |

@@ -93,7 +93,7 @@ impl DebounceWindows {
     /// file with no class of its own the shorter one when its writes
     /// came in one go. A file type says little about when a file is
     /// complete; how it was written says more.
-    fn window_for(&self, record: &PendingEventRecord) -> (DebounceClass, Duration) {
+    pub(crate) fn window_for(&self, record: &PendingEventRecord) -> (DebounceClass, Duration) {
         let (class, window) = self.classify_path(record.path.as_path());
         let written_in_one_go = record
             .last_observed_at

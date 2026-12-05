@@ -60,6 +60,21 @@ public struct SignInRequest: Equatable, Hashable, Codable, Sendable {
   }
 }
 
+/// The folders inside the sync folders that are on another disk, so
+/// they do not sync: how many, and the first of them by path, as the
+/// daemon names them.
+public struct OtherVolumeFolders: Equatable, Codable, Sendable {
+  public var count: UInt64
+  public var named: [String]
+
+  public init(count: UInt64, named: [String]) {
+    self.count = count
+    self.named = named
+  }
+
+  public static let none = OtherVolumeFolders(count: 0, named: [])
+}
+
 /// Decoded `vapor status --json`: the subset the app renders.
 public struct DaemonStatusSnapshot: Equatable, Sendable {
   public var runState: String
@@ -85,6 +100,11 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
   public var reconcileDetail: String
   /// Profiles on hold until the user signs in again.
   public var signInRequired: [SignInRequest]
+  /// Folders that the scans leave out because they are on another disk.
+  public var otherVolumeFolders: OtherVolumeFolders
+  /// Files that wait for their writer, on this device and in the cloud
+  /// together: each changes with no pause long enough to sync.
+  public var filesStillWritten: UInt64
 
   public init(
     runState: String,
@@ -98,7 +118,9 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     runReason: String? = nil,
     reconcileState: String = "",
     reconcileDetail: String = "",
-    signInRequired: [SignInRequest] = []
+    signInRequired: [SignInRequest] = [],
+    otherVolumeFolders: OtherVolumeFolders = .none,
+    filesStillWritten: UInt64 = 0
   ) {
     self.runState = runState
     self.throttleState = throttleState
@@ -112,6 +134,8 @@ public struct DaemonStatusSnapshot: Equatable, Sendable {
     self.reconcileState = reconcileState
     self.reconcileDetail = reconcileDetail
     self.signInRequired = signInRequired
+    self.otherVolumeFolders = otherVolumeFolders
+    self.filesStillWritten = filesStillWritten
   }
 
   /// The scan is queued but the throttle holds it.
