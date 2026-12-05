@@ -188,10 +188,11 @@ build, by what a user loses:
 - Found by its review, in older code: `core.md` E-87 (a local folder
   is removed on an answer of the cloud that is out of date), E-88 (a
   copy of a folder is paired on a volume that folds case).
-- Found by the soak (2026-12-05): `core.md` E-130 (a folder whose
-  capitals change while a file in it uploads gets conflict copies with
-  one writer, can take a file's plain name away, and can come back
-  after a move).
+- Found by the review of the wait of a change of capitals for the
+  work under the name: `core.md` E-135 (with Google Drive, a file
+  saved under a folder whose capitals changed in the cloud goes to the
+  trash or makes a second cloud folder), E-136 (both sides change the
+  capitals of a folder while an upload runs under it).
 
 ### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
 

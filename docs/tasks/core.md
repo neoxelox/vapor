@@ -171,29 +171,43 @@ this device changed). What that change found and did not build:
       new one. No file is lost. Found by the review of the folder
       move, 2026-11-29, in the pairing of a rename in the cloud. Read
       from the code; no run showed it.
-- [ ] E-130 A folder whose name changes only in its capitals while a
-      file in it uploads gets conflict copies, with one writer. On a
-      local volume that folds case, the user puts a file into a synced
-      folder and, while the upload runs, gives the folder a name that
-      differs only in capitals. Vapor moves the cloud folder to the new
-      name, and the upload lands under it. Vapor then does not take
-      that file for its own upload: it queues a download of it and
-      keeps both versions, so the file gets a conflict copy of the same
-      bytes. With more files and a later move of the folder, two more
-      things follow. A file can lose its plain name on both sides: the
-      deletion check reads the name that the conflict copy freed as a
-      file deleted on this device, and the cloud file goes to the
-      trash. And the download that the keep-both queued can land after
-      the user moved the folder, so the old folder comes back on both
-      sides with the file in it. No byte is lost: each version stays
-      in a conflict copy. A plain new name for the folder, at the same
-      moment, gave no conflict copy. Seen with the cloud folder on a
-      volume that folds case too; not checked with Google Drive.
-      Found by the soak, 2026-12-05:
-      `./scripts/soak.sh --duration 8m --seed 11 --mode two-way --load
-      mixed` stops after its first local churn phase. Shorter: a
-      synced folder of five small files, a new 24 MiB file in it, and
-      the folder renamed from `docs` to `Docs` 2 to 4 seconds later.
+- [ ] E-135 With Google Drive, a file that the user saves in a folder
+      can go to the trash of this device, or make a second cloud
+      folder, while the folder has other capitals in the cloud. The
+      condition: another device gave the folder a name in other
+      capitals (`docs` to `Docs`), a transfer runs under the folder on
+      this device, and the user saves a file under it in that time.
+      This device still names the folder `docs`, and Google Drive
+      matches names exactly, so the cloud has no object at the path
+      of the saved file. A file that was saved with no change reads
+      as a file that the cloud deleted: it goes to the trash of this
+      device, and a download brings it back after the rename. A file
+      with new content is sent, and the upload makes a second cloud
+      folder `docs` next to `Docs`. The gap was there before, for the
+      seconds from the rename in the cloud to the walk that renames
+      the local folder. Since the walk waits for the work under the
+      folder (`docs/architecture/data-flow.md` §Directory and symlink
+      semantics), the gap lasts as long as that work, and new work
+      makes it longer. Two directions of a fix. The Google Drive
+      provider holds an upload whose parent folder exists in another
+      spelling, as the filesystem provider does. Or the planner holds
+      new work under a folder whose change of spelling waits. Found
+      by the review of that wait, 2026-12-05. Read from the code; no
+      run showed it.
+- [ ] E-136 A folder that both sides give other capitals, each in its
+      own way, while an upload runs under its old name, can leave an
+      index row under a spelling that is gone. This device renames
+      `docs` to `DOCS`, the cloud renames it to `Docs`, and a file
+      under `docs/` is on its way. The walk moves the index rows to
+      the cloud's spelling with no wait for that upload (the rule for
+      a third spelling in `settle_spellings`). The check for work in
+      the way of the move to the cloud compares names exactly, so it
+      does not see work under `docs` for a move from `Docs` to
+      `DOCS`. The upload then records its row under `docs/`. A fix
+      needs both halves: the walk waits as it does for a rename that
+      only the cloud made, and the check folds the names. It needs a
+      recipe of its own first. Found by the review of that wait,
+      2026-12-05. Read from the code; no run showed it.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
