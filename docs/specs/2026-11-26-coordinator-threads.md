@@ -1,7 +1,7 @@
 # A coordinator and its worker threads
 
-Status: implemented 2026-11-26; round 6 implemented 2026-12-05. The
-open points wait for the owner.
+Status: implemented 2026-11-26; round 6 implemented 2026-12-05; round
+7 implemented 2026-12-06. The open points wait for the owner.
 
 ## Goal
 
@@ -77,7 +77,7 @@ them with one "ok". D14 is the owner's addition.
 | # | Decision |
 |---|---|
 | D15 | The owner approves the plan of a coordinator one time, before a worker starts. The approval is the owner's request for one pull request for each stage of the project, the stages that the coordinator adds later included. After it, the coordinator starts every stage with no more questions. `AGENTS.md` §10 says so. |
-| D16 | A worker and a reviewer run at the thinking level `xhigh`, or at the highest level that their model lists when it has no `xhigh`. The level is in each call, because a call with no level starts at the default of the model. |
+| D16 | A worker and a reviewer run at the thinking level `xhigh`, or at the highest level that their model lists when it has no `xhigh`. The level is in each call, because a call with no level starts at the default of the model. D33 changes D16 for a Gemini Neon reviewer. |
 
 ### Round 4, 2026-11-26
 
@@ -125,6 +125,17 @@ accepted them. D32 is the owner's, from 2026-11-29.
 | D31 | A fault that a stage finds outside the functions that it changes is fixed in a small pull request of its own, right after, in the same thread, with no task. An open pull request does not grow. |
 | D32 | The parallel limit counts the workers that build. A stage whose pull request is open does not count. The owner also sets how many stages can be open in total. D32 changes how D7 counts. |
 
+### Round 7, 2026-12-05
+
+The owner compared the reviews of Gemini Neon at two levels: "gemini 4
+neon in high reasoning is very similar to in xhigh reasoning while
+being a lil bit more efficient in tokens and latency, so please, dont
+use it in xhigh from now on, do it in high reasoning level please".
+
+| # | Decision |
+|---|---|
+| D33 | A Gemini Neon reviewer runs at the thinking level `high`. A worker, and a reviewer on another model, still run at `xhigh` or at the highest level that their model lists. The level is still in each call. D33 replaces the part of D16 on a Gemini Neon reviewer. |
+
 ## Design
 
 - The skill is `.agents/skills/vapor-coordinate/SKILL.md`. It keeps the
@@ -147,7 +158,9 @@ accepted them. D32 is the owner's, from 2026-11-29.
 - The names of the files that most stages change (`CHANGELOG.md`, the
   task files, the scenario files, the constants) are in the skill, and
   so are the numbers that two stages can both take (a scenario id, a
-  schema version).
+  schema version). Each stage also gets an anchor in `CHANGELOG.md`: a
+  line of `Unreleased` that its own line follows, so that two stages
+  do not both add a line at the end of one group.
 - Round 6 lives in the skills. `vapor-pr` holds what a worker does:
   D25 at the opening (step 3), D26 for the long runs (steps 3 and 7),
   D28 after a rebase (step 2), and D30 and D31 in the review (step 5).
@@ -156,6 +169,8 @@ accepted them. D32 is the owner's, from 2026-11-29.
   short". `vapor-validate` holds D29 in its Tier VM rules, and points
   at `vapor-pr` for the rebase and the long runs. `AGENTS.md` §8 holds
   D31.
+- D33 is in `AGENTS.md` §8.12, in step 5 of `vapor-pr`, and in "Which
+  thinking level" of `vapor-coordinate`.
 
 ## Verification
 
@@ -225,6 +240,8 @@ accepted them. D32 is the owner's, from 2026-11-29.
 - Round 6: `./scripts/lint.sh docs` on the change. The three changed
   skills load: each symlink under `.claude/skills/` resolves, the front
   matter parses, and each `description` is still true.
+- Round 7: `./scripts/lint.sh docs` on the change, and the same load
+  check for the four changed skills.
 
 ## Open points
 
