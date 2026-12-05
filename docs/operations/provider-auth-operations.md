@@ -91,6 +91,14 @@ Google's rules for the consent screen decide how long a sign-in lasts:
   homepage, a privacy policy, a demo video) and a yearly third-party
   security assessment before the client serves the public.
 
+Vapor's client is in Testing, with the project owner as its one test
+user, and no verification is asked from Google for now (owner,
+2026-11-29). Vapor keeps the full `drive` scope, which the product
+needs, so a sign-in with that client ends after 7 days. The
+verification path is decided again before other people use Vapor, and
+that decision gates general availability of the Drive provider
+(`docs/tasks/core.md`).
+
 ## One scope for each runtime directory
 
 A secret belongs to the runtime directory that stored it. The default

@@ -19,12 +19,18 @@
 //!   answers with a whole-scope reconcile + re-baseline.
 //! - **Deletes** move files to the Drive trash (recoverable) rather
 //!   than purging: consistent with Vapor's data-preservation posture.
+//! - **Names made twice**: Drive lets two objects in one folder have
+//!   one name, and two devices can make the same new one at the same
+//!   moment. The name stands for the object that Drive made first, and
+//!   the device that made the later one takes it out again (the
+//!   `twins` module).
 //!
 //! Op-ids ride in `appProperties.vaporOpId`; content hashes use Drive's
 //! metadata `md5Checksum` (the engine's hash stage follows
 //! [`HashAlgorithm::Md5`] for this provider).
 
 pub mod oauth;
+mod twins;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
@@ -90,6 +96,33 @@ struct ResolvedChangePath {
     /// two files in one folder have one name; the path names one of
     /// them, and a change of the other one is not a change of the path.
     names_the_path: bool,
+    /// The request that says which object the path names failed. The
+    /// path keeps the object it had, and the folder is walked: a
+    /// listing says what the feed entry could not.
+    binding_unknown: bool,
+}
+
+/// What a file that the changes feed reported is to its path.
+enum Binding {
+    /// The path names it.
+    ThePath,
+    /// The path names another object: the file is the second one of
+    /// its name, or it is in a second folder of one name.
+    Another,
+    /// A request failed, and nothing says which of the two it is.
+    Unknown,
+}
+
+/// What a lookup of a path found.
+struct Found {
+    /// The object at the path, when there is one.
+    file: Option<GdFile>,
+    /// The lookup read the object, or a folder above it, in a folder of
+    /// this device that joins the folder of its name and has not moved
+    /// into it yet ([`twins`]).
+    joined: bool,
+    /// The folders of this device that join `file`.
+    joining: Vec<String>,
 }
 
 /// Google-native objects (Docs, Sheets, Slides, shortcuts, …) other than
@@ -510,6 +543,10 @@ struct GdFile {
     parents: Vec<String>,
     #[serde(default)]
     trashed: bool,
+    /// In the trash by a request for this object, and not only because
+    /// a folder above it is there. Asked for where it is needed.
+    #[serde(default, rename = "explicitlyTrashed")]
+    explicitly_trashed: bool,
     #[serde(default, rename = "modifiedTime")]
     modified_time: Option<String>,
     #[serde(default, rename = "createdTime")]
@@ -1162,13 +1199,70 @@ fn versions_of_the_same_moment(
     }
 }
 
+/// The address of the lookup of `name` in the folder `parent_id`.
+/// Drive allows many children with one name in one folder, and the
+/// page is large enough to hold every file of that name: with a page
+/// of two, a third file made the choice depend on the order Drive
+/// answered in.
+fn named_children_url(parent_id: &str, name: &str) -> String {
+    let query = format!(
+        "'{}' in parents and name = '{}' and trashed = false",
+        escape_query(parent_id),
+        escape_query(name)
+    );
+    format!(
+        "{API_BASE}/files?q={}&fields=files({FILE_FIELDS})&pageSize={DUPLICATE_NAME_PAGE}",
+        oauth::url_encode(&query)
+    )
+}
+
+/// The object that `name` stands for among what a lookup of it
+/// answered ([`names_the_path_first`]).
+///
+/// Only what the listing would show under this name counts. The query
+/// may answer for another spelling of the name, and for a Google Doc,
+/// which has no bytes and which the listing skips: a lookup that bound
+/// a path to either one would act on a file the engine never saw under
+/// that path.
+fn the_one_the_name_stands_for(found: Vec<GdFile>, name: &str) -> Option<GdFile> {
+    found
+        .into_iter()
+        .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
+        .min_by(names_the_path_first)
+}
+
 // ---------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------
 
-/// How many files of one name in one folder a lookup reads. The lowest
-/// id among them is the file the name stands for.
+/// How many files of one name in one folder a lookup reads. The name
+/// stands for one of them ([`names_the_path_first`]).
 const DUPLICATE_NAME_PAGE: usize = 100;
+
+/// Which of two objects under one name in one folder the name stands
+/// for: the one that Drive made first, and the one with the lower id
+/// when Drive gives both one time. `Less` when it is `left`.
+///
+/// Drive allows many objects under one name in one folder, and a path
+/// names one of them. The choice must be the same at every call, after
+/// every restart, and on every device: a binding that flips makes
+/// endless keep-both conflicts in `two-way` and a mirror that never
+/// converges in `push-only`. The time is the one that Drive gives an
+/// object when it makes it. No upload of Vapor sets it, so of two
+/// objects that two devices made under one name, the later one is the
+/// one whose device still holds the record of its create
+/// ([`twins`]). An object with no time that can be read counts as made
+/// last.
+fn names_the_path_first(left: &GdFile, right: &GdFile) -> std::cmp::Ordering {
+    let made = |file: &GdFile| file.created_time.as_deref().and_then(parse_rfc3339_millis);
+    let by_time = match (made(left), made(right)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    by_time.then_with(|| left.id.cmp(&right.id))
+}
 
 /// How long a folder id that a request confirmed stands without another
 /// request. A path lookup would otherwise confirm every folder above it
@@ -1231,6 +1325,13 @@ pub struct GoogleDriveProvider {
     own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
     /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
     own_version_listed_within: Duration,
+    /// The creates of this provider whose checks are owed, and what
+    /// its uploads write into at this moment ([`twins`]). An upload
+    /// and the creation of a folder add to it, and the changes poll
+    /// works it off.
+    twins: Arc<Mutex<twins::TwinState>>,
+    /// Held by the one poll that works on those checks.
+    twins_running: Mutex<()>,
 }
 
 impl GoogleDriveProvider {
@@ -1267,6 +1368,8 @@ impl GoogleDriveProvider {
             replaced_running: Mutex::new(()),
             own_writes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
+            twins: Arc::default(),
+            twins_running: Mutex::new(()),
         }
     }
 
@@ -2133,49 +2236,88 @@ impl GoogleDriveProvider {
 
     /// Records where a file the changes feed reported lives, and says
     /// whether that file is the one the path names. Drive lets two
-    /// files in one folder have one name. A path is bound to the file
-    /// with the lower id (the rule `find_child` applies). A change of
-    /// the other file must not rebind the path, must not read as a
+    /// files in one folder have one name. A path is bound to the one
+    /// that `find_child` chooses ([`names_the_path_first`]). A change
+    /// of the other file must not rebind the path, must not read as a
     /// change of the path, and its removal later must not read as the
     /// removal of the file the path names.
-    fn bind_changed_file(&self, path: &str, file: &GdFile) -> bool {
+    fn bind_changed_file(&self, path: &str, file: &GdFile) -> Binding {
+        if self.path_is_bound_to(path, &file.id) {
+            return Binding::ThePath;
+        }
+        let Some(parent_id) = file.parents.first() else {
+            self.cache_mapping(path, &file.id);
+            return Binding::ThePath;
+        };
+        // Two folders can have one name too, and the path of a file
+        // is built from the names above it. A file in the folder that
+        // lost the name has the text of a path and is not the object
+        // at it.
+        match self.is_the_folder_above(path, parent_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.forget_file(&file.id);
+                return Binding::Another;
+            }
+            Err(_) => return Binding::Unknown,
+        }
         let bound = self
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(path)
-            .cloned();
-        match bound {
-            Some(bound) if bound == file.id => true,
-            Some(bound) if bound < file.id => {
+            .contains_key(path);
+        // The path is bound to another object, or to none: one lookup
+        // says which object the name stands for.
+        match self.find_child(parent_id, &file.name) {
+            Ok(Some(kept)) if kept.id != file.id => {
+                self.cache_mapping(path, &kept.id);
                 self.forget_file(&file.id);
-                false
-            }
-            Some(_) => {
-                self.cache_mapping(path, &file.id);
-                true
-            }
-            None => {
-                // No binding yet: one lookup says which file the path
-                // names. A lookup that fails binds the changed file, as
-                // a folder with one file of that name would.
-                let kept = file
-                    .parents
-                    .first()
-                    .and_then(|parent| self.find_child(parent, &file.name).ok().flatten())
-                    .filter(|kept| kept.id != file.id);
-                match kept {
-                    Some(kept) => {
-                        self.cache_mapping(path, &kept.id);
-                        self.forget_file(&file.id);
-                        self.report_duplicate(path, &kept, file);
-                        false
-                    }
-                    None => {
-                        self.cache_mapping(path, &file.id);
-                        true
-                    }
+                if !twins::is_a_young_pair(&kept, file, SystemTime::now()) {
+                    self.report_duplicate(path, &kept, file);
                 }
+                Binding::Another
+            }
+            Ok(_) => {
+                self.cache_mapping(path, &file.id);
+                Binding::ThePath
+            }
+            // The lookup failed, and the path has an object: it keeps
+            // it. The changed file can be the second one of its name,
+            // and a path bound to that one would bring its content
+            // down over the file of the first, and take a removal of
+            // it for the removal of the path.
+            Err(_) if bound => Binding::Unknown,
+            // A path with no object yet takes the changed file, as a
+            // folder with one file of that name would.
+            Err(_) => {
+                self.cache_mapping(path, &file.id);
+                Binding::ThePath
+            }
+        }
+    }
+
+    /// Whether `folder_id` is the folder that the path above `path`
+    /// names. The maps answer when they hold that folder. When they
+    /// hold another id for it, they are out of date or the folder is
+    /// the second one of its name, and a request says which.
+    fn is_the_folder_above(&self, path: &str, folder_id: &str) -> Result<bool, ProviderError> {
+        let Some((folder_path, _)) = path.rsplit_once('/') else {
+            return Ok(true);
+        };
+        let known = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(folder_path)
+            .cloned();
+        match known {
+            None => Ok(true),
+            Some(known) if known == folder_id => Ok(true),
+            Some(_) => {
+                let Ok(folder) = RemotePath::new(folder_path) else {
+                    return Ok(true);
+                };
+                Ok(self.resolve_folder_id(&folder)?.as_deref() == Some(folder_id))
             }
         }
     }
@@ -2334,12 +2476,17 @@ impl GoogleDriveProvider {
 
     /// The id of the folder at `path`: the trusted one, or the one a
     /// lookup finds, which is then trusted. `None` when there is no
-    /// folder there.
+    /// folder there, or only one that is not where the path says yet
+    /// ([`Found::joined`]).
     fn resolve_folder_id(&self, path: &RemotePath) -> Result<Option<String>, ProviderError> {
         if let Some(id) = self.trusted_folder_id(path.as_str()) {
             return Ok(Some(id));
         }
-        match self.resolve(path)? {
+        let found = self.look_up(path, false)?;
+        if found.joined {
+            return Ok(None);
+        }
+        match found.file {
             Some(file) if file.mime_type == FOLDER_MIME => {
                 self.cache_mapping(path.as_str(), &file.id);
                 self.trust_folder(path.as_str());
@@ -2349,35 +2496,30 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
+    /// One page of the children of the folder `folder_id` that are not
+    /// in the trash.
+    fn page_of_children(
+        &self,
+        folder_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<GdFileList, ProviderError> {
         let query = format!(
-            "'{}' in parents and name = '{}' and trashed = false",
-            escape_query(parent_id),
-            escape_query(name)
+            "'{}' in parents and trashed = false",
+            escape_query(folder_id)
         );
-        let url = format!(
-            "{API_BASE}/files?q={}&fields=files({FILE_FIELDS})&pageSize={DUPLICATE_NAME_PAGE}",
+        let mut url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS})&pageSize=1000",
             oauth::url_encode(&query)
         );
-        let list: GdFileList = self.api_json("GET", url, None)?;
-        // Drive allows multiple children with the same name in one folder.
-        // Pick the smallest id deterministically so the binding cannot flip
-        // across calls/restarts: an unstable binding manufactures endless
-        // keep-both conflicts (two-way) and a never-converging mirror
-        // (push-only). The page is large enough to hold every file of
-        // that name: with a page of two, a third file made the choice
-        // depend on the order Drive answered in.
-        //
-        // Only what the listing would show under this name counts. The
-        // query may answer for another spelling of the name, and for a
-        // Google Doc, which has no bytes and which the listing skips: a
-        // lookup that bound a path to either one would act on a file
-        // the engine never saw under that path.
-        Ok(list
-            .files
-            .into_iter()
-            .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
-            .min_by(|left, right| left.id.cmp(&right.id)))
+        if let Some(token) = page_token {
+            url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+        }
+        self.api_json("GET", url, None)
+    }
+
+    fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
+        let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
+        Ok(the_one_the_name_stands_for(list.files, name))
     }
 
     /// Whether a cache-hit file still names `path`: identical leaf name and
@@ -2408,27 +2550,53 @@ impl GoogleDriveProvider {
     /// Resolves a remote path to a Drive file, walking (and caching)
     /// each segment under the ensured root.
     fn resolve(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
+        Ok(self.look_up(path, false)?.file)
+    }
+
+    /// [`Self::resolve`] for a write: one through an object that is
+    /// not where its path says yet waits ([`Found::joined`]).
+    fn resolve_to_write(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
+        let found = self.look_up(path, false)?;
+        if found.joined {
+            return Err(twins::a_write_waits_for_the_merge());
+        }
+        Ok(found.file)
+    }
+
+    /// The lookup behind [`Self::resolve`]. A listing asks for the
+    /// folders that join the folder too, and those take the walk from
+    /// the root: the folders above a folder say which ones join it.
+    fn look_up(&self, path: &RemotePath, for_a_listing: bool) -> Result<Found, ProviderError> {
         let root_id = self.require_root_id()?;
         if path.is_root() {
-            return Ok(Some(GdFile {
-                id: root_id,
-                mime_type: FOLDER_MIME.to_string(),
-                ..GdFile::default()
-            }));
+            return Ok(Found {
+                file: Some(GdFile {
+                    id: root_id,
+                    mime_type: FOLDER_MIME.to_string(),
+                    ..GdFile::default()
+                }),
+                joined: false,
+                joining: Vec::new(),
+            });
         }
         let cached_id = self
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(path.as_str())
-            .cloned();
+            .cloned()
+            .filter(|_| !for_a_listing || !self.owes_a_folder_check());
         if let Some(id) = cached_id {
             let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}");
             match self.api_json::<GdFile>("GET", url, None) {
                 Ok(file)
                     if !file.trashed && self.cached_hit_still_matches(path, &file, &root_id)? =>
                 {
-                    return Ok(Some(file));
+                    return Ok(Found {
+                        file: Some(file),
+                        joined: false,
+                        joining: Vec::new(),
+                    });
                 }
                 // Trashed, renamed/moved away, or 404: the cached mapping is
                 // stale. Evict and fall through to the fresh segment walk so
@@ -2443,6 +2611,9 @@ impl GoogleDriveProvider {
         }
 
         let mut parent_id = root_id;
+        // The folders of this device that join the folder at `walked`.
+        let mut joining = Vec::new();
+        let mut joined = false;
         let mut walked = String::new();
         let segments: Vec<&str> = path.as_str().split('/').collect();
         for (index, segment) in segments.iter().enumerate() {
@@ -2450,16 +2621,46 @@ impl GoogleDriveProvider {
                 walked.push('/');
             }
             walked.push_str(segment);
-            let Some(file) = self.find_child(&parent_id, segment)? else {
-                return Ok(None);
+            let found = match self.find_child(&parent_id, segment)? {
+                Some(file) => Some(file),
+                None if joining.is_empty() => None,
+                None => match self.find_child_in(&joining, segment)? {
+                    Some(file) => {
+                        joined = true;
+                        Some(file)
+                    }
+                    // A merge can move the child into the folder
+                    // between the two reads.
+                    None => self.find_child(&parent_id, segment)?,
+                },
             };
-            self.cache_mapping(&walked, &file.id);
+            let Some(file) = found else {
+                return Ok(Found {
+                    file: None,
+                    joined,
+                    joining: Vec::new(),
+                });
+            };
+            // What a read finds in a folder that joins is not where its
+            // path says, and no cache holds it.
+            if !joined {
+                self.cache_mapping(&walked, &file.id);
+            }
+            joining = self.own_folders_that_join(&file, &joining);
             if index == segments.len() - 1 {
-                return Ok(Some(file));
+                return Ok(Found {
+                    file: Some(file),
+                    joined,
+                    joining,
+                });
             }
             parent_id = file.id;
         }
-        Ok(None)
+        Ok(Found {
+            file: None,
+            joined,
+            joining: Vec::new(),
+        })
     }
 
     /// Resolves the parent folder id for `path`, creating intermediate
@@ -2497,12 +2698,57 @@ impl GoogleDriveProvider {
             }
             parent_id = match self.find_child(&parent_id, segment)? {
                 Some(existing) => existing.id,
-                None => self.create_folder(&parent_id, segment)?,
+                None => self.create_folder_for_an_upload(&parent_id, segment)?,
             };
             self.cache_mapping(&walked, &parent_id);
             self.trust_folder(&walked);
         }
         Ok(parent_id)
+    }
+
+    /// Makes a folder on the way to a path that this device writes
+    /// to. Another device can make the same folder in the same moment,
+    /// so the create leaves a record, and the folder carries the token
+    /// of that record ([`twins`]).
+    fn create_folder_for_an_upload(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<String, ProviderError> {
+        let root_id = self.require_root_id()?;
+        // A folder that is merged into another one takes no new child:
+        // the call is tried again, and its lookup finds the folder
+        // that stays. While this request runs, the folder above is not
+        // taken out.
+        let _open = twins::OpenUpload::begin(&self.twins, None, Some(parent_id))?;
+        let token = twins::new_token();
+        let report =
+            twins::NewObjectReport::of_a_folder(&self.twins, &root_id, parent_id, name, &token);
+        let created: Result<GdFile, ProviderError> = self.api_json(
+            "POST",
+            format!("{API_BASE}/files?fields=id"),
+            Some(serde_json::json!({
+                "name": name,
+                "mimeType": FOLDER_MIME,
+                "parents": [parent_id],
+                "appProperties": { twins::MADE_PROPERTY: token },
+            })),
+        );
+        match created {
+            Ok(created) => {
+                report.landed(Some(&created.id));
+                Ok(created.id)
+            }
+            Err(error) => {
+                // A request with no answer can have made the folder.
+                if error.kind == vapor_shared::ProviderErrorKind::Transient {
+                    report.landed(None);
+                } else {
+                    report.refused();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, ProviderError> {
@@ -2518,8 +2764,7 @@ impl GoogleDriveProvider {
         Ok(created.id)
     }
 
-    fn entry_from_file(&self, path: &RemotePath, file: &GdFile) -> RemoteEntry {
-        self.cache_mapping(path.as_str(), &file.id);
+    fn entry_from_file(path: &RemotePath, file: &GdFile) -> RemoteEntry {
         RemoteEntry {
             path: path.clone(),
             kind: if file.mime_type == FOLDER_MIME {
@@ -2661,7 +2906,7 @@ impl GoogleDriveProvider {
         if let Some(old) = &old_path {
             self.evict_path(old);
         }
-        let names_the_path = self.bind_changed_file(&new_path, file);
+        let binding = self.bind_changed_file(&new_path, file);
         // It resolved in scope, so no verdict on it stands. A folder
         // that came into the sync root brought everything under it
         // along: a file under it that was judged outside is inside now,
@@ -2680,7 +2925,8 @@ impl GoogleDriveProvider {
         ChangedPath::InScope(ResolvedChangePath {
             new_path,
             old_path,
-            names_the_path,
+            names_the_path: matches!(binding, Binding::ThePath),
+            binding_unknown: matches!(binding, Binding::Unknown),
         })
     }
 
@@ -2836,15 +3082,20 @@ impl Provider for GoogleDriveProvider {
         to: &RemotePath,
         op_id: &str,
     ) -> Result<(), ProviderError> {
-        let file = self.resolve(from)?.ok_or_else(|| {
+        self.no_merge_is_under_way_at(from.as_str())?;
+        self.no_merge_is_under_way_at(to.as_str())?;
+        let file = self.resolve_to_write(from)?.ok_or_else(|| {
             ProviderError::not_found(format!("move source {from} does not exist"))
         })?;
-        if self.resolve(to)?.is_some() {
+        if self.resolve_to_write(to)?.is_some() {
             return Err(ProviderError::precondition_failed(format!(
                 "move destination {to} already exists"
             )));
         }
         let new_parent = self.ensure_parent_id(to)?;
+        // The object and the folder it goes into are not taken out
+        // while this request runs.
+        let _open = twins::OpenUpload::begin(&self.twins, Some(&file.id), Some(&new_parent))?;
         let old_parent = file.parents.first().cloned().unwrap_or_default();
         let mut url = format!("{API_BASE}/files/{}?fields=id", file.id);
         if new_parent != old_parent {
@@ -2914,28 +3165,50 @@ impl Provider for GoogleDriveProvider {
         directory: &RemotePath,
     ) -> Result<crate::RemoteListing, ProviderError> {
         let mut unsyncable = Vec::new();
-        let Some(folder) = self.resolve(directory)? else {
+        let found = self.look_up(directory, true)?;
+        let Some(folder) = found.file else {
             return Err(ProviderError::not_found(format!(
                 "remote directory {directory} does not exist"
             )));
         };
-        // One entry for each name: the file with the lowest id, which is
-        // the one every lookup of that path finds.
+        // The folders of this device whose children go into this one and
+        // have not moved yet are read first: a child that moves in the
+        // meantime is then in one of the two reads. Between two of them
+        // one name stands for the object that every lookup finds.
+        let mut joined: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
+        for own_id in &found.joining {
+            let mut page_token: Option<String> = None;
+            loop {
+                let list = self
+                    .page_of_children(own_id, page_token.as_deref())
+                    .map_err(twins::a_joining_folder_went_away)?;
+                for file in list.files {
+                    if is_google_native_non_folder(&file.mime_type) {
+                        continue;
+                    }
+                    let Ok(child) = directory.join(&file.name) else {
+                        continue;
+                    };
+                    match joined.get(&file.name) {
+                        Some((_, other)) if names_the_path_first(other, &file).is_le() => {}
+                        _ => {
+                            joined.insert(file.name.clone(), (child, file));
+                        }
+                    }
+                }
+                match list.next_page_token {
+                    Some(token) => page_token = Some(token),
+                    None => break,
+                }
+            }
+        }
+        // One entry for each name: the object that every lookup of that
+        // path finds ([`names_the_path_first`]).
         let mut by_name: BTreeMap<String, (RemotePath, GdFile)> = BTreeMap::new();
         let mut page_token: Option<String> = None;
+        let now = SystemTime::now();
         loop {
-            let query = format!(
-                "'{}' in parents and trashed = false",
-                escape_query(&folder.id)
-            );
-            let mut url = format!(
-                "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS})&pageSize=1000",
-                oauth::url_encode(&query)
-            );
-            if let Some(token) = &page_token {
-                url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
-            }
-            let list: GdFileList = self.api_json("GET", url, None)?;
+            let list = self.page_of_children(&folder.id, page_token.as_deref())?;
             for file in list.files {
                 if is_google_native_non_folder(&file.mime_type) {
                     continue;
@@ -2962,7 +3235,7 @@ impl Provider for GoogleDriveProvider {
                     unsyncable.push(crate::UnsyncableRemoteName {
                         name: file.name.clone(),
                         reason: "its name cannot be a path on a device (a `/` or a `\\` in it, \
-                                 or a name that is `.` or `..`)"
+                             or a name that is `.` or `..`)"
                             .to_string(),
                     });
                     continue;
@@ -2972,24 +3245,31 @@ impl Provider for GoogleDriveProvider {
                         by_name.insert(file.name.clone(), (child, file));
                     }
                     Some((path, other)) => {
-                        let (kept, left) = if other.id <= file.id {
+                        let (kept, left) = if names_the_path_first(&other, &file).is_le() {
                             (other, file)
                         } else {
                             (file, other)
                         };
-                        self.report_duplicate(path.as_str(), &kept, &left);
+                        // Two devices made the name at the same moment,
+                        // and the device of the later object still
+                        // takes it out: nothing to ask about yet.
+                        let young = twins::is_a_young_pair(&kept, &left, now);
+                        if !young {
+                            self.report_duplicate(path.as_str(), &kept, &left);
+                        }
                         // The file that lost the name stays in the
                         // cloud only. The user is asked about it, one
                         // time for a name however many files share it.
-                        if !unsyncable
-                            .iter()
-                            .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
+                        if !young
+                            && !unsyncable
+                                .iter()
+                                .any(|name: &crate::UnsyncableRemoteName| name.name == kept.name)
                         {
                             unsyncable.push(crate::UnsyncableRemoteName {
                                 name: kept.name.clone(),
                                 reason: "a second file in that folder has this name, and a \
-                                         device holds one file for each name; Vapor syncs the \
-                                         other one"
+                                     device holds one file for each name; Vapor syncs the \
+                                     other one"
                                     .to_string(),
                             });
                         }
@@ -3002,10 +3282,25 @@ impl Provider for GoogleDriveProvider {
                 None => break,
             }
         }
+        // What a listing reads in a folder that joins is not where its
+        // path says, and no cache holds it.
+        if !found.joined {
+            for (path, file) in by_name.values() {
+                self.cache_mapping(path.as_str(), &file.id);
+            }
+        }
         let mut entries: Vec<RemoteEntry> = by_name
             .values()
-            .map(|(path, file)| self.entry_from_file(path, file))
+            .map(|(path, file)| Self::entry_from_file(path, file))
             .collect();
+        // A name that the folder holds stands for its own object: the
+        // merge keeps that one.
+        entries.extend(
+            joined
+                .iter()
+                .filter(|(name, _)| !by_name.contains_key(*name))
+                .map(|(_, (path, file))| Self::entry_from_file(path, file)),
+        );
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(crate::RemoteListing {
@@ -3021,7 +3316,7 @@ impl Provider for GoogleDriveProvider {
             if is_google_native_non_folder(&file.mime_type) {
                 None
             } else {
-                Some(self.entry_from_file(path, &file))
+                Some(Self::entry_from_file(path, &file))
             }
         }))
     }
@@ -3041,7 +3336,28 @@ impl Provider for GoogleDriveProvider {
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let existing = self.resolve(&request.remote_path)?;
+        self.no_merge_is_under_way_at(request.remote_path.as_str())?;
+        let existing = self.resolve_to_write(&request.remote_path)?;
+        // The object can be one that this provider made a moment ago,
+        // whose name is not checked yet: the name is settled first,
+        // and the upload writes over the object that it stands for.
+        let mut name_to_check = None;
+        let existing = match existing {
+            Some(file) if self.owes_the_check_of(&file.id) => {
+                let named = self.settle_the_name_before_a_save(&request.remote_path, file)?;
+                if self.owes_the_check_of(&named.id) {
+                    // Still the own object, alone under the name as
+                    // far as Drive shows. The session looks again
+                    // before it commits.
+                    name_to_check = named
+                        .parents
+                        .first()
+                        .map(|parent_id| (parent_id.clone(), named.name.clone()));
+                }
+                Some(named)
+            }
+            other => other,
+        };
         match &request.precondition {
             RemotePrecondition::None => {}
             RemotePrecondition::Absent => {
@@ -3063,14 +3379,26 @@ impl Provider for GoogleDriveProvider {
             }
         }
 
-        let metadata = match &existing {
+        // The folder and the name of a file that this upload makes.
+        let new_in = match &existing {
+            Some(_) => None,
+            None => Some((
+                self.ensure_parent_id(&request.remote_path)?,
+                request
+                    .remote_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string(),
+            )),
+        };
+        let metadata = match &new_in {
             // Updating content keeps identity; only appProperties move.
-            Some(_) => serde_json::json!({
+            None => serde_json::json!({
                 "appProperties": { OP_ID_PROPERTY: request.op_id },
             }),
-            None => serde_json::json!({
-                "name": request.remote_path.file_name().unwrap_or_default(),
-                "parents": [self.ensure_parent_id(&request.remote_path)?],
+            Some((parent_id, name)) => serde_json::json!({
+                "name": name,
+                "parents": [parent_id],
                 "appProperties": { OP_ID_PROPERTY: request.op_id },
             }),
         };
@@ -3092,9 +3420,19 @@ impl Provider for GoogleDriveProvider {
         let overwritten = existing
             .as_ref()
             .and_then(|file| Some((file.parents.first()?.clone(), file.name.clone())));
+        let open = twins::OpenUpload::begin(
+            &self.twins,
+            existing.as_ref().map(|file| file.id.as_str()),
+            new_in.as_ref().map(|(parent_id, _)| parent_id.as_str()),
+        )?;
         Ok(Box::new(GdriveUploadSession {
             state: UploadState::NotStarted,
             tokens: self.tokens.clone(),
+            twins: self.twins.clone(),
+            new_in,
+            made: None,
+            name_to_check,
+            _open: open,
             overwritten,
             file_id: existing.map(|file| file.id),
             metadata,
@@ -3157,7 +3495,8 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
-        let file = self.resolve(path)?.ok_or_else(|| {
+        self.no_merge_is_under_way_at(path.as_str())?;
+        let file = self.resolve_to_write(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} was already gone"))
         })?;
         // Trash, don't purge: recoverable removal fits the
@@ -3172,13 +3511,21 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
-        std::mem::take(
+        let mut changes = std::mem::take(
             &mut self
                 .replaced
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .changes,
-        )
+        );
+        changes.append(
+            &mut self
+                .twins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .changes,
+        );
+        changes
     }
 
     fn resume_follow_ups(&self, records: Vec<String>) -> Vec<String> {
@@ -3186,6 +3533,12 @@ impl Provider for GoogleDriveProvider {
         let mut not_taken = Vec::new();
         let mut resumed = Vec::new();
         for record in records {
+            // The record of a create is of another kind than the one
+            // of an overwrite, and neither reads as the other.
+            let record = match self.resume_twin_record(record) {
+                Ok(()) => continue,
+                Err(record) => record,
+            };
             match ReplacedOrigin::from_record(record) {
                 Ok(origin) if !origin.check.is_out_of_date(now) => resumed.push(origin),
                 Ok(origin) => {
@@ -3369,6 +3722,7 @@ impl Provider for GoogleDriveProvider {
         // Before the read of the feed, so that a copy made here is in
         // the answer of this poll or of the next.
         self.keep_replaced_versions();
+        self.settle_twins();
         let Some(cursor) = cursor else {
             let start: GdStartPageToken =
                 self.api_json("GET", format!("{API_BASE}/changes/startPageToken"), None)?;
@@ -3410,6 +3764,15 @@ impl Provider for GoogleDriveProvider {
                     .map(|file| file.trashed)
                     .unwrap_or(true);
             if removed {
+                // A device took this object out as the later one of
+                // two under one name. The name stands for the other
+                // object, so its path was not removed.
+                if let Some(file) = &change.file
+                    && twins::left_as_the_later_of_two(file)
+                {
+                    self.a_later_twin_left(file);
+                    continue;
+                }
                 let known_path = self
                     .path_by_id
                     .lock()
@@ -3444,6 +3807,13 @@ impl Provider for GoogleDriveProvider {
                 continue;
             }
             let Some(file) = &change.file else { continue };
+            // An object that this device put in the trash as the later
+            // one of two is out of the trash again: a person took it
+            // back. Uploads go to it again.
+            self.twins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .forget_left(&file.id);
             if file.mime_type == FOLDER_MIME {
                 let path_before = self
                     .path_by_id
@@ -3605,6 +3975,18 @@ impl Provider for GoogleDriveProvider {
             let moved_from = resolved
                 .old_path
                 .and_then(|old_path| RemotePath::new(old_path).ok());
+            // The walk of the folder settles what a failed request
+            // left open.
+            if resolved.binding_unknown
+                && let Ok(path) = RemotePath::new(resolved.new_path.clone())
+            {
+                changes.push(bare_change(
+                    path,
+                    RemoteChangeKind::FolderMoved,
+                    now,
+                    &file.id,
+                ));
+            }
             let new_place = if resolved.names_the_path {
                 RemotePath::new(resolved.new_path).ok()
             } else {
@@ -3661,7 +4043,6 @@ impl Provider for GoogleDriveProvider {
                 id: None,
             });
         }
-
         // Drive must return a cursor to advance on: `nextPageToken` for more
         // pages, else `newStartPageToken` for the next baseline. A parsable
         // response missing both is not progress: reusing the old cursor
@@ -3672,6 +4053,11 @@ impl Provider for GoogleDriveProvider {
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
             ));
         };
+        // A path whose object is another one now, because the later
+        // one of two under its name left. A listing tells the engine
+        // the id of the object that is there. Taken last, when the
+        // page is sure to go out.
+        changes.extend(self.take_twin_walks(now));
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,
@@ -3816,6 +4202,21 @@ struct GdriveUploadSession {
     /// The folder and the name of the file that is overwritten, which
     /// a copy of a replaced version is placed and named by.
     overwritten: Option<(String, String)>,
+    /// Shared with the provider ([`GoogleDriveProvider::twins`]).
+    twins: Arc<Mutex<twins::TwinState>>,
+    /// The folder and the name of the file that this upload makes: its
+    /// lookup found the name free.
+    new_in: Option<(String, String)>,
+    /// The record of that create, from before its request to its
+    /// outcome ([`Self::report_the_new_file`]).
+    made: Option<twins::NewObjectReport>,
+    /// What this upload writes into, noted for as long as the session
+    /// lives.
+    _open: twins::OpenUpload,
+    /// The folder and the name of the target, when the target is an
+    /// object that this provider made and has not checked yet
+    /// ([`Self::the_name_still_stands_for_the_target`]).
+    name_to_check: Option<(String, String)>,
 }
 
 impl GdriveUploadSession {
@@ -4027,6 +4428,76 @@ impl GdriveUploadSession {
         }
     }
 
+    /// Looks at the name of the target one more time before the
+    /// commit, for a target that this provider made a moment ago and
+    /// has not checked yet. When Drive shows by now that another
+    /// device made the name first, the upload ends here and is tried
+    /// again: the next try takes the later object out and writes over
+    /// the one that keeps the name. A save that went into the later
+    /// object would be in an object that no device syncs.
+    fn the_name_still_stands_for_the_target(&self) -> Result<(), ProviderError> {
+        let (Some((parent_id, name)), Some(file_id)) = (&self.name_to_check, &self.file_id) else {
+            return Ok(());
+        };
+        let response = self.handle().execute_authed(
+            "GET",
+            named_children_url(parent_id, name),
+            Vec::new(),
+            Vec::new(),
+        )?;
+        if response.status >= 300 {
+            return Err(classify_api_failure(&response));
+        }
+        let list: GdFileList = serde_json::from_slice(&response.body).map_err(|error| {
+            ProviderError::transient(format!("unparsable Drive API response: {error}"))
+        })?;
+        match the_one_the_name_stands_for(list.files, name) {
+            Some(named) if &named.id != file_id => Err(ProviderError::transient(
+                "another device made the name of the upload target first; the upload is tried \
+                 again and writes over that object",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reports the create of a new file before its request goes out.
+    /// The lookup of this upload found the name free, and another
+    /// device can make the same name in the same moment: the check of
+    /// the name is owed when the create has an outcome ([`twins`]).
+    /// Nothing for an upload that writes over a file.
+    fn report_the_new_file(&mut self, own_md5: &str) {
+        if self.made.is_some() {
+            return;
+        }
+        let (Some((parent_id, name)), Some(root_id)) = (&self.new_in, &self.root_id) else {
+            return;
+        };
+        self.made = twins::NewObjectReport::of_a_file(
+            &self.twins,
+            root_id,
+            parent_id,
+            name,
+            own_md5,
+            &self.op_id,
+        );
+    }
+
+    /// The create has an outcome that can have made the file: the
+    /// answer came, with the id of the file, or it did not come.
+    fn the_new_file_landed(&mut self, id: Option<&str>, own_md5: &str) {
+        self.report_the_new_file(own_md5);
+        if let Some(made) = self.made.take() {
+            made.landed(id);
+        }
+    }
+
+    /// Drive made no file: the record from before the request ends.
+    fn the_new_file_was_refused(&mut self) {
+        if let Some(made) = self.made.take() {
+            made.refused();
+        }
+    }
+
     /// Whether a failed commit can have landed all the same: the
     /// request went out, and no answer says that Drive refused it.
     fn commit_can_have_landed(error: &ProviderError) -> bool {
@@ -4080,8 +4551,10 @@ impl GdriveUploadSession {
                 format!("{UPLOAD_BASE}/files?uploadType=multipart&fields={FILE_FIELDS}"),
             ),
         };
+        self.the_name_still_stands_for_the_target()?;
         self.reverify_precondition_before_commit()?;
         self.report_the_check_before_the_commit(&content_md5);
+        self.report_the_new_file(&content_md5);
         let committed = self
             .handle()
             .execute_authed(
@@ -4106,6 +4579,9 @@ impl GdriveUploadSession {
             Err(error) => {
                 if Self::commit_can_have_landed(&error) {
                     self.check_for_a_replaced_version(&content_md5);
+                    self.the_new_file_landed(None, &content_md5);
+                } else {
+                    self.the_new_file_was_refused();
                 }
                 self.end_the_check_before_the_commit();
                 return Err(error);
@@ -4118,6 +4594,7 @@ impl GdriveUploadSession {
             .filter(|md5| !md5.is_empty())
             .unwrap_or(content_md5);
         self.check_for_a_replaced_version(&content_hash);
+        self.the_new_file_landed(remote_id.as_deref(), &content_hash);
         Ok(TransferOutcome {
             bytes_total: self.total_bytes,
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
@@ -4242,9 +4719,11 @@ impl TransferSession for GdriveUploadSession {
                 // begin_upload's check could be arbitrarily stale by now.
                 let commits = range_end + 1 == self.total_bytes;
                 if commits {
+                    self.the_name_still_stands_for_the_target()?;
                     self.reverify_precondition_before_commit()?;
                     if let Some(sent) = self.hash_of_every_byte() {
                         self.report_the_check_before_the_commit(&sent);
+                        self.report_the_new_file(&sent);
                     }
                 }
                 let response = match self.handle().execute_authed(
@@ -4263,6 +4742,9 @@ impl TransferSession for GdriveUploadSession {
                     Err(error) => {
                         if commits && Self::commit_can_have_landed(&error) {
                             self.check_after_a_lost_answer();
+                            self.the_new_file_landed(None, "");
+                        } else {
+                            self.the_new_file_was_refused();
                         }
                         self.end_the_check_before_the_commit();
                         return Err(error);
@@ -4280,6 +4762,7 @@ impl TransferSession for GdriveUploadSession {
                         // committed nothing: the chunk that ends the
                         // upload reports its check again.
                         self.end_the_check_before_the_commit();
+                        self.the_new_file_was_refused();
                         let acked = response
                             .header("Range")
                             .and_then(parse_resumable_range_end)
@@ -4315,12 +4798,14 @@ impl TransferSession for GdriveUploadSession {
                             // its check.
                             let stored = stored.clone();
                             self.check_for_a_replaced_version(&stored);
+                            self.the_new_file_landed(remote_id.as_deref(), &stored);
                             return Err(ProviderError::transient(
                                 "Google Drive stored other bytes than the upload sent",
                             ));
                         }
                         let content_hash = stored_hash.or(sent_hash).unwrap_or_default();
                         self.check_for_a_replaced_version(&content_hash);
+                        self.the_new_file_landed(remote_id.as_deref(), &content_hash);
                         Ok(TransferStep::Completed(TransferOutcome {
                             bytes_total: self.total_bytes,
                             content_hash,
@@ -4335,6 +4820,9 @@ impl TransferSession for GdriveUploadSession {
                         let error = classify_api_failure(&response);
                         if commits && Self::commit_can_have_landed(&error) {
                             self.check_after_a_lost_answer();
+                            self.the_new_file_landed(None, "");
+                        } else {
+                            self.the_new_file_was_refused();
                         }
                         self.end_the_check_before_the_commit();
                         if matches!(
@@ -4363,7 +4851,8 @@ impl Drop for GdriveUploadSession {
     /// (a panic in the request) leaves a record with the daemon and
     /// nothing in the line. The commit can have landed, so the record
     /// becomes a check of this run. Every other way out of a step has
-    /// closed the record by now.
+    /// closed the record by now. The record of a new file sees to
+    /// itself in the same way when it goes with no outcome.
     fn drop(&mut self) {
         if let Some(begun) = self.begun.take() {
             self.replaced

@@ -67,8 +67,9 @@ list of choices that wait for the owner.
 
 - Engine: `core.md` E-7, E-9. The owner put E-7 off: no shipping
   setup reaches it.
-- Providers: `core.md` P-3, P-5. P-5 needs the owner: the
-  Google verification decision.
+- Providers: `core.md` P-3, P-5. The owner decided P-5 for now
+  (2026-11-29): the Google client stays in Testing. The verification
+  path is decided again before other people use Vapor.
 - Platform: `core.md` PL-1, a check in Finder that needs the owner.
 - The open points of the spec: each one is a question with the choice
   the build made in the meantime.
@@ -84,7 +85,7 @@ decides the order; this is the order by what a user loses.
 - Speed: `core.md` E-31, P-9.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
-- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17, P-22,
+- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
   CT-12, CT-13, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-57 (status does not name a folder that is left out).
@@ -126,6 +127,10 @@ decides the order; this is the order by what a user loses.
   after the merge with the top-level values), L1-16 (the command does
   not say when a limit changes nothing), `core.md` E-89 (two provider
   tests fail when Tier 1 runs as root in the Linux container).
+- Left by the Drive check after a create (2026-11-29): `core.md`
+  P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
+  script the Drive provider). P-25 says what the check changed for
+  two cloud root folders.
 - A run that repeats the session: `core.md` TR-13. Real providers in a
   guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):

@@ -1,9 +1,11 @@
 //! The work a provider still owes after a write, kept across a stop
 //! of the daemon.
 //!
-//! A provider can owe work for a write that landed: Google Drive reads
+//! A provider can owe work for a write that landed. Google Drive reads
 //! the versions of a file after a guarded overwrite of it, and copies
-//! back a version that the overwrite replaced unseen. The provider
+//! back a version that the overwrite replaced unseen. It also reads
+//! the name of a file or a folder that it made, and takes its object
+//! out again when another device made the same one first. The provider
 //! holds that work in memory, and it gives the engine one record of
 //! text for each piece. This module stores the records in the state
 //! database of the profile, hands them back to the provider at the
