@@ -199,6 +199,35 @@ this device changed). What that change found and did not build:
       only the cloud made, and the check folds the names. It needs a
       recipe of its own first. Found by the review of that wait,
       2026-12-05. Read from the code; no run showed it.
+- [ ] E-137 A folder that the user renames on this device while a file
+      in it downloads ends in two parts on both sides. The recipe,
+      with a cloud folder on a disk: a synced folder `docs` holds five
+      small files. A 24 MiB file comes into `docs` in the cloud; in
+      the manual sandbox of the e2e harness its download takes about 7
+      seconds. About 4 seconds after the file came in, the user
+      renames the folder on this device to `papers`. A run shows three
+      things. The large file is under `docs` and the five small files
+      are under `papers`, on both sides. The 24 MiB come down two
+      times. The staged file of the first download stays in `papers`
+      on this device. No file is lost, and no conflict copy is made.
+      The cause: a download keeps its staged file in the folder of its
+      file, so the staged file goes with the renamed folder. At its
+      end the download makes the old folder again, and then it fails,
+      because the staged file is not there. The old name is on this
+      device again, so the move of the folder to the cloud is given
+      up, and the second try of the download lands under the old name.
+      A fix has two parts. Part 1: a download whose staged file is
+      gone fails before it makes a folder. Part 2: the next try of
+      that download waits for the move that the cloud is owed, and
+      after the move the file under the new name gets a download. Part
+      1 alone is a race between the next try and the move, and where
+      the move goes first, the file under the new name has no download
+      until a scan finds it. Part 2 has more than one answer and needs
+      a design. The walk of the local folder removes the staged file
+      after 24 hours. A change of only the capitals does not show this
+      on a volume that folds case, because the old path still names
+      the folder. The result was seen in a run, 2026-12-05; the two
+      parts of the fix are read from the code.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
