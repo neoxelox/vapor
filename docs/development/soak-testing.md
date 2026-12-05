@@ -126,7 +126,8 @@ another name or place takes every file under it, so the model moves
 each path under the old name to the new one. In a one-way mode a
 folder operation of the side that is not the truth leaves the model as
 it was, and each moved path joins the writes that the daemon must
-undo, as for a file rename. The checks, in
+undo, as for a file rename. A moved copy must go whether it holds the
+truth or a write that the daemon has not undone yet. The checks, in
 order:
 
 1. **Convergence.** The local root and the cloud root hold the same
@@ -140,8 +141,8 @@ order:
 3. **Contested paths.** For the conflict phase only: both payloads
    survive somewhere (canonical or a replicated `~conflict-` copy) and
    the canonical is one of the two.
-4. **Reverts** (one-way modes): a write on the non-authoritative side
-   has been undone.
+4. **Reverts** (one-way modes): a write on the non-authoritative side,
+   and a copy that side moved, has been undone.
 5. **No invention.** Every file's content on either side was written by
    the workload at some point. A hash the model has never seen is a
    truncated or corrupted payload.

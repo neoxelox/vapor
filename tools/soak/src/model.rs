@@ -74,9 +74,11 @@ pub struct Model {
     /// Every content hash the generator ever produced, so a file with
     /// unknown content can be recognised as an invention.
     pub known_hashes: BTreeSet<String>,
-    /// Writes made on the non-authoritative side of a one-way mode;
-    /// the daemon must undo them.
-    pub to_be_reverted: BTreeMap<String, Expected>,
+    /// Writes made on the non-authoritative side of a one-way mode,
+    /// and the copies that side moved; the daemon must undo them. A
+    /// moved copy holds the truth or a write not undone yet, so a path
+    /// can have more than one.
+    pub to_be_reverted: BTreeMap<String, Vec<Expected>>,
 }
 
 /// Every folder above the given files, sorted.
@@ -143,7 +145,7 @@ impl Model {
                     if counts {
                         self.files.insert(path.clone(), expected);
                     } else {
-                        self.to_be_reverted.insert(path.clone(), expected);
+                        self.to_be_reverted.insert(path.clone(), vec![expected]);
                     }
                 }
             }
@@ -153,15 +155,8 @@ impl Model {
                         expected.writer = side;
                         self.files.insert(to.clone(), expected);
                     }
-                } else if let Some(expected) = self
-                    .files
-                    .get(from)
-                    .cloned()
-                    .or_else(|| self.to_be_reverted.remove(from))
-                {
-                    // The authoritative copy stays at `from`; the moved
-                    // copy at `to` must disappear again.
-                    self.to_be_reverted.insert(to.clone(), expected);
+                } else {
+                    self.record_moved_copy(from, to.clone());
                 }
             }
             Op::Delete { path } => {
@@ -212,19 +207,38 @@ impl Model {
             }
             return;
         }
-        let mut paths = under(&self.files);
-        paths.extend(under(&self.to_be_reverted));
+        let mut paths: Vec<String> = self
+            .files
+            .keys()
+            .chain(self.to_be_reverted.keys())
+            .filter(|path| path.starts_with(&inside))
+            .cloned()
+            .collect();
         paths.sort();
         paths.dedup();
         for path in paths {
-            if let Some(expected) = self
-                .files
-                .get(&path)
-                .cloned()
-                .or_else(|| self.to_be_reverted.remove(&path))
-            {
-                self.to_be_reverted.insert(moved_to(&path), expected);
-            }
+            self.record_moved_copy(&path, moved_to(&path));
+        }
+    }
+
+    /// The side without the truth moved its file at `from` to `to`.
+    /// The copy at `to` must disappear again, whatever it holds: the
+    /// truth, or a write of that side that the daemon has not undone
+    /// yet. Where the truth has a file at `from`, the daemon puts it
+    /// back there, and the write must stay gone from `from` too.
+    fn record_moved_copy(&mut self, from: &str, to: String) {
+        let truth = self.files.get(from).cloned();
+        let pending = if truth.is_some() {
+            self.to_be_reverted.get(from).cloned()
+        } else {
+            self.to_be_reverted.remove(from)
+        };
+        let copies: Vec<Expected> = truth
+            .into_iter()
+            .chain(pending.into_iter().flatten())
+            .collect();
+        if !copies.is_empty() {
+            self.to_be_reverted.entry(to).or_default().extend(copies);
         }
     }
 
@@ -435,7 +449,11 @@ impl Model {
         }
 
         // 4. Reverts: writes on the non-authoritative side are undone.
-        for (path, expected) in &self.to_be_reverted {
+        for (path, expected) in self
+            .to_be_reverted
+            .iter()
+            .flat_map(|(path, writes)| writes.iter().map(move |expected| (path, expected)))
+        {
             for (side, tree) in [("local", &local), ("cloud", &cloud)] {
                 if let Some(facts) = tree.get(path)
                     && facts.sha256 == expected.sha256
@@ -772,6 +790,54 @@ mod tests {
         fs::remove_dir_all(local.join("d")).unwrap();
         write(&local, "a/x.txt", &truth);
         assert!(model.check(&local, &cloud).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_moved_copy_must_go_whether_it_holds_the_truth_or_a_write_not_undone() {
+        let temp = TempDir::new().unwrap();
+        let (local, cloud) = (temp.path().join("l"), temp.path().join("c"));
+        let mut model = Model::new(1, SyncMode::PullOnly);
+        let truth = create(&mut model, Side::Cloud, "a/x.txt", 1);
+        // A local write over the truth that the daemon has not undone
+        // when the folder moves.
+        let write_back = create(&mut model, Side::Local, "a/x.txt", 2);
+        model.record(
+            Side::Local,
+            &Op::RenameDir {
+                from: "a".into(),
+                to: "b".into(),
+            },
+            None,
+        );
+
+        // The daemon put the truth back and sent the moved copy to the
+        // cloud: whichever content the copy holds, it must go.
+        for copy in [&write_back, &truth] {
+            for root in [&local, &cloud] {
+                write(root, "a/x.txt", &truth);
+                write(root, "b/x.txt", copy);
+            }
+            let violations = model.check(&local, &cloud).unwrap();
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.kind == "not-reverted" && v.path == "b/x.txt"),
+                "{violations:?}"
+            );
+        }
+
+        // The write must stay gone from the old path too.
+        fs::remove_dir_all(local.join("b")).unwrap();
+        fs::remove_dir_all(cloud.join("b")).unwrap();
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+        write(&local, "a/x.txt", &write_back);
+        assert!(
+            model
+                .check(&local, &cloud)
+                .unwrap()
+                .iter()
+                .any(|v| v.kind == "not-reverted" && v.path == "a/x.txt")
+        );
     }
 
     #[test]
