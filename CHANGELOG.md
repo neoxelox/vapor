@@ -83,6 +83,7 @@ in its pull request and in the documents under `docs/`.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
 - A file saved again after Vapor stopped during its upload no longer becomes a conflict copy of your own edit, and a file deleted after such a stop no longer comes back. A `push-only` mirror sends only what the cloud lacks, and a file renamed there is one move. A cloud edit that kept Vapor's tag is no longer deleted unseen.
+- An edit that another device puts in the cloud with the same content, while this device still sends it, no longer makes a conflict copy.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
@@ -97,7 +98,6 @@ in its pull request and in the documents under `docs/`.
 - A setting that is changed in the first seconds after Vapor starts no longer waits for the next change to take effect.
 - Files that your rules hide no longer sync from a tree with many ignore files, and an ignore file with a byte that is not text, or an editor's mark at its start, still hides what it lists. Names with `\` or `[`, a `vapor.json` saved by Notepad, and a large answer to the CLI work too.
 - A folder or a file that gets a name in other capitals while files in it still upload or download keeps one copy of each file under the new name. Before, a file could get a conflict copy of an edit that nobody made.
-- An edit that another device puts in the cloud with the same content, while this device still sends it, no longer makes a conflict copy.
 
 ### Docs
 
