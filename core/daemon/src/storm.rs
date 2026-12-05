@@ -261,8 +261,9 @@ impl StormDetector {
                     None
                 };
 
-                // Ancestors iterate deepest-first, so the first
-                // triggering window is the deepest storm root.
+                // Ancestors iterate deepest-first, so the first window
+                // over a threshold is the deepest one. The storm is in
+                // that folder or in one under it.
                 if candidate.is_none()
                     && let Some(reason) = reason
                 {
@@ -296,8 +297,10 @@ impl StormDetector {
     /// next to the burst for as long as it lasts. So the storm goes
     /// down, one level at a time, to the folder under it whose window
     /// holds more than half of what `tripped` holds, until no folder
-    /// does. Two folders next to each other count separate events, so
-    /// at most one of them holds more than half. The event that tripped
+    /// does. Two folders next to each other count separate events, and
+    /// a window holds every event of the windows under it
+    /// (`forget_storm_under` keeps that true), so at most one of them
+    /// holds more than half. The event that tripped
     /// does not choose the folder: it can be one of the changes next to
     /// the burst. This runs once for each storm, never for each event.
     fn storm_root_under(
@@ -351,15 +354,26 @@ impl StormDetector {
         )
     }
 
-    /// Forgets what the windows hold of the storm under `root`. The
-    /// folder is compacted now and its events no longer come here, but
-    /// the windows of the folders above it still count the burst for a
+    /// Forgets what the windows hold under the highest folder above
+    /// `root`, the one right under the watch root. The folder is
+    /// compacted now and its events no longer come here, but the
+    /// windows of the folders above it still count the burst for a
     /// whole window: one event next to the compacted folder would then
     /// trip the parent, and the parent would be compacted for a burst
-    /// that was already taken care of.
+    /// that was already taken care of. The windows next to the folder
+    /// go too. A window that the window above it outlived holds events
+    /// that the one above no longer counts, and a folder that is quiet
+    /// now could then hold more than half of a new storm above it.
     pub fn forget_storm_under(&mut self, root: &Path) {
+        let top = root
+            .ancestors()
+            .take_while(|ancestor| {
+                *ancestor != self.watch_root && ancestor.starts_with(&self.watch_root)
+            })
+            .last()
+            .unwrap_or(root);
         self.directory_windows
-            .retain(|directory, _| !directory.starts_with(root) && !root.starts_with(directory));
+            .retain(|directory, _| !directory.starts_with(top));
     }
 
     /// Global window pruning runs at most once per storm window instead
