@@ -1,0 +1,8 @@
+{
+  "nore": false,
+  "localRoit":"two-way",
+ "r esourceLimits": {
+    "cpuPercent": 20,
+    "memoryPercent": 10,
+  
+}

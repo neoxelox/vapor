@@ -1,0 +1,18 @@
+{
+  "autoLauge": "en",
+  "timelineLimit": 199,
+  "provider": "filesystem",
+  "syncMode": "two-way",
+  "resourceLimits": {
+    "cpuPercent": -19,
+    "rrentTransfers": 2
+  },
+  "idleBoost": {
+    "enabled": true,
+    "minIdleSeconds": 120
+  },
+  "trash": {
+    "eeSystem": false
+  },
+  "userActivity": "auto"
+}
