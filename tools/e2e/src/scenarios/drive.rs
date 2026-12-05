@@ -148,6 +148,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
         },
+        Scenario {
+            id: "S146",
+            name: "drive-folder-case-rename-during-an-upload",
+            proves: "with Google Drive, a synced folder that gets a name in other capitals on this device while a large file in it uploads is one move of the cloud folder: the folder and the files that it held keep their ids, the large file is in the cloud one time under the new name, and nothing is kept twice or removed",
+            needs: &[Need::NativeWatcher, Need::Gdrive, Need::CaseInsensitiveFs],
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_case_rename_during_an_upload(ctx)),
+        },
     ]
 }
 
@@ -813,6 +821,156 @@ fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
+    );
+    Ok(())
+}
+
+fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let notes = ["docs/note-1.txt", "docs/note-2.txt", "docs/note-3.txt"];
+    let started = Instant::now();
+    for note in notes {
+        write_file(&home.local.join(note), document(note))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "every file of the folder in the cloud",
+        || {
+            before = cloud.listing()?;
+            Ok(before.files.keys().map(String::as_str).collect::<Vec<_>>() == notes)
+        },
+    )?;
+    measured(ctx, "three new files in one folder", started);
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_id = before.folders.get("docs").cloned().flatten();
+    ensure!(
+        folder_id.is_some(),
+        "the cloud gives the folder no id to compare"
+    );
+
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(3))
+        .collect();
+    write_file(&home.local.join("docs/big.bin"), &payload)?;
+    let cli = ctx.cli_for(&home);
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of big.bin to be on its way",
+        || {
+            cli.json(&["diagnostics", "--json"]).is_ok_and(|report| {
+                report["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["path"]
+                            .as_str()
+                            .is_some_and(|path| path.ends_with("big.bin"))
+                            && item["stage"] == constants::intent::STAGE_UPLOADING
+                    })
+                })
+            })
+        },
+    )?;
+    let started = Instant::now();
+    fs::rename(home.local.join("docs"), home.local.join("Docs"))?;
+    ensure!(
+        cloud.entry("docs/big.bin")?.is_none(),
+        "the cloud held the whole file when the folder got its new name, so the run proves \
+         nothing"
+    );
+
+    let expected_hash = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    let expected_files = [
+        "Docs/big.bin",
+        "Docs/note-1.txt",
+        "Docs/note-2.txt",
+        "Docs/note-3.txt",
+    ];
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        LARGE_UPLOAD,
+        "each file one time under Docs in the cloud, and the name docs gone",
+        || {
+            after = cloud.listing()?;
+            Ok(
+                after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected_files
+                    && !after.folders.contains_key("docs")
+                    && after.unsyncable.is_empty()
+                    && after.files["Docs/big.bin"].hash.as_deref() == Some(expected_hash.as_str()),
+            )
+        },
+    )?;
+    measured(
+        ctx,
+        "a folder renamed in other capitals during an upload",
+        started,
+    );
+    ctx.settle(LARGE_UPLOAD)?;
+    // The queue is empty now, so this listing is the end state.
+    after = cloud.listing()?;
+
+    ensure!(
+        after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected_files
+            && after.unsyncable.is_empty(),
+        "the cloud must hold each file one time under Docs: {:?}, not syncable: {:?}",
+        after.files.keys().collect::<Vec<_>>(),
+        after.unsyncable
+    );
+    ensure!(
+        after.folders.keys().map(String::as_str).collect::<Vec<_>>() == ["Docs"]
+            && after.folders.get("Docs").cloned().flatten() == folder_id,
+        "the cloud must hold the same folder under the name Docs and no other folder: {:?}",
+        after.folders
+    );
+    for note in notes {
+        let moved = note.replacen("docs/", "Docs/", 1);
+        let (was, is) = (before.files.get(note), after.files.get(&moved));
+        ensure!(
+            is.map(|entry| &entry.id) == was.map(|entry| &entry.id)
+                && is.map(|entry| entry.modified) == was.map(|entry| entry.modified),
+            "{moved} is not the object that {note} was: the file was sent again"
+        );
+    }
+    ensure!(
+        after.files["Docs/big.bin"].hash.as_deref() == Some(expected_hash.as_str()),
+        "the cloud holds other bytes for big.bin than this device wrote"
+    );
+    let mut local_names: Vec<String> = fs::read_dir(home.local.join("Docs"))?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    local_names.sort();
+    ensure!(
+        local_names == ["big.bin", "note-1.txt", "note-2.txt", "note-3.txt"],
+        "the folder on this device must hold each file one time, with no conflict copy: \
+         {local_names:?}"
+    );
+    ensure!(
+        file_holds(&home.local.join("Docs/big.bin"), &payload),
+        "big.bin changed on this device"
+    );
+    // An exact comparison: the index must name no file by the old
+    // spelling of the folder.
+    ensure!(
+        ctx.db_for(&home)
+            .scalar_i64("SELECT COUNT(*) FROM sync_index WHERE path_text GLOB '*/docs/*'")
+            == Some(0),
+        "the sync index still names a file under the old spelling of the folder"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.matches("Moved the cloud object to the name that this device has for it")
+            .count()
+            == 1,
+        "the daemon log does not record one move of the folder"
+    );
+    ensure!(
+        !log.contains("Removed from the cloud"),
+        "the rename removed something from the cloud"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "the rename put something in the trash of this device"
     );
     Ok(())
 }

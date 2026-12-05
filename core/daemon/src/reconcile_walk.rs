@@ -552,6 +552,35 @@ impl ReconcileWalker {
                 }
                 continue;
             }
+            // Work that runs under the spelling of this device was
+            // planned by it, and writes its index row and its echo by
+            // it when it ends. A rename made now would leave that row
+            // under a name that is gone. So the rename waits, the
+            // entry is in no comparison until then, and this folder
+            // is walked again after as long as that work has been due
+            // so far: a long transfer is not asked about each second.
+            if let Some(since) = state_db.work_in_progress_since_at_or_under(&local_path)? {
+                let wait = now
+                    .duration_since(since)
+                    .unwrap_or_default()
+                    .clamp(SPELLING_WAIT_SHORTEST, SPELLING_WAIT_LONGEST);
+                crate::logging::info(
+                    "A rename to the cloud's spelling of a name waits for the work that runs under it",
+                    &[
+                        ("from", local_path.display().to_string()),
+                        ("to", cloud_spelled.display().to_string()),
+                        ("walk_again_in_ms", wait.as_millis().to_string()),
+                    ],
+                );
+                batch.push((
+                    directory.to_path_buf(),
+                    PendingIntentKind::ReconcileSubtree,
+                    now + wait,
+                ));
+                pairs.remove(local_name);
+                pairs.remove(remote_name);
+                continue;
+            }
             if let Err(error) = fs::rename(&local_path, &cloud_spelled) {
                 crate::logging::warning(
                     "Could not rename a local entry to the cloud's spelling of its name",
@@ -1716,6 +1745,11 @@ impl ReconcileWalker {
         Ok(())
     }
 }
+
+/// The shortest and the longest time until the walk looks again at a
+/// name whose rename on this device waits for work in flight.
+const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(2);
+const SPELLING_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Sets aside a name that the walk cannot judge now: the provider
 /// cannot tell whether the cloud folder of the name holds what it
@@ -3984,6 +4018,124 @@ mod tests {
         assert_eq!(walker.stats().directories_compared, 0);
         assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
         assert_eq!(fixture.queued_kinds(), vec![]);
+    }
+
+    #[test]
+    fn a_spelling_of_the_cloud_waits_for_work_that_runs_under_the_local_one() {
+        let mut fixture = Fixture::with_cloud_names(CaseSensitivity::Insensitive);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // spelling to take from the cloud.
+            return;
+        }
+        // The folder is synced as `docs`, and the cloud holds it as
+        // `Docs` now.
+        let (local, cloud) = (fixture.local_root.clone(), fixture.cloud_root.clone());
+        std::fs::create_dir_all(local.join("docs")).expect("folder");
+        std::fs::write(local.join("docs/kept.txt"), b"kept").expect("file");
+        std::fs::create_dir_all(cloud.join("Docs")).expect("cloud folder");
+        std::fs::write(cloud.join("Docs/kept.txt"), b"kept").expect("cloud file");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local.join("docs/kept.txt"),
+                "hash",
+                4,
+                None,
+                Some(ts(0)),
+                "op",
+                ts(0) - std::time::Duration::from_secs(60),
+            )
+            .expect("index");
+        // A download of another file of the folder is in work. It was
+        // planned under the spelling of this device, and writes its
+        // row there when it ends.
+        fixture
+            .state_db
+            .enqueue_intent(
+                &local.join("docs/new.bin"),
+                PendingIntentKind::Download,
+                ts(0),
+            )
+            .expect("enqueue");
+        let in_work = fixture
+            .state_db
+            .lease_next_ready(ts(0))
+            .expect("lease")
+            .expect("the download");
+        let stored_names = |folder: &Path| -> Vec<String> {
+            std::fs::read_dir(folder)
+                .expect("read the folder")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let has_row = |fixture: &Fixture, name: &str| {
+            fixture
+                .state_db
+                .sync_index(&fixture.local_root.join(name))
+                .expect("row")
+                .is_some()
+        };
+
+        // Two walks while the download runs: the rename waits, nothing
+        // of the folder is compared, and one walk of the folder above
+        // is in the queue for a later time.
+        for _ in 0..2 {
+            fixture.run_walk(SyncMode::TwoWay);
+            assert_eq!(stored_names(&local), vec!["docs"], "the rename waits");
+            assert!(has_row(&fixture, "docs/kept.txt") && !has_row(&fixture, "Docs/kept.txt"));
+            let queued: Vec<_> = fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .into_iter()
+                .filter(|intent| intent.id != in_work.id)
+                .map(|intent| (intent.path, intent.kind))
+                .collect();
+            assert_eq!(
+                queued,
+                vec![(local.clone(), PendingIntentKind::ReconcileSubtree)]
+            );
+        }
+        let just_before = ts(0) + SPELLING_WAIT_SHORTEST - std::time::Duration::from_millis(1);
+        assert!(
+            fixture
+                .state_db
+                .lease_next_ready(just_before)
+                .expect("lease")
+                .is_none(),
+            "the next walk is not due at once"
+        );
+
+        // The download ended, and the walk that waited is due. It
+        // takes the spelling of the cloud, the rows follow, and it
+        // asks for no other walk.
+        assert!(
+            fixture
+                .state_db
+                .complete_leased(in_work.id)
+                .expect("complete")
+        );
+        let walk = fixture
+            .state_db
+            .lease_next_ready(ts(0) + SPELLING_WAIT_SHORTEST)
+            .expect("lease")
+            .expect("the walk that waited");
+        assert_eq!(walk.kind, PendingIntentKind::ReconcileSubtree);
+        fixture.run_walk(SyncMode::TwoWay);
+        assert!(fixture.state_db.complete_leased(walk.id).expect("complete"));
+        assert_eq!(stored_names(&local), vec!["Docs"]);
+        assert!(has_row(&fixture, "Docs/kept.txt") && !has_row(&fixture, "docs/kept.txt"));
+        assert!(
+            fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .iter()
+                .all(|intent| intent.kind != PendingIntentKind::ReconcileSubtree),
+            "no walk is asked for when no work is in the way"
+        );
     }
 
     #[test]
