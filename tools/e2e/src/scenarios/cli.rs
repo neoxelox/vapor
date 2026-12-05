@@ -9,6 +9,7 @@ use std::time::Duration;
 use vapor_shared::constants;
 
 use crate::daemon::DaemonKind;
+use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
 use crate::scenario::{
@@ -140,6 +141,30 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: profiles_list_gives_the_limits_in_effect,
+        },
+        Scenario {
+            id: "S141",
+            name: "folders-on-another-disk-are-named",
+            proves: "a disk mounted inside the local folder or inside the cloud folder is counted and named by vapor status, the one in the cloud folder by its path there, and listed by vapor ignored with its cause and no rule, and with no daemon vapor ignored lists the local one and says that the cloud ones need the daemon; a disk mounted in the local folder while the daemon runs is counted with no scan asked for, and when the disks leave while the daemon runs the count is zero with no scan asked for",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: folders_on_another_disk_are_named,
+        },
+        Scenario {
+            id: "S142",
+            name: "files-still-written-are-counted",
+            proves: "a file whose writes never pause, on this device or in the cloud folder, is counted by vapor status as waiting for its writer and is not sent; when its writes stop it syncs whole and the count is zero",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: files_still_written_are_counted,
+        },
+        Scenario {
+            id: "S143",
+            name: "held-throttle-state-keeps-its-reason",
+            proves: "while the daemon holds a throttle state after its cause ended, vapor status gives the reason for which the state was entered and says that it is held, never the reason of the state that comes next",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: held_throttle_state_keeps_its_reason,
         },
     ]
 }
@@ -1501,5 +1526,317 @@ fn profiles_list_gives_the_limits_in_effect(ctx: &mut Ctx) -> Result<(), Failure
     ctx.set_oracle(OracleMode::Skip(
         "profiles use their own roots; compared explicitly above".to_string(),
     ));
+    Ok(())
+}
+
+fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let daemon = start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    write_file(&home.local.join("synced.txt"), "synced\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+
+    let counted = |folders: &serde_json::Value| {
+        cli.json(&["status", "--json"]).is_ok_and(|status| {
+            let profile = &status["profiles"][0];
+            profile["otherVolumeFolderCount"]
+                == folders.as_array().map_or(0, |folders| folders.len())
+                && profile["otherVolumeFolders"] == *folders
+        })
+    };
+
+    // A disk is mounted inside the local folder while the daemon runs.
+    // No event says so: the check of the disks finds it, with no scan
+    // asked for.
+    let local_disk = home.local.join("backup");
+    let mut local_image = DiskImage::create_at(
+        &ctx.sandbox.root.join("local-disk.dmg"),
+        &local_disk,
+        "localdisk",
+        16,
+        ImageFs::Apfs,
+    )?;
+    write_file(&local_disk.join("on-the-disk.txt"), "local disk\n")?;
+    let local_folder = vapor_shared::paths::canonicalize(&local_disk)?
+        .display()
+        .to_string();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count the disk mounted in the local folder, with no scan",
+        || counted(&serde_json::json!([local_folder])),
+    )?;
+
+    // A disk in the cloud folder, found by a scan.
+    let cloud_disk = home.cloud.join("archive");
+    let mut cloud_image = DiskImage::create_at(
+        &ctx.sandbox.root.join("cloud-disk.dmg"),
+        &cloud_disk,
+        "clouddisk",
+        16,
+        ImageFs::Apfs,
+    )?;
+    write_file(&cloud_disk.join("on-the-disk.txt"), "cloud disk\n")?;
+    cli.ok(&["reconcile"])?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cloud_folder = vapor_shared::paths::canonicalize(&cloud_disk)?
+        .display()
+        .to_string();
+    let mut both = vec![local_folder.clone(), cloud_folder.clone()];
+    both.sort();
+    let both = serde_json::json!(both);
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count and name the two folders on another disk",
+        || counted(&both),
+    )?;
+    let text = cli.ok(&["status"])?;
+    ensure!(
+        text.contains("On another disk: 2 folder(s) inside a sync folder do not sync")
+            && text.contains(&local_folder)
+            && text.contains(&cloud_folder),
+        "the text of vapor status does not name the folders on another disk: {text}"
+    );
+    ensure!(
+        !home.cloud.join("backup/on-the-disk.txt").exists()
+            && !home.local.join("archive/on-the-disk.txt").exists(),
+        "a file of a disk was synced"
+    );
+
+    let listed = cli.json(&["ignored", "--json"])?;
+    for folder in [&local_folder, &cloud_folder] {
+        ensure!(
+            listed["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["path"].as_str() == Some(folder.as_str())
+                        && entry["cause"] == "other-volume"
+                        && entry["kind"] == "folder"
+                        && entry.get("rule").is_none()
+                })
+            }),
+            "vapor ignored --json does not list {folder} as on another disk: {listed}"
+        );
+    }
+    let text = cli.ok(&["ignored"])?;
+    ensure!(
+        text.contains(&format!("{local_folder}/ [")) && text.contains("on another disk"),
+        "the text of vapor ignored does not name the folder on another disk: {text}"
+    );
+
+    // With no daemon the CLI walks the local folders only, and says
+    // what it cannot see.
+    ctx.stop_daemon(daemon)?;
+    let text = cli.ok(&["ignored"])?;
+    ensure!(
+        text.contains(&format!("{local_folder}/ [")) && !text.contains(&cloud_folder),
+        "with no daemon vapor ignored must name the local folder on another disk only: {text}"
+    );
+    ensure!(
+        text.contains(IGNORED_WITH_NO_DAEMON),
+        "with no daemon vapor ignored must say that the cloud folders need it: {text}"
+    );
+
+    // The disks leave while the daemon runs. No event says so: the
+    // check of the disks counts nothing, with no scan asked for, and
+    // nothing was deleted on either side.
+    ctx.start_daemon()?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the startup scan to count the two folders on another disk",
+        || counted(&both),
+    )?;
+    local_image.detach();
+    cloud_image.detach();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count no folder on another disk, with no scan",
+        || {
+            cli.json(&["status", "--json"]).is_ok_and(|status| {
+                let profile = &status["profiles"][0];
+                profile["otherVolumeFolderCount"] == 0
+                    && profile.get("otherVolumeFolders").is_none()
+            })
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        home.cloud.join("synced.txt").is_file(),
+        "the synced file left the cloud"
+    );
+    Ok(())
+}
+
+/// What `vapor ignored` says when no daemon answers. It is the CLI's own
+/// text (`core/cli/src/commands/ignored.rs`).
+const IGNORED_WITH_NO_DAEMON: &str = "folders on another disk inside a cloud folder";
+
+/// Appends a line to `path` twice a second until `stop` is set: a writer
+/// that never pauses as long as the quiet window of the daemon.
+fn keep_writing(
+    path: std::path::PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<std::io::Result<()>> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut line = 0;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            writeln!(file, "line {line}")?;
+            line += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(())
+    })
+}
+
+fn files_still_written_are_counted(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let cli = ctx.cli();
+    // A scan sends a file as the scan finds it, so the writes start
+    // once the startup scan has ended.
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let local = home.local.join("growing.csv");
+    let cloud = home.cloud.join("growing-in-the-cloud.csv");
+    let writers = [
+        keep_writing(local.clone(), stop.clone()),
+        keep_writing(cloud.clone(), stop.clone()),
+    ];
+    let waited = ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count one file that waits for its writer on each side",
+        || {
+            cli.json(&["status", "--json"]).is_ok_and(|status| {
+                let counted = |wait: &serde_json::Value| wait["local"] == 1 && wait["cloud"] == 1;
+                counted(&status["waitingForWriter"])
+                    && counted(&status["profiles"][0]["waitingForWriter"])
+            })
+        },
+    );
+    let text = cli.ok(&["status"]);
+    let crossed = home.cloud.join("growing.csv").exists()
+        || home.local.join("growing-in-the-cloud.csv").exists();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for writer in writers {
+        writer
+            .join()
+            .map_err(|_| Failure::new("a writer thread panicked"))??;
+    }
+    waited?;
+    let text = text?;
+    ensure!(
+        text.contains("Still being written: 1 file(s) on this device, 1 in the cloud"),
+        "the text of vapor status does not count the files still being written: {text}"
+    );
+    ensure!(!crossed, "a file was sent while its writes went on");
+
+    // The writes stop. Each file syncs whole, and nothing waits.
+    ctx.wait_same_content(&local, &home.cloud.join("growing.csv"), CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(
+        &cloud,
+        &home.local.join("growing-in-the-cloud.csv"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let status = cli.json(&["status", "--json"])?;
+    ensure!(
+        status["waitingForWriter"] == serde_json::json!({ "local": 0, "cloud": 0 }),
+        "files still count as written after their writes stopped: {}",
+        status["waitingForWriter"]
+    );
+    ensure!(
+        !cli.ok(&["status"])?.contains("Still being written"),
+        "the text of vapor status still counts files being written"
+    );
+    Ok(())
+}
+
+/// The daemon's reason while it counts a user at the device, and the
+/// same reason while it holds the state after the user left. Both are
+/// the daemon's own text (`core/daemon/src/throttle.rs`).
+const USER_ACTIVITY_REASON: &str = "user activity is active";
+const USER_ACTIVITY_HELD_REASON: &str = "user activity was active; held for a few more seconds";
+
+fn held_throttle_state_keeps_its_reason(ctx: &mut Ctx) -> Result<(), Failure> {
+    let inputs_path = ctx.sandbox.root.join("throttle-inputs.json");
+    write_throttle_inputs(&inputs_path, vapor_shared::ThrottleInputs::default())?;
+    let mut home = ctx.primary.clone();
+    home.extra_env.insert(
+        constants::env::VAPOR_THROTTLE_INPUTS.to_string(),
+        format!(
+            "{}{}",
+            constants::engine::THROTTLE_INPUTS_FILE_PREFIX,
+            inputs_path.display()
+        ),
+    );
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, true)?;
+    let cli = ctx.cli_for(&home);
+    let throttle = || {
+        cli.status()
+            .map(|status| (status.throttle.state, status.throttle.reason))
+    };
+
+    // A user comes to the device: the daemon slows down at once.
+    write_throttle_inputs(
+        &inputs_path,
+        vapor_shared::ThrottleInputs {
+            user_active: true,
+            ..vapor_shared::ThrottleInputs::default()
+        },
+    )?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to give the user at the device as the reason for Throttled",
+        || {
+            throttle().is_some_and(|(state, reason)| {
+                state == "throttled" && reason == USER_ACTIVITY_REASON
+            })
+        },
+    )?;
+
+    // The user leaves at once. The daemon keeps the state for a few
+    // seconds: each read in that time gives the reason of that state.
+    write_throttle_inputs(&inputs_path, vapor_shared::ThrottleInputs::default())?;
+    let mut seen = Vec::new();
+    let mut wrong = None;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the daemon to leave Throttled once the user left",
+        || {
+            let Some((state, reason)) = throttle() else {
+                return false;
+            };
+            let fits = if state == "throttled" {
+                reason == USER_ACTIVITY_REASON || reason == USER_ACTIVITY_HELD_REASON
+            } else {
+                !reason.contains("user activity")
+            };
+            if !fits && wrong.is_none() {
+                wrong = Some(format!("{state}: {reason}"));
+            }
+            let left = state != "throttled";
+            if seen.last() != Some(&(state.clone(), reason.clone())) {
+                seen.push((state, reason));
+            }
+            left
+        },
+    )?;
+    ensure!(
+        wrong.is_none(),
+        "vapor status gave a reason that does not belong to its state ({}); it read {seen:?}",
+        wrong.unwrap_or_default()
+    );
+    ensure!(
+        seen.iter()
+            .any(|(state, reason)| state == "throttled" && reason == USER_ACTIVITY_HELD_REASON),
+        "vapor status never said that the state was held; it read {seen:?}"
+    );
     Ok(())
 }

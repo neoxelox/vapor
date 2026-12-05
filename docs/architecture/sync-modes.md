@@ -234,6 +234,10 @@ turned the trash off. The rules:
   meant to keep read-only.
 - **Observability.** Diagnostics/IPC expose each profile's `syncMode` and a
   count of mirror-driven reverts/deletes so the behavior is never silent.
+  A `push-only` upload counts one revert when it lands over what the
+  cloud held and this device did not last sync: an object that another
+  writer changed or removed, or other bytes with no index row. An
+  upload that sends nothing counts none.
 
 ## Config surface
 

@@ -115,11 +115,9 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S130",
             name: "push-only-counts-no-revert-for-what-it-does-not-send",
-            proves: "a push-only first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`",
+            proves: "a push-only first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`; an edit in the cloud that the mirror puts back counts one",
             needs: &[Need::NativeWatcher, Need::Filesystem],
-            expect: Expect::KnownGap(
-                "a push-only scan counts a revert for each upload that it queues, and the upload then sends nothing for a file whose bytes the cloud holds",
-            ),
+            expect: Expect::Pass,
             run: push_only_counts_no_revert_for_what_it_does_not_send,
         },
         Scenario {
@@ -780,6 +778,23 @@ fn push_only_counts_no_revert_for_what_it_does_not_send(ctx: &mut Ctx) -> Result
     ensure!(
         status.mirror.reverts == 0,
         "the mirror sent nothing, and status counts {} reverts",
+        status.mirror.reverts
+    );
+
+    // Another writer edits a file in the cloud: the mirror puts the
+    // file of this device back, and that is one revert.
+    write_file(&home.cloud.join("b.txt"), "an edit in the cloud\n")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the edit in the cloud reverted", || {
+        read_string(&home.cloud.join("b.txt")).is_ok_and(|body| body.starts_with("the same"))
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let status = ctx
+        .cli()
+        .status()
+        .ok_or_else(|| Failure::new("status did not answer"))?;
+    ensure!(
+        status.mirror.reverts == 1,
+        "the mirror put back one file, and status counts {} reverts",
         status.mirror.reverts
     );
     Ok(())

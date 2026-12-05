@@ -131,6 +131,14 @@ pub struct ProviderCapabilities {
     /// each transfer on its own (a request to a cloud API, which counts
     /// against a rate limit) leaves this off.
     pub small_transfers_share_a_commit: bool,
+    /// The changes feed reports each change that can move the cloud
+    /// root: the root or a folder above it gone, in the trash, renamed,
+    /// or moved, and an object that takes the name and the place of
+    /// one of them ([`RemoteChangesPage::root_changed`]). The engine
+    /// then probes the root when the feed says so, and on a long timer
+    /// for a report that never came, in place of the short cadence of
+    /// the root check.
+    pub changes_feed_reports_the_root: bool,
 }
 
 impl ProviderCapabilities {
@@ -139,6 +147,10 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: true,
         small_transfers_share_a_commit: true,
+        // The watcher sees what is in the root, and not a rename of a
+        // folder above it. A probe of this root is a look at a local
+        // folder and costs no request.
+        changes_feed_reports_the_root: false,
     };
 
     pub const GDRIVE_MVP: Self = Self {
@@ -146,6 +158,7 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: false,
         small_transfers_share_a_commit: false,
+        changes_feed_reports_the_root: true,
     };
 }
 
@@ -434,6 +447,14 @@ pub struct RemoteChangesPage {
     /// only after every change in this page reached the durable queue
     /// (cursor advance on durable intent completion).
     pub next_cursor: String,
+    /// An entry of this page can move the cloud root
+    /// ([`ProviderCapabilities::changes_feed_reports_the_root`]): the
+    /// engine probes the root at once. Always `false` from a provider
+    /// without that capability.
+    pub root_changed: bool,
+    /// The provider holds more changes after `next_cursor` now: the
+    /// engine reads the next page at once and not after its cadence.
+    pub has_more: bool,
 }
 
 /// Outcome of a changes poll.
@@ -602,6 +623,24 @@ pub trait Provider: Send + Sync {
     fn leaves_out_under(&self, folder: &RemotePath) -> LeftOutUnder {
         let _ = folder;
         LeftOutUnder::Nothing
+    }
+
+    /// The files of the cloud root that wait for their writer at this
+    /// moment: each changed, and its feed holds it back until it stays
+    /// the same, for longer than
+    /// `constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS`. `vapor status`
+    /// counts them: such a file has no queue row, and one that never
+    /// stays the same never comes down. The engine leaves out the paths
+    /// that it would not sync, such as those its ignore rules hide.
+    ///
+    /// The engine calls this on its tick thread: memory only, no
+    /// request, no read of a file or a folder, and no lock that such a
+    /// read is made under. The list can be as old as the last poll.
+    ///
+    /// The default is for a backend whose feed reports only a version
+    /// that its writer finished.
+    fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        Vec::new()
     }
 
     /// Metadata for a single remote path; `Ok(None)` when absent.
@@ -890,6 +929,7 @@ impl Provider for SuspendedProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            changes_feed_reports_the_root: false,
         }
     }
 
@@ -971,6 +1011,7 @@ impl Provider for FilesystemStubProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            changes_feed_reports_the_root: false,
         }
     }
 
@@ -1033,6 +1074,8 @@ impl Provider for FilesystemStubProvider {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes: Vec::new(),
             next_cursor: "0".to_string(),
+            root_changed: false,
+            has_more: false,
         }))
     }
 }

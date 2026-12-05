@@ -69,7 +69,7 @@ Available now:
 - 🚀 **Always on.** It starts at login, restarts after a crash with or without the app open, and stops retrying when something is really broken.
 - 🧰 **One installer.** The app, the daemon, and `vapor` on your `PATH` arrive together, and installing a newer file updates all three.
 - ⏯️ **Pause, resume, Sync now.** Changes wait while paused, and Sync now compares both folders right away.
-- 📈 **Explains itself.** Status with a reason, a live timeline, and a support report with your file names hidden.
+- 📈 **Explains itself.** Status gives the reason for each state and names what waits: a file still being written, a folder on another disk. A live timeline and a support report with your file names hidden come with it.
 - ⌨️ **Full command line.** Everything the app does, `vapor` does too, for scripts and for servers with no app.
 - 🔐 **Private by design.** Tokens stay in the system keychain, logs hold no secrets, and only your files leave the device.
 - 🏢 **Built for managed networks.** Vapor follows an HTTP proxy from the system's settings or the environment and trusts the certificates your device trusts, so an office network that inspects traffic can carry sync. A proxy set by a script (PAC) or a SOCKS proxy is not followed yet.
@@ -106,7 +106,7 @@ In flight and coming next:
 | Command | Flags | What it does |
 | --- | --- | --- |
 | `vapor init` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--token -`, `--auto-launch <on\|off>`, `--linger <on\|off>` (Linux), `--json` | Sets Vapor up: the cloud, the sign-in, the two folders, and the background service. A terminal asks for each answer; a script gives them as flags and has to give `--local` and `--cloud`. A later run does only what is left. Exits with 1 while a step waits for you. |
-| `vapor status` | `--json` | Shows what sync is doing and why: run state, throttle, queue, open questions, and the files that cannot sync. |
+| `vapor status` | `--json` | Shows what sync is doing and why: run state, throttle, queue, open questions, the files that cannot sync, the files still being written, and the folders on another disk. |
 | `vapor pause` | `--profile <id>`, `--json` | Pauses sync, for every profile or for one. Changes are still recorded and sync on resume. |
 | `vapor resume` | `--profile <id>`, `--json` | Resumes sync, for every profile or for one. |
 | `vapor reconcile` | `--profile <id>`, `--json` | Compares both folders now and syncs the differences, for every profile or for one. |
@@ -117,7 +117,7 @@ In flight and coming next:
 | `vapor profiles rename <id> <name>` | `--json` | Sets the name that `vapor status` and the app show. The id stays. |
 | `vapor profiles set <id>` | `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, one flag for each limit (`--resource-limits-cpu-percent <percent>`, `--idle-boost-enabled <on\|off>`, and the rest under [Configuration](#configuration)), `--json` | Changes the folders, the cloud, the direction, or the limits of one profile. What you leave out stays. A running daemon starts that profile again within seconds for new folders, another cloud, or another direction, and applies new limits while the profile runs. No restart. |
 | `vapor profiles remove <id>` | `--yes`, `--json` | Stops syncing a profile and forgets its sync state and sign-in. The files on both sides stay. Needs the daemon stopped. |
-| `vapor ignored` | `--profile <id>`, `--json` | Lists what the ignore rules keep out of sync, with the rule that hides each path. |
+| `vapor ignored` | `--profile <id>`, `--json` | Lists what does not sync: each path that the ignore rules keep out, with its rule, and each folder on another disk inside a sync folder. |
 | `vapor decisions list` | `--all`, `--json` | Lists the questions waiting for you: conflicts, and actions Vapor will not take on its own. `--all` adds the answered ones. |
 | `vapor decisions show <id>` | `--profile <id>`, `--json` | Shows one question with its options and evidence. |
 | `vapor decisions resolve <id>` | `--choose <option>`, `--profile <id>`, `--json` | Answers a question. For a conflict, the option is the file name of the version to keep. |

@@ -10,9 +10,9 @@ use vapor_e2e::wait::{wait_for, wait_until};
 use vapor_e2e::{Failure, ensure};
 
 use crate::scenario::{
-    CLOUD_ROOT, Ctx, DASHBOARD_STATUS, DASHBOARD_SYNC_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW,
-    NOTICE_DECISIONS, NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, SIDEBAR_DASHBOARD, STATUS_TIMEOUT,
-    Scenario, Start,
+    CLOUD_ROOT, Ctx, DASHBOARD_OTHER_VOLUME, DASHBOARD_STATUS, DASHBOARD_STILL_WRITTEN,
+    DASHBOARD_SYNC_DETAIL, GuestKind, LOCAL_ROOT, MAIN_WINDOW, NOTICE_DECISIONS,
+    NOTICE_RESTART_REQUIRED, PROCESS_TIMEOUT, SIDEBAR_DASHBOARD, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -66,6 +66,20 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "while a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder",
             guest: GuestKind::Shared(Start::Profile),
             run: throttled,
+        },
+        Scenario {
+            id: "V37",
+            name: "state-folder-on-another-disk",
+            proves: "a disk mounted inside the local folder does not sync, and the Dashboard names its folder and says why",
+            guest: GuestKind::Shared(Start::Profile),
+            run: folder_on_another_disk,
+        },
+        Scenario {
+            id: "V38",
+            name: "state-file-still-written",
+            proves: "a file whose writes never pause waits for its writer, the Dashboard says so while it waits, and the file syncs once its writes stop",
+            guest: GuestKind::Shared(Start::Profile),
+            run: file_still_written,
         },
     ]
 }
@@ -396,4 +410,184 @@ fn restart_required(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     ctx.note(format!("the notice reads: {}", notice.text()));
     ctx.shot("restart-required")
+}
+
+/// The disk image that the scenario of another disk mounts, in the home
+/// folder of the guest, and the folder of the local folder that it is
+/// mounted at.
+const OTHER_DISK_IMAGE: &str = "vapor-vm-other-disk.dmg";
+const OTHER_DISK_FOLDER: &str = "Backup";
+
+fn folder_on_another_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    let outcome = folder_on_another_disk_steps(ctx);
+    // The reset before the next scenario removes the sync folders. A
+    // disk still mounted there would stay mounted under a folder that
+    // is gone.
+    let detached = ctx.guest.sh_ok(&format!(
+        "hdiutil detach -quiet -force ~/{LOCAL_ROOT}/{OTHER_DISK_FOLDER} 2>/dev/null; \
+         rm -f ~/{OTHER_DISK_IMAGE}"
+    ));
+    outcome.and(detached.map(drop))
+}
+
+fn folder_on_another_disk_steps(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    let folder = format!("{LOCAL_ROOT}/{OTHER_DISK_FOLDER}");
+    ctx.guest.sh_ok(&format!(
+        "hdiutil create -quiet -size 16m -fs APFS -volname VaporOther ~/{OTHER_DISK_IMAGE} \
+         && mkdir -p ~/{folder} \
+         && hdiutil attach -quiet -nobrowse -noautoopen -mountpoint ~/{folder} ~/{OTHER_DISK_IMAGE} \
+         && echo on-the-disk > ~/{folder}/kept.txt"
+    ))?;
+    // A scan finds the folders on another disk.
+    ctx.vapor_ok("reconcile")?;
+    let named = format!("/{folder}");
+    wait_until(
+        STATUS_TIMEOUT,
+        "the daemon to name the folder on another disk",
+        || {
+            ctx.status().is_some_and(|status| {
+                let profile = &status["profiles"][0];
+                profile["otherVolumeFolderCount"].as_u64() == Some(1)
+                    && profile["otherVolumeFolders"][0]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with(&named))
+            })
+        },
+    )?;
+    ensure!(
+        !ctx.guest.succeeds(&format!(
+            "test -e ~/{CLOUD_ROOT}/{OTHER_DISK_FOLDER}/kept.txt"
+        )),
+        "a file of the other disk reached the cloud folder"
+    );
+
+    ctx.open_main_window()?;
+    let expected = ctx
+        .copy
+        .get("other_volume_one_format")?
+        .replace("%@", &format!("~/{folder}"));
+    let line = ctx.app().wait(
+        DASHBOARD_OTHER_VOLUME,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        &format!("the Dashboard to show \"{expected}\""),
+        |node| node.text() == expected,
+    )?;
+    ctx.note(format!("the Dashboard shows: {}", line.text()));
+    ctx.shot("folder-on-another-disk")?;
+
+    let ignored = ctx.vapor_ok("ignored --json")?;
+    let report: serde_json::Value = serde_json::from_str(&ignored)
+        .map_err(|error| Failure::new(format!("`vapor ignored --json` is not JSON: {error}")))?;
+    ensure!(
+        report["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["cause"] == "other-volume"
+                    && entry["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with(&named))
+            })
+        }),
+        "`vapor ignored --json` does not list the folder on another disk: {ignored}"
+    );
+    Ok(())
+}
+
+/// The file that the scenario of a writer appends to, and the file whose
+/// presence stops the writer. The writer also stops by itself after ten
+/// minutes, so a run that ends early leaves no writer behind for long.
+const STILL_WRITTEN_FILE: &str = "growing.csv";
+const STOP_WRITING: &str = "vapor-vm-stop-writing";
+/// How long the daemon shows no scan and an empty queue before the
+/// writes start.
+const SCANS_QUIET: Duration = Duration::from_secs(5);
+
+fn file_still_written(ctx: &mut Ctx) -> Result<(), Failure> {
+    let outcome = file_still_written_steps(ctx);
+    // The writer reads the stop file twice a second.
+    let stopped = ctx.guest.sh_ok(&format!(
+        "touch ~/{STOP_WRITING}; sleep 1; rm -f ~/{STOP_WRITING}"
+    ));
+    outcome.and(stopped.map(drop))
+}
+
+fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
+    wait_run_state(ctx, "running")?;
+    // A scan sends a file as the scan finds it, so the writes start
+    // once no scan runs or waits in the queue. A start can queue a
+    // second scan of everything a moment after the first one ends.
+    let mut quiet_since: Option<Instant> = None;
+    wait_until(PROCESS_TIMEOUT, "the scans of the start to end", || {
+        let quiet = ctx.status().is_some_and(|status| {
+            status["reconcile"]["state"] == "idle" && status["queued"].as_u64() == Some(0)
+        });
+        let since = *quiet_since.get_or_insert_with(Instant::now);
+        if !quiet {
+            quiet_since = None;
+        }
+        quiet && since.elapsed() >= SCANS_QUIET
+    })?;
+    let file = format!("{LOCAL_ROOT}/{STILL_WRITTEN_FILE}");
+    // A line twice a second: never a pause as long as the quiet window
+    // that the daemon waits for before it takes a file.
+    ctx.guest.sh_ok(&format!(
+        "rm -f ~/{STOP_WRITING}; \
+         nohup sh -c 'i=0; while [ ! -e ~/{STOP_WRITING} ] && [ $i -lt 1200 ]; do \
+         echo line-$i >> ~/{file}; i=$((i+1)); sleep 0.5; done' \
+         >/dev/null 2>&1 </dev/null &"
+    ))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the daemon to count a file that waits for its writer",
+        || {
+            ctx.status().is_some_and(|status| {
+                status["waitingForWriter"]["local"].as_u64() == Some(1)
+                    && status["profiles"][0]["waitingForWriter"]["local"].as_u64() == Some(1)
+            })
+        },
+    )?;
+    ensure!(
+        !ctx.guest
+            .succeeds(&format!("test -e ~/{CLOUD_ROOT}/{STILL_WRITTEN_FILE}")),
+        "the file reached the cloud folder while its writes went on"
+    );
+    ctx.open_main_window()?;
+    let line = ctx.wait_text(
+        DASHBOARD_STILL_WRITTEN,
+        Some(MAIN_WINDOW),
+        "still_written_one",
+        STATUS_TIMEOUT,
+    )?;
+    ctx.note(format!(
+        "while the writes went on the Dashboard showed: {}",
+        line.text()
+    ));
+    ctx.shot("file-still-written")?;
+
+    // The writer stops. The file syncs whole, and the line goes.
+    ctx.guest.sh_ok(&format!("touch ~/{STOP_WRITING}"))?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the cloud folder to hold the whole file once its writes stopped",
+        || {
+            ctx.guest.succeeds(&format!(
+                "cmp -s ~/{file} ~/{CLOUD_ROOT}/{STILL_WRITTEN_FILE}"
+            ))
+        },
+    )?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to count no file that waits for its writer",
+        || {
+            ctx.status()
+                .is_some_and(|status| status["waitingForWriter"]["local"].as_u64() == Some(0))
+        },
+    )?;
+    wait_until(
+        STATUS_TIMEOUT,
+        "the Dashboard to stop saying that a file is still being written",
+        || ctx.app().lacks(DASHBOARD_STILL_WRITTEN, Some(MAIN_WINDOW)),
+    )?;
+    ctx.shot("file-written")
 }

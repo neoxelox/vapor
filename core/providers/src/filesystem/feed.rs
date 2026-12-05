@@ -96,6 +96,11 @@ pub(crate) struct ChangesFeed {
     ring: Mutex<FeedRing>,
     /// The time of a poll, when a test drives the feed by hand.
     poll_time: Arc<Mutex<Option<SystemTime>>>,
+    /// The written files that waited for their writer at the end of the
+    /// last poll ([`FeedRing::writes_waiting_longer_than`]). A lock of
+    /// its own, apart from the ring, whose lock a poll holds while it
+    /// reads the files: a poll holds this one only to put the list in.
+    waiting_for_writer: Mutex<Vec<RemotePath>>,
 }
 
 struct FeedRing {
@@ -325,6 +330,25 @@ impl FeedRing {
         }
     }
 
+    /// The written files that have waited longer than `longer_than` at
+    /// `now`: their writer is still at work. A removal waits for no
+    /// writer.
+    fn writes_waiting_longer_than(
+        &self,
+        now: SystemTime,
+        longer_than: Duration,
+    ) -> Vec<RemotePath> {
+        self.settling
+            .values()
+            .filter(|waiting| waiting.seen.is_some())
+            .filter(|waiting| {
+                now.duration_since(waiting.first_changed_at)
+                    .is_ok_and(|waited| waited > longer_than)
+            })
+            .map(|waiting| waiting.remote_path.clone())
+            .collect()
+    }
+
     /// A poll with no cursor: the engine scans everything after it, so
     /// what waits now is a change from before.
     fn mark_baseline(&mut self) {
@@ -550,7 +574,18 @@ impl ChangesFeed {
                 mount_points: None,
             }),
             poll_time: Arc::new(Mutex::new(None)),
+            waiting_for_writer: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The files of the cloud folder that waited for their writer, each
+    /// for longer than the longest quiet window, at the end of the last
+    /// poll. Waits for no poll.
+    pub(crate) fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        self.waiting_for_writer
+            .lock()
+            .expect("changes feed writer list mutex poisoned")
+            .clone()
     }
 
     pub(crate) fn manual_handle(&self) -> ManualFeedHandle {
@@ -663,6 +698,8 @@ impl ChangesFeed {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: ring.head_cursor().to_string(),
+                root_changed: false,
+                has_more: false,
             }));
         };
         if ring.lost_events {
@@ -692,6 +729,8 @@ impl ChangesFeed {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor: next_cursor.to_string(),
+            root_changed: false,
+            has_more: next_cursor < ring.head_cursor(),
         }))
     }
 
@@ -712,6 +751,14 @@ impl ChangesFeed {
         }
         if let Some(now) = now {
             ring.release_settled(root, tags, edge, now);
+            let waiting = ring.writes_waiting_longer_than(
+                now,
+                Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS),
+            );
+            *self
+                .waiting_for_writer
+                .lock()
+                .expect("changes feed writer list mutex poisoned") = waiting;
         }
         ring.note_mount_points(edge, now.unwrap_or_else(SystemTime::now));
     }
@@ -1018,6 +1065,23 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use vapor_platform::fs_caps::InMemoryFilesystemCapabilities;
+
+    #[test]
+    fn the_count_of_files_waiting_for_their_writer_waits_for_no_poll() {
+        let feed = Arc::new(ChangesFeed::new());
+        // A poll holds the ring while it reads the files that wait.
+        let _poll = feed.ring.lock().expect("the ring");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = feed.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(reader.files_waiting_for_writer().len());
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(0),
+            "the tick thread reads the count while a poll runs"
+        );
+    }
 
     fn feed_fixture() -> (
         tempfile::TempDir,

@@ -6,10 +6,13 @@ license: GPL-3.0-only
 
 # Pull request
 
-One branch, one PR. At open: one commit on the latest `origin/main`, a
-green validation ladder, docs in step. Ready to merge: no conflict,
-nine green checks, and every finding of the adversarial review fixed
-or declined with evidence. Run the steps in order and verify each one.
+One branch, one PR. At open: one commit on the latest `origin/main`,
+docs in step, and `format`, `lint`, `test`, and, for a change that
+needs it, `e2e` green one time on the tree that is pushed (step 3). A
+green run is not repeated when nothing changed. Ready to merge: no
+conflict, nine green checks, every long run that the change needs
+green, and every finding of the adversarial review fixed or declined
+with evidence. Run the steps in order and verify each one.
 Start at the step the request names ("open a PR", "check CI", "rebase
 on main", "is it ready"), after confirming the earlier ones still hold.
 
@@ -23,11 +26,18 @@ on main", "is it ready"), after confirming the earlier ones still hold.
 - Never commit, rebase, or push on `main`. Never `git switch main`:
   another worktree has it checked out. Use `git fetch origin main` and
   compare against `origin/main`.
-- Force only with the full command
-  `git push --force-with-lease --force-if-includes origin HEAD`, only
-  on this branch, only after a deliberate rewrite (the squash, a
-  rebase). Never a bare `git push --force-with-lease`: the upstream of
-  a fresh branch can be `main`.
+- Every push names its target: `git push origin
+  HEAD:refs/heads/<branch>`. With `push.default` set to `upstream` or
+  `tracking`, a push by branch name goes to the upstream of the
+  branch, which can be `main`. Never `git push` with no target,
+  `git push origin <branch>`, or `git push -u`. After each push,
+  `git ls-remote origin refs/heads/main` shows that `main` did not
+  move.
+- Force only with the full command `git push
+  --force-with-lease=<branch>:<old sha> --force-if-includes origin
+  HEAD:refs/heads/<branch>`, where `<old sha>` is the head of the
+  branch on GitHub before the push. Only on this branch, and only
+  after a deliberate rewrite (the squash, a rebase).
 - When a push is rejected, fetch the branch and read what is there.
   The owner may have pushed. Integrate it; never overwrite it.
 - Never merge. The owner merges, or the coordinator of the project
@@ -49,9 +59,10 @@ git status --porcelain --untracked-files=all
 git log --oneline "$(git merge-base origin/main HEAD)"..HEAD
 ```
 
-- On `main` or detached, run `git switch -c <slug>` first. Otherwise
-  keep the branch; a Conductor workspace names its own. The name is
-  public (`AGENTS.md` §6.1).
+- On `main` or detached, run `git switch -c <slug> --no-track` first.
+  A branch from `origin/main` is made with `--no-track` too, so that
+  `main` is not its upstream. Otherwise keep the branch; a Conductor
+  workspace names its own. The name is public (`AGENTS.md` §6.1).
 - Every path in the status list is committed or deliberately left out
   (`vapor-commit`). Only untracked files may be left out. A tracked
   change that does not belong to this PR goes to another branch as its
@@ -103,6 +114,21 @@ the branch.
 - No marker may remain:
   `grep -n '^<<<<<<<\|^=======\|^>>>>>>>' <files>`.
 
+**What runs after a rebase** (owner, 2026-12-05). This holds for a
+change whose ladder was green before the rebase. A change whose ladder
+has not run yet runs it in step 3.
+
+- No conflict, and the study above found no overlap: nothing runs
+  again on this machine. Go to the push of step 3.
+- A conflict in documents only: the short path below.
+- A conflict in code, or an overlap that the study found: Tier 1 and
+  the Tier E2E or Tier VM scenarios that cover the files with the
+  conflict (`--only`). Not the whole ladder, and no long run again.
+
+The `lint` job of CI compiles the rebased tree, and `main` tests and
+builds it at the merge (`AGENTS.md` §9.5). Whoever merges reads that
+run of `main`, and a red `main` gets its fix before the next merge.
+
 **A rebase that changes no code of the branch.** This short path is
 for an open PR whose checks were green on its last push, less than
 seven days ago. It holds when all of these are true:
@@ -122,26 +148,37 @@ Then:
    `./scripts/swift/test.sh build`.
 4. Push with the force command of step 3.
 
-CI gives `test` and `build` the mode `passed`. The PR is ready when
-the nine checks are green, a few minutes later (owner, 2026-12-05).
+CI gives `test` and `build` the mode `passed`, so the nine checks are
+green a few minutes later (owner, 2026-12-05).
 
 ## 3. Validate, push, open
 
-1. Run the `vapor-validate` ladder on the rebased tree. Stage each fix
-   by name and fold it into the single commit with
-   `git commit --amend --no-edit`. Before the push,
-   `git status --porcelain` shows no tracked change.
+1. Run the `vapor-validate` ladder one time: `format`, `lint`,
+   `test`, and `e2e` when the change needs it. When it was green
+   before a rebase, step 2 says what runs again. Stage each fix by
+   name and fold it into the single commit with `git commit --amend
+   --no-edit`. Before the push, `git status --porcelain` shows no
+   tracked change.
 2. Confirm the `vapor-docs` duties. Read the diff, the message, and
    the branch name for personal information (`AGENTS.md` §6.1).
 3. Push, then open the PR ready for review, labelled with its dominant
    commit type:
 
 ```sh
-git push -u origin HEAD                                        # first push
-git push --force-with-lease --force-if-includes origin HEAD    # after a rewrite of a pushed branch
-gh pr create --base main --title "<commit subject>" --label <type> \
-  --body-file .context/pr-body.md
+git push origin HEAD:refs/heads/<branch>       # first push
+git push --force-with-lease=<branch>:<old sha> --force-if-includes \
+  origin HEAD:refs/heads/<branch>              # after a rewrite of a pushed branch
+git ls-remote origin refs/heads/main           # main did not move
+gh pr create --base main --head <branch> --title "<commit subject>" \
+  --label <type> --body-file .context/pr-body.md
 ```
+
+**Long runs.** The long runs that `vapor-validate` asks for the change
+(Tier VM, a soak, `perf`, a check with the Google Drive test account)
+start after the PR opens, and run next to CI and the review (step 4).
+Put each result into the description when the run ends, and attach the
+pictures of a UI change then (`gh pr edit`, below). A red long run is
+a finding, like a red check.
 
 **Pictures.** A change that a user sees gets pictures in the
 description, so the reviewer sees what changed (owner, 2026-11-21).
@@ -161,8 +198,8 @@ change with nothing to see.
   The text after `#` is the alt text of an image:
 
 ```sh
-gh pr create --base main --title "<commit subject>" --label <type> \
-  --body-file .context/pr-body.md \
+gh pr create --base main --head <branch> --title "<commit subject>" \
+  --label <type> --body-file .context/pr-body.md \
   --attach '.context/menu.png#The menu of the menu bar item'
 gh pr edit <number> --body-file .context/pr-body.md \
   --attach '.context/menu.png#The menu of the menu bar item'   # later, or to replace one
@@ -238,8 +275,10 @@ is readable when the run has finished, and so is the rerun
   (`AGENTS.md` §9.6).
 
 **Conflicts and base.** `mergeable: CONFLICTING`, or `up to date: 1`,
-means `main` moved. Repeat step 2 and force-push with the command in
-step 3: the ruleset wants what lands to be what CI tested.
+means `main` moved. The ruleset wants a branch that holds the latest
+`main`. Repeat step 2, which says what runs again, and force-push with
+the command in step 3. CI compiles the rebased tree, and `main` tests
+it at the merge.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
 asks for an approval a solo maintainer cannot give, and a merge goes
 through the admin bypass (`docs/ci/required-checks.md`).
@@ -276,12 +315,14 @@ names (`vapor-coordinate`).
 - The report names the model that reviewed.
 
 **Size.** A review is as deep as the change needs, and no deeper
-(owner, 2026-11-26). Size it from the diff before you write a brief:
+(owner, 2026-11-26). Size it from the diff before you write a brief.
+One reviewer is the rule. Only a large or risky change gets more: one
+for each area, three at most.
 
 | The change | Reviewers | What a reviewer reads |
 |---|---|---|
 | Small: a few lines in one place, with no rule of `AGENTS.md` §3 to §6 in reach | one | the diff, the function or the section around it, and its direct callers or the rule that it cites |
-| Normal: one area, or a few files that go together | one for each area | the diff, the code that it calls and that calls it, its tests, and the rules of that area |
+| Normal: one area, or a few files that go together | one | the diff, the code that it calls and that calls it, its tests, and the rules of that area |
 | Large or risky: several areas, or the deletion, conflict, schema, IPC, or secret paths of the engine | one for each area, three at most | all of the above, and the invariants of `AGENTS.md` §3 to §6 that the change can reach |
 
 - Say in the brief what the reviewer does not read. A reviewer with
@@ -290,9 +331,9 @@ names (`vapor-coordinate`).
   table of risks.
 - Depth is not length. Ask for the failures that matter, each with
   its evidence.
-- Three reviewers at most, because large parallel agent runs reach
-  usage limits. Launch them in one message so they run at the same
-  time.
+- The limit of three is there because large parallel agent runs reach
+  usage limits. Launch several reviewers in one message, so they run
+  at the same time.
 
 **Brief.** Each reviewer gets:
 
@@ -323,9 +364,17 @@ claim with a test or an e2e scenario. Then classify and act:
 
 - Real defect or gap in the diff: fix it, with the test or scenario
   that would have caught it.
-- Real, but older than the PR: fix it here when it is related to the
-  change (`AGENTS.md` §8). Otherwise report it and add a TODO task
-  under `docs/tasks/`, or a BACKLOG entry when it is an idea.
+- Real, but older than the PR, and related to the change:
+  - In a coordinated build, fix it here when it is inside the
+    functions that the PR changes. A finding outside them does not go
+    into the open PR: it is a small PR of its own right after this
+    one, with no task (owner, 2026-12-05). Tell the coordinator, who
+    makes it the next stage of the same thread (`vapor-coordinate`).
+  - With no coordinator, fix it here when the fix is small
+    (`AGENTS.md` §8). When it is not, name it in the report and ask
+    the owner for a PR of its own.
+- Real, but older than the PR, and not related: a TODO task under
+  `docs/tasks/`, or a BACKLOG entry when it is an idea.
 - Wrong premise: decline it, with the evidence.
 - Style or preference: apply it only when `AGENTS.md`, a spec, or a
   skill backs it.
@@ -363,7 +412,8 @@ comment in its thread, and leave the thread for the human to resolve.
   cycle.
 - When a fix changes what a picture in the description shows, attach
   the new picture and remove the old reference from the body.
-- Run `vapor-validate` before the push, then `git push origin HEAD`.
+- Run `vapor-validate` before the push, then
+  `git push origin HEAD:refs/heads/<branch>`.
 - After every push, repeat the CI and base checks of step 4. The
   review runs again only as step 5 says.
 - Stop and report to the owner when conflicts and CI have not settled
@@ -373,13 +423,14 @@ comment in its thread, and leave the thread for the human to resolve.
 
 Say "ready to merge" only when all of these hold at the end of the
 last round: no conflict, a branch up to date with `main`, nine green
-checks, every review finding fixed or declined, every human comment
-answered. In Simplified Technical English (`AGENTS.md` §8.11):
+checks, every long run that the change needs green, every review
+finding fixed or declined, every human comment answered. In
+Simplified Technical English (`AGENTS.md` §8.11):
 
 - the PR URL and the head SHA;
 - the main commits integrated and how each conflict was resolved, or
   "no overlap";
-- each check and its result;
+- each check and its result, and each long run and its result;
 - the reviewers, their model, and their areas, and each finding with
   its verdict (fixed, declined, out of scope) and where the fix or the
   evidence is;

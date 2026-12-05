@@ -36,6 +36,7 @@ in its pull request and in the documents under `docs/`.
 - The daemon runs on Linux: inotify, a systemd user unit, the freedesktop trash, and the Secret Service or an external secrets command.
 - On macOS, sign-in tokens live in the login keychain, and the throttle reads the real device: CPU, power, thermal state, Low Power Mode, memory, keyboard and pointer.
 - On macOS, `VAPOR_SECRETS_COMMAND` names a program that keeps the sign-ins in place of the login keychain, as on Linux, and `vapor service install` gives it to the installed daemon. `vapor doctor` and the daemon log name the store in use. The e2e suite also runs against Google Drive (`./scripts/e2e.sh --provider gdrive`).
+- `vapor status` and the Mac app say what waits and why: a file still being written, on either side, and a folder on another disk, which `vapor ignored` lists too (breaking: each entry of `vapor ignored --json` has a `cause`, and a `rule` only for the cause `rule`). A held throttle state gives its own reason, a profile whose local folder moved drops the failures of the old path, and a `push-only` revert counts only when an upload replaced other bytes.
 
 ### Changed
 
@@ -77,10 +78,12 @@ in its pull request and in the documents under `docs/`.
 - On macOS no sign-in waits on a keychain dialog. With no login keychain or a locked one, it says what to do before the browser opens and keeps the sign-in you had, and the status of a daemon that waits for a locked keychain says how to unlock it.
 - A profile that waits for a Google Drive sign-in keeps waiting while the keychain is locked, and its status says to unlock the keychain. Before, it said that a sign-in was stored.
 - In `push-only`, a name that the cloud respells gets this device's spelling back.
+- An idle Google Drive profile no longer asks Drive about its cloud folder every 15 seconds. The changes feed reports a cloud folder that moved, got another name, or went to the trash, and Vapor checks the folder then, and every 10 minutes.
 - A file that left both folders while Vapor was not running, and that you put back later, is no longer moved to the trash.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
 - A file saved again after Vapor stopped during its upload no longer becomes a conflict copy of your own edit, and a file deleted after such a stop no longer comes back. A `push-only` mirror sends only what the cloud lacks, and a file renamed there is one move. A cloud edit that kept Vapor's tag is no longer deleted unseen.
+- An edit that another device puts in the cloud with the same content, while this device still sends it, no longer makes a conflict copy.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
@@ -118,6 +121,7 @@ in its pull request and in the documents under `docs/`.
 - Tier VM: `V28` runs the contract of the service installer against the real launchd of a guest. `./scripts/vm.sh --help` prints the usage, and an option that the harness does not know builds nothing.
 - The release gate measures what you wait for: a new file, an edit, a rename, a deletion, a burst, a large file, the catch-up after a pause, a restart. A build that is slower than the budget its runner measured does not ship.
 - The soak of the release gate renames and moves folders with files on both sides, and rewrites a folder of 200 files or more pass after pass while their transfers run, in every sync mode. Its report counts the storms that met a transfer.
+- A coordinated build keeps each stage short: a pull request opens when the local checks pass, the long runs go next to CI and the review, nothing runs again after a rebase with no conflict, and a pull request gets one reviewer. Every push names its branch.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

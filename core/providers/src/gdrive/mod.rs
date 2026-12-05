@@ -34,6 +34,7 @@ mod twins;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1420,13 +1421,55 @@ const FOLDER_ID_TRUST: Duration = Duration::from_secs(60);
 /// finds no folder there and creates one, so the new file survives.
 const FOLDER_WRITE_TRUST: Duration = Duration::from_secs(5);
 
+/// A folder on the way to the cloud root, as a walk of the path found
+/// it. The changes feed says when this changes.
+#[derive(Clone, Debug)]
+struct RootFolder {
+    id: String,
+    name: String,
+    /// The id of the folder that holds it. A change names the top of
+    /// My Drive by its id, never by the alias `root` of a walk.
+    parent: String,
+}
+
+impl RootFolder {
+    /// `found` at `name` in the folder `parent`, as a walk found it.
+    fn found(found: &GdFile, name: &str, parent: &str) -> Self {
+        Self {
+            id: found.id.clone(),
+            name: name.to_string(),
+            parent: found
+                .parents
+                .first()
+                .cloned()
+                .unwrap_or_else(|| parent.to_string()),
+        }
+    }
+
+    /// Whether `file` has this folder's name in this folder's place.
+    fn place_is_taken_by(&self, file: &GdFile) -> bool {
+        file.name == self.name && file.parents.first() == Some(&self.parent)
+    }
+}
+
+/// The folders on the way to the cloud root, and the walk that found
+/// them.
+#[derive(Default)]
+struct RootChain {
+    /// The number of that walk: a walk takes the next one at its start.
+    walk: u64,
+    folders: Vec<RootFolder>,
+}
+
 pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
     /// Resolved id of the configured cloud root folder.
     root_id: Mutex<Option<String>>,
-    /// The id of each folder on the way to the cloud root, the root
-    /// last, as the last walk of its path found them.
-    root_chain: Mutex<Vec<String>>,
+    /// Each folder on the way to the cloud root, the root last, as the
+    /// walk of its path that started last found them.
+    root_chain: Mutex<RootChain>,
+    /// How many walks of the root's path have started.
+    root_walks: AtomicU64,
     /// Path → file-id cache; pruned on deletes/renames. A start fills
     /// it with the ids that the engine stored
     /// ([`Provider::restore_remote_ids`]).
@@ -1499,7 +1542,8 @@ impl GoogleDriveProvider {
                 refreshing: Mutex::new(()),
             }),
             root_id: Mutex::new(None),
-            root_chain: Mutex::new(Vec::new()),
+            root_chain: Mutex::new(RootChain::default()),
+            root_walks: AtomicU64::new(0),
             id_by_path: Mutex::new(BTreeMap::new()),
             path_by_id: Mutex::new(BTreeMap::new()),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
@@ -2327,11 +2371,59 @@ impl GoogleDriveProvider {
 
     // -- Path/id resolution --------------------------------------------
 
-    fn remember_root_chain(&self, chain: Vec<String>) {
-        *self
+    /// The number of a walk of the root's path that starts now.
+    fn start_root_walk(&self) -> u64 {
+        self.root_walks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Keeps what the walk `walk` found, unless a walk that started
+    /// after it was first: a probe that the engine gave up on still
+    /// ends, and it read the path before the change that the later one
+    /// saw.
+    fn remember_root_chain(&self, walk: u64, folders: Vec<RootFolder>) {
+        let mut chain = self
             .root_chain
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = chain;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if walk > chain.walk {
+            *chain = RootChain { walk, folders };
+        }
+    }
+
+    /// Whether `change` is about a folder on the way to the cloud root,
+    /// and whether it can move the root: that folder is gone, in the
+    /// trash, renamed, or moved, or another object took the name and
+    /// the place of one of them. A walk of the path could then find no
+    /// folder, or that object.
+    fn root_path_change(&self, change: &GdChange) -> (bool, bool) {
+        let chain = self
+            .root_chain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(folder) = chain
+            .folders
+            .iter()
+            .find(|folder| folder.id == change.file_id)
+        {
+            let still_there = !change.removed
+                && change
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| !file.trashed && folder.place_is_taken_by(file));
+            return (true, !still_there);
+        }
+        // A lookup of a name reads neither what is in the trash nor a
+        // Google document.
+        let twin = change.file.as_ref().is_some_and(|file| {
+            !change.removed
+                && !file.trashed
+                && !is_google_native_non_folder(&file.mime_type)
+                && chain
+                    .folders
+                    .iter()
+                    .any(|folder| folder.place_is_taken_by(file))
+        });
+        (false, twin)
     }
 
     fn require_root_id(&self) -> Result<String, ProviderError> {
@@ -2903,17 +2995,16 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, ProviderError> {
-        let created: GdFile = self.api_json(
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<GdFile, ProviderError> {
+        self.api_json(
             "POST",
-            format!("{API_BASE}/files?fields=id"),
+            format!("{API_BASE}/files?fields=id,parents"),
             Some(serde_json::json!({
                 "name": name,
                 "mimeType": FOLDER_MIME,
                 "parents": [parent_id],
             })),
-        )?;
-        Ok(created.id)
+        )
     }
 
     fn entry_from_file(path: &RemotePath, file: &GdFile) -> RemoteEntry {
@@ -3185,12 +3276,13 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+        let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
         let mut chain = Vec::with_capacity(segments.len());
         for segment in &segments {
-            parent_id = match self.find_child(&parent_id, segment)? {
-                Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
+            let folder = match self.find_child(&parent_id, segment)? {
+                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
                 Some(_) => {
                     return Err(ProviderError::permanent(format!(
                         "cloudRoot component '{segment}' exists in Drive but is not a folder"
@@ -3198,9 +3290,10 @@ impl Provider for GoogleDriveProvider {
                 }
                 None => self.create_folder(&parent_id, segment)?,
             };
-            chain.push(parent_id.clone());
+            chain.push(RootFolder::found(&folder, segment, &parent_id));
+            parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         let was = {
             let mut root_id = self
                 .root_id
@@ -3279,11 +3372,12 @@ impl Provider for GoogleDriveProvider {
     fn root_identity(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         // The folder id is the identity: a folder re-created at the
         // same path gets a new id, and a renamed folder keeps its own.
+        let walk = self.start_root_walk();
         let mut parent_id = "root".to_string();
         let mut chain = Vec::new();
         for segment in cloud_root_segments(cloud_root)? {
-            parent_id = match self.find_child(&parent_id, segment)? {
-                Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
+            let folder = match self.find_child(&parent_id, segment)? {
+                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
                 Some(_) => {
                     return Err(ProviderError::permanent(format!(
                         "cloudRoot component '{segment}' exists in Drive but is not a folder"
@@ -3295,9 +3389,10 @@ impl Provider for GoogleDriveProvider {
                     )));
                 }
             };
-            chain.push(parent_id.clone());
+            chain.push(RootFolder::found(&folder, segment, &parent_id));
+            parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         Ok(Some(parent_id))
     }
 
@@ -3305,7 +3400,10 @@ impl Provider for GoogleDriveProvider {
         self.root_chain
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .folders
+            .iter()
+            .map(|folder| folder.id.clone())
+            .collect()
     }
 
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -3920,6 +4018,8 @@ impl Provider for GoogleDriveProvider {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: start.start_page_token,
+                root_changed: false,
+                has_more: false,
             }));
         };
 
@@ -3946,8 +4046,16 @@ impl Provider for GoogleDriveProvider {
         // read. The feed does not report it again, so the engine is
         // told to compare everything.
         let mut place_unknown = false;
+        let mut root_changed = false;
         let mut changes = Vec::new();
         for change in &list.changes {
+            let (on_the_root_path, moves_the_root) = self.root_path_change(change);
+            root_changed |= moves_the_root;
+            if on_the_root_path {
+                // The root and the folders above it are no path under
+                // the root.
+                continue;
+            }
             let removed = change.removed
                 || change
                     .file
@@ -4239,6 +4347,7 @@ impl Provider for GoogleDriveProvider {
         // response missing both is not progress: reusing the old cursor
         // would durably re-poll the identical page forever. Surface it as
         // transient so the poll retries instead of wedging.
+        let has_more = list.next_page_token.is_some();
         let Some(next_cursor) = list.next_page_token.or(list.new_start_page_token) else {
             return Err(ProviderError::transient(
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
@@ -4252,6 +4361,8 @@ impl Provider for GoogleDriveProvider {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,
+            root_changed,
+            has_more,
         }))
     }
 }
@@ -4314,6 +4425,13 @@ fn execute_authed_with(
     let body: Arc<Vec<u8>> = body.into();
     loop {
         let token = tokens.access_token()?;
+        logging::debug(
+            "Sending a request to Google Drive",
+            &[
+                ("method", method.to_string()),
+                ("endpoint", endpoint_for_log(&url)),
+            ],
+        );
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         let response = tokens
@@ -4334,6 +4452,39 @@ fn execute_authed_with(
         }
         return Ok(response);
     }
+}
+
+/// The endpoint of a Drive request for the log: the path of the URL,
+/// with `{id}` for each segment that is not a name of the API, and no
+/// query. An id and a query (which holds file names) say what is in a
+/// user's Drive.
+fn endpoint_for_log(url: &str) -> String {
+    const API_NAMES: [&str; 8] = [
+        "upload",
+        "drive",
+        "v3",
+        "files",
+        "changes",
+        "startPageToken",
+        "revisions",
+        "about",
+    ];
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let path = match address.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => address,
+    };
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            if API_NAMES.contains(&segment) {
+                segment
+            } else {
+                "{id}"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 // ---------------------------------------------------------------------

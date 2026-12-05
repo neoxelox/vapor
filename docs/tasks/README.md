@@ -98,11 +98,10 @@ decides the order; this is the order by what a user loses.
   The perf gate measures E-31 since 2026-11-29, so a slower build
   fails it. Its cases for Google Drive (P-9) join with the Drive leg,
   `core.md` TR-8.
-- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
-  CT-12, `macos.md` O-5, M3-20, M3-21.
-- Left by the volume boundary of a sync root (2026-11-26): `core.md`
-  E-57 (status does not name a folder that is left out).
-- Left by the cloud side of that boundary (2026-11-29): `core.md`
+- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, CT-12,
+  `macos.md` O-5, M3-20, M3-21.
+- Left by the cloud side of the volume boundary of a sync root
+  (2026-11-29): `core.md`
   E-73 (a scan fails each second without end when the listing of one
   cloud folder keeps failing), E-75 (on Linux the look for a
   disk still walks the folder, for a btrfs subvolume), C6-15 (the
@@ -118,9 +117,8 @@ decides the order; this is the order by what a user loses.
 - Left by the change of a profile's folders (2026-11-29): `core.md`
   E-70 (another spelling of the adopted cloud folder path reads as
   another place), E-71 (a local root that is a link and gets another
-  target), E-72 (failed intents keep the paths of a folder that the
-  profile left), P-25 (two devices that make one new Google Drive
-  folder at the same moment).
+  target), P-25 (two devices that make one new Google Drive folder at
+  the same moment).
 - Left by the checks of the cloud root and the answers about it
   (2026-11-29): `core.md` E-105 (a provider call that takes the root
   and never makes it).
@@ -135,16 +133,13 @@ decides the order; this is the order by what a user loses.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
   `macos.md` MT-9 (work with the lock of the tier that has no time
   limit), MT-10 (the cause of Tart's internal error). Found while the
-  pace of the daemon was measured in a guest: `core.md` E-92 (a
-  throttle state with the reason of another state), E-93 (an upload
-  that waited for room stayed queued; seen one time).
+  pace of the daemon was measured in a guest: `core.md` E-93 (an
+  upload that waited for room stayed queued; seen one time).
 - Found by the CI and the review of the contract of the service
   installer (2026-11-30): `core.md` E-111 (a cloud root that is
   removed with everything in it can send a file of this device to the
   trash before the root counts as missing; it closes before the Mac
   app).
-- Left by the slow writer into a cloud folder (2026-11-30): `core.md`
-  E-108 (nothing says that a file waits for its writer).
 - Left by the review of a disk that comes or goes inside a sync folder
   (2026-12-05): `core.md` E-122 (a discard already on a worker when
   another disk comes at the path of the root).
@@ -174,7 +169,7 @@ and did not build, by what a user loses:
 - Renames that still cost more than one step: `core.md` P-21 (a
   folder that this device made, until a scan), P-15 and P-16 (the
   file-by-file path that stays).
-- The rest: `core.md` E-50, E-52, E-53.
+- The rest: `core.md` E-50, E-52.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
 
@@ -199,6 +194,9 @@ build, by what a user loses:
   saved under a folder whose capitals changed in the cloud goes to the
   trash or makes a second cloud folder), E-136 (both sides change the
   capitals of a folder while an upload runs under it).
+- A folder that is renamed on this device while a file in it
+  downloads: `core.md` E-137 (the folder ends in two parts on both
+  sides, and the file comes down two times).
 
 ### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
 
@@ -210,8 +208,6 @@ the change found and did not build:
 - A deletion that acts on an old read: `core.md` E-119 (a writer
   between the probe and the cloud deletion loses its version to the
   trash of the provider).
-- A count that says too much: `core.md` E-95 (a mirror revert is
-  counted for an upload that sends nothing).
 
 ### Wave 9: macOS app UX
 

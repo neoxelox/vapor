@@ -132,14 +132,15 @@ pub fn settle_local_path(
     let moved = recorded.as_deref().is_some_and(|recorded| recorded != text);
     state_db.in_one_write(|state_db| {
         if moved {
-            let (rows, intents) = state_db.forget_the_local_folder(now)?;
+            let forgotten = state_db.forget_the_local_folder(now)?;
             crate::logging::info(
-                "The local root is at another path; dropped the sync index and the queue of the path before",
+                "The local root is at another path; dropped the sync index, the queue, and the failures of the path before",
                 &[
                     ("from", recorded.clone().unwrap_or_default()),
                     ("to", text.to_string()),
-                    ("index_rows", rows.to_string()),
-                    ("queued_intents", intents.to_string()),
+                    ("index_rows", forgotten.index_rows.to_string()),
+                    ("queued_intents", forgotten.queued.to_string()),
+                    ("failed_intents", forgotten.failed.to_string()),
                 ],
             );
         } else {
@@ -1305,8 +1306,27 @@ mod tests {
             .expect("intent");
     }
 
+    /// An intent of `file` that failed for good.
+    fn seed_failure(state_db: &mut DurableStateDb, file: &Path) {
+        state_db
+            .enqueue_intent(file, crate::event_intents::PendingIntentKind::Upload, at(1))
+            .expect("intent");
+        let leased = state_db
+            .lease_next_ready(at(1))
+            .expect("lease")
+            .expect("leased");
+        state_db
+            .finalize_leased_failure(
+                leased.id,
+                crate::retry::RetryFailureKind::Permanent,
+                "refused",
+                at(1),
+            )
+            .expect("fail");
+    }
+
     #[test]
-    fn the_adopted_local_folder_at_another_path_drops_the_index_and_the_queue() {
+    fn the_adopted_local_folder_at_another_path_drops_the_index_the_queue_and_the_failures() {
         let temp = TempDir::new().expect("temp");
         let mut state_db = db(&temp);
         let first = vapor_shared::paths::canonicalize(temp.path())
@@ -1318,10 +1338,12 @@ mod tests {
 
         // The first record of a path drops nothing: this is the
         // adoption, and a database of an older build.
+        seed_failure(&mut state_db, &first.join("locked.txt"));
         seed_index_and_queue(&mut state_db, &first.join("a.txt"));
         assert!(!settle_local_path(&mut state_db, &first, at(2)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
         assert_eq!(state_db.queue_depth().expect("depth"), 1);
+        assert_eq!(state_db.failed_depth().expect("failed"), 1);
 
         // The same path again: nothing of the folder goes. An intent
         // for a path outside it goes, as the scan of a folder that the
@@ -1340,12 +1362,14 @@ mod tests {
         assert!(!settle_local_path(&mut state_db, &first, at(3)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
         assert_eq!(state_db.queue_depth().expect("depth"), 2);
+        assert_eq!(state_db.failed_depth().expect("failed"), 1);
         assert!(state_db.queued_kinds_at(&second).expect("queue").is_empty());
 
-        // Another path: every row and every intent names the path
-        // before, and both go in the write that records the new one.
-        // So does a question about one path of that folder. A question
-        // about the profile stays.
+        // Another path: every row, every intent, and every failure
+        // names the path before, and all go in the write that records
+        // the new one: `vapor status` counts no failure of a folder that
+        // the profile left. So does a question about one path of that
+        // folder. A question about the profile stays.
         let question = |state_db: &mut DurableStateDb, scope, path: &Path| {
             state_db
                 .create_decision(
@@ -1372,6 +1396,7 @@ mod tests {
         assert!(settle_local_path(&mut state_db, &second, at(4)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 0);
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
         // Another spelling of the path is another path for the rows,
         // also where the volume takes both for one folder.
         let respelled = second.with_file_name("SECOND");

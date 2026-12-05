@@ -72,6 +72,9 @@ pub struct ThrottleDecision {
     /// because boost is what lets that CPU go higher.
     pub host_state: ThrottleState,
     pub cause: ThrottleCause,
+    /// The dwell holds `state` after its cause went: `reason` says
+    /// why it held until a moment ago.
+    pub held: bool,
     pub reason: String,
     pub caps: ThrottleCaps,
 }
@@ -177,6 +180,11 @@ pub struct ThrottleController {
     clock: Arc<dyn Clock>,
     published: DwellHold,
     host: DwellHold,
+    /// Why the published state holds: the cause of the last sample
+    /// that chose that state, and its reason in the past tense. A state
+    /// that the dwell holds gives this reason, never the reason of the
+    /// state that comes next.
+    standing: Option<(ThrottleCause, String)>,
     /// The ceiling the daemon's own CPU is above although every
     /// concurrency cap is already at one; `None` while regulation
     /// keeps it under.
@@ -205,6 +213,7 @@ impl ThrottleController {
             clock,
             published: DwellHold::default(),
             host: DwellHold::default(),
+            standing: None,
             vapor_cpu_ceiling_exceeded: None,
             link_capacity_kbps: None,
         }
@@ -268,12 +277,29 @@ impl ThrottleController {
         let next_state = self.published.next(selected.state, now_inst);
         let host_state = self.host.next(host.state, now_inst);
 
-        // The cause field is diagnostic, not behavioral. When hysteresis
-        // holds the prior state we still report the cause that *would*
-        // have triggered the transition: operators see why the
-        // controller wanted to move and that the dwell window pinned it.
-        // The held-state ↔ would-be-cause pairing is intentional.
-        let cause = selected.cause;
+        // A reason belongs to the state it comes with. A state that the
+        // dwell holds was chosen for a cause that is gone, so it gives
+        // that cause in the past tense and says that it holds a moment
+        // longer.
+        let held = next_state != selected.state;
+        let (cause, reason) = if !held {
+            self.standing = Some((
+                selected.cause,
+                self.describe_reason(selected.cause, inputs, Tense::Past),
+            ));
+            (
+                selected.cause,
+                self.describe_reason(selected.cause, inputs, Tense::Present),
+            )
+        } else {
+            let (cause, past) = self.standing.clone().unwrap_or_else(|| {
+                (
+                    selected.cause,
+                    self.describe_reason(selected.cause, inputs, Tense::Past),
+                )
+            });
+            (cause, format!("{past}; held for a few more seconds"))
+        };
 
         let mut caps = self.caps_for(next_state);
         if inputs.disk_pressure == ResourcePressure::Severe {
@@ -286,7 +312,8 @@ impl ThrottleController {
             state: next_state,
             host_state,
             cause,
-            reason: self.describe_reason(cause, inputs),
+            held,
+            reason,
             caps,
         }
     }
@@ -477,13 +504,28 @@ impl ThrottleController {
         })
     }
 
-    fn describe_reason(&self, cause: ThrottleCause, inputs: ThrottleInputs) -> String {
+    fn describe_reason(
+        &self,
+        cause: ThrottleCause,
+        inputs: ThrottleInputs,
+        tense: Tense,
+    ) -> String {
+        let (is, carries) = match tense {
+            Tense::Present => ("is", "carries"),
+            Tense::Past => ("was", "carried"),
+        };
         match cause {
-            ThrottleCause::IdleReady => "idle, plugged in, and cool".to_string(),
-            ThrottleCause::OnBattery => "running on battery power".to_string(),
-            ThrottleCause::LowPowerMode => "low power mode is enabled".to_string(),
+            ThrottleCause::IdleReady => match tense {
+                Tense::Present => "idle, plugged in, and cool".to_string(),
+                Tense::Past => "the device was idle, plugged in, and cool".to_string(),
+            },
+            ThrottleCause::OnBattery => match tense {
+                Tense::Present => "running on battery power".to_string(),
+                Tense::Past => "the device was on battery power".to_string(),
+            },
+            ThrottleCause::LowPowerMode => format!("low power mode {is} enabled"),
             ThrottleCause::ThermalPressure => {
-                format!("thermal pressure is {}", inputs.thermal_pressure.label())
+                format!("thermal pressure {is} {}", inputs.thermal_pressure.label())
             }
             ThrottleCause::SystemCpuLoad => {
                 let other_cpu = other_cpu_percent(inputs);
@@ -492,34 +534,45 @@ impl ThrottleController {
                 } else {
                     constants::engine::LIGHT_SYSTEM_CPU_PERCENT
                 };
-                format!("the CPU load outside Vapor is {other_cpu}%, at or above {threshold}%")
+                format!("the CPU load outside Vapor {is} {other_cpu}%, at or above {threshold}%")
             }
             ThrottleCause::VaporCpuLoad => match self.vapor_cpu_ceiling_exceeded {
                 Some(ceiling) => format!(
-                    "Vapor CPU load is {}%, above its ceiling of {ceiling}%",
+                    "Vapor CPU load {is} {}%, above its ceiling of {ceiling}%",
                     inputs.vapor_cpu_load_percent
                 ),
-                None => format!("Vapor CPU load is {}%", inputs.vapor_cpu_load_percent),
+                None => format!("Vapor CPU load {is} {}%", inputs.vapor_cpu_load_percent),
             },
             ThrottleCause::DiskPressure if inputs.disk_pressure == ResourcePressure::Severe => {
-                "the disk is almost full; downloads wait".to_string()
+                match tense {
+                    Tense::Present => "the disk is almost full; downloads wait".to_string(),
+                    Tense::Past => "the disk was almost full".to_string(),
+                }
             }
             ThrottleCause::DiskPressure => {
-                format!("disk pressure is {}", inputs.disk_pressure.label())
+                format!("disk pressure {is} {}", inputs.disk_pressure.label())
             }
             ThrottleCause::NetworkErrors => {
                 format!(
-                    "network error rate is {}%",
+                    "network error rate {is} {}%",
                     inputs.network_error_rate_percent
                 )
             }
             ThrottleCause::NetworkThroughput => format!(
-                "the network link carries {} kbit/s",
+                "the network link {carries} {} kbit/s",
                 self.link_capacity_kbps.unwrap_or_default()
             ),
-            ThrottleCause::UserActivity => "user activity is active".to_string(),
+            ThrottleCause::UserActivity => format!("user activity {is} active"),
         }
     }
+}
+
+/// A reason says why a state holds now, or, for a state that the dwell
+/// holds, why it held until a moment ago.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tense {
+    Present,
+    Past,
 }
 
 fn throttle_state_rank(state: ThrottleState) -> u8 {
@@ -1218,6 +1271,75 @@ mod tests {
             ..ThrottleInputs::default()
         });
         assert_eq!(recovered.state, ThrottleState::Idle);
+    }
+
+    #[test]
+    fn a_held_state_gives_the_reason_it_holds_for_and_never_the_next_ones() {
+        use crate::clock::ManualClock;
+
+        let clock = Arc::new(ManualClock::at_now());
+        let mut controller = ThrottleController::with_clock(clock.clone());
+        let typing = controller.evaluate(ThrottleInputs {
+            user_active: true,
+            ..ThrottleInputs::default()
+        });
+        assert_eq!(typing.state, ThrottleState::Throttled);
+        assert_eq!(typing.reason, "user activity is active");
+
+        // The user stops: the state waits out its dwell, and its reason
+        // is still the one it was chosen for.
+        clock.advance(Duration::from_secs(1));
+        let held = controller.evaluate(ThrottleInputs::default());
+        assert_eq!(held.state, ThrottleState::Throttled);
+        assert_eq!(
+            held.reason,
+            "user activity was active; held for a few more seconds"
+        );
+        assert_eq!(held.cause, ThrottleCause::UserActivity);
+
+        // A cause of the same state that comes during the hold is the
+        // reason from then on, in the present tense while it lasts.
+        clock.advance(Duration::from_secs(1));
+        let busy = controller.evaluate(ThrottleInputs {
+            system_cpu_load_percent: 85,
+            ..ThrottleInputs::default()
+        });
+        assert_eq!(busy.state, ThrottleState::Throttled);
+        assert_eq!(
+            busy.reason,
+            "the CPU load outside Vapor is 83%, at or above 60%"
+        );
+        clock.advance(Duration::from_secs(1));
+        let calm = controller.evaluate(ThrottleInputs::default());
+        assert_eq!(
+            calm.reason,
+            "the CPU load outside Vapor was 83%, at or above 60%; held for a few more seconds"
+        );
+
+        // Light, held on its way to Idle, keeps the reason of Light.
+        clock.advance(Duration::from_secs(
+            constants::engine::MIN_DWELL_THROTTLED_SECONDS,
+        ));
+        let battery = controller.evaluate(ThrottleInputs {
+            on_battery: true,
+            ..ThrottleInputs::default()
+        });
+        assert_eq!(battery.state, ThrottleState::Light);
+        assert_eq!(battery.reason, "running on battery power");
+        clock.advance(Duration::from_secs(1));
+        let plugged = controller.evaluate(ThrottleInputs::default());
+        assert_eq!(plugged.state, ThrottleState::Light);
+        assert_eq!(
+            plugged.reason,
+            "the device was on battery power; held for a few more seconds"
+        );
+
+        clock.advance(Duration::from_secs(
+            constants::engine::MIN_DWELL_LIGHT_SECONDS,
+        ));
+        let idle = controller.evaluate(ThrottleInputs::default());
+        assert_eq!(idle.state, ThrottleState::Idle);
+        assert_eq!(idle.reason, "idle, plugged in, and cool");
     }
 
     #[test]

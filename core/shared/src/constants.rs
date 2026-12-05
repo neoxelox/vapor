@@ -102,6 +102,10 @@ pub mod state {
     pub const BLOCKED_AFTER_ATTEMPTS: u32 = 5;
     /// Blocked files `vapor status` names with their reason.
     pub const STATUS_BLOCKED_FILES_MAX: usize = 10;
+    /// Folders on another volume that `vapor status` names for one
+    /// profile; it counts them all. `vapor ignored` finds those of this
+    /// device with its own walk, and takes the others from these names.
+    pub const STATUS_OTHER_VOLUME_FOLDERS_MAX: usize = 10;
     /// A new event for a path makes a retry of that path due at once,
     /// but only when the last try is at least this old: an event that
     /// follows a failed try by seconds is most likely made by the try.
@@ -1309,6 +1313,11 @@ pub mod engine {
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
+    /// How often the cloud root is checked while the changes feed of
+    /// its provider reports each change that can move the root and
+    /// polls with no gap. The feed asks for a check when the root
+    /// changes; this one is for a report that never came.
+    pub const CLOUD_ROOT_CHECK_FALLBACK_SECONDS: u64 = 600;
     /// An upload that the cloud had no room for is tried again after
     /// this long. Freeing space takes a person, so a faster retry only
     /// spends requests.

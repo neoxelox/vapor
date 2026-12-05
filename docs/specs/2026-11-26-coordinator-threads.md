@@ -1,6 +1,7 @@
 # A coordinator and its worker threads
 
-Status: implemented 2026-11-26. The open points wait for the owner.
+Status: implemented 2026-11-26; round 6 implemented 2026-12-05. The
+open points wait for the owner.
 
 ## Goal
 
@@ -62,13 +63,13 @@ them with one "ok". D14 is the owner's addition.
 | # | Decision |
 |---|---|
 | D6 | The name of the skill is `vapor-coordinate`, an action, like `vapor-validate`. |
-| D7 | With no limit from the owner, three workers run at the same time. Each worker builds the workspace in its own checkout and runs the validation ladder on one machine, each push to an open pull request starts nine CI jobs, and all the workers use the usage of one account. |
+| D7 | With no limit from the owner, three workers run at the same time. Each worker builds the workspace in its own checkout and runs the validation ladder on one machine, each push to an open pull request starts nine CI jobs, and all the workers use the usage of one account. Changed by D32. |
 | D8 | The worker runs the one adversarial review of its pull request. The coordinator checks each pull request itself and starts no second review. Changed by D19. |
 | D9 | A stage that starts on Gemini gets its review from Claude, for the reason of D5. The reviewer of a stage is fixed when the stage starts, so a move to another model does not change it. |
 | D10 | When the other model family cannot review, the agent's own subagents do. The report names the model, and the status table of a coordinator says it. |
 | D11 | A worker that stops on a usage limit tries the other one of the two Claude models one time before it moves to Gemini Neon. A limit can apply to one model only. |
 | D12 | The coordinator writes the spec. It opens no pull request, so the spec is a draft next to the status file until the first stage of the design copies it, unchanged, into `docs/specs/`. When that stage merges or is dropped, another stage takes the spec. |
-| D13 | A stage always starts from `origin/main`. A stage that needs the code of another stage waits for its merge, because `vapor-pr` would put both stages into one commit and one pull request. |
+| D13 | A stage always starts from `origin/main`. A stage that needs the code of another stage waits for its merge, because `vapor-pr` would put both stages into one commit and one pull request. Changed by D27. |
 | D14 | A worker that stops on a usage limit can continue on the same Claude model on another personal instance that lists it. |
 
 ### Round 3, 2026-11-26
@@ -87,7 +88,7 @@ the change did not need. Each decision is the owner's.
 | # | Decision |
 |---|---|
 | D17 | The full adversarial review runs when the pull request opens, and not before. |
-| D18 | A review is as deep as the change needs. The agent sizes it from the diff: a change of one line gets a short review, and a large or risky change gets depth. A review can be extensive, and it must make sense for the change. |
+| D18 | A review is as deep as the change needs. The agent sizes it from the diff: a change of one line gets a short review, and a large or risky change gets depth. A review can be extensive, and it must make sense for the change. Narrowed by D30. |
 | D19 | After the first review, a pull request gets another one only when later commits change it a lot. That review covers only what changed since the first one. Small fixes get none. D19 changes D8: the worker can run a second review. The coordinator still starts none. |
 | D20 | A CI job runs only what a change touches. A change to documents runs the text checks, a change to the Mac app runs the macOS jobs, and any other change runs everything. |
 | D21 | A test that is broken or flaky is fixed, not recorded and left. |
@@ -103,6 +104,26 @@ is the owner's.
 | # | Decision |
 |---|---|
 | D24 | Only the coordinator can merge a pull request, because it has the context of the whole project and manages the other agents. By default it does not merge. It can ask the owner for the permission, and a permission holds for the rest of the session, or until the owner tells it to stop. No other agent merges. D24 changes D1: the owner is no longer the only one who merges. |
+
+### Round 6, 2026-12-05
+
+One stage of three tasks took 5 hours 35 minutes, and the owner asked
+where the time went. About 50 minutes went to the wait for the merge
+of another stage and to runs that were repeated after a rebase, and 93
+minutes to three reviewers and their fixes. The coordinator made D25
+to D31 as rules for its workers on that day, and the owner then
+accepted them. D32 is the owner's, from 2026-11-29.
+
+| # | Decision |
+|---|---|
+| D25 | A pull request opens when the stage is built and `format`, `lint`, Tier 1, and Tier E2E were green one time. CI and the review start then. |
+| D26 | The long runs that a change needs (Tier VM, a soak, a check with the Google Drive test account) start after the pull request opens, and run next to CI and the review. A red run stops the merge. |
+| D27 | No stage waits for the merge of another stage before it builds. A stage that needs the code of an open stage builds on the head of that pull request, after the coordinator checked that head. After the merge it moves to `main` with `git rebase --onto`, and then opens its own pull request. D27 changes D13: a stage can start from the head of another stage. A pull request still opens against `main` and holds one stage. |
+| D28 | After a rebase with no conflict, nothing runs again on the machine of the worker. After a conflict in code, Tier 1 and the scenarios of the files with the conflict run. The `lint` job of CI compiles the rebased tree, and `main` tests it at the merge. The coordinator reads that run after every merge, and a red `main` gets its fix before the next merge. |
+| D29 | The whole Tier VM suite runs only for a stage that changes the app or its install. Another stage runs the scenarios that it adds or changes. |
+| D30 | A pull request gets one reviewer. A large or risky change gets one for each area, three at most. D30 narrows D18. |
+| D31 | A fault that a stage finds outside the functions that it changes is fixed in a small pull request of its own, right after, in the same thread, with no task. An open pull request does not grow. |
+| D32 | The parallel limit counts the workers that build. A stage whose pull request is open does not count. The owner also sets how many stages can be open in total. D32 changes how D7 counts. |
 
 ## Design
 
@@ -127,6 +148,14 @@ is the owner's.
   task files, the scenario files, the constants) are in the skill, and
   so are the numbers that two stages can both take (a scenario id, a
   schema version).
+- Round 6 lives in the skills. `vapor-pr` holds what a worker does:
+  D25 at the opening (step 3), D26 for the long runs (steps 3 and 7),
+  D28 after a rebase (step 2), and D30 and D31 in the review (step 5).
+  `vapor-coordinate` holds what the coordinator does: D27 in "Start a
+  worker", D32 in the limits, and D27, D28, and D31 in "Keep a stage
+  short". `vapor-validate` holds D29 in its Tier VM rules, and points
+  at `vapor-pr` for the rebase and the long runs. `AGENTS.md` §8 holds
+  D31.
 
 ## Verification
 
@@ -180,6 +209,22 @@ is the owner's.
   another model after a usage limit, and a whole coordinated project.
   No thread was started for a test. The first project that the owner
   coordinates is that test.
+- Round 6: the rules ran in one project from 2026-12-05. D27 ran one
+  time: a stage was built on the checked head of another pull request,
+  and opened its own pull request seven minutes after that merge.
+  After each merge under D28, the run of `main` was green. Not
+  checked: a red `main` after a rebase with no conflict, and its fix
+  before the next merge.
+- Round 6: the runs of `main` go one after the other, so the run of
+  the merge before can still wait when the next pull request is ready.
+  The nine checks of that pull request, on a branch that holds that
+  `main`, test the same code. On 2026-12-05 a push by branch name
+  reached `main`, because the upstream of the branch was `main`. Since
+  then every push names its target, and a branch from `origin/main` is
+  made with `--no-track`.
+- Round 6: `./scripts/lint.sh docs` on the change. The three changed
+  skills load: each symlink under `.claude/skills/` resolves, the front
+  matter parses, and each `description` is still true.
 
 ## Open points
 
