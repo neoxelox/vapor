@@ -55,8 +55,15 @@ fn put_back(ctx: &mut Ctx) -> Result<(), Failure> {
         let _ = ctx.shot("at-the-failure");
     }
     let cleaned = leave_finder_clean(ctx, &file);
-    result?;
-    cleaned
+    match (result, cleaned) {
+        (Err(failure), Err(cleanup)) => {
+            // The scenario's failure is the verdict. The note says what
+            // a later scenario of the shared guest may meet.
+            ctx.note(format!("the cleanup failed too: {cleanup}"));
+            Err(failure)
+        }
+        (result, cleaned) => result.and(cleaned),
+    }
 }
 
 fn trash_and_put_back(ctx: &mut Ctx, file: &str) -> Result<(), Failure> {
@@ -175,15 +182,12 @@ fn expect_nothing_else(ctx: &Ctx, file: &str) -> Result<(), Failure> {
 /// Closes the File menu and the two windows that the scenario opened,
 /// the Trash and the local folder that Put Back shows, and takes the
 /// file out of the trash after a failure. The windows that the guest
-/// had before stay.
+/// had before stay. Each step runs also after one failed, and the first
+/// failure is the answer.
 fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
     let titles = [TRASH, local_folder()];
-    let menu_open = finder(ctx)
-        .find(NEW_FINDER_WINDOW, Some(MENU_BAR))
-        .ok()
-        .flatten()
-        .is_some_and(|node| node.is_on_screen());
-    if menu_open {
+    let mut first = Ok(());
+    if file_menu_open(ctx) {
         // A menu closes at a click outside it, as for a user.
         for title in titles {
             let window = format!("title={title}");
@@ -194,23 +198,55 @@ fn leave_finder_clean(ctx: &Ctx, file: &str) -> Result<(), Failure> {
                 break;
             }
         }
+        keep_first(
+            &mut first,
+            wait_until(APPEAR_TIMEOUT, "the File menu to close", || {
+                !file_menu_open(ctx)
+            }),
+        );
     }
     for title in titles {
         let window = format!("title={title}");
         if let Ok(Some(_)) = finder(ctx).find("subrole=AXCloseButton", Some(&window)) {
-            finder(ctx).press("subrole=AXCloseButton", Some(&window))?;
+            keep_first(
+                &mut first,
+                finder(ctx)
+                    .press("subrole=AXCloseButton", Some(&window))
+                    .map(drop),
+            );
         }
     }
-    wait_until(
-        PROCESS_TIMEOUT,
-        "Finder to close the Trash and the local folder",
-        || {
-            ui::windows(ctx.guest).is_ok_and(|all| {
-                !all.iter().any(|window| {
-                    window.owner == "Finder" && titles.contains(&window.title.as_str())
+    keep_first(
+        &mut first,
+        wait_until(
+            PROCESS_TIMEOUT,
+            "Finder to close the Trash and the local folder",
+            || {
+                ui::windows(ctx.guest).is_ok_and(|all| {
+                    !all.iter().any(|window| {
+                        window.owner == "Finder" && titles.contains(&window.title.as_str())
+                    })
                 })
-            })
-        },
-    )?;
-    ctx.guest.sh_ok(&format!("rm -f ~/.Trash/{file}")).map(drop)
+            },
+        ),
+    );
+    keep_first(
+        &mut first,
+        ctx.guest.sh_ok(&format!("rm -f ~/.Trash/{file}")).map(drop),
+    );
+    first
+}
+
+fn file_menu_open(ctx: &Ctx) -> bool {
+    finder(ctx)
+        .find(NEW_FINDER_WINDOW, Some(MENU_BAR))
+        .ok()
+        .flatten()
+        .is_some_and(|node| node.is_on_screen())
+}
+
+fn keep_first(first: &mut Result<(), Failure>, step: Result<(), Failure>) {
+    if first.is_ok() {
+        *first = step;
+    }
 }

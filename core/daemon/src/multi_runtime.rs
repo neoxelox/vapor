@@ -1213,8 +1213,17 @@ impl MultiProfileRuntime {
     /// Starts watching `path` for changes to the configuration the daemon
     /// was composed from. Live keys apply on the tick that notices the
     /// change; the rest are reported as restart-required in status.
-    pub fn watch_config(&mut self, path: &Path, applied: vapor_shared::config::VaporConfig) {
-        self.config_reloader = Some(crate::config_reload::ConfigReloader::new(path, applied));
+    /// `loaded` is the stamp of the file taken before `applied` was read
+    /// from it.
+    pub fn watch_config(
+        &mut self,
+        path: &Path,
+        applied: vapor_shared::config::VaporConfig,
+        loaded: crate::config_reload::FileStamp,
+    ) {
+        self.config_reloader = Some(crate::config_reload::ConfigReloader::new(
+            path, applied, loaded,
+        ));
     }
 
     /// Restart-required keys changed since the daemon started.
@@ -4117,6 +4126,7 @@ mod tests {
         config_path: &Path,
         clock: Arc<ManualClock>,
     ) -> MultiProfileRuntime {
+        let loaded = crate::config_reload::file_stamp(config_path);
         let load = vapor_shared::config::load_from(config_path);
         let set = crate::profiles::resolve_profile_set(&load);
         let mut multi = MultiProfileRuntime::start_with_state_root(
@@ -4131,7 +4141,7 @@ mod tests {
         )
         .expect("multi runtime");
         multi.set_config_problems(set.problems);
-        multi.watch_config(config_path, load.config);
+        multi.watch_config(config_path, load.config, loaded);
         multi
     }
 
@@ -4805,6 +4815,7 @@ mod tests {
             enabled: true,
             invalid: None,
         }];
+        let loaded = crate::config_reload::file_stamp(&config_path);
         let applied = vapor_shared::config::load_from(&config_path).config;
         let mut multi = MultiProfileRuntime::start_with_state_root(
             profiles,
@@ -4817,7 +4828,7 @@ mod tests {
             crate::resource_budget::EffectiveBudgetConfig::resolve(&applied),
         )
         .expect("multi runtime");
-        multi.watch_config(&config_path, applied);
+        multi.watch_config(&config_path, applied, loaded);
         use crate::clock::Clock as _;
         multi.tick_all(clock.now_system());
 

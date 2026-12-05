@@ -410,16 +410,18 @@ Trash is never taken for it. After the deletion in the cloud folder,
 the scenario opens the Trash, selects the file, opens Finder's File
 menu, and reads the item Put Back. Only that order proves anything: a
 closed menu reads every item as enabled, and so does an open menu with
-nothing selected. The item `Quick Look "<file>"` in the same menu
-shows that the file is the selection. A file that reaches the Trash by
-a plain rename shows Put Back disabled, because Finder does not know
-where it came from.
+nothing selected. The item `Quick Look “<file>”` (with the curly
+quotes of macOS) in the same menu shows that the file is the
+selection. A file that reaches the Trash by a plain rename shows Put
+Back disabled, because Finder does not know where it came from.
 
 After Put Back, each tree holds that one file, and `vapor status` has
 no failed intent, no blocked file, and no question. Put Back opens a
 window of the folder that it returns the file to. The scenario closes
-that window and the Trash, also after a failure, and then removes its
-file from the Trash. The windows that the guest had before stay.
+the File menu, that window, and the Trash, also after a failure, and
+checks that each one is gone. Then it removes its file from the Trash.
+A step of this cleanup that fails does not stop the others. The
+windows that the guest had before stay.
 
 ### The contract of `ServiceInstaller`
 
