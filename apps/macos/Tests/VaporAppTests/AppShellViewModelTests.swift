@@ -24,6 +24,23 @@ func rapidDoubleToggleAutoLaunchRevertsInsteadOfDuplicating() {
 
 @MainActor
 @Test
+func theProviderLabelNamesTheProviderOfAProfileThatMovedIntoTheList() {
+  var configuration = VaporConfiguration()
+  configuration.additionalKeys[VaporConstants.ConfigKeys.profiles] = .array([
+    .object([
+      "id": .string("default"), "provider": .string("gdrive"), "localRoot": .string("~/Vapor"),
+      "cloudRoot": .string("/Vapor"), "syncMode": .string("two-way"),
+    ])
+  ])
+  let viewModel = AppShellViewModel(
+    daemonLifecycleManager: .placeholder(),
+    configuration: configuration
+  )
+  #expect(viewModel.state.providerName == "Google Drive")
+}
+
+@MainActor
+@Test
 func ignoreRuleDraftsStartFromConfigurationAndTrackPendingChanges() throws {
   let fileManager = FileManager.default
   let rootURL = makeTemporaryRoot(fileManager: fileManager)

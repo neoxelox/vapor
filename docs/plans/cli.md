@@ -141,10 +141,8 @@ profile without it.
 - `doctor`: reports platform-specific sanity checks: inotify watch limits on
   Linux, Task Scheduler task presence on Windows, LaunchAgent plist presence
   on macOS, `VAPOR_DIR` permissions, daemon binary location + version.
-- `--user-activity=always|never|auto` (planned, not implemented) would
-  force a user-activity interpretation on CLI / server hosts. Today the
-  daemon detects the absence of a window-server session and treats such a
-  host as always idle; `VAPOR_THROTTLE_INPUTS=static` pins neutral inputs.
+- Who counts as a user on a host with no input signal is the `userActivity`
+  key of `vapor.json`, not a flag (`docs/product/configuration.md`).
 
 ## 4) Distribution
 

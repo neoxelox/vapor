@@ -9,17 +9,18 @@
 //! cached reading. Anything the host does not expose (a container
 //! without `/sys/class/power_supply`, a VM without thermal zones)
 //! keeps the neutral default for that input. User presence follows
-//! the idle notifier: a headless host is idle, a desktop is not.
+//! the idle notifier: with `userActivity` at `auto`, a headless host is
+//! idle and a desktop is not.
 #![allow(unsafe_code)]
 
 use std::fs;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vapor_shared::{ThermalPressure, ThrottleInputs, constants};
 
 use super::{PlatformMetricsSampler, cpu_percentages};
-use crate::idle::{IdleNotifier, NativeIdleNotifier};
+use crate::idle::{IdleNotifier, NativeIdleNotifier, SharedUserActivity, user_present};
 
 #[derive(Debug)]
 pub struct NativePlatformMetricsSampler {
@@ -47,6 +48,16 @@ impl Default for NativePlatformMetricsSampler {
 
 impl NativePlatformMetricsSampler {
     pub fn for_current_host() -> Self {
+        Self::for_current_host_with(Arc::default())
+    }
+
+    /// The sampler of this host, whose user presence follows the
+    /// `userActivity` setting where the host gives no input signal.
+    pub fn for_current_host_with(user_activity: Arc<SharedUserActivity>) -> Self {
+        Self::with_idle(NativeIdleNotifier::for_current_host_with(user_activity))
+    }
+
+    fn with_idle(idle: NativeIdleNotifier) -> Self {
         // SAFETY: `sysconf` with a valid name has no preconditions.
         let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         // SAFETY: as above.
@@ -58,7 +69,7 @@ impl NativePlatformMetricsSampler {
             clock_ticks_per_second: u64::try_from(ticks).unwrap_or(100).max(1),
             page_bytes: u64::try_from(page).unwrap_or(4096).max(1),
             device_memory_bytes: device_memory_bytes(),
-            idle: NativeIdleNotifier::for_current_host(),
+            idle,
             state: Mutex::new(SampleState {
                 sampled_at: None,
                 cpu_ticks: None,
@@ -113,9 +124,7 @@ impl NativePlatformMetricsSampler {
         }
         inputs.vapor_memory_bytes = resident_bytes(self.page_bytes);
         inputs.device_memory_bytes = self.device_memory_bytes;
-        inputs.user_active = self.idle.has_gui_session()
-            && self.idle.idle_for()
-                < Duration::from_millis(constants::engine::USER_ACTIVE_INPUT_WINDOW_MILLIS);
+        inputs.user_active = user_present(self.idle.idle_for());
         state.inputs = inputs;
         state.sampled_at = Some(now);
     }
@@ -304,6 +313,29 @@ fn read_millidegrees(path: &std::path::Path) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User presence follows the shared setting on every Linux host,
+    /// with a graphical session or without one.
+    #[test]
+    fn user_presence_follows_the_setting() {
+        use crate::idle::UserActivitySetting;
+        for (gui_session, setting, present) in [
+            (false, UserActivitySetting::Auto, false),
+            (true, UserActivitySetting::Auto, true),
+            (false, UserActivitySetting::Always, true),
+            (true, UserActivitySetting::Never, false),
+        ] {
+            let shared = Arc::new(SharedUserActivity::for_host(setting, false));
+            let sampler = NativePlatformMetricsSampler::with_idle(
+                NativeIdleNotifier::with_session(gui_session, shared),
+            );
+            assert_eq!(
+                sampler.sample().user_active,
+                present,
+                "{setting:?} with a session {gui_session}"
+            );
+        }
+    }
 
     #[test]
     fn proc_stat_cpu_line_folds_into_the_shared_slots() {

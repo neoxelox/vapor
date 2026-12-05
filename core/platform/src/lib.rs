@@ -44,7 +44,8 @@ pub use fs_watch::{
     FsWatcher, FsWatcherError, InMemoryFsWatcher, NativeFsWatcher, WatchEvent, WatchEventKind,
 };
 pub use idle::{
-    AlwaysIdleNotifier, IdleNotifier, ManualIdleNotifier, NativeIdleNotifier, UserActivity,
+    AlwaysIdleNotifier, IdleNotifier, ManualIdleNotifier, NativeIdleNotifier, SharedUserActivity,
+    UserActivity, UserActivitySetting,
 };
 pub use metrics::{
     InMemoryPlatformMetricsSampler, NativePlatformMetricsSampler, PlatformMetricsSampler,

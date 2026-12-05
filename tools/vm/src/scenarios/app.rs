@@ -10,10 +10,10 @@ use vapor_e2e::{Failure, ensure};
 use vapor_shared::constants::service::{DAEMON_LABEL, HEALTH_TICK_INTERVAL_SECONDS};
 
 use crate::scenario::{
-    Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION, GuestKind, MAIN_WINDOW,
-    MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN, MENU_QUIT, MENU_RESTART, MENU_SYNC_NOW,
-    PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE, SIDEBAR_DASHBOARD,
-    SIDEBAR_DIAGNOSTICS, Scenario, Start,
+    Ctx, DASHBOARD_AUTO_LAUNCH, DASHBOARD_STATUS, DIAGNOSTICS_VERSION, GuestKind, LOCAL_ROOT,
+    MAIN_WINDOW, MENU_AUTO_LAUNCH, MENU_BAR_ITEM, MENU_OPEN, MENU_QUIT, MENU_RESTART,
+    MENU_SYNC_NOW, PROCESS_TIMEOUT, SETTINGS_AUTO_LAUNCH, SETTINGS_USE_GITIGNORE,
+    SIDEBAR_DASHBOARD, SIDEBAR_DIAGNOSTICS, STATUS_TIMEOUT, Scenario, Start,
 };
 use crate::ui::Node;
 
@@ -22,6 +22,12 @@ use crate::ui::Node;
 const APP_MENU_SETTINGS: &str = "title=Settings…";
 /// The close button of a window, a control of macOS.
 const CLOSE_BUTTON: &str = "subrole=AXCloseButton";
+/// The provider line of the Diagnostics page.
+const DIAGNOSTICS_PROVIDER: &str = "id=diagnostics.provider";
+/// The name that the app gives the `gdrive` provider. It is a constant
+/// of the app (`VaporConstants.Provider.displayName`), which no catalog
+/// holds.
+const GDRIVE_DISPLAY_NAME: &str = "Google Drive";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -52,6 +58,13 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "Quit Vapor stops the daemon and ends the app, and nothing starts them again",
             guest: GuestKind::Shared(Start::Unconfigured),
             run: quit,
+        },
+        Scenario {
+            id: "V30",
+            name: "provider-after-the-move",
+            proves: "after the installed CLI moves a Google Drive profile from the top level of vapor.json into the profiles list, the app that starts with no daemon to ask names the provider from the file: Google Drive, not the default",
+            guest: GuestKind::Shared(Start::Unconfigured),
+            run: provider_after_the_move,
         },
     ]
 }
@@ -212,4 +225,55 @@ fn quit(ctx: &mut Ctx) -> Result<(), Failure> {
         || !ctx.process_runs("Vapor") && !ctx.process_runs("vapord"),
     )?;
     ctx.shot("after-quit")
+}
+
+fn provider_after_the_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The first profile of an install is the top level of vapor.json.
+    // A name needs an entry of the list, so the rename moves it there,
+    // and the top-level `provider` leaves the file in the same write.
+    ctx.vapor_ok(&format!(
+        "profiles add --provider gdrive --local \"$HOME/{LOCAL_ROOT}\" --cloud /VaporTest"
+    ))?;
+    ctx.vapor_ok("profiles rename default Work")?;
+    let written: serde_json::Value =
+        serde_json::from_str(&ctx.guest.sh_ok("cat ~/.vapor/vapor.json")?)?;
+    ensure!(
+        written.get("provider").is_none() && written["profiles"][0]["provider"] == "gdrive",
+        "the move did not leave the provider in the entry alone: {written}"
+    );
+
+    // A daemon that answers names the provider of its profile itself.
+    // With none, the app has only the file to read. Uninstalling the
+    // service stops the daemon and turns start at login off, so the
+    // app that starts again starts no daemon.
+    ctx.guest.sh_ok("pkill -x Vapor; true")?;
+    wait_until(PROCESS_TIMEOUT, "the app to end", || {
+        !ctx.process_runs("Vapor")
+    })?;
+    ctx.vapor_ok("service uninstall")?;
+    wait_until(PROCESS_TIMEOUT, "the daemon to stop", || {
+        !ctx.process_runs("vapord")
+    })?;
+    ctx.launch_app()?;
+    ctx.open_main_window()?;
+    ctx.app().click(SIDEBAR_DIAGNOSTICS, Some(MAIN_WINDOW))?;
+    let expected = ctx
+        .copy
+        .get("diagnostics_provider_format")?
+        .replace("%@", GDRIVE_DISPLAY_NAME);
+    let shown = ctx.app().wait(
+        DIAGNOSTICS_PROVIDER,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        &format!("Diagnostics to show \"{expected}\""),
+        |node| node.text() == expected,
+    );
+    ctx.shot("provider-after-the-move")?;
+    let shown = shown?;
+    ensure!(
+        !ctx.process_runs("vapord"),
+        "a daemon ran, so the label may come from it and not from the file"
+    );
+    ctx.note(format!("Diagnostics shows: {}", shown.text()));
+    Ok(())
 }

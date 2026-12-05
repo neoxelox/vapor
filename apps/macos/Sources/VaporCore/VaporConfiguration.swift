@@ -84,13 +84,34 @@ public struct VaporConfiguration: Codable, Equatable, Sendable {
   /// The configured provider kind. The app does not model `provider`
   /// as a first-class field (it lives in `additionalKeys` so app-side
   /// saves preserve it verbatim); this read-only view feeds the UI.
+  /// The command that moves the first profile into the `profiles` list
+  /// takes the top-level `provider` out of the file, so with none the
+  /// first enabled entry of the list names it.
   public var providerKind: String {
-    if case .string(let value) = additionalKeys[VaporConstants.ConfigKeys.provider],
-      !value.trimmingCharacters(in: .whitespaces).isEmpty
+    if let value = Self.nonBlankString(additionalKeys[VaporConstants.ConfigKeys.provider]) {
+      return value
+    }
+    if case .array(let entries) = additionalKeys[VaporConstants.ConfigKeys.profiles],
+      let first = entries.first(where: Self.isEnabledEntry),
+      case .object(let entry) = first,
+      let value = Self.nonBlankString(entry[VaporConstants.ProfileKeys.provider])
     {
       return value
     }
     return VaporConstants.Provider.defaultKind
+  }
+
+  private static func nonBlankString(_ value: JSONValue?) -> String? {
+    guard case .string(let text) = value,
+      !text.trimmingCharacters(in: .whitespaces).isEmpty
+    else { return nil }
+    return text
+  }
+
+  /// An entry of `profiles` runs unless it says `"enabled": false`.
+  private static func isEnabledEntry(_ entry: JSONValue) -> Bool {
+    guard case .object(let fields) = entry else { return false }
+    return fields[VaporConstants.ProfileKeys.enabled] != .bool(false)
   }
 
   public static let defaultPreIgnoreRules = VaporConstants.Defaults.preIgnoreRules

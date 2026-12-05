@@ -384,6 +384,7 @@ suite uses them. Its `README.md` says how.
 | V25 `state-restart-required` | shared | A setting that needs a restart of the daemon shows the restart notice. |
 | V26 `state-throttled` | shared | While a person uses the Mac the app shows the same work as Throttled, and the files still reach the cloud folder. |
 | V28 `service-contract` | fresh | The native `ServiceInstaller` keeps every point of its contract against the real launchd. |
+| V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 
 The app reads the daemon's state on a 30-second timer, so a scenario
 that waits for a state on the screen waits up to one read.

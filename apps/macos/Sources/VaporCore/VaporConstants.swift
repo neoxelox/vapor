@@ -40,6 +40,8 @@ public enum VaporConstants {
     /// Mirrors `constants.rs::provider::DEFAULT` / `sync_mode::DEFAULT`.
     public static let provider = "filesystem"
     public static let syncMode = "two-way"
+    /// Mirrors `constants.rs::user_activity::DEFAULT`.
+    public static let userActivity = "auto"
 
     public static let preIgnoreRules: [String] = [
       // OS junk
@@ -214,6 +216,15 @@ public enum VaporConstants {
     public static let resourceLimits = "resourceLimits"
     public static let idleBoost = "idleBoost"
     public static let trash = "trash"
+    public static let userActivity = "userActivity"
+  }
+
+  /// Keys of an entry of the `profiles` list that the app reads.
+  /// Mirrors `core/shared/src/constants.rs::profile::*` per AGENTS.md
+  /// §8.6.
+  public enum ProfileKeys {
+    public static let provider = "provider"
+    public static let enabled = "enabled"
   }
 
   /// Values `vapor … --json` prints. Every value is kebab-case and every
@@ -274,5 +285,15 @@ public enum VaporConstants {
     public static let pullOnly = "pull-only"
     public static let pushOnly = "push-only"
     public static let all = [twoWay, pullOnly, pushOnly]
+  }
+
+  /// Accepted `userActivity` values: who counts as a user at the device
+  /// on a host that gives no input signal. Mirrors
+  /// `core/shared/src/constants.rs::user_activity::*` per AGENTS.md §8.6.
+  public enum UserActivity {
+    public static let auto = "auto"
+    public static let always = "always"
+    public static let never = "never"
+    public static let all = [auto, always, never]
   }
 }

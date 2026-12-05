@@ -27,18 +27,6 @@ stable and are never reused.
       folders, shared drives, and two folders with one name, which
       Google Drive allows. The app onboarding gets the same menu
       (`macos.md` O-1), from the same listing.
-- [ ] L1-13 Decide what the top-level `provider` and `syncMode` are
-      once the first profile moved into the `profiles` list. The
-      command that moves it (`disable`, `rename`, `set`, a second
-      `add`) copies both values into the entry and leaves them at the
-      top level, where they are the default of an entry that sets
-      none. No entry that a command writes sets none, so
-      `vapor config get syncMode` then prints a value that no profile
-      uses, with the note that names the profiles with their own.
-      Removing the two keys at the move makes the entry the one place,
-      and changes the provider that `vapor profiles add` takes when
-      `--provider` is left out. Found by the review of the pull
-      request, 2026-11-29; left as it is.
 - [ ] L1-14 A `--json` command that gives the limits in effect, after
       the merge of the top-level groups with the groups of every
       enabled profile. `vapor profiles list --json` gives the fields
@@ -48,24 +36,13 @@ stable and are never reused.
       which profile a merged value comes from. The app needs them for
       its profile settings. Found with the limit flags of
       `vapor profiles set`, 2026-11-29.
-- [ ] L1-15 `vapor config set` takes a limit that is outside its
-      range: `resourceLimits.cpuPercent 0` or `200`,
-      `idleBoost.rampUpSeconds 0`, and the same values inside
-      `vapor config set profiles '<json>'`. The daemon then clamps the
-      value and logs a warning, so the file says one thing and the
-      daemon does another. `vapor profiles set` refuses such a value
-      with its range, and `config set` can use the same ranges. Found
-      with the limit flags of `vapor profiles set`, 2026-11-29.
 - [ ] L1-16 `vapor profiles set` does not say when a limit that it
       wrote changes nothing: a `resourceLimits` value above the
       top-level one, or a boost ceiling below its `resourceLimits`
-      ceiling, which the daemon counts as equal to it and logs as a
-      warning at each start. The command gives the general rule only.
+      ceiling, which the daemon counts as equal to it. The command
+      gives the general rule only.
       It needs the limits in effect (L1-14). Found with the limit
       flags of `vapor profiles set`, 2026-11-29.
-- [ ] L5-1 `--user-activity=always|never|auto` global flag that sets the
-      interpretation for hosts without HID signal (default `auto`:
-      always-idle on headless, event-driven on desktop).
 
 ## Service lifecycle
 

@@ -63,18 +63,21 @@ pub struct VaporConfig {
     /// entry overrides the profile-capable fields outright; unset
     /// fields inherit the top-level values.
     pub profiles: Vec<ProfileConfig>,
-    /// Hard user ceilings on daemon device impact. Out-of-range values
-    /// are clamped into `1..=100` when the daemon resolves its effective
+    /// Hard user ceilings on daemon device impact. A value outside its
+    /// [`LimitRange`] is clamped when the daemon resolves its effective
     /// budget (`resource_budget.rs`, with a logged warning), not at
     /// config load, so a non-daemon consumer of `load_from` sees the raw
     /// values.
     pub resource_limits: ResourceLimitsConfig,
-    /// Idle-boost group. `*Percent` ceilings below their matching
-    /// `resourceLimits` ceiling are clamped up at daemon budget-resolve
-    /// time (same place as `resource_limits`), not at config load.
+    /// Idle-boost group. Clamped in the same place as
+    /// `resource_limits`; a `*Percent` ceiling below its
+    /// `resourceLimits` ceiling counts as equal to it.
     pub idle_boost: IdleBoostConfig,
     /// Trash group: where a file Vapor removes on this device goes.
     pub trash: TrashConfig,
+    /// Who counts as a user at the device on a host that gives no
+    /// input signal.
+    pub user_activity: crate::UserActivitySetting,
 }
 
 /// The `trash` config group.
@@ -242,6 +245,135 @@ pub struct IdleBoostOverride {
     pub ramp_down_seconds: Option<u64>,
 }
 
+/// What a numeric field of `resourceLimits` or `idleBoost` takes, in
+/// the top-level group and in the group of a profile. `vapor config
+/// set` and `vapor profiles set` refuse a value outside it. The daemon
+/// clamps such a value, which only an edit by hand can write, into it
+/// and logs a warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitRange {
+    /// A whole number from the first to the second, both included.
+    Between(u64, u64),
+    /// A whole number of seconds, this many or more.
+    SecondsFrom(u64),
+}
+
+impl LimitRange {
+    /// The range of `field` in `group`, or `None` for a field that is
+    /// no number (`idleBoost.enabled`) and for a key that is no limit.
+    pub fn of(group: &str, field: &str) -> Option<Self> {
+        use constants::{config as keys, idle_boost as boost, resource_limits as limits};
+        let percent = Self::Between(
+            u64::from(limits::MIN_PERCENT),
+            u64::from(limits::MAX_PERCENT),
+        );
+        match (group, field) {
+            (
+                keys::KEY_RESOURCE_LIMITS,
+                limits::KEY_CPU_PERCENT
+                | limits::KEY_MEMORY_PERCENT
+                | limits::KEY_BANDWIDTH_PERCENT,
+            ) => Some(percent),
+            (keys::KEY_RESOURCE_LIMITS, limits::KEY_CONCURRENT_TRANSFERS) => Some(Self::Between(
+                limits::MIN_CONCURRENT_TRANSFERS as u64,
+                limits::MAX_CONCURRENT_TRANSFERS as u64,
+            )),
+            (
+                keys::KEY_IDLE_BOOST,
+                boost::KEY_CPU_PERCENT
+                | boost::KEY_MEMORY_PERCENT
+                | boost::KEY_BANDWIDTH_PERCENT
+                | boost::KEY_HEADROOM_CPU_PERCENT,
+            ) => Some(percent),
+            (keys::KEY_IDLE_BOOST, boost::KEY_MIN_IDLE_SECONDS) => Some(Self::SecondsFrom(0)),
+            (keys::KEY_IDLE_BOOST, boost::KEY_RAMP_UP_SECONDS | boost::KEY_RAMP_DOWN_SECONDS) => {
+                Some(Self::SecondsFrom(boost::MIN_RAMP_SECONDS))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn contains(self, value: u64) -> bool {
+        match self {
+            Self::Between(least, most) => (least..=most).contains(&value),
+            Self::SecondsFrom(least) => value >= least,
+        }
+    }
+
+    /// The nearest value inside the range.
+    pub fn clamp(self, value: u64) -> u64 {
+        match self {
+            Self::Between(least, most) => value.clamp(least, most),
+            Self::SecondsFrom(least) => value.max(least),
+        }
+    }
+
+    /// The range in the words of a refusal: "a whole number from 1 to
+    /// 100".
+    pub fn describe(self) -> String {
+        match self {
+            Self::Between(least, most) => format!("a whole number from {least} to {most}"),
+            Self::SecondsFrom(least) => format!("a whole number of seconds, {least} or more"),
+        }
+    }
+
+    /// Whether `value` may be written for a field of this range. `null`
+    /// takes the field away, so it may.
+    pub fn accepts(self, value: &serde_json::Value) -> bool {
+        value.is_null() || value.as_u64().is_some_and(|number| self.contains(number))
+    }
+
+    /// The number that a command line gives for a field of this range,
+    /// or `None` when it is no whole number inside it. Every command
+    /// reads a typed limit with this one parser.
+    pub fn parse(self, raw: &str) -> Option<u64> {
+        raw.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|number| self.contains(*number))
+    }
+}
+
+/// The refusal of a limit value, in the same words for every command.
+/// `name` is the field as the command names it (an option, a dotted
+/// key), `takes` what it takes, `null_does` what `null` does there when
+/// it is accepted, and `got` the value that was given.
+pub fn limit_refusal(name: &str, takes: &str, null_does: Option<&str>, got: &str) -> String {
+    match null_does {
+        Some(null_does) => format!("{name} takes {takes}, or `null` {null_does}; got '{got}'"),
+        None => format!("{name} takes {takes}; got '{got}'"),
+    }
+}
+
+/// What `null` does to a field of a top-level group.
+pub const NULL_TAKES_THE_DEFAULT: &str = "to take its default";
+/// What `null` does to a field of the group of a profile.
+pub const NULL_FOLLOWS_THE_GLOBAL_VALUE: &str = "to follow the global value";
+
+/// The refusal of the first field of a `resourceLimits` or `idleBoost`
+/// group whose value is outside its range, with the field named as
+/// `prefix.field` and the value as JSON; `None` when every limit of the
+/// group is in range. Other fields, and a value that is no object, are
+/// left to the type check.
+pub fn group_limit_refusal(
+    group: &str,
+    prefix: &str,
+    fields: &serde_json::Value,
+    null_does: Option<&str>,
+) -> Option<String> {
+    fields.as_object()?.iter().find_map(|(field, value)| {
+        let range = LimitRange::of(group, field)?;
+        (!range.accepts(value)).then(|| {
+            limit_refusal(
+                &format!("{prefix}.{field}"),
+                &range.describe(),
+                null_does,
+                &value.to_string(),
+            )
+        })
+    })
+}
+
 /// One entry of the `profiles` array. Every field except `id` is
 /// optional on the wire; unset fields inherit the top-level values. The
 /// scalar fields override outright; the two resource groups merge per
@@ -307,6 +439,7 @@ impl Default for VaporConfig {
             resource_limits: ResourceLimitsConfig::default(),
             idle_boost: IdleBoostConfig::default(),
             trash: TrashConfig::default(),
+            user_activity: crate::UserActivitySetting::default(),
         }
     }
 }
@@ -469,6 +602,7 @@ impl VaporConfig {
             keys::KEY_RESOURCE_LIMITS => self.resource_limits = other.resource_limits.clone(),
             keys::KEY_IDLE_BOOST => self.idle_boost = other.idle_boost.clone(),
             keys::KEY_TRASH => self.trash = other.trash.clone(),
+            keys::KEY_USER_ACTIVITY => self.user_activity = other.user_activity,
             _ => {}
         }
     }
@@ -557,6 +691,7 @@ fn config_from_object(map: &serde_json::Map<String, serde_json::Value>) -> Vapor
         ),
         idle_boost: field(map, keys::KEY_IDLE_BOOST, defaults.idle_boost, i, v),
         trash: field(map, keys::KEY_TRASH, defaults.trash, i, v),
+        user_activity: field(map, keys::KEY_USER_ACTIVITY, defaults.user_activity, i, v),
     };
 
     for (key, value) in map {
@@ -760,6 +895,116 @@ mod tests {
         assert!(
             issue.contains("`profiles[0].localSyncDirectory`"),
             "{issue}"
+        );
+    }
+
+    #[test]
+    fn every_numeric_limit_has_a_range_and_the_switch_has_none() {
+        use constants::{config as keys, idle_boost, resource_limits};
+        for field in resource_limits::ALL_KEYS {
+            assert!(
+                LimitRange::of(keys::KEY_RESOURCE_LIMITS, field).is_some(),
+                "resourceLimits.{field}"
+            );
+        }
+        for field in idle_boost::ALL_KEYS {
+            assert_eq!(
+                LimitRange::of(keys::KEY_IDLE_BOOST, field).is_some(),
+                *field != idle_boost::KEY_ENABLED,
+                "idleBoost.{field}"
+            );
+        }
+        assert_eq!(LimitRange::of(keys::KEY_TRASH, "retentionDays"), None);
+
+        let percent = LimitRange::of(keys::KEY_RESOURCE_LIMITS, "cpuPercent").expect("range");
+        assert_eq!(percent.describe(), "a whole number from 1 to 100");
+        assert_eq!(
+            (percent.clamp(0), percent.clamp(200), percent.clamp(40)),
+            (1, 100, 40)
+        );
+        let ramp = LimitRange::of(keys::KEY_IDLE_BOOST, "rampUpSeconds").expect("range");
+        assert_eq!(ramp.describe(), "a whole number of seconds, 1 or more");
+        assert_eq!((ramp.clamp(0), ramp.clamp(90)), (1, 90));
+        for (value, accepted) in [
+            (serde_json::json!(null), true),
+            (serde_json::json!(1), true),
+            (serde_json::json!(100), true),
+            (serde_json::json!(0), false),
+            (serde_json::json!(101), false),
+            (serde_json::json!(-1), false),
+            (serde_json::json!(2.5), false),
+            (serde_json::json!("10"), false),
+        ] {
+            assert_eq!(percent.accepts(&value), accepted, "{value}");
+        }
+        assert_eq!(
+            group_limit_refusal(
+                keys::KEY_IDLE_BOOST,
+                "profiles[2].idleBoost",
+                &serde_json::json!({ "enabled": "yes", "cpuPercent": 0 }),
+                Some(NULL_FOLLOWS_THE_GLOBAL_VALUE),
+            )
+            .as_deref(),
+            Some(
+                "profiles[2].idleBoost.cpuPercent takes a whole number from 1 to 100, or `null` \
+                 to follow the global value; got '0'"
+            ),
+            "a field that is no number is left to the type check"
+        );
+        assert_eq!(
+            group_limit_refusal(
+                keys::KEY_RESOURCE_LIMITS,
+                keys::KEY_RESOURCE_LIMITS,
+                &serde_json::json!({ "cpuPercent": "10" }),
+                None,
+            )
+            .as_deref(),
+            Some("resourceLimits.cpuPercent takes a whole number from 1 to 100; got '\"10\"'"),
+            "a string keeps its quotes, so the refusal does not contradict itself"
+        );
+        for (raw, parsed) in [
+            ("5", Some(5)),
+            (" 05 ", Some(5)),
+            ("+5", Some(5)),
+            ("0", None),
+        ] {
+            assert_eq!(percent.parse(raw), parsed, "{raw}");
+        }
+        for raw in ["1e2", "lots", "-5", "5.0"] {
+            assert_eq!(percent.parse(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn user_activity_loads_its_three_values_and_keeps_the_default_for_another() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.json");
+        assert_eq!(
+            load_from(&path).config.user_activity,
+            crate::UserActivitySetting::Auto
+        );
+        std::fs::write(&path, r#"{ "userActivity": "never" }"#).expect("write");
+        assert_eq!(
+            load_from(&path).config.user_activity,
+            crate::UserActivitySetting::Never
+        );
+        std::fs::write(&path, r#"{ "userActivity": "sometimes" }"#).expect("write");
+        let result = load_from(&path);
+        assert_eq!(
+            result.config.user_activity,
+            crate::UserActivitySetting::Auto
+        );
+        assert_eq!(
+            result.invalid_keys,
+            vec![constants::config::KEY_USER_ACTIVITY]
+        );
+        assert!(
+            result
+                .load_issue
+                .as_deref()
+                .is_some_and(|issue| issue.contains("auto, always, never")),
+            "{:?}",
+            result.load_issue
         );
     }
 

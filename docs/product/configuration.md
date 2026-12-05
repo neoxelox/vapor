@@ -50,8 +50,8 @@ setting changed in one place survives a save in another.
 
 - **Within a few seconds**, with the daemon running: `useGitignore`,
   `useVaporignore`, `preIgnoreRules`, `postIgnoreRules`,
-  `timelineLimit`, and the `resourceLimits`, `idleBoost`, and `trash`
-  groups.
+  `timelineLimit`, `userActivity`, and the `resourceLimits`,
+  `idleBoost`, and `trash` groups.
 - **Within a few seconds too**: which profiles there are, and the
   folders, the provider, and the mode of each one (`localRoot`,
   `cloudRoot`, `provider`, `syncMode`, at the top level or in its
@@ -81,7 +81,9 @@ Default `true`.
 ### `provider`
 
 The cloud backend: `filesystem` (a local folder plays the cloud side)
-or `gdrive`. Default `filesystem`. Google Drive needs a sign-in: `vapor
+or `gdrive`. Default `filesystem`. Like `syncMode`, it is a top-level
+key while the first profile is the implicit one, and a field of each
+entry once profiles are a list (`profiles`, below). Google Drive needs a sign-in: `vapor
 auth login`, or Sign In in the app. The build carries the Google Drive
 OAuth client (`VAPOR_GDRIVE_CLIENT_ID` in the README, and
 `docs/operations/provider-auth-operations.md`); tokens live only in the
@@ -197,11 +199,19 @@ background service. `disable` stops a profile and keeps its sync
 state, its sign-in, and its trash; `enable` starts it again where it
 stopped. `rename` sets the name the surfaces show, and the `id` never
 changes: it names the profile's state and sign-in. With every profile
-disabled, `vapor status` names the command that starts one. `disable`
-and `rename` of the implicit profile write it as an entry of the list,
-with its folders, its provider, and its mode: `vapor config set` of
-one of those keys then sets the value for a profile that has none of
-its own, and says which profiles it did not change. `set` changes
+disabled, `vapor status` names the command that starts one. `disable`,
+`rename`, and `set` of the implicit profile, and a second `add`, write
+it as an entry of the list, with its folders, its provider, and its
+mode, and take those four keys out of the top level in the same write:
+the entry is then the one place that holds them. The profile syncs what
+it synced, a running daemon goes on with it, and a one-way mode stays
+confirmed. `vapor config get syncMode` then prints the default
+(`two-way`) and says on stderr that no profile uses it. A top-level
+value that you write by hand next to the list stays, as the default of
+an entry that sets none; `vapor config set` of one of those keys sets
+that default, and says which profiles it did not change. `add` writes
+the provider and the mode into the new entry: the ones you give, or
+`filesystem` and `two-way`. `set` changes
 the folders, the provider, or the mode of one profile, with the flags
 of `add` (`vapor profiles set work --mode pull-only`), and refuses what
 `add` refuses. A running daemon stops that profile and starts it
@@ -272,7 +282,14 @@ The value `null` takes a field away, as it does for `vapor config
 set`: the field leaves the entry, and the profile follows the
 top-level value, which the command calls the global value. A value
 outside its range is refused with the range,
-and nothing is written. A running daemon applies new limits within a
+and nothing is written. `vapor config set` refuses it in the same words
+and from the same ranges, for a dotted key (`resourceLimits.cpuPercent
+0`), a whole group, and a group inside `vapor config set profiles`. A
+value outside its range that an edit by hand puts in the file reaches
+the daemon all the same: the daemon uses the nearest value inside the
+range and logs a warning that names the key, each time it works out
+the limits (at start, and when `resourceLimits`, `idleBoost`, or
+`profiles` change). A running daemon applies new limits within a
 few seconds while the profile runs: it starts no profile again for
 them. `vapor profiles list` shows the limits that a profile sets, and
 with `--json` each profile has `resourceLimits` and `idleBoost` with
@@ -342,6 +359,30 @@ older than `retentionDays`. To get a file back, move it out of the trash into th
 cloud folder: it syncs as a new file. With `enabled: false` a deletion
 there is for good. Google Drive has its own trash and keeps a deleted
 file there.
+
+### `userActivity`
+
+Who counts as someone at the device when the daemon gives no keyboard
+and pointer signal: every Linux device, where Vapor reads no idle time
+yet, and a daemon on a Mac that runs with no window-server session
+(`vapor run` over SSH, a CI agent). The daemon of the installed service
+on a Mac runs in your login session and reads the keyboard and
+pointer, so there the key changes nothing; `vapor config set` says so
+on a Mac, and the daemon logs it. Windows reads no input yet, and the
+key changes nothing there either. Default `auto`.
+
+- `auto`: what the device reads without a signal. A device with no
+  desktop counts nobody; a Linux desktop counts someone.
+- `always`: someone is at the device at all times. Sync runs at the
+  pace it has while someone types (`throttled`), and the idle boost
+  stays off. It slows sync and never stops it.
+- `never`: nobody is at the device. The idle boost may run, under its
+  own conditions.
+
+A running daemon applies a change within a few seconds. The daemon
+logs what the setting does on this device at start and at each
+change. With `VAPOR_THROTTLE_INPUTS` set, the device's own readings are
+not used, and neither is this key.
 
 ## Network
 

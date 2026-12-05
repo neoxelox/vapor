@@ -13,13 +13,13 @@
 use std::ffi::{c_char, c_void};
 use std::mem::{self, MaybeUninit};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use vapor_shared::{ThermalPressure, ThrottleInputs, constants};
 
 use super::{PlatformMetricsSampler, cpu_percentages};
-use crate::idle::{IdleNotifier, NativeIdleNotifier};
+use crate::idle::{IdleNotifier, NativeIdleNotifier, SharedUserActivity, user_present};
 
 const HOST_CPU_LOAD_INFO: i32 = 3;
 const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
@@ -68,6 +68,16 @@ struct SampleState {
 
 impl NativePlatformMetricsSampler {
     pub fn for_current_host() -> Self {
+        Self::for_current_host_with(Arc::default())
+    }
+
+    /// The sampler of this host, whose user presence follows the
+    /// `userActivity` setting where the host gives no input signal.
+    pub fn for_current_host_with(user_activity: Arc<SharedUserActivity>) -> Self {
+        Self::with_idle(NativeIdleNotifier::for_current_host_with(user_activity))
+    }
+
+    fn with_idle(idle: NativeIdleNotifier) -> Self {
         // SAFETY: `mach_host_self` has no preconditions; the port it
         // returns is kept for the sampler's lifetime rather than
         // re-acquired (and leaked) every second.
@@ -78,7 +88,7 @@ impl NativePlatformMetricsSampler {
             host,
             cpus: u32::try_from(cpus).unwrap_or(1).max(1),
             device_memory_bytes: device_memory_bytes(),
-            idle: NativeIdleNotifier::for_current_host(),
+            idle,
             state: Mutex::new(SampleState {
                 sampled_at: None,
                 cpu_ticks: None,
@@ -136,9 +146,7 @@ impl NativePlatformMetricsSampler {
         inputs.vapor_memory_bytes = resident_bytes();
         inputs.device_memory_bytes = self.device_memory_bytes;
         inputs.link_speed_kbps = link_speed_kbps();
-        inputs.user_active = self.idle.has_gui_session()
-            && self.idle.idle_for()
-                < Duration::from_millis(constants::engine::USER_ACTIVE_INPUT_WINDOW_MILLIS);
+        inputs.user_active = user_present(self.idle.idle_for());
 
         state.inputs = inputs;
         state.sampled_at = Some(now);
@@ -358,6 +366,31 @@ fn thermal_pressure(raw: isize) -> ThermalPressure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no window-server session, user presence follows the shared
+    /// setting from one sample to the next.
+    #[test]
+    fn with_no_input_signal_user_presence_follows_the_setting() {
+        use crate::idle::UserActivitySetting;
+        let shared = Arc::new(SharedUserActivity::for_host(
+            UserActivitySetting::Always,
+            false,
+        ));
+        let sampler = NativePlatformMetricsSampler::with_idle(NativeIdleNotifier::with_session(
+            false,
+            shared.clone(),
+        ));
+        let start = Instant::now();
+        assert!(sampler.sample_at(start).user_active);
+        shared.set(UserActivitySetting::Never);
+        let interval = Duration::from_millis(constants::engine::THROTTLE_SAMPLE_INTERVAL_MILLIS);
+        assert!(!sampler.sample_at(start + interval).user_active);
+        shared.set(UserActivitySetting::Auto);
+        assert!(
+            !sampler.sample_at(start + interval * 2).user_active,
+            "a Mac with no session counts nobody at the device"
+        );
+    }
 
     #[test]
     fn the_link_speed_is_absent_or_a_plausible_figure() {

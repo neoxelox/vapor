@@ -1,7 +1,10 @@
 //! Windows `PlatformMetricsSampler` stub: static default inputs until
 //! the GetSystemTimes / power-status bridge lands with the Windows surface.
 
+use std::sync::Arc;
+
 use super::{PlatformMetricsSampler, StaticPlatformMetricsSampler, ThrottleInputs};
+use crate::idle::SharedUserActivity;
 
 #[derive(Debug, Default)]
 pub struct NativePlatformMetricsSampler {
@@ -10,6 +13,12 @@ pub struct NativePlatformMetricsSampler {
 
 impl NativePlatformMetricsSampler {
     pub fn for_current_host() -> Self {
+        Self::default()
+    }
+
+    /// The same placeholder sampler: user presence is not one of its
+    /// inputs yet, so it reads no `userActivity` setting.
+    pub fn for_current_host_with(_user_activity: Arc<SharedUserActivity>) -> Self {
         Self::default()
     }
 

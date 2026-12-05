@@ -269,6 +269,9 @@ pub struct MultiProfileRuntime {
     /// The profiles that the configuration names and has disabled. With
     /// no profile left to run, status says how to start one.
     disabled_profiles: Vec<String>,
+    /// The `userActivity` setting that the idle sources of this host
+    /// read; a live change of the key sets it.
+    user_activity: Arc<vapor_platform::SharedUserActivity>,
 }
 
 /// The cheap observable state of one profile: enough to detect that a
@@ -375,6 +378,18 @@ impl MultiProfileRuntime {
         for slot in &mut self.slots {
             slot.runtime.set_idle_notifier(notifier.clone());
         }
+    }
+
+    /// Gives every profile runtime, and every profile composed later,
+    /// `idle`, the idle source that reads `user_activity`, and keeps the
+    /// setting for a live change of `userActivity`.
+    pub fn share_user_activity(
+        &mut self,
+        user_activity: Arc<vapor_platform::SharedUserActivity>,
+        idle: Arc<dyn vapor_platform::IdleNotifier>,
+    ) {
+        self.set_idle_notifier(idle);
+        self.user_activity = user_activity;
     }
 
     /// Applies the `trash` config group to every profile's trash.
@@ -492,6 +507,7 @@ impl MultiProfileRuntime {
             awaiting_retirement: Vec::new(),
             profile_order,
             disabled_profiles,
+            user_activity: Arc::default(),
         })
     }
 
@@ -1101,6 +1117,19 @@ impl MultiProfileRuntime {
         }
         if change.live.contains(&keys::KEY_TIMELINE_LIMIT) {
             self.set_timeline_limit(config.timeline_limit);
+        }
+        if change.live.contains(&keys::KEY_USER_ACTIVITY) {
+            self.user_activity.set(config.user_activity);
+            logging::info(
+                "Applied the user activity setting",
+                &[
+                    (
+                        "setting",
+                        config.user_activity.as_config_value().to_string(),
+                    ),
+                    ("effect", self.user_activity.effect().to_string()),
+                ],
+            );
         }
         if !live_keys.is_empty() {
             logging::info(

@@ -188,6 +188,10 @@ pub mod config {
     pub const KEY_IDLE_BOOST: &str = "idleBoost";
     /// Trash group; object with the `trash::KEY_*` fields.
     pub const KEY_TRASH: &str = "trash";
+    /// Who counts as a user at the device on a host that gives no
+    /// input signal: `auto`, `always`, or `never`. See
+    /// `user_activity::*`.
+    pub const KEY_USER_ACTIVITY: &str = "userActivity";
 
     /// Keys a running daemon applies within one poll interval of the
     /// file changing, without a restart. The CLI tells the user which
@@ -201,6 +205,7 @@ pub mod config {
         KEY_RESOURCE_LIMITS,
         KEY_IDLE_BOOST,
         KEY_TRASH,
+        KEY_USER_ACTIVITY,
         // The profile set and the scope of each profile: roots,
         // provider, direction. A profile that is added, removed,
         // enabled, disabled, or renamed is started, ended, or renamed.
@@ -237,6 +242,7 @@ pub mod config {
         KEY_RESOURCE_LIMITS,
         KEY_IDLE_BOOST,
         KEY_TRASH,
+        KEY_USER_ACTIVITY,
     ];
 
     /// Default values for the config keys whose defaults are not already
@@ -499,6 +505,25 @@ pub mod sync_mode {
     pub const PUSH_ONLY: &str = "push-only";
     pub const DEFAULT: &str = TWO_WAY;
     pub const ALL: &[&str] = &[TWO_WAY, PULL_ONLY, PUSH_ONLY];
+}
+
+pub mod user_activity {
+    /// Accepted `userActivity` config values. They apply on a host that
+    /// gives no input signal: a daemon on a Mac with no window-server
+    /// session, and every Linux host until its input reading exists. A
+    /// host that reads its keyboard and pointer keeps that reading, and
+    /// Windows reads neither input nor this key yet.
+    ///
+    /// The reading of the host: a host with no desktop counts nobody
+    /// at the device, a Linux desktop counts a user.
+    pub const AUTO: &str = "auto";
+    /// A user is always at the device: sync runs at the pace of a user
+    /// at the keyboard, and idle boost stays off.
+    pub const ALWAYS: &str = "always";
+    /// Nobody is at the device: idle boost may run.
+    pub const NEVER: &str = "never";
+    pub const DEFAULT: &str = AUTO;
+    pub const ALL: &[&str] = &[AUTO, ALWAYS, NEVER];
 }
 
 /// The names every user-facing surface prints: values in `--json`
