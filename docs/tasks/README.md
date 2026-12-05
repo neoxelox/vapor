@@ -86,7 +86,7 @@ decides the order; this is the order by what a user loses.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
-  CT-12, CT-13, `macos.md` O-5, M3-20, M3-21.
+  CT-12, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-57 (status does not name a folder that is left out).
 - Left by the cloud side of that boundary (2026-11-29): `core.md`
@@ -144,7 +144,10 @@ decides the order; this is the order by what a user loses.
   installer (2026-11-30): `core.md` E-111 (a cloud root that is
   removed with everything in it can send a file of this device to the
   trash before the root counts as missing; it closes before the Mac
-  app), CT-17 (three tests that pass without the path that they name).
+  app).
+- Found by the resource-ceiling tests (2026-12-05): `core.md` E-116
+  (on an idle device, a daemon that starts under load keeps the base
+  CPU ceiling and never uses idle boost).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
@@ -321,8 +324,8 @@ under `assets/linux/`; see `assets/README.md`.
 
 Not a wave. `core.md` "Tests and tools" holds work
 that lands when its trigger comes: the Drive leg of the harness when
-the test account exists (TR-8, TR-12), fuzz and `loom` in the Tier 2
-gate (CT-9, CT-10). The standing invariants that
+the test account exists (TR-8, TR-12), fuzz targets in the Tier 2
+gate (CT-9). The standing invariants that
 every change must keep (crash and restart recovery, throttle
 discipline, a light watcher callback, echo suppression, the conflict
 policy, scope safety) are rules, not tasks: `AGENTS.md` §9.2 and §11

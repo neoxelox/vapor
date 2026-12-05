@@ -126,6 +126,15 @@ Priority scenarios:
   sync that goes on in `Light` and `Throttled`: a scan starts, a
   compacted folder is released, and the measured CPU ceiling takes
   workers away and gives them back.
+- The resource ceilings in the composed daemon
+  (`core/daemon/tests/resource_ceilings.rs`): a budget (the defaults,
+  `cpuPercent` 5, `memoryPercent` 5), a workload (an idle device, a
+  user at the device, a burst of work), idle boost on or off, and the
+  lowered value written for the daemon or in a profile. Each cell
+  checks the ceilings that hold, the throttle state, the worker caps,
+  and the cache trim, and that the work reaches the cloud with sync
+  never stopped. Which cells run and why the others repeat them:
+  `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 - Storm-scale event bursts stay bounded; compaction triggers and the
   reconcile marker takes over.
 - Reconcile is interruptible at slice boundaries and on throttle
@@ -148,6 +157,15 @@ Priority scenarios:
 - An install with no usable configuration syncs nothing and creates
   no folder.
 - Config reload mid-work does not lose in-flight intents.
+
+The provider contract suite (`core/providers/tests/provider_contract.rs`)
+runs every case against four backends: the filesystem provider, the
+same provider without extended attributes, an object-store mock with
+no tags and no ids, and a mock with ids in the shape of Google Drive.
+On a backend with ids, an id is on every entry, unique, the same in a
+listing, a lookup, and a transfer, kept by a move and an overwrite,
+and new for a name that is free again; on a backend without ids, no
+call reports one.
 
 Cloud-provider logic (Google Drive) is tested entirely offline through
 the injectable `HttpTransport` seam: `ScriptedHttpTransport` scripts
@@ -191,14 +209,17 @@ Properties that exist:
   Mode, heat, CPU load, disk pressure, network errors, a user at the
   device), the second gives a state that is at least as strict, and no
   cap that is wider.
-
-Properties still to add:
-
-- **Ignore-rule precedence**: given overlapping rules, the decision
-  is deterministic per the documented precedence.
-- **IPC handshake**: any `(app_version, daemon_version)` pair in
-  `|N - M| <= 1` succeeds; `|N - M| >= 2` fails with
-  `IncompatibleVersion`.
+- **Ignore-rule precedence**: the rules of the configuration, of a
+  `.gitignore`, and of a `.vaporignore` decide a path as one list in
+  that order, so the place a rule is written changes only its place
+  in the list; the last rule that names a path decides it, and nothing
+  under an excluded folder comes back, as in Git.
+- **IPC handshake**: the daemon serves a peer exactly when each side
+  reads the other: the peer's version is one the daemon supports, the
+  peer supports the daemon's version, and the two are at most one
+  apart. Any other peer gets one `IncompatibleVersion` frame with both
+  versions and no answer to its request. The camelCase and snake_case
+  spellings of a hello give the same result.
 
 ### Platform trait contract tests (Tier 1; macOS CI + each shipping OS)
 
@@ -269,11 +290,12 @@ abstraction (`DaemonRuntime::tick_with_inputs`) makes concurrency
 testable deterministically **without** `loom` for 90% of the interesting
 cases. Use it first.
 
-No `loom` test exists yet. The two corners where atomics and memory
-ordering matter are the candidates: `ThrottleWorkgate` permit
-allocation under contention, and the `BoundedFsEventRecorder` drop
-count under callback backpressure. They are open work
-(`docs/tasks/core.md`) and belong to Tier 2, not to a PR.
+Vapor has no `loom` test. "The `loom` task is closed with no build,
+because the two types that it names hold a `Mutex` each" (owner,
+2026-11-29; `docs/specs/2026-11-29-core-cli-round-four.md`): the
+permits of `ThrottleWorkgate` and the drop count of
+`BoundedFsEventRecorder` use no atomic, so `loom` has no memory
+ordering to explore there.
 
 ### Performance regression tests (Tier 2; release gate)
 
@@ -460,7 +482,7 @@ value", the test is not worth writing.
   test.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each
   and one soak cell with the SLO checks (`scripts/perf.sh`). Fuzz
-  targets and `loom` tests join it when they exist. A release gate (`release.yml` calls
+  targets join it when they exist. A release gate (`release.yml` calls
   it) and on demand, never a PR gate.
 - **Tier S**: `soak.yml`, a release gate (`release.yml` calls it)
   and on demand, never a PR gate. Long soak cells across modes, loads,

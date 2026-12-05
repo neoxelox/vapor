@@ -664,18 +664,16 @@ of the following:
   `MultiProfileRuntime` tick harnesses for multi-module behavior
   (local→remote / remote→local propagation, restart recovery, offline
   edits found by the startup reconcile, throttle transitions during real
-  work, storm bursts, self-write-cache suppression, multi-profile
+  work, storm bursts, the resource ceilings under each budget, workload,
+  and idle-boost setting, self-write-cache suppression, multi-profile
   isolation, config reload mid-work).
 - **Property tests** for well-defined invariants where random inputs add
   value (path normalization, scheduler superseding, throttle
   monotonicity, retry backoff monotonicity, conflict-suffix determinism,
   durable-queue FIFO, ignore-rule precedence, IPC handshake skew
-  matrix). `proptest` covers path normalization, scheduler superseding,
-  retry backoff, durable-queue FIFO, conflict-suffix determinism, and
-  throttle monotonicity
+  matrix). `proptest` covers each of them
   (`core/daemon/tests/properties.rs`), 256 cases each in Tier 1 and
-  4 000 in the release gate; explicit cases cover the rest until their
-  properties land (`docs/tasks/core.md`).
+  4 000 in the release gate.
 - **Platform-trait contract tests.** Each trait's test body runs against
   the in-memory fake and the native impl on the shipping OS. The native
   `ServiceInstaller` registers real jobs, so its body runs against the
@@ -738,8 +736,7 @@ If a test's failure mode is "I typo'd a default value", skip it.
   demand.
   The property tests at 4 000 cases each, then one bounded soak cell
   against the release profile with the SLO checks asserted on its
-  report; fuzz corpora and `loom`-backed concurrency tests as they
-  land. Not a PR gate.
+  report; fuzz corpora as they land. Not a PR gate.
 - **Tier S**: `./scripts/soak.sh` (the `tools/soak` driver), a
   release gate in `soak.yml` and on demand. Hours of seeded file churn on
   both sides of a real daemon, fault injection, and a model-checked

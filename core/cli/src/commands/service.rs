@@ -1375,14 +1375,20 @@ mod tests {
             vec!["install", "start", "stop", "start"]
         );
         assert_eq!(supervisor.operations(), vec!["install", "start"]);
+    }
 
-        // Auto-launch off: a bootstrap installs nothing, the supervisor
-        // included.
+    /// Auto-launch off with the daemon job still registered: the user
+    /// set `autoLaunch` to false by hand, so the job stayed. A
+    /// bootstrap installs and starts no daemon, and the job keeps the
+    /// supervisor that restarts it after a crash.
+    #[test]
+    fn with_auto_launch_off_a_bootstrap_starts_no_daemon_and_supervises_a_registered_job() {
         let installer = fake_installer();
+        installer.set_status_for_testing(ServiceStatus::Stopped);
         let supervisor = fake_installer();
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
         let manager = DaemonLifecycleManager::new(installer.clone(), settings);
-        install_with_supervisor(
+        let outcome = install_with_supervisor(
             ServiceCommand::Bootstrap,
             &manager,
             installer.as_ref(),
@@ -1391,8 +1397,18 @@ mod tests {
             Instant::now(),
         )
         .expect("bootstrap");
-        assert!(installer.operations().is_empty());
-        assert!(supervisor.operations().is_empty());
+        assert_eq!(
+            outcome,
+            ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Unchanged)
+        );
+        assert!(
+            installer.operations().is_empty(),
+            "{:?}",
+            installer.operations()
+        );
+        assert_eq!(installer.status().expect("status"), ServiceStatus::Stopped);
+        assert_eq!(supervisor.operations(), vec!["install", "start"]);
+        assert_eq!(supervisor.status().expect("status"), ServiceStatus::Running);
     }
 
     #[test]

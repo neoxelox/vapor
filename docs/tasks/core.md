@@ -480,6 +480,38 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
+### Found by the resource-ceiling tests (2026-12-05)
+
+- [ ] E-116 On an idle device, a daemon that starts under load keeps
+      the base CPU ceiling and never uses idle boost, for as long as its
+      own load stays over that ceiling. A daemon starts in `Light`. The
+      CPU regulator measures its room against the tier of the state the
+      daemon is in, before the controller evaluates the inputs
+      (`widest_unregulated_cap` in `core/daemon/src/lib.rs`), and the
+      Light tier has one worker to take. So an own CPU over the base
+      ceiling at the first sample makes the state `Throttled` at once.
+      The Throttled tier has no worker to take, so the state stays
+      while the own CPU stays over the ceiling, and boost engages only
+      in `Idle`. The same inputs after one idle sample give `Idle` and
+      boost at 50%. Where it holds on a real host, read from the code
+      and not measured: a device on which one worker uses more than the
+      base ceiling, such as one hashing worker on 4 cores (about 25% of
+      the device). With 8 cores or more one worker is under 15%, so the
+      state relaxes there after the dwell of 5 seconds. The failing
+      variant: in `core/daemon/tests/resource_ceilings.rs`, give
+      `Workload::Storm` its storm sample alone, with no idle sample
+      before it (own CPU 20%, system CPU 30%, 2.5 GiB of 16 GiB, idle
+      for a day, boost on at its defaults). After two minutes
+      `boost_holds_a_burst_under_its_raised_cpu_ceiling_with_no_worker_taken`
+      expects boost `active`, a CPU ceiling of 50%, `Idle`, and no
+      worker taken. It gets boost `off`, a CPU ceiling of 15%,
+      `Throttled` ("Vapor CPU load is 20%, above its ceiling of 15%"),
+      and one worker taken. Notes, not a design:
+      - The regulator could measure its room against the tier of the
+        state that the controller chooses from the same inputs.
+      - The boost gates could take a `Throttled` state whose only cause
+        is the daemon's own CPU as idle.
+
 ## Providers
 
 - [ ] P-26 An upload that is in flight when a disk is mounted over
@@ -939,16 +971,6 @@ runners. What remains before Linux ships a surface:
       IPC frame parser, JSON config loader, path normalization. Short
       corpus committed in-tree; long runs ride the Tier-2 release
       gate. Not a PR gate.
-- [ ] CT-10 Add `loom`-backed tests for `ThrottleWorkgate` permit
-      allocation under contention and `BoundedFsEventRecorder`
-      drop-count semantics. Run under the Tier-2 release gate; not a PR
-      gate. Keep the test set small: `loom` is slow.
-- [ ] CT-11 Add the properties that explicit cases cover today:
-      ignore-rule precedence and the IPC handshake skew matrix. Path
-      normalization, scheduler superseding, retry backoff, the order
-      of the durable queue, conflict copy names, and throttle
-      monotonicity have theirs, and the release gate runs all of them
-      at 4 000 cases each (`scripts/perf.sh`).
 - [ ] CT-12 A Tier 1 test of a profile that ends while the daemon
       runs with transfer workers on. The end of a runtime on its own
       thread, and a profile with the same id that waits for that end
@@ -956,16 +978,6 @@ runners. What remains before Linux ships a surface:
       Tier 1 test of the live profile set runs every provider call on
       the tick thread. Found by the review of the pull request,
       2026-11-24.
-- [ ] CT-13 Run a backend with ids through the provider contract
-      suite. The three backends of
-      `core/providers/tests/provider_contract.rs` have no ids, so the
-      suite locks only that such a backend reports none. That an id is
-      unique, stays with a moved object, and is the same in a listing,
-      a lookup, and a transfer is tested for Google Drive alone, on
-      the scripted transport. A small backend with ids in the suite
-      (or the Drive provider on that transport) would hold every later
-      backend to the same contract. Found by the review of the pull
-      request, 2026-11-26.
 - [ ] CT-15 A daemon test cannot build a Google Drive provider on the
       scripted transport. `ScriptedHttpTransport` is compiled for the
       tests of the providers crate only
@@ -992,35 +1004,6 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] CT-17 Three tests pass without the path that their names name,
-      because each starts from an in-memory installer that is not
-      installed, and `start_daemon_if_allowed` then answers
-      `NotInstalled` and starts nothing. Each one runs its path when it
-      starts from an installed job (`installed_installer()` in
-      `core/lifecycle/src/manager.rs`):
-      - `check_clears_pending_restart_bookkeeping_when_daemon_reappears`
-        (`core/lifecycle/src/manager.rs`) promises that a daemon that
-        comes back while a restart waits clears that wait. The daemon
-        never counted as started, so no restart waits
-        (`awaiting_restart` is never true), and the comments "crash 1"
-        and "crash 2" do not hold.
-      - `check_does_not_count_an_expected_stop_as_a_crash` (same file)
-        promises that a stop the user asked for counts no crash. The
-        daemon never counted as started, so the check has nothing to
-        tell from a crash.
-      - The half of
-        `an_install_registers_the_supervisor_and_replaces_a_daemon_of_another_build`
-        (`core/cli/src/commands/service.rs`) under "Auto-launch off: a
-        bootstrap installs nothing, the supervisor included" proves the
-        guard for a daemon job that is not installed, not auto-launch
-        off. With auto-launch off and the daemon job still installed, a
-        bootstrap installs and starts the supervisor.
-      Found by the review of the pull request of the contract of
-      `ServiceInstaller`, 2026-11-30; read from the code.
-- [ ] T-16 Resource-ceiling integration tests over the cross-product in
-      `docs/performance/acceptance-budgets-and-benchmark-harness.md`
-      (`{default, cpuPercent=5, memoryPercent=5}` x `{idle, active,
-      storm}` x `{boost on, boost off}` x `{global, profile-lowered}`).
 - [ ] TR-8 Google Drive mode of the harness: a `CloudSide` the harness
       performs through the provider crate, a per-run `VaporE2E-<run-id>`
       folder created and deleted by the harness, the test account's

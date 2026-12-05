@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use proptest::prelude::*;
 use vapor_daemon::event_intents::PendingIntentKind;
 use vapor_daemon::fs_events::resolve_event_path_within_watch_root;
+use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
 use vapor_daemon::retry::{RetryFailureKind, RetryPolicy};
 use vapor_daemon::scheduler::KeyedSupersedingScheduler;
 
@@ -74,6 +75,109 @@ fn throttle_inputs() -> impl Strategy<Value = vapor_shared::ThrottleInputs> {
                 }
             },
         )
+}
+
+/// One ignore rule as a person writes it: a negation or not, anchored
+/// at the root or not, one to three segments of a few names or `*`,
+/// for folders only or not. The names are few, so rules often overlap.
+fn ignore_rule() -> impl Strategy<Value = String> {
+    let segment = prop_oneof![Just("a"), Just("b"), Just("c"), Just("*")];
+    (
+        any::<bool>(),
+        any::<bool>(),
+        prop::collection::vec(segment, 1..=3),
+        any::<bool>(),
+    )
+        .prop_map(|(negated, anchored, segments, folder_only)| {
+            format!(
+                "{}{}{}{}",
+                if negated { "!" } else { "" },
+                if anchored { "/" } else { "" },
+                segments.join("/"),
+                if folder_only { "/" } else { "" },
+            )
+        })
+}
+
+/// A path under the sync root, from the names the rules use.
+fn sync_path() -> impl Strategy<Value = Vec<&'static str>> {
+    prop::collection::vec(prop_oneof![Just("a"), Just("b"), Just("c")], 1..=4)
+}
+
+/// Rules given in `vapor.json` only: no ignore file is read.
+fn filter_of(
+    root: &std::path::Path,
+    rules: &[String],
+) -> vapor_daemon::path_filter::EventPathFilter {
+    vapor_daemon::path_filter::EventPathFilter::for_watch_root(
+        root,
+        &vapor_daemon::path_filter::EventPathFilterOptions {
+            use_gitignore: false,
+            use_vaporignore: false,
+            pre_user_rules: rules.to_vec(),
+            post_user_rules: Vec::new(),
+        },
+    )
+}
+
+/// The path and every folder above it, the shortest first.
+fn path_and_folders_above(segments: &[&str]) -> Vec<PathBuf> {
+    (1..=segments.len())
+        .map(|length| segments[..length].iter().collect())
+        .collect()
+}
+
+/// A peer of the handshake: the version it speaks and the lowest one
+/// it still reads. Most peers are a few versions from the daemon, with
+/// a floor at or below their version; some are anything at all.
+fn handshake_peer() -> impl Strategy<Value = (u32, u32)> {
+    let (current, _) = vapor_ipc::daemon_supported_versions();
+    let version = prop_oneof![
+        8 => current.saturating_sub(3)..=current.saturating_add(3),
+        1 => any::<u32>(),
+    ];
+    (version, 0u32..=3, any::<u32>(), 0u8..10).prop_map(|(version, gap, wild, pick)| {
+        let floor = if pick == 0 {
+            wild
+        } else {
+            version.saturating_sub(gap)
+        };
+        (version, floor)
+    })
+}
+
+/// What the daemon does with a session that opens with `hello` and
+/// then asks for the status: whether the session ended in a refusal,
+/// and every answer it wrote.
+fn serve_hello(hello: &[u8]) -> (bool, Vec<vapor_ipc::Response>) {
+    struct Answers;
+    impl vapor_ipc::Service for Answers {
+        fn status(&self) -> vapor_ipc::StatusResponse {
+            vapor_ipc::StatusResponse::default()
+        }
+    }
+    let mut frames = Vec::new();
+    vapor_ipc::write_frame(&mut frames, hello).expect("hello frame");
+    let status = serde_json::to_vec(&vapor_ipc::Request::Call {
+        method: vapor_ipc::Method::Status,
+        profile: None,
+    })
+    .expect("status request");
+    vapor_ipc::write_frame(&mut frames, &status).expect("status frame");
+    let mut written = Vec::new();
+    let served =
+        vapor_ipc::serve_connection(&mut std::io::Cursor::new(frames), &mut written, &Answers);
+    let refused = match served {
+        Ok(()) => false,
+        Err(vapor_ipc::ServeError::HandshakeIncompatible(_)) => true,
+        Err(other) => panic!("the session ended with {other}"),
+    };
+    let mut reader = std::io::Cursor::new(written);
+    let mut answers = Vec::new();
+    while let Some(frame) = vapor_ipc::read_frame(&mut reader).expect("answer frame") {
+        answers.push(serde_json::from_slice(&frame).expect("answer"));
+    }
+    (refused, answers)
 }
 
 /// 256 cases for each property, or what `PROPTEST_CASES` says.
@@ -343,5 +447,146 @@ proptest! {
         prop_assert!(wide.allow_hashing || !narrow.allow_hashing);
         prop_assert!(wide.allow_uploads || !narrow.allow_uploads);
         prop_assert!(wide.allow_downloads || !narrow.allow_downloads);
+    }
+
+    /// Where an ignore rule is written (the rules of `vapor.json` that
+    /// come first, a `.gitignore`, a `.vaporignore`, the rules that come
+    /// last) changes nothing but its place in the order. The same rules,
+    /// cut in four parts in that order, decide every path as they do
+    /// when all of them stand in one place.
+    #[test]
+    fn where_an_ignore_rule_is_written_changes_only_its_place_in_the_order(
+        rules in prop::collection::vec(ignore_rule(), 0..10),
+        cuts in prop::collection::vec(any::<prop::sample::Index>(), 3),
+        paths in prop::collection::vec(sync_path(), 1..8),
+    ) {
+        let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut.index(rules.len() + 1)).collect();
+        cuts.sort_unstable();
+        let (first, rest) = rules.split_at(cuts[0]);
+        let (git, rest) = rest.split_at(cuts[1] - cuts[0]);
+        let (vapor, last) = rest.split_at(cuts[2] - cuts[1]);
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+        std::fs::write(root.join(".gitignore"), git.join("\n")).expect(".gitignore");
+        std::fs::write(root.join(".vaporignore"), vapor.join("\n")).expect(".vaporignore");
+        let spread = EventPathFilter::for_watch_root(
+            &root,
+            &EventPathFilterOptions {
+                use_gitignore: true,
+                use_vaporignore: true,
+                pre_user_rules: first.to_vec(),
+                post_user_rules: last.to_vec(),
+            },
+        );
+        let in_one_place = filter_of(&root, &rules);
+        for segments in &paths {
+            for path in path_and_folders_above(segments) {
+                for is_folder in [false, true] {
+                    prop_assert_eq!(
+                        spread.should_ignore_kind(&root.join(&path), is_folder),
+                        in_one_place.should_ignore_kind(&root.join(&path), is_folder),
+                        "{} (folder: {}) with {:?}, .gitignore {:?}, .vaporignore {:?}, then {:?}",
+                        path.display(), is_folder, first, git, vapor, last
+                    );
+                }
+            }
+        }
+    }
+
+    /// The last rule that names a path decides it, unless a folder
+    /// above the path is excluded. That is git's rule: the reconcile
+    /// walk never enters an excluded folder, so the watcher must not
+    /// let anything under it through either. A rule added for the path
+    /// changes nothing above it.
+    #[test]
+    fn the_last_rule_that_names_a_path_decides_it_unless_a_folder_above_it_is_excluded(
+        rules in prop::collection::vec(ignore_rule(), 0..10),
+        segments in sync_path(),
+        is_folder in any::<bool>(),
+    ) {
+        let root = PathBuf::from("/sync");
+        let path: PathBuf = segments.iter().collect();
+        let named = format!("/{}", segments.join("/"));
+        let with_last = |last: String| {
+            let mut all = rules.clone();
+            all.push(last);
+            filter_of(&root, &all)
+        };
+        let before = filter_of(&root, &rules);
+        let ignored = with_last(named.clone());
+        let included = with_last(format!("!{named}"));
+        let mut folders_above = path_and_folders_above(&segments);
+        folders_above.pop();
+        let excluded_above = folders_above
+            .iter()
+            .any(|folder| before.should_ignore_kind(&root.join(folder), true));
+
+        if excluded_above {
+            prop_assert!(
+                before.should_ignore_kind(&root.join(&path), is_folder),
+                "{} is under an excluded folder and syncs, with {:?}", path.display(), rules
+            );
+        }
+        prop_assert!(
+            ignored.should_ignore_kind(&root.join(&path), is_folder),
+            "{named} came last and {} syncs, with {:?}", path.display(), rules
+        );
+        prop_assert_eq!(
+            included.should_ignore_kind(&root.join(&path), is_folder),
+            excluded_above,
+            "!{} came last, with {:?}", named, rules
+        );
+        for folder in &folders_above {
+            for after in [&ignored, &included] {
+                prop_assert_eq!(
+                    after.should_ignore_kind(&root.join(folder), true),
+                    before.should_ignore_kind(&root.join(folder), true),
+                    "a rule for {} changed {}, with {:?}", named, folder.display(), rules
+                );
+            }
+        }
+    }
+
+    /// The daemon serves a peer exactly when each of the two reads the
+    /// version the other speaks and they are at most one version apart
+    /// (`docs/architecture/ipc-contracts.md`). Any other peer gets
+    /// `IncompatibleVersion` with both versions, so a surface can say
+    /// which side to update, and the session ends with no request
+    /// served. Builds before schema 4 spelled the keys of their hello
+    /// in snake_case, and the spelling never changes the answer.
+    #[test]
+    fn the_daemon_serves_a_peer_exactly_when_each_reads_the_other_within_one_version(
+        (version, floor) in handshake_peer(),
+    ) {
+        use vapor_ipc::{ErrorBody, Response, ResponseBody};
+        let (current, lowest) = vapor_ipc::daemon_supported_versions();
+        let compatible = version >= lowest && floor <= current && version.abs_diff(current) <= 1;
+        let camel = format!(
+            r#"{{"kind":"Hello","payload":{{"schemaVersion":{version},"supportedMinVersion":{floor},"clientId":"vapor-cli/property"}}}}"#
+        );
+        let snake = format!(
+            r#"{{"kind":"Hello","payload":{{"schema_version":{version},"supported_min_version":{floor},"client_id":"vapor-cli/property"}}}}"#
+        );
+        let (refused, answers) = serve_hello(camel.as_bytes());
+        prop_assert_eq!(
+            serve_hello(snake.as_bytes()),
+            (refused, answers.clone()),
+            "the spelling of the keys changed the answer"
+        );
+        prop_assert_eq!(refused, !compatible, "peer {} reading from {}: {:?}", version, floor, answers);
+        if compatible {
+            prop_assert!(
+                matches!(
+                    answers.as_slice(),
+                    [Response::Ok(ResponseBody::HelloAck(_)), Response::Ok(ResponseBody::Status(_))]
+                ),
+                "peer {} reading from {}: {:?}", version, floor, answers
+            );
+        } else if let [Response::Err(ErrorBody::IncompatibleVersion(refusal))] = answers.as_slice() {
+            prop_assert_eq!(refusal.peer_version, version);
+            prop_assert_eq!(refusal.local_version, current);
+        } else {
+            prop_assert!(false, "peer {} reading from {}: {:?}", version, floor, answers);
+        }
     }
 }

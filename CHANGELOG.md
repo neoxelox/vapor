@@ -101,6 +101,7 @@ in its pull request and in the documents under `docs/`.
 - CI runs only what a change touches: a change to documents runs the text checks, a change to the app of one system runs the jobs of that system, and a change to the core runs everything. `./scripts/lint.sh docs` runs the text checks alone.
 - Tier VM: checkouts that share a Mac get its two guest places in the order they asked, and a run keeps its place between scenarios. `--clean` leaves the prepared guests that another checkout needs, `--wait` sets the wait behind a manual guest, and the syncing scenario shows the idle pace.
 - Tier VM: `V28` runs the contract of the service installer against the real launchd of a guest. `./scripts/vm.sh --help` prints the usage, and an option that the harness does not know builds nothing.
+- Tier 1 tests the resource ceilings across budgets, workloads, and idle boost, runs the provider contract against a backend with ids, and adds properties for the order of ignore rules and the version check between the CLI and the daemon. Three lifecycle tests now run the paths that their names promise.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

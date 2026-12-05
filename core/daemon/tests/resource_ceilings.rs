@@ -1,0 +1,444 @@
+//! The resource ceilings in the daemon as it is composed: one profile,
+//! a budget, a workload, an idle-boost setting, and the place a lowered
+//! value is written. Each test reads what the daemon then holds to (the
+//! published ceilings, the throttle state, the worker caps, the cache
+//! trim) and checks that the work still reaches the cloud.
+//!
+//! The inputs are scripted, the clock and the idle signal are manual,
+//! and the transfers run inline, so a run is the same on every host.
+//! The local folder has no watcher: the files are written before the
+//! start and the scan of the start finds them. The cloud folder's own
+//! watcher sees only Vapor's uploads, so an event of it that comes late
+//! adds a planning pass and changes no result.
+//!
+//! Which cells of the cross-product run, and why the others repeat
+//! them: `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use vapor_daemon::clock::{Clock, ManualClock};
+use vapor_daemon::metrics::ScriptedMetricsSampler;
+use vapor_daemon::multi_runtime::MultiProfileRuntime;
+use vapor_daemon::path_filter::EventPathFilterOptions;
+use vapor_daemon::profiles::resolve_profiles;
+use vapor_daemon::resource_budget::EffectiveBudgetConfig;
+use vapor_daemon::throttle::{ThrottleCaps, idle_concurrency};
+use vapor_platform::ManualIdleNotifier;
+use vapor_shared::config::{ProfileConfig, VaporConfig};
+use vapor_shared::{ThrottleInputs, ThrottleState};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const DEVICE_MEMORY: u64 = 16 * GIB;
+const PROFILE: &str = "only";
+const TICK: Duration = Duration::from_secs(6);
+/// Two minutes: past the 30 s ramp of idle boost, and past the one
+/// worker a sample that the CPU regulator takes from an 8-wide tier.
+const SETTLE_TICKS: usize = 20;
+const CONVERGE_TICKS: usize = 400;
+
+#[derive(Clone, Copy, Debug)]
+enum Budget {
+    Default,
+    Cpu5,
+    Memory5,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Workload {
+    /// Nobody at the device for a day; the daemon uses 2% of the CPU
+    /// and 1 GiB, which is under the default memory share (10%) and
+    /// over a share of 5%.
+    Idle,
+    /// The user types: a lasting condition.
+    Active,
+    /// A burst of queued work that comes to an idle device: after one
+    /// idle sample, the daemon's own CPU (20%) and memory (2.5 GiB) are
+    /// over both base ceilings, while the rest of the device stays
+    /// quiet. The idle sample is there because a daemon starts in
+    /// `Light`: a burst at the very first sample is a start under load,
+    /// which the CPU regulator meets with the narrow tier of that
+    /// state, and not a burst on an idle device.
+    Storm,
+}
+
+/// Where the lowered value is written: for the whole daemon, or in the
+/// one profile's override.
+#[derive(Clone, Copy, Debug)]
+enum Written {
+    Global,
+    Profile,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    budget: Budget,
+    workload: Workload,
+    boost: bool,
+    written: Written,
+}
+
+impl Cell {
+    fn global(budget: Budget, workload: Workload, boost: bool) -> Self {
+        Self {
+            budget,
+            workload,
+            boost,
+            written: Written::Global,
+        }
+    }
+
+    /// The samples in order; the last one holds from then on.
+    fn inputs(self) -> Vec<ThrottleInputs> {
+        let sample = |user_active, system_cpu, own_cpu, resident| ThrottleInputs {
+            user_active,
+            system_cpu_load_percent: system_cpu,
+            vapor_cpu_load_percent: own_cpu,
+            vapor_memory_bytes: Some(resident),
+            device_memory_bytes: Some(DEVICE_MEMORY),
+            ..ThrottleInputs::default()
+        };
+        let idle = sample(false, 10, 2, GIB);
+        match self.workload {
+            Workload::Idle => vec![idle],
+            Workload::Active => vec![sample(true, 10, 2, GIB)],
+            Workload::Storm => vec![idle, sample(false, 30, 20, 5 * GIB / 2)],
+        }
+    }
+
+    fn idle_for(self) -> Duration {
+        match self.workload {
+            Workload::Active => Duration::ZERO,
+            Workload::Idle | Workload::Storm => Duration::from_secs(86_400),
+        }
+    }
+
+    fn file_count(self) -> usize {
+        match self.workload {
+            Workload::Storm => 120,
+            Workload::Idle | Workload::Active => 4,
+        }
+    }
+
+    fn config(self, local: &Path, cloud: &Path) -> VaporConfig {
+        let mut config = VaporConfig::default();
+        let mut profile = serde_json::json!({
+            "id": PROFILE,
+            "provider": "filesystem",
+            "localRoot": local,
+            "cloudRoot": cloud,
+        });
+        match self.written {
+            Written::Global => {
+                match self.budget {
+                    Budget::Default => {}
+                    Budget::Cpu5 => config.resource_limits.cpu_percent = 5,
+                    Budget::Memory5 => config.resource_limits.memory_percent = 5,
+                }
+                config.idle_boost.enabled = self.boost;
+            }
+            Written::Profile => {
+                match self.budget {
+                    Budget::Default => {}
+                    Budget::Cpu5 => {
+                        profile["resourceLimits"] = serde_json::json!({"cpuPercent": 5})
+                    }
+                    Budget::Memory5 => {
+                        profile["resourceLimits"] = serde_json::json!({"memoryPercent": 5});
+                    }
+                }
+                if !self.boost {
+                    profile["idleBoost"] = serde_json::json!({"enabled": false});
+                }
+            }
+        }
+        let profile: ProfileConfig = serde_json::from_value(profile).expect("profile");
+        config.profiles = vec![profile];
+        config
+    }
+}
+
+/// What the daemon holds to once the workload has run for a while.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    state: ThrottleState,
+    reason: String,
+    caps: ThrottleCaps,
+    cpu_percent: u8,
+    memory_percent: u8,
+    bandwidth_percent: u8,
+    boost: String,
+    workers_taken: usize,
+    caches_trimmed: bool,
+}
+
+struct Daemon {
+    _temp: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    multi: MultiProfileRuntime,
+    local: PathBuf,
+    cloud: PathBuf,
+    files: Vec<PathBuf>,
+    timeline_capacity: usize,
+    cell: Cell,
+}
+
+impl Daemon {
+    fn start(cell: Cell) -> Self {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let local = temp.path().join("local");
+        let cloud = temp.path().join("cloud");
+        std::fs::create_dir_all(&local).expect("local root");
+        std::fs::create_dir_all(&cloud).expect("cloud root");
+        let files: Vec<PathBuf> = (0..cell.file_count())
+            .map(|index| PathBuf::from(format!("work/file-{index:03}.txt")))
+            .collect();
+        std::fs::create_dir_all(local.join("work")).expect("work folder");
+        for file in &files {
+            std::fs::write(
+                local.join(file),
+                format!("the content of {}", file.display()),
+            )
+            .expect("seed file");
+        }
+
+        let config = cell.config(&local, &cloud);
+        let clock = Arc::new(ManualClock::at_now());
+        let mut multi = MultiProfileRuntime::start_with_state_root(
+            resolve_profiles(&config),
+            EventPathFilterOptions::from_config(&config),
+            Arc::new(ScriptedMetricsSampler::new(cell.inputs())),
+            clock.clone(),
+            "ceilings",
+            false,
+            Some(temp.path().join("state")),
+            EffectiveBudgetConfig::resolve(&config),
+        )
+        .expect("daemon");
+        multi.set_idle_notifier(Arc::new(ManualIdleNotifier::new(cell.idle_for())));
+        let timeline_capacity = multi.timeline().max_entries();
+        Self {
+            _temp: temp,
+            clock,
+            multi,
+            local,
+            cloud,
+            files,
+            timeline_capacity,
+            cell,
+        }
+    }
+
+    /// One tick. In no state, at no moment, does the daemon stop: a
+    /// ceiling and a lasting condition slow sync down, and only
+    /// critical thermal pressure, which no cell has, suspends it.
+    fn tick(&mut self) {
+        self.clock.advance(TICK);
+        self.clock.advance_system(TICK);
+        self.multi.tick_all(self.clock.now_system());
+        let cell = self.cell;
+        let runtime = self.multi.runtime_for(PROFILE).expect("profile");
+        let state = runtime.app().snapshot().throttle_state;
+        let caps = runtime.app().workgate_snapshot().caps;
+        assert_ne!(state, ThrottleState::Suspended, "{cell:?}");
+        assert!(
+            caps.allow_uploads
+                && caps.allow_downloads
+                && caps.allow_hashing
+                && caps.allow_reconcile
+                && caps.upload_concurrency >= 1
+                && caps.download_concurrency >= 1
+                && caps.planner_workers >= 1,
+            "{cell:?}: sync stopped: {caps:?}"
+        );
+    }
+
+    fn settle(&mut self) -> Held {
+        for _ in 0..SETTLE_TICKS {
+            self.tick();
+        }
+        let caches_trimmed = self.multi.timeline().max_entries() < self.timeline_capacity;
+        let runtime = self.multi.runtime_for(PROFILE).expect("profile");
+        let resources = runtime.resources_status().expect("ceilings are published");
+        let snapshot = runtime.app().snapshot();
+        Held {
+            state: snapshot.throttle_state,
+            reason: snapshot.throttle_reason.clone(),
+            caps: runtime.app().workgate_snapshot().caps,
+            cpu_percent: resources.cpu.limit_percent,
+            memory_percent: resources.memory.limit_percent,
+            bandwidth_percent: resources.bandwidth.limit_percent,
+            boost: resources.idle_boost.state,
+            workers_taken: runtime.app().cpu_regulation_steps(),
+            caches_trimmed,
+        }
+    }
+
+    /// Ticks under the same workload until every file is in the cloud
+    /// with its content.
+    fn converge(&mut self) {
+        for _ in 0..CONVERGE_TICKS {
+            if self
+                .files
+                .iter()
+                .all(|file| self.cloud.join(file).is_file())
+            {
+                break;
+            }
+            self.tick();
+        }
+        for file in &self.files {
+            assert_eq!(
+                std::fs::read(self.cloud.join(file)).ok(),
+                std::fs::read(self.local.join(file)).ok(),
+                "{:?}: {} did not reach the cloud",
+                self.cell,
+                file.display()
+            );
+        }
+    }
+}
+
+/// Settles a cell, checks that its work converges, and gives what the
+/// daemon held to.
+fn run(cell: Cell) -> Held {
+    let mut daemon = Daemon::start(cell);
+    let held = daemon.settle();
+    daemon.converge();
+    held
+}
+
+fn base_ceilings(held: &Held) -> (u8, u8, u8) {
+    (
+        held.cpu_percent,
+        held.memory_percent,
+        held.bandwidth_percent,
+    )
+}
+
+#[test]
+fn on_an_idle_device_boost_raises_every_ceiling_and_widens_the_idle_tier() {
+    let held = run(Cell::global(Budget::Default, Workload::Idle, true));
+    assert_eq!(held.boost, "active", "{held:?}");
+    assert_eq!(base_ceilings(&held), (50, 20, 80), "{held:?}");
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert!(held.caps.planner_workers > idle_concurrency(), "{held:?}");
+    assert!(
+        held.caps.upload_concurrency > idle_concurrency(),
+        "{held:?}"
+    );
+    assert!(!held.caches_trimmed, "{held:?}");
+}
+
+#[test]
+fn with_boost_off_an_idle_device_keeps_the_base_ceilings_and_the_idle_tier() {
+    let held = run(Cell::global(Budget::Default, Workload::Idle, false));
+    assert_eq!(held.boost, "off", "{held:?}");
+    assert_eq!(base_ceilings(&held), (15, 10, 25), "{held:?}");
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert_eq!(held.caps.planner_workers, idle_concurrency(), "{held:?}");
+    assert_eq!(held.caps.upload_concurrency, idle_concurrency(), "{held:?}");
+    assert_eq!(held.workers_taken, 0, "{held:?}");
+    assert!(!held.caches_trimmed, "{held:?}");
+}
+
+#[test]
+fn a_user_at_the_device_slows_sync_to_the_throttled_tier_and_keeps_boost_off() {
+    let held = run(Cell::global(Budget::Default, Workload::Active, true));
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
+    assert!(held.reason.contains("user activity"), "{held:?}");
+    assert_eq!(held.boost, "off", "{held:?}");
+    assert_eq!(base_ceilings(&held), (15, 10, 25), "{held:?}");
+    assert!(
+        held.caps.upload_concurrency < idle_concurrency(),
+        "{held:?}"
+    );
+    assert!(held.caps.planner_workers < idle_concurrency(), "{held:?}");
+}
+
+#[test]
+fn boost_holds_a_burst_under_its_raised_cpu_ceiling_with_no_worker_taken() {
+    let held = run(Cell::global(Budget::Default, Workload::Storm, true));
+    assert_eq!(held.boost, "active", "{held:?}");
+    assert_eq!(held.cpu_percent, 50, "{held:?}");
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert_eq!(held.workers_taken, 0, "{held:?}");
+    assert!(held.caps.planner_workers > idle_concurrency(), "{held:?}");
+    // Early in the ramp the memory was over the share of that moment.
+    // The boosted share is not twice the resident size, so the trim
+    // holds.
+    assert!(held.caches_trimmed, "{held:?}");
+}
+
+#[test]
+fn without_boost_a_burst_over_its_cpu_ceiling_loses_workers_then_is_throttled_never_stopped() {
+    let held = run(Cell::global(Budget::Default, Workload::Storm, false));
+    assert_eq!(held.boost, "off", "{held:?}");
+    assert_eq!(base_ceilings(&held), (15, 10, 25), "{held:?}");
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
+    assert!(held.reason.contains("above its ceiling of 15%"), "{held:?}");
+    assert!(held.workers_taken > 0, "{held:?}");
+    assert!(
+        held.caps.upload_concurrency < idle_concurrency(),
+        "{held:?}"
+    );
+    assert!(held.caches_trimmed, "{held:?}");
+}
+
+#[test]
+fn a_cpu_ceiling_of_five_narrows_the_idle_tier_without_a_throttle() {
+    let held = run(Cell::global(Budget::Cpu5, Workload::Idle, false));
+    assert_eq!(base_ceilings(&held), (5, 10, 25), "{held:?}");
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert!(held.caps.planner_workers < idle_concurrency(), "{held:?}");
+    assert!(
+        held.caps.upload_concurrency < idle_concurrency(),
+        "{held:?}"
+    );
+    assert_eq!(held.workers_taken, 0, "{held:?}");
+}
+
+#[test]
+fn a_cpu_ceiling_of_five_is_the_one_a_burst_is_throttled_at() {
+    let held = run(Cell::global(Budget::Cpu5, Workload::Storm, false));
+    assert_eq!(held.cpu_percent, 5, "{held:?}");
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
+    assert!(held.reason.contains("above its ceiling of 5%"), "{held:?}");
+}
+
+#[test]
+fn a_memory_ceiling_of_five_trims_the_caches_at_a_size_the_default_keeps_and_throttles_nothing() {
+    let held = run(Cell::global(Budget::Memory5, Workload::Idle, false));
+    assert_eq!(base_ceilings(&held), (15, 5, 25), "{held:?}");
+    assert!(held.caches_trimmed, "{held:?}");
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert_eq!(held.caps.upload_concurrency, idle_concurrency(), "{held:?}");
+}
+
+#[test]
+fn boost_raises_the_memory_ceiling_and_the_trimmed_caches_come_back() {
+    let held = run(Cell::global(Budget::Memory5, Workload::Idle, true));
+    assert_eq!(held.boost, "active", "{held:?}");
+    assert_eq!(held.memory_percent, 20, "{held:?}");
+    assert!(!held.caches_trimmed, "{held:?}");
+}
+
+/// A profile only lowers, into one budget for the daemon: a value
+/// lowered in the profile holds as the same value written for the
+/// daemon does, in the cells where that value changes what is held.
+#[test]
+fn a_value_lowered_in_a_profile_holds_as_if_it_were_written_for_the_daemon() {
+    for (budget, boost) in [
+        (Budget::Cpu5, false),
+        (Budget::Memory5, false),
+        (Budget::Default, false),
+    ] {
+        let global = Cell::global(budget, Workload::Idle, boost);
+        let in_profile = Cell {
+            written: Written::Profile,
+            ..global
+        };
+        assert_eq!(run(in_profile), run(global), "{in_profile:?}");
+    }
+}
