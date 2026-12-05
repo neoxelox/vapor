@@ -126,13 +126,13 @@ impl VolumeBoundary {
     /// volume, and then no path counts as outside: the root identity
     /// check is what answers for a root that is away.
     pub fn look(&self) -> VolumeLook<'_> {
+        // Through a symbolic link: a root that is a link to a folder is
+        // that folder.
+        let root = std::fs::metadata(&self.root).ok();
         VolumeLook {
             boundary: self,
-            // Through a symbolic link: a root that is a link to a
-            // folder is that folder.
-            root_volume: std::fs::metadata(&self.root)
-                .ok()
-                .and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
+            root_read: root.is_some(),
+            root_volume: root.and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
         }
     }
 }
@@ -140,6 +140,8 @@ impl VolumeBoundary {
 /// One reading of the root's volume ([`VolumeBoundary::look`]).
 pub struct VolumeLook<'a> {
     boundary: &'a VolumeBoundary,
+    root_read: bool,
+    /// `None` also on a host that gives no volume of a file.
     root_volume: Option<VolumeId>,
 }
 
@@ -154,10 +156,10 @@ pub enum DiskSide {
 }
 
 impl VolumeLook<'_> {
-    /// Whether the volume of the root was read. Without it no path
-    /// counts as outside.
-    pub fn knows_the_root(&self) -> bool {
-        self.root_volume.is_some()
+    /// Whether the root could be read. A root that cannot be read has
+    /// no known volume, and then no path counts as outside.
+    pub fn read_the_root(&self) -> bool {
+        self.root_read
     }
 
     /// Whether the entry at `path`, whose metadata is in hand, is on

@@ -4380,10 +4380,10 @@ impl DaemonRuntime {
                 "look-at-disks",
                 move || {
                     let look = volumes.look();
-                    // With no volume for the root, every folder would
+                    // With a root that cannot be read, every folder would
                     // look as if its disk left: the root check answers
                     // for a root that is away.
-                    if !look.knows_the_root() {
+                    if !look.read_the_root() {
                         return DiskLook {
                             sides: Vec::new(),
                             mounted: None,
