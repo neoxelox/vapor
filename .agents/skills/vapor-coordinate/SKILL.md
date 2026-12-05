@@ -101,8 +101,8 @@ usage left, a provider error), the worker's own subagents review, as
 reviewed. In two cases the family that reviewed also wrote a part of
 the change: the other family could not review, or you moved the worker
 to the family of its reviewer. The PR cell of the stage then says
-`review by the same family`, so that the owner knows it before the
-merge.
+`review by the same family`, so that the owner knows it before a
+merge, or reads it in the message that names the merge.
 
 ## Setup (once per project)
 
@@ -146,6 +146,8 @@ normal file tools. It holds:
   the stage closes, owned files, "after", the model family that the
   worker started on, and the reviewer that you gave it;
 - the owner's approval of the plan, word for word, with its date;
+- a merge permission of the owner, word for word, with its date and
+  the ID of the thread that got it;
 - the contracts list and the decisions so far;
 - the open owner items.
 
@@ -365,12 +367,14 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   other provider instance.
 - After you open the PR, call watch_pull_request with until:"merged". On a conflict,
   or when the coordinator says that main moved, repeat vapor-pr step 2 (the rebase)
-  and push one time. On red checks, fix them. Report "ready" only when vapor-pr
+  and push one time. When the coordinator merges the PRs itself, it calls each worker
+  for its last rebase: if main moved and your PR is ready in every other way, report
+  "ready except the last rebase" and wait for the call. On red checks, fix them. Report "ready" only when vapor-pr
   step 7 holds: no conflict, the branch holds the latest main, nine green checks,
   every review finding fixed or declined, every human comment answered.
 - Before you report "ready", write your **final report** as a message in your own
-  thread, in Simplified Technical English. The owner reads it before merging, with
-  no other context. Sections:
+  thread, in Simplified Technical English. The owner, or the coordinator before a
+  merge, reads it with no other context. Sections:
   1. **Asked:** the task, in 2 or 3 lines.
   2. **Changed:** what you built or fixed, in plain words, then the main files.
   3. **Decisions:** each choice you made that the brief did not fix, and why.
@@ -477,7 +481,10 @@ worker's claim is not evidence. Check it.
   2. Tell each worker with an open PR that `main` moved, in one
      message. The ruleset wants a branch that holds the latest `main`,
      so the worker rebases and pushes one time. A worker with no PR
-     yet rebases when it opens one.
+     yet rebases when it opens one. When you merge the PRs yourself,
+     each worker still gets the message, but only the worker of the
+     next PR in the merge order rebases now. The others rebase at
+     their call.
   3. Start the stages that the merge unblocks.
 - **Lessons.** When a worker makes a mistake that a rule could prevent
   (for example, it runs a test against `~/.vapor`), add the rule to
@@ -500,35 +507,43 @@ worker's claim is not evidence. Check it.
    - **Conflict or red checks:** send the worker back.
    - **Stopped on a usage limit:** see "No usage left".
    - **Merged:** mark the stage done, settle the thread, and do the
-     three steps of "After a merge".
+     three steps of "After a merge". If you merged it yourself, the
+     three steps are done: only settle the thread.
 3. Update the status file.
 4. End the turn with an owner message or an internal line (below).
 
 ## Merge with the owner's permission
 
-Only the coordinator can merge, and only with the owner's permission
-(`AGENTS.md` §10). It has the context of the whole project and manages
-the other agents, so the decision that a PR is ready is its own. A
-worker never merges.
+Only the coordinator can merge, only a PR of its own project, and only
+with the owner's permission (`AGENTS.md` §10). It has the context of
+the whole project and manages the other agents, so the decision that a
+PR is ready is its own. A worker never merges.
 
 By default you do not merge: a ready PR shows as **Ready to merge**,
 and the owner merges it. You can ask the owner for the permission, in
 one Decide card for the permission, never in a card for each PR. A
 permission that the owner gives holds for the rest of the session, or
-until the owner tells you to stop. A new session asks again. Write the
-owner's words and the date in the status file.
+until the owner tells you to stop (owner, 2026-12-05). The session is
+this coordinator thread, also after its context was summarized. A new
+thread asks again, a thread that takes the project over included.
+Write the owner's words, the date, and the ID of this thread in the
+status file.
 
 With the permission:
 
 1. Merge only a PR that passed your own check ("Ready" above).
-2. Read the PR on GitHub at the moment of the merge: open, no
-   conflict, the latest `main` (`behindBy` 0), nine green checks, no
-   open review thread, no human comment without an answer, and no
-   changes requested.
+2. Read the PR on GitHub at the moment of the merge
+   (`pull_request_read` with `include:["checks","threads","comments"]`):
+   open, no conflict, the latest `main` (`behindBy` 0), nine green
+   checks, no open review thread, no human comment without an answer,
+   and no changes requested.
 3. Merge as a squash, with the head that you read:
    `pull_request_merge({number, repository, method:"squash",
-   expectedHeadSha})`. Never merge with a check that is red or still
-   runs, or with a branch that is behind `main`.
+   expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
+   a check that is red or still runs, or with a branch that is behind
+   `main`. The merge goes through the admin bypass, so GitHub does not
+   stop a merge that the ruleset would refuse: your check is the only
+   gate.
 4. Merge one PR at a time. Each merge puts the other PRs behind
    `main`, so call the next worker for its last rebase only after the
    merge. Then each PR is rebased one time. A worker that is ready
@@ -597,8 +612,9 @@ a fault.
 - **Heading:** ID, verb, and the action or question. Verbs: Decide (a
   choice), Do (a physical or account action), Answer (a fact that only
   the owner has).
-- **Never a card for a merge.** A PR that is ready to merge appears
-  only in the Status table, as **Ready to merge**.
+- **Never a card for the merge of a PR.** A PR that is ready to merge
+  appears only in the Status table, as **Ready to merge**. The one
+  card about merges is the ask for the merge permission.
 - **Stage:** linked to the worker thread, with one line on what the
   stage does.
 - **What happened:** the facts that the owner needs, in plain words.
@@ -691,6 +707,8 @@ or a new thread to continue a project:
 1. Do Setup steps 1 to 5. Keep the open worker threads. Do not
    restart them. If `~/.coordinator/<KEY>.md` exists, read it first.
 2. Write the status file with every stage: merged, open, and planned.
+   A merge permission in the file belongs to the thread that got it.
+   Do not merge until the owner gives the permission to this thread.
 3. Read each open worker thread with `t3_thread_configure({threadId,
    environmentId})`: it gives the instance, the model, and the
    options. Send no message to a thread on an instance that is not a

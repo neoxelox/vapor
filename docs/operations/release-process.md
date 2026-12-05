@@ -235,9 +235,10 @@ one it gates.
      (`docs/development/vm-verification.md`), and a missing leg fails
      the gate here too.
    - If the gate finds a bug, stop the release. Fix it in a pull
-     request, merge it, update `main`, and run the gate again. No fix
-     is committed on `main` directly: the release push carries the
-     release-prep commit and its tag, nothing else.
+     request. When that pull request is merged, update `main` and run
+     the gate again. No fix is committed on `main` directly: the
+     release push carries the release-prep commit and its tag, nothing
+     else.
    - Confirm only `CHANGELOG.md` remains dirty before release preparation.
    - Optionally run local package rehearsal: `./scripts/build.sh package`.
 

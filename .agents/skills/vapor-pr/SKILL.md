@@ -31,8 +31,8 @@ on main", "is it ready"), after confirming the earlier ones still hold.
 - When a push is rejected, fetch the branch and read what is there.
   The owner may have pushed. Integrate it; never overwrite it.
 - Never merge. The owner merges, or the coordinator of the project
-  with the owner's permission (`AGENTS.md` §10). The repository allows
-  squash merges only.
+  with the owner's permission (`AGENTS.md` §10; owner, 2026-12-05).
+  The repository allows squash merges only.
 - Never weaken a test, loosen an assertion, or add a suppression to
   make an incorrect implementation pass. A command passed only when
   you ran it and saw the result.
