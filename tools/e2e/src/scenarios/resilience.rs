@@ -202,7 +202,12 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S150",
             name: "scan-goes-on-past-a-cloud-folder",
             proves: "a cloud folder that cannot be listed (mode 000) is set aside: the scan of the start syncs the changes in the other folders, nothing in the folder changes, the log names it one time, `vapor status` names it with the reason, and it syncs again once it can be listed",
-            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::PosixMode,
+            ],
             expect: Expect::Pass,
             run: scan_goes_on_past_a_cloud_folder,
         },
@@ -1680,7 +1685,7 @@ impl Drop for LockedFolder {
     }
 }
 
-const SET_ASIDE_WARNING: &str = "Cannot list a cloud folder";
+const SET_ASIDE_LINE: &str = "Cannot list a cloud folder";
 
 fn scan_goes_on_past_a_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
@@ -1720,8 +1725,6 @@ fn scan_goes_on_past_a_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         ctx.settle(CONVERGE_TIMEOUT)?;
         return Ok(());
     }
-    ctx.allow_warning(SET_ASIDE_WARNING);
-
     ctx.start_daemon()?;
     ctx.wait_same_content(
         &other_local.join("down.txt"),
@@ -1750,13 +1753,15 @@ fn scan_goes_on_past_a_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         locked_local.join("kept.txt").is_file() && locked_local.join("here.txt").is_file(),
         "a file on this device under the folder that cannot be listed changed"
     );
-    let warnings = fs::read_to_string(home.daemon_log())?
+    // A folder that cannot be read may be read later: the line is
+    // INFO, and the run allows no warning.
+    let lines = fs::read_to_string(home.daemon_log())?
         .lines()
-        .filter(|line| line.contains(SET_ASIDE_WARNING))
+        .filter(|line| line.contains(SET_ASIDE_LINE))
         .count();
     ensure!(
-        warnings == 1,
-        "the log names the folder {warnings} times, not one time"
+        lines == 1,
+        "the log names the folder {lines} times, not one time"
     );
 
     // The folder can be listed again: a scan syncs it.

@@ -920,6 +920,38 @@ impl DurableStateDb {
         Ok(changed > 0)
     }
 
+    /// Starts the count of tries of a leased intent again, waits
+    /// included: its work went on since the last failure.
+    pub fn restart_try_count(&mut self, id: i64) -> Result<bool, StateDbError> {
+        let changed = self.connection.execute(
+            "UPDATE queue_intents SET attempt_count = 0, wait_count = 0
+             WHERE id = ?1 AND state = ?2",
+            params![id, STATE_LEASED],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Makes the pending intents of `kind` at `path`, and not under it,
+    /// due now.
+    pub fn make_due_now(
+        &mut self,
+        path: &Path,
+        kind: PendingIntentKind,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        let now_ms = system_time_to_millis(now)?;
+        Ok(self.connection.execute(
+            "UPDATE queue_intents SET available_at_ms = ?1
+             WHERE path_text = ?2 AND kind = ?3 AND state = ?4 AND available_at_ms > ?1",
+            params![
+                now_ms,
+                path_to_text(path)?,
+                intent_kind_label(kind),
+                STATE_PENDING
+            ],
+        )?)
+    }
+
     /// Makes every retry at `path` or under it due now: the user gave
     /// an answer about that path, and the work it stopped goes on.
     pub fn wake_retries_under(

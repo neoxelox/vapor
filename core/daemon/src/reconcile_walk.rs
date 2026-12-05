@@ -52,11 +52,17 @@ use crate::volumes::DiskSide;
 pub enum WalkError {
     Provider(ProviderError),
     StateDb(StateDbError),
-    /// The walk stopped at a listing that failed for the provider, not
-    /// for its folder: a rate limit, or a second network fault in a
-    /// row. The folder goes back in the queue of the walk, and the walk
-    /// goes on from there after a wait.
-    Stopped(ProviderError),
+}
+
+/// The walk stopped at a listing that failed for the provider, not for
+/// its folder. The folder, and the folders whose listings were on their
+/// way, go back in the queue of the walk, and the walk goes on from
+/// there after a wait.
+#[derive(Debug)]
+pub struct WalkStop {
+    pub error: ProviderError,
+    /// The walk compared a folder since it started or last stopped.
+    pub after_progress: bool,
 }
 
 impl From<StateDbError> for WalkError {
@@ -181,6 +187,10 @@ pub struct ReconcileWalker {
     /// second one in a row stops the walk: the device is likely
     /// offline, and every folder would be set aside.
     transient_failure_before: bool,
+    /// Why the last step ended, when the walk stopped for the provider.
+    stop: Option<WalkStop>,
+    /// The walk compared a folder since it started or last stopped.
+    compared_since_stop: bool,
     /// Folders that hold an ignore file whose rules are not in force
     /// yet. They were not compared: with the old rules, a file that the
     /// new ones hide would upload. A reload was asked for, and the
@@ -236,6 +246,8 @@ impl ReconcileWalker {
             unreadable_dirs: Vec::new(),
             unlisted_dirs: Vec::new(),
             transient_failure_before: false,
+            stop: None,
+            compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
             other_volume_dirs: Vec::new(),
             volumes: crate::volumes::VolumeBoundary::new(scope_root),
@@ -377,6 +389,11 @@ impl ReconcileWalker {
 
     pub fn take_unlisted_dirs(&mut self) -> Vec<(PathBuf, ProviderError)> {
         std::mem::take(&mut self.unlisted_dirs)
+    }
+
+    /// The stop of the last step, taken once.
+    pub fn take_stop(&mut self) -> Option<WalkStop> {
+        self.stop.take()
     }
 
     /// The folders this walk left out so far because a disk keeps them
@@ -973,7 +990,9 @@ impl ReconcileWalker {
                     listing
                 }
                 Err(error) => {
-                    self.set_aside_or_stop(directory, error)?;
+                    if self.set_aside_or_stop(directory, error)? {
+                        return Ok(false);
+                    }
                     if !should_continue() {
                         break;
                     }
@@ -1015,6 +1034,7 @@ impl ReconcileWalker {
                 now,
             )?;
             self.stats.directories_compared += 1;
+            self.compared_since_stop = true;
             if !self.set_aside_found.is_empty() {
                 let found = std::mem::take(&mut self.set_aside_found);
                 self.pending_set_aside = Some(ProviderCall::start(mode, "set-aside", move || {
@@ -1037,20 +1057,21 @@ impl ReconcileWalker {
     /// folder (no permission, a folder the provider refuses) sets the
     /// folder aside, and the walk goes on with the others. A fault of
     /// the provider stops the walk, which keeps its place: a rate limit,
-    /// and a second network fault in a row. The count of network faults
-    /// starts again after a stop, so the walk passes each folder at its
-    /// second visit. The folder that the walk is about cannot be set
-    /// aside: the walk ends with its error.
+    /// a second network fault in a row, and a store of secrets that is
+    /// locked. The count of network faults starts again after a stop, so
+    /// the walk passes each folder at its second visit. The folder that
+    /// the walk is about cannot be set aside: the walk ends with its
+    /// error. Returns whether the walk stopped.
     fn set_aside_or_stop(
         &mut self,
         directory: PathBuf,
         error: ProviderError,
-    ) -> Result<(), WalkError> {
+    ) -> Result<bool, WalkError> {
         let stops = match error.kind {
             ProviderErrorKind::Authentication | ProviderErrorKind::CloudRootUnavailable => {
                 return Err(WalkError::Provider(error));
             }
-            ProviderErrorKind::RateLimited { .. } => true,
+            ProviderErrorKind::RateLimited { .. } | ProviderErrorKind::StoreUnavailable => true,
             ProviderErrorKind::Transient => {
                 std::mem::replace(&mut self.transient_failure_before, true)
             }
@@ -1064,11 +1085,24 @@ impl ReconcileWalker {
         }
         if stops {
             self.transient_failure_before = false;
+            // A listing that was on its way when the walk stopped is
+            // taken again when the walk goes on: its answer is old by
+            // then, and a failure in it says nothing about that moment.
+            for pending in std::mem::take(&mut self.pending_enumerations)
+                .into_iter()
+                .rev()
+            {
+                self.pending_dirs.push_front(pending.directory);
+            }
             self.pending_dirs.push_front(directory);
-            return Err(WalkError::Stopped(error));
+            self.stop = Some(WalkStop {
+                error,
+                after_progress: std::mem::replace(&mut self.compared_since_stop, false),
+            });
+            return Ok(true);
         }
         self.unlisted_dirs.push((directory, error));
-        Ok(())
+        Ok(false)
     }
 
     /// Asks for the listings of the next folders of the walk, up to the
@@ -2859,14 +2893,15 @@ mod tests {
         }
     }
 
-    /// Steps `walker` to its end, or to the first error.
+    /// Steps `walker` until the walk ends (`None`), stops for the
+    /// provider, or fails.
     fn walk_to_a_stop(
         fixture: &mut Fixture,
         walker: &mut ReconcileWalker,
         mode: SyncMode,
-    ) -> Result<(), WalkError> {
+    ) -> Result<Option<WalkStop>, WalkError> {
         for _ in 0..64 {
-            if walker.process(
+            let done = walker.process(
                 fixture.provider.clone(),
                 &ProviderCallMode::Inline,
                 mode,
@@ -2874,11 +2909,21 @@ mod tests {
                 8,
                 ts(0),
                 &|| true,
-            )? {
-                return Ok(());
+            )?;
+            if let Some(stop) = walker.take_stop() {
+                assert!(!done, "a walk that stopped is not done");
+                return Ok(Some(stop));
+            }
+            if done {
+                return Ok(None);
             }
         }
         panic!("the walk does not end");
+    }
+
+    fn walk_to_the_end(fixture: &mut Fixture, walker: &mut ReconcileWalker, mode: SyncMode) {
+        let end = walk_to_a_stop(fixture, walker, mode);
+        assert!(matches!(end, Ok(None)), "the walk ends: {end:?}");
     }
 
     fn whole_scope_walker(fixture: &Fixture) -> ReconcileWalker {
@@ -2945,7 +2990,7 @@ mod tests {
         );
 
         let mut walker = whole_scope_walker(&fixture);
-        walk_to_a_stop(&mut fixture, &mut walker, mode).expect("the walk goes on and ends");
+        walk_to_the_end(&mut fixture, &mut walker, mode);
         assert_eq!(
             unlisted_folders(&mut walker),
             vec![stuck.clone()],
@@ -2975,7 +3020,7 @@ mod tests {
         // The listing works again: the folder is compared.
         failing.heal("stuck");
         let mut walker = whole_scope_walker(&fixture);
-        walk_to_a_stop(&mut fixture, &mut walker, mode).expect("the walk ends");
+        walk_to_the_end(&mut fixture, &mut walker, mode);
         assert!(unlisted_folders(&mut walker).is_empty(), "{mode:?}");
         assert!(
             fixture
@@ -3014,7 +3059,7 @@ mod tests {
         let mut walker = whole_scope_walker(&fixture);
         let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
         assert!(
-            matches!(stop, Err(WalkError::Stopped(_))),
+            matches!(stop, Ok(Some(_))),
             "a second fault in a row is the provider's: {stop:?}"
         );
         assert_eq!(
@@ -3025,7 +3070,7 @@ mod tests {
 
         // After the stop the count starts again: the walk passes the
         // folder that stopped it at its second visit, and goes on.
-        walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay).expect("the walk ends");
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
         assert_eq!(
             unlisted_folders(&mut walker),
             vec![fixture.local_root.join("b")]
@@ -3081,19 +3126,127 @@ mod tests {
 
         let mut walker = whole_scope_walker(&fixture);
         let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
-        assert!(matches!(stop, Err(WalkError::Stopped(_))), "{stop:?}");
+        assert!(matches!(stop, Ok(Some(_))), "{stop:?}");
         assert!(
             unlisted_folders(&mut walker).is_empty(),
             "nothing is set aside"
         );
 
         failing.heal("a");
-        walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay).expect("the walk ends");
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
         assert_eq!(
             fixture.queued_kinds(),
             vec![(first, PendingIntentKind::Download)],
             "the folder that the limit stopped is listed again"
         );
+    }
+
+    #[test]
+    fn a_locked_store_of_secrets_stops_the_walk_at_once_and_it_goes_on_from_there() {
+        let mut fixture = Fixture::new();
+        let first = folder_with_a_cloud_file(&fixture, "a");
+        let last = folder_with_a_cloud_file(&fixture, "b");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::new(
+                ProviderErrorKind::StoreUnavailable,
+                "the store of secrets is locked",
+            ),
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert!(
+            matches!(&stop, Ok(Some(stop)) if stop.error.kind == ProviderErrorKind::StoreUnavailable),
+            "{stop:?}"
+        );
+        assert!(
+            unlisted_folders(&mut walker).is_empty(),
+            "nothing is set aside"
+        );
+        assert!(fixture.queued_kinds().is_empty(), "b is not walked yet");
+
+        failing.heal("a");
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![
+                (first, PendingIntentKind::Download),
+                (last, PendingIntentKind::Download)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_listings_on_their_way_when_the_walk_stops_are_asked_again_when_it_goes_on() {
+        let mut fixture = Fixture::new();
+        let folders = ["a", "b", "c", "d", "e"];
+        for folder in folders {
+            folder_with_a_cloud_file(&fixture, folder);
+        }
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::rate_limited(
+                Some(std::time::Duration::from_secs(30)),
+                "Drive rate limit exceeded (429)",
+            ),
+        );
+        let mode = ProviderCallMode::Threaded { waker: None };
+        let mut walker = whole_scope_walker(&fixture);
+        walker.set_listings_in_flight(4);
+        let step = |walker: &mut ReconcileWalker, fixture: &mut Fixture| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &mode,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+        // Bounded by iteration count: each loop ends as soon as the
+        // threads deliver.
+        let mut stopped = false;
+        for _ in 0..1_000_000 {
+            let done = step(&mut walker, &mut fixture);
+            stopped = walker.take_stop().is_some();
+            if stopped || done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(stopped, "the walk stops at the rate limit");
+
+        // While the walk waits, the cloud changes in the folders whose
+        // listings were on their way when it stopped.
+        for folder in &folders[1..] {
+            std::fs::write(fixture.cloud_root.join(folder).join("late.txt"), b"late")
+                .expect("seed");
+        }
+        failing.heal("a");
+        let mut done = false;
+        for _ in 0..1_000_000 {
+            done = step(&mut walker, &mut fixture);
+            assert!(walker.take_stop().is_none());
+            if done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(done);
+        let queued = fixture.queued_kinds();
+        for folder in &folders[1..] {
+            let late = fixture.local_root.join(folder).join("late.txt");
+            assert!(
+                queued.contains(&(late, PendingIntentKind::Download)),
+                "{folder} is listed after the wait: {queued:?}"
+            );
+        }
     }
 
     #[test]
@@ -3159,8 +3312,8 @@ mod tests {
             .map(|request| format!("{} {}", request.method, request.url))
             .collect();
         assert!(
-            matches!(&stop, Err(WalkError::Stopped(error))
-                if matches!(error.kind, ProviderErrorKind::RateLimited { .. })),
+            matches!(&stop, Ok(Some(stop))
+                if matches!(stop.error.kind, ProviderErrorKind::RateLimited { .. })),
             "{stop:?}; requests: {requests:#?}"
         );
         let unlisted = walker.take_unlisted_dirs();
