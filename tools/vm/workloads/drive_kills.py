@@ -3,7 +3,7 @@
 daemon is killed, and no save of that device may become a copy named
 after it.
 
-  drive_kills.py [--files N] [--saves S] [--kills K] [--gap SECONDS] [--quiet S]
+  drive_kills.py [--files N] [--saves S] [--kills K] [--deletes D] [--gap SECONDS] [--quiet S]
 
 The device is the folder of profile `default` (~/VaporDrive). It saves
 N files in turn, S saves in all, with a pause of up to --gap seconds
@@ -12,6 +12,8 @@ saves. The supervisor starts a new daemon (after a pause of its
 crash-loop guard, the run acknowledges the pause as a user does), and
 the saves go on while no daemon runs and in the seconds after the start: a kill after an upload
 reached Drive and before the daemon recorded it is the case under test.
+After D of the kills, the file just saved is deleted at once, while no
+daemon runs, and saved no more: it must stay deleted on both sides.
 
 The folder of profile `second` (~/VaporDrive2) on the same Drive folder
 writes nothing. It shows what the cloud holds. At the end, for each
@@ -84,6 +86,7 @@ def main():
     ap.add_argument("--files", type=int, default=21)
     ap.add_argument("--saves", type=int, default=370)
     ap.add_argument("--kills", type=int, default=15)
+    ap.add_argument("--deletes", type=int, default=5, help="kills after which the file just saved is deleted")
     ap.add_argument("--gap", type=float, default=3.0, help="the longest pause between two saves, in seconds")
     ap.add_argument("--quiet", type=int, default=60, help="seconds with nothing to do before the folders are judged")
     ap.add_argument("--seed", type=int, default=None)
@@ -105,17 +108,25 @@ def main():
         sys.exit(f"drive_kills: the {a.files} first files did not reach the other folder")
 
     kill_at = set(rng.sample(range(1, a.saves), min(a.kills, a.saves - 1)))
+    delete_at = set(rng.sample(sorted(kill_at), min(a.deletes, len(kill_at), a.files - 1)))
     last = {name: 0 for name in names}
+    deleted = []
     kills = 0
     for number in range(1, a.saves + 1):
-        name = names[number % len(names)]
+        live = [name for name in names if name not in deleted]
+        name = live[number % len(live)]
         save(os.path.join(A, sub, name), name, number)
         last[name] = number
         # A kill that finds no daemon (the supervisor is starting the
         # next one) waits for it, so every planned kill happens.
         if number in kill_at and wait_for_a_daemon() and kill_the_daemon():
             kills += 1
-            print(json.dumps({"kill": kills, "after_save": number, "file": name}), flush=True)
+            line = {"kill": kills, "after_save": number, "file": name}
+            if number in delete_at:
+                os.remove(os.path.join(A, sub, name))
+                deleted.append(name)
+                line["deleted"] = True
+            print(json.dumps(line), flush=True)
         time.sleep(rng.uniform(0.0, a.gap))
 
     if not wait_for_a_daemon():
@@ -124,7 +135,7 @@ def main():
     # while: a copy of a version, when one is made, comes after the file.
     equal = wait_settled(sub, a.quiet, timeout=1800)
 
-    copies, replaced, other_copies, wrong = [], [], [], []
+    copies, replaced, other_copies, wrong, back = [], [], [], [], []
     held = {}
     for root, side in ((A, "device"), (B, "cloud")):
         for entry in sorted(os.listdir(os.path.join(root, sub))):
@@ -136,14 +147,20 @@ def main():
                 # One device writes here: a copy under any other name
                 # is as wrong as one named after it.
                 other_copies.append(f"{side}: {entry}")
+        for name in deleted:
+            if os.path.lexists(os.path.join(root, sub, name)):
+                back.append(f"{side}: {name}")
         for name in names:
+            if name in deleted:
+                continue
             content = (r(os.path.join(root, sub, name)) or b"").decode(errors="replace").strip()
             held[(side, name)] = content
             if content != f"{name}: save {last[name]:06d}":
                 wrong.append({"side": side, "file": name, "holds": content, "last_save": last[name]})
 
+    kept = [name for name in names if name not in deleted]
     holds_the_last = {
-        side: sum(1 for name in names if held[(side, name)] == f"{name}: save {last[name]:06d}")
+        side: sum(1 for name in kept if held[(side, name)] == f"{name}: save {last[name]:06d}")
         for side in ("device", "cloud")
     }
     report = {
@@ -156,7 +173,9 @@ def main():
         "copies_named_after_the_device": len(copies),
         "replaced_copies": len(replaced),
         "other_copies": len(other_copies),
-        "the_name_holds_the_last_save": {side: f"{count} of {a.files}" for side, count in holds_the_last.items()},
+        "deleted_after_a_kill": len(deleted),
+        "deleted_files_back": len(back),
+        "the_name_holds_the_last_save": {side: f"{count} of {len(kept)}" for side, count in holds_the_last.items()},
         "both_folders_equal": equal,
     }
     print("total:", json.dumps(report), flush=True)
@@ -164,10 +183,12 @@ def main():
         print("COPY", item, flush=True)
     for item in wrong:
         print("NOT THE LAST SAVE", json.dumps(item), flush=True)
+    for item in back:
+        print("DELETED AND BACK", item, flush=True)
     if kills < len(kill_at):
         print(f"FEWER KILLS: {kills} of {len(kill_at)}", flush=True)
     print("log:", json.dumps(vt.logscan(start_ms), ensure_ascii=False)[:2500], flush=True)
-    failed = copies or replaced or other_copies or wrong or not equal or kills < len(kill_at)
+    failed = copies or replaced or other_copies or wrong or back or not equal or kills < len(kill_at)
     sys.exit(1 if failed else 0)
 
 
