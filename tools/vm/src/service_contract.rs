@@ -289,13 +289,16 @@ impl ServiceHost for NativeHost {
         let definition = installer.plist_path();
         #[cfg(target_os = "linux")]
         let definition = installer.unit_path();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            fs::remove_file(definition)
+                .map_err(|error| format!("cannot remove {}: {error}", definition.display()))
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let definition: &Path = {
+        {
             let _ = installer;
-            return Err("this system has no service manager for the contract".to_string());
-        };
-        fs::remove_file(definition)
-            .map_err(|error| format!("cannot remove {}: {error}", definition.display()))
+            Err("this system has no service manager for the contract".to_string())
+        }
     }
 
     fn patience(&self) -> Duration {

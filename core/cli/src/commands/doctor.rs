@@ -32,7 +32,7 @@
 //! `{"checks": [...], "worstStatus": "..."}`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use vapor_shared::constants;
@@ -157,7 +157,7 @@ pub fn run() -> DoctorReport {
                 }
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
-                    None
+                    None::<Vec<(String, String)>>
                 }
             }
             .as_deref(),
@@ -709,6 +709,7 @@ fn check_throttle_inputs(override_value: Option<String>) -> DoctorCheck {
 
 #[cfg(target_os = "macos")]
 fn check_macos_launch_agent_plist(reached: &Result<(), String>) -> DoctorCheck {
+    use std::path::PathBuf;
     let name = constants::doctor::CHECK_LAUNCH_AGENT.to_string();
     if let Err(reason) = reached {
         return DoctorCheck {
@@ -748,6 +749,7 @@ fn check_macos_launch_agent_plist(reached: &Result<(), String>) -> DoctorCheck {
 /// The systemd user unit `vapor service install` writes on Linux.
 #[cfg(target_os = "linux")]
 fn check_linux_systemd_unit(reached: &Result<(), String>) -> DoctorCheck {
+    use std::path::PathBuf;
     let name = constants::doctor::CHECK_SYSTEMD_UNIT.to_string();
     if let Err(reason) = reached {
         return DoctorCheck {
@@ -852,6 +854,7 @@ fn is_writable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     fn load(contents: serde_json::Value) -> (TempDir, vapor_shared::config::VaporConfigLoadResult) {

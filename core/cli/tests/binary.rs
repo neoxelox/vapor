@@ -449,13 +449,17 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
             ("service", "off"),
         ]
     );
-    let service = &report["steps"][2]["detail"];
-    assert!(
-        service
-            .as_str()
-            .is_some_and(|detail| detail.contains("the service manager was not reached: HOME is")),
-        "{report}"
-    );
+    // Only macOS and Linux have a service manager to reach.
+    let reaches = cfg!(any(target_os = "macos", target_os = "linux"));
+    if reaches {
+        let service = &report["steps"][2]["detail"];
+        assert!(
+            service.as_str().is_some_and(
+                |detail| detail.contains("the service manager was not reached: HOME is")
+            ),
+            "{report}"
+        );
+    }
     assert_eq!(report["profiles"][0]["id"], "default");
     assert!(report.get("daemon").is_none(), "no daemon runs: {report}");
     assert!(!local.exists(), "init creates no folder");
@@ -468,7 +472,7 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
     assert!(text.starts_with("Vapor is initialized.\n"), "{text}");
     assert!(text.contains("daemon: not running"), "{text}");
     assert!(
-        text.contains("the service manager was not reached"),
+        !reaches || text.contains("the service manager was not reached"),
         "{text}"
     );
     assert_eq!(
@@ -501,19 +505,6 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
     assert_eq!(waiting.status.code(), Some(1), "{}", stderr(&waiting));
     let report = json(&waiting);
     assert_eq!(report["initialized"], false, "{report}");
-    let service = report["steps"]
-        .as_array()
-        .expect("steps")
-        .iter()
-        .find(|step| step["step"] == "service")
-        .unwrap_or_else(|| panic!("no service step: {report}"));
-    assert_eq!(service["state"], "off", "{report}");
-    assert!(
-        service["detail"]
-            .as_str()
-            .is_some_and(|detail| detail.contains("was not reached")),
-        "{report}"
-    );
     let sign_in = report["steps"]
         .as_array()
         .expect("steps")
@@ -521,9 +512,25 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
         .find(|step| step["step"] == "sign-in")
         .unwrap_or_else(|| panic!("no sign-in step: {report}"));
     match sign_in["state"].as_str() {
-        // The host has a secret store: the profile is written, and the
-        // sign-in waits for a person.
-        Some("waits") => assert_eq!(report["profiles"][0]["provider"], "gdrive", "{report}"),
+        // The host has a secret store: the profile is written, the
+        // sign-in waits for a person, and the steps go on to the
+        // service, which this home does not reach.
+        Some("waits") => {
+            assert_eq!(report["profiles"][0]["provider"], "gdrive", "{report}");
+            let service = report["steps"]
+                .as_array()
+                .expect("steps")
+                .iter()
+                .find(|step| step["step"] == "service")
+                .unwrap_or_else(|| panic!("no service step: {report}"));
+            assert_eq!(service["state"], "off", "{report}");
+            assert!(
+                service["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("was not reached")),
+                "{report}"
+            );
+        }
         // The host has none (a bare Linux runner, Windows): a sign-in
         // would be gone when the command ends, so the step fails with
         // that reason and nothing is written.
