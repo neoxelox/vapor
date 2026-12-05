@@ -113,6 +113,16 @@ pub fn scenarios() -> Vec<Scenario> {
             run: push_only_sends_only_what_differs,
         },
         Scenario {
+            id: "S127",
+            name: "push-only-counts-no-revert-for-what-it-does-not-send",
+            proves: "a push-only first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "a push-only scan counts a revert for each upload that it queues, and the upload then sends nothing for a file whose bytes the cloud holds",
+            ),
+            run: push_only_counts_no_revert_for_what_it_does_not_send,
+        },
+        Scenario {
             id: "S30",
             name: "two-profiles-isolated",
             proves: "two profiles in one daemon sync their own roots with their own durable state and never cross",
@@ -741,6 +751,36 @@ fn push_only_sends_only_what_differs(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         inode_of(&home.cloud.join("a.txt"))? == inodes[0],
         "a save of the same bytes must send nothing"
+    );
+    Ok(())
+}
+
+fn push_only_counts_no_revert_for_what_it_does_not_send(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    let same = ["a.txt", "b.txt", "notes/c.txt"];
+    for name in same {
+        let body = format!("the same {name} on both sides\n");
+        write_file(&home.local.join(name), &body)?;
+        write_file(&home.cloud.join(name), &body)?;
+    }
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "push-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let db = ctx.db();
+    ctx.wait_until(CONVERGE_TIMEOUT, "a row for each file", || {
+        db.sync_index_count().unwrap_or(0) >= same.len() as i64
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let status = ctx
+        .cli()
+        .status()
+        .ok_or_else(|| Failure::new("status did not answer"))?;
+    ensure!(
+        status.mirror.reverts == 0,
+        "the mirror sent nothing, and status counts {} reverts",
+        status.mirror.reverts
     );
     Ok(())
 }

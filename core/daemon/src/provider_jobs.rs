@@ -154,6 +154,13 @@ pub(crate) enum ProbeHash {
     IfDivergedFrom {
         index_op_id: String,
     },
+    /// The same for the comparison of a mirror, where an object with no
+    /// tag has the tag of a row that recorded none: a file that the
+    /// cloud held before the mirror reached it keeps no tag of this
+    /// device, and its hash is read once, not at every look.
+    IfMirrorDivergedFrom {
+        index_op_id: String,
+    },
 }
 
 pub(crate) struct ProbeRequest {
@@ -810,6 +817,12 @@ fn run_probe(
         ProbeHash::IfDivergedFrom { index_op_id } => match &stat {
             Some(Ok(Some(entry))) => {
                 entry.op_id.as_deref() != Some(index_op_id.as_str()) && entry.content_hash.is_none()
+            }
+            _ => false,
+        },
+        ProbeHash::IfMirrorDivergedFrom { index_op_id } => match &stat {
+            Some(Ok(Some(entry))) => {
+                entry.op_id.as_deref().unwrap_or("") != index_op_id && entry.content_hash.is_none()
             }
             _ => false,
         },

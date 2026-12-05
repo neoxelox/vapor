@@ -194,19 +194,12 @@ goes over it, and a `push-only` mirror sends only what the cloud does
 not hold (`docs/architecture/data-flow.md` §Conflict handling). What
 the change found and did not build:
 
-- Reads and counts that cost or say too much: `core.md` E-94 (the hash
-  of an untagged cloud object is read at every look), E-95 (a mirror
-  revert is counted for an upload that sends nothing).
-- The Drive check of a write with no record: `core.md` P-39 (the
-  record of an upload could tell the write of another program from the
-  write of this device).
-- Two installs with one device id: `core.md` E-96 (a copied
-  `~/.vapor` mixes up what still trusts the id).
-- One writer that still gets a copy: `core.md` E-97 (a new file, a
-  renamed folder, a file changed while it was sent, a commit inside
-  the tick of its record).
-- A case of the provider contract suite: `core.md` CT-14 (the tag of
-  an upload lands with its content).
+- A count that says too much: `core.md` E-95 (a mirror revert is
+  counted for an upload that sends nothing).
+- One writer that still gets a copy, or a file that comes back:
+  `core.md` E-97 (a commit inside the tick of its record, a deletion
+  after an upload with no recorded outcome), P-46 (a file changed
+  after its hash was read).
 
 ### Wave 9: macOS app UX
 

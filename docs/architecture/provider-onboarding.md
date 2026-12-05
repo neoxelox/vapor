@@ -112,8 +112,11 @@ upload sent only when the object carries that op-id and holds that hash
 (`data-flow.md` §Conflict handling). So a tag without its content is
 harmless: a tag that lands in a step of its own, before or after the
 content, and a tag that a program kept while it wrote other bytes,
-come with another hash, and prove nothing. The provider treats the
-op-id as opaque text and stores it whole.
+come with another hash, and prove nothing. The contract suite checks
+that a reader sees the old tag with the old content between the steps
+of an upload and after an aborted one, and the new tag with the new
+content after a completed one. The provider treats the op-id as opaque
+text and stores it whole.
 
 ## Onboarding checklist
 

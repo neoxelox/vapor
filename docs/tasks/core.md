@@ -453,79 +453,43 @@ save that follows an upload with no recorded outcome goes over it
 mirror sends only what the cloud does not hold. What that change found
 and did not build:
 
-- [ ] E-94 Read the hash of an untagged cloud object once, not at
-      every look. The probe of the upload planner reads the hash of an
-      object whose tag is not the one of the index row
-      (`provider_jobs.rs`), and an object with no tag never equals a
-      row that recorded "no tag". On the `filesystem` provider, a file
-      whose cloud object no Vapor wrote (a program in the cloud
-      folder, a first sync onto a folder that holds the file) is so
-      read again at each upload until an upload of this device tags
-      it, and in `push-only` a file that the cloud holds already is
-      never tagged. Google Drive reports the hash in its listing and
-      makes no request for it. Found while the mirror comparison was
-      built, 2026-11-29.
 - [ ] E-95 Count a mirror revert when the mirror changes the cloud. A
       scan in `push-only` counts a revert for each upload that it
       queues, and `vapor status` reports the count. The upload now
       sends nothing for a file whose bytes the cloud holds, so a first
       sync onto a folder with the same files counts each file as a
       revert. The executor knows when an upload replaced other bytes;
-      the count could come from there. Found while the mirror
-      comparison was built, 2026-11-29.
-- [ ] E-96 Give each install its own device id. The device id comes
-      from `vapor.json` and is never derived again, so a `~/.vapor`
-      that a migration copied to another Mac gives two installs one
-      id, and the same profile ids. What still trusts the id then
-      mixes the two up: the echo check of the changes feed and the
-      check of the provider take an op-id of the other install for
-      their own, and the conflict copies of both are named the same.
-      The record of each upload belongs to one install, so a save goes
-      over an upload of the other install only when that upload was on
-      its way while the folder was copied. To close it: keep an
-      id of the machine (from the platform layer) next to `deviceId`,
-      and derive a new device id when the two differ. Found by the
-      review of the pull request, 2026-11-29.
-- [ ] E-97 Prove an unrecorded upload in the cases that still give
-      one writer a conflict copy. The engine records each `two-way`
-      upload before it goes out, and a save that follows an upload
-      whose outcome a stop left unrecorded goes over it. One writer
-      still gets a copy named after its device in these cases: the
-      first upload of a new file (the proof needs an index row, to
-      tell a stale record by its time); a path whose folder got
-      another name before the next start (the record stays under the
-      old path, and a rekey of index rows does not move it); a file
-      that changed while its upload read it (the record holds the
-      hash that the planner read); and a small file on a disk whose
-      commit landed inside the tick that wrote its record, with a stop
-      in that moment. No data is lost in any of them.
-      - The window of the last case: the record is durable at the end
-        of the tick that dispatched the upload, and a commit on a disk
-        can land before that. A kill run on the `filesystem` provider
-        (12 small files, 600 saves, 60 kills, two runs) had 120 kills:
-        none fell between a commit and the end of its record's tick,
-        and one fell between a commit and its outcome (the record
-        proved it). On Google Drive a commit lasts longer than a tick.
-        To close it, the runtime sends the upload jobs of a tick right
-        after it commits the tick.
-      - One case goes the other way: two uploads of one path both land
-        with no recorded outcome, and the object of the first one comes
-        back later with its tag (a restore). Both are newer than the
-        index row, so the record proves the restored object, and the
-        newest save goes over it. That takes two lost outcomes and a
-        restore.
-      - Records that a rekey of index rows (a folder renamed while an
-        upload had no outcome) or a removal of rows outside the
-        executor leaves behind stay in `state_entries` until the next
-        outcome of their path, one small entry each. They prove
-        nothing false: the row is newer or gone, and a folder that gets
-        its old name back finds its own upload under the old path.
+      the count could come from there. The e2e scenario S127 asserts
+      it and fails: `KNOWN-GAP S127: the mirror sent nothing, and
+      status counts 3 reverts`. Found while the mirror comparison was
+      built, 2026-11-29.
+- [ ] E-97 Close the two cases in which an upload whose outcome a stop
+      left unrecorded still costs one writer something. The engine
+      records each `two-way` upload before it goes out, and a save
+      that follows such an upload goes over it. No data is lost in
+      either case. A file that changed while its upload read it is
+      P-46.
+      - A small file on a disk whose commit landed inside the tick
+        that wrote its record, with a stop in that moment, gets a
+        conflict copy. The record is durable at the end of the tick
+        that dispatched the upload, and a commit on a disk can land
+        before that. A kill run on the `filesystem` provider (12 small
+        files, 600 saves, 60 kills, two runs) had 120 kills: none fell
+        between a commit and the end of its record's tick, and one
+        fell between a commit and its outcome (the record proved it).
+        On Google Drive a commit lasts longer than a tick. To close
+        it, the runtime sends the upload jobs of a tick right after it
+        commits the tick.
       - A deletion does not read the record. When the user deletes the
         file after such an upload, the cloud object is not the one the
         index row recorded, so the planner of the deletion refuses it
         and queues a download: the file comes back to the device, and
-        the next deletion goes through. Found by the review of the
-        pull request, 2026-11-30.
+        the next deletion goes through. An executor test that deletes
+        the file after a lost upload fails today (`the file stays
+        deleted on the device`). A deletion on the evidence of the
+        record changes the rule of `AGENTS.md` §4 that a deletion
+        rests on the sync index only, so it waits for the owner.
+        Found by the review of the pull request, 2026-11-30.
 
       Found by the review of the pull request, 2026-11-29.
 
@@ -726,7 +690,10 @@ and did not build:
         this device, and finds a replaced version only in the 50
         seconds before that content. In both cases a version that the
         lost write replaced unseen is only in the version history of
-        the file in Google Drive.
+        the file in Google Drive. The record of the upload, with the
+        hash that it sent, could tell the content of that program from
+        the write of this device and give the check the version to
+        look for.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the
@@ -817,20 +784,24 @@ and did not build:
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
-- [ ] P-39 Use the record of an upload for the check of a write with
-      no record of its outcome. Since 2026-11-29 the engine records
-      the op-id and the content hash of each `two-way` upload before
-      it goes out, so it can tell when the object holds other content
-      under that op-id: a program that keeps the tag (the Drive
-      website) wrote after the upload. The engine still tells the
-      provider about such content as the write of this device
-      (`note_unrecorded_write`), and the check then takes the newer
-      content for that write (P-12, the first point that is still
-      open). With the record, the engine could say that the content
-      is another writer's and give the provider the hash of the
-      upload, so the check looks for the version that the upload
-      wrote. Found while the proof of an own write was built,
-      2026-11-29.
+- [ ] P-46 Commit only the bytes that the planner hashed. The engine
+      records the hash that the planner read for each `two-way`
+      upload, and the proof of an upload whose outcome a stop left
+      unrecorded needs the cloud object to hold those bytes. A
+      provider sends the file as it is when the upload reads it. A
+      file that changes after the hash lands other bytes: the
+      `filesystem` provider commits what it read, and Google Drive
+      lands a mix of two versions and reports the MD5 of that mix. A
+      check of the size and the time during the upload does not see a
+      change made before the upload began. The record then proves
+      nothing, and one writer gets a conflict copy after a stop. To
+      close it, `UploadRequest` carries the planned hash, and no
+      provider commits other bytes: the upload fails as one to try
+      again, and the next plan reads the file again. An executor test
+      that writes the file between the hash and the upload, and loses
+      the answer of that upload, fails today (`one writer gets no
+      copy`). Found by the review of the pull request, 2026-11-30.
+
 ## Platform layer
 
 - [ ] C3-11 Remaining throttle inputs. macOS: a disk-pressure source
@@ -999,17 +970,6 @@ runners. What remains before Linux ships a surface:
       Tier 1 test of the live profile set runs every provider call on
       the tick thread. Found by the review of the pull request,
       2026-11-24.
-- [ ] CT-14 Lock in the provider contract suite that a provider writes
-      the tag of an upload with its content. The engine takes a cloud
-      object for an upload of this install whose outcome it did not
-      record when the object carries the recorded op-id and holds the
-      recorded hash (`docs/architecture/provider-onboarding.md`). A
-      provider that writes the tag in a step of its own, after the
-      content or before it, makes a moment in which the two disagree.
-      The hash makes that moment harmless, and no case of
-      `core/providers/tests/provider_contract.rs` shows that the tag
-      and the content land together. Found while the proof of an own
-      write was built, 2026-11-29.
 - [ ] CT-15 A daemon test cannot build a Google Drive provider on the
       scripted transport. `ScriptedHttpTransport` is compiled for the
       tests of the providers crate only
