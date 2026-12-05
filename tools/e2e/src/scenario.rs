@@ -293,6 +293,20 @@ impl Ctx {
         Ok(home)
     }
 
+    /// Provisions the home whose `VAPOR_DIR` is deeper than the Unix
+    /// socket-address budget ([`Sandbox::deep_home`]), with its store.
+    pub fn new_deep_home(&mut self) -> Result<Home, Failure> {
+        let home = self.sandbox.deep_home()?;
+        ensure!(
+            !self.homes.contains_key(&home.label),
+            "home label {:?} already used in this scenario",
+            home.label
+        );
+        let home = self.with_a_store(home)?;
+        self.homes.insert(home.label.clone(), home.clone());
+        Ok(home)
+    }
+
     pub fn register_home(&mut self, home: Home) {
         self.homes.insert(home.label.clone(), home);
     }

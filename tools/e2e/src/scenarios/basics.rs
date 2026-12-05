@@ -742,8 +742,7 @@ fn log_hygiene(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn socket_relocation(ctx: &mut Ctx) -> Result<(), Failure> {
-    let deep = ctx.sandbox.deep_home()?;
-    ctx.register_home(deep.clone());
+    let deep = ctx.new_deep_home()?;
     ctx.configure_scope(&deep)?;
     ensure!(
         deep.socket_path().as_os_str().len() > 104,
