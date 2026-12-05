@@ -241,6 +241,9 @@ pub struct MultiProfileRuntime {
     composer: SlotComposer,
     watchers_enabled: bool,
     last_missing_root_check_inst: Option<Instant>,
+    /// Workers that make the local root of a parked profile for its
+    /// `recreate` answer. Every read and write of the marker runs there.
+    parked_recreates: Vec<ParkedRecreate>,
     /// Provider I/O runs on worker threads; a profile composed later
     /// gets the same.
     transfer_workers: bool,
@@ -499,6 +502,7 @@ impl MultiProfileRuntime {
             composer,
             watchers_enabled: start_watchers,
             last_missing_root_check_inst: None,
+            parked_recreates: Vec::new(),
             transfer_workers: false,
             paused_by_user: false,
             paused_profiles: std::collections::BTreeSet::new(),
@@ -513,8 +517,10 @@ impl MultiProfileRuntime {
 
     /// Composes again every profile parked on a missing local root
     /// whose folder is back, or whose `root-missing` decision was
-    /// answered `recreate`. On the root-check cadence.
+    /// answered `recreate`. On the root-check cadence; what a worker
+    /// made lands on any tick.
     fn retry_missing_roots_if_due(&mut self, now: SystemTime) {
+        self.harvest_parked_recreates(now);
         if !self.slots.iter().any(|slot| slot.missing_root.is_some()) {
             return;
         }
@@ -533,14 +539,18 @@ impl MultiProfileRuntime {
                 continue;
             };
             let profile = self.slots[index].profile.clone();
-            // `recreate` answered: the re-created folder becomes the
-            // root, with a fresh marker and a merge that deletes
-            // nothing.
-            let recreate = match self.recreate_local_root(&profile.id, &root, now) {
-                Ok(recreated) => recreated,
+            if self
+                .parked_recreates
+                .iter()
+                .any(|recreate| recreate.profile_id == profile.id)
+            {
+                continue;
+            }
+            let answer = match self.recreate_answer(&profile, &root, now) {
+                Ok(answer) => answer,
                 Err(error) => {
                     logging::warning(
-                        "Could not re-create the local root; trying again later",
+                        "Could not read the answer about the local root; trying again later",
                         &[
                             ("profile_id", profile.id.clone()),
                             ("path", root.display().to_string()),
@@ -550,56 +560,167 @@ impl MultiProfileRuntime {
                     continue;
                 }
             };
-            if !recreate && !root.is_dir() {
+            // A folder that is there now was not made by the answer: the
+            // profile is composed, and its first look at the folder
+            // settles the answer.
+            if root.is_dir() {
+                self.compose_parked_again(index, &root, false, now);
                 continue;
             }
-            logging::info(
-                "Local root is back; composing the profile again",
+            // `recreate` answered: a worker makes the folder and gives it
+            // a fresh marker, and the tick that harvests it records the
+            // new root with a merge that deletes nothing.
+            if let Some(decision_id) = answer {
+                let mode = if self.transfer_workers {
+                    crate::provider_jobs::ProviderCallMode::Threaded {
+                        waker: Some(self.tick_waker.clone()),
+                    }
+                } else {
+                    crate::provider_jobs::ProviderCallMode::Inline
+                };
+                let device_id = self.composer.device_id.clone();
+                let made = root.clone();
+                let call = crate::provider_jobs::ProviderCall::start(
+                    &mode,
+                    "recreate-local-root",
+                    move || {
+                        crate::root_identity::look_at_local_root(
+                            &made,
+                            crate::root_identity::LocalRootTask::Answer { recreate: true },
+                            &device_id,
+                            now,
+                        )
+                    },
+                );
+                self.parked_recreates.push(ParkedRecreate {
+                    profile_id: profile.id.clone(),
+                    root,
+                    decision_id,
+                    call,
+                });
+            }
+        }
+        self.harvest_parked_recreates(now);
+    }
+
+    /// Records the folder that a worker made for a `recreate` answer,
+    /// and composes the profile on it.
+    fn harvest_parked_recreates(&mut self, now: SystemTime) {
+        use crate::root_identity::LocalRootLook;
+        let mut index = 0;
+        while index < self.parked_recreates.len() {
+            let Some(result) = self.parked_recreates[index].call.take() else {
+                index += 1;
+                continue;
+            };
+            let recreate = self.parked_recreates.remove(index);
+            let Some(slot_index) = self.slots.iter().position(|slot| {
+                slot.profile.id == recreate.profile_id
+                    && slot.missing_root.as_deref() == Some(recreate.root.as_path())
+            }) else {
+                continue;
+            };
+            let look = result.unwrap_or_else(|panic| LocalRootLook::Present(Err(panic)));
+            let failed = match look {
+                // The mode changed while the worker made the folder: an
+                // empty folder is no source of truth for this mode. The
+                // profile's first look at it asks.
+                LocalRootLook::Adopted(_)
+                    if !crate::root_identity::offers_recreate(
+                        crate::root_identity::RootSide::Local,
+                        self.slots[slot_index].profile.scope.sync_mode,
+                    ) =>
+                {
+                    self.compose_parked_again(slot_index, &recreate.root, false, now);
+                    continue;
+                }
+                LocalRootLook::Adopted(adopted) => {
+                    let sync_mode = self.slots[slot_index].profile.scope.sync_mode;
+                    match self.record_parked_recreate(&recreate, &adopted, sync_mode, now) {
+                        Ok(()) => {
+                            self.compose_parked_again(slot_index, &recreate.root, true, now);
+                            continue;
+                        }
+                        Err(error) => error,
+                    }
+                }
+                // Another folder came in the meantime: the profile's first
+                // look at it asks.
+                LocalRootLook::Present(Ok(_)) => {
+                    self.compose_parked_again(slot_index, &recreate.root, false, now);
+                    continue;
+                }
+                LocalRootLook::Present(Err(error)) | LocalRootLook::CannotMake(error) => error,
+                LocalRootLook::Missing => "the folder is not there".to_string(),
+            };
+            logging::warning(
+                "Could not re-create the local root; trying again later",
                 &[
-                    ("profile_id", profile.id.clone()),
-                    ("path", root.display().to_string()),
-                    ("recreated", recreate.to_string()),
+                    ("profile_id", recreate.profile_id.clone()),
+                    ("path", recreate.root.display().to_string()),
+                    ("error", failed),
                 ],
             );
-            let mut slot = compose_slot(&mut self.composer, profile.clone(), now);
-            self.finish_late_slot(&mut slot);
-            if slot.missing_root.is_none() {
-                if let Ok(mut state_db) =
-                    DurableStateDb::open(self.composer.database_path(&profile.id))
-                    && let Ok(Some(decision)) = state_db
-                        .open_decision(crate::root_identity::MISSING_DECISION_KIND, Some(&root))
-                {
-                    let _ = state_db.withdraw_decision(decision.id, now);
-                    self.timeline.push(
-                        constants::timeline::KIND_DECISION,
-                        profile.id.clone(),
-                        format!(
-                            "Decision {} (root-missing) withdrawn: the local root is back",
-                            decision.id
-                        ),
-                        now,
-                    );
-                }
-                if self.watchers_enabled {
-                    let single = std::slice::from_mut(&mut slot);
-                    let watchers = start_deduplicated_watchers(single, &self.tick_waker);
-                    self._watchers.extend(watchers);
-                }
-            }
-            self.slots[index] = slot;
-            self.last_published_slot_states.clear();
         }
     }
 
-    /// Applies a `recreate` answer to the profile's `root-missing`
-    /// decision for `root`, when there is one that was not applied yet.
-    /// `Ok(true)` when the folder was re-created.
-    fn recreate_local_root(
+    /// Composes a parked profile again: its local root is there.
+    fn compose_parked_again(
+        &mut self,
+        index: usize,
+        root: &Path,
+        recreated: bool,
+        now: SystemTime,
+    ) {
+        let profile = self.slots[index].profile.clone();
+        logging::info(
+            "Local root is back; composing the profile again",
+            &[
+                ("profile_id", profile.id.clone()),
+                ("path", root.display().to_string()),
+                ("recreated", recreated.to_string()),
+            ],
+        );
+        let mut slot = compose_slot(&mut self.composer, profile.clone(), now);
+        self.finish_late_slot(&mut slot);
+        if slot.missing_root.is_none() {
+            if let Ok(mut state_db) = DurableStateDb::open(self.composer.database_path(&profile.id))
+                && let Ok(Some(decision)) =
+                    state_db.open_decision(crate::root_identity::MISSING_DECISION_KIND, Some(root))
+            {
+                let _ = state_db.withdraw_decision(decision.id, now);
+                self.timeline.push(
+                    constants::timeline::KIND_DECISION,
+                    profile.id.clone(),
+                    format!(
+                        "Decision {} (root-missing) withdrawn: the local root is back",
+                        decision.id
+                    ),
+                    now,
+                );
+            }
+            if self.watchers_enabled {
+                let single = std::slice::from_mut(&mut slot);
+                let watchers = start_deduplicated_watchers(single, &self.tick_waker);
+                self._watchers.extend(watchers);
+            }
+        }
+        self.slots[index] = slot;
+        self.last_published_slot_states.clear();
+    }
+
+    /// The `recreate` answer to the profile's `root-missing` decision
+    /// for `root` that was not applied yet. A mode that makes no empty
+    /// device folder refuses the answer: the question opens again in
+    /// its words, and nothing is made.
+    fn recreate_answer(
         &self,
-        profile_id: &str,
+        profile: &ResolvedProfile,
         root: &Path,
         now: SystemTime,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<i64>, String> {
+        use crate::root_identity::RootSide;
+        let profile_id = profile.id.as_str();
         let mut state_db = DurableStateDb::open(self.composer.database_path(profile_id))
             .map_err(|error| format!("cannot open the state database: {error}"))?;
         let answered = state_db
@@ -608,36 +729,77 @@ impl MultiProfileRuntime {
             .into_iter()
             .find(|decision| {
                 decision.kind == crate::root_identity::MISSING_DECISION_KIND
-                    && decision.path.as_deref() == Some(root)
+                    && decision
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| crate::root_identity::same_local_folder(path, root))
                     && decision.choice.as_deref() == Some(crate::root_identity::OPTION_RECREATE)
             });
         let Some(decision) = answered else {
-            return Ok(false);
+            return Ok(None);
         };
-        std::fs::create_dir_all(root)
-            .map_err(|error| format!("cannot create the folder: {error}"))?;
-        let device_id = self.composer.device_id.clone();
+        let mode = profile.scope.sync_mode;
+        if !crate::root_identity::offers_recreate(RootSide::Local, mode) {
+            let reason = crate::root_identity::refuse_recreate(
+                &mut state_db,
+                &decision,
+                RootSide::Local,
+                &root.display().to_string(),
+                mode,
+            )
+            .map_err(|error| format!("cannot open the question again: {error}"))?;
+            self.timeline.push(
+                constants::timeline::KIND_DECISION,
+                profile_id.to_string(),
+                format!(
+                    "Decision {} (root-missing) recreate refused: {reason}",
+                    decision.id
+                ),
+                now,
+            );
+            return Ok(None);
+        }
+        Ok(Some(decision.id))
+    }
+
+    /// Records the folder that a worker made for a `recreate` answer.
+    fn record_parked_recreate(
+        &self,
+        recreate: &ParkedRecreate,
+        adopted: &Result<crate::root_identity::MarkerSeen, String>,
+        sync_mode: vapor_shared::SyncMode,
+        now: SystemTime,
+    ) -> Result<(), String> {
+        let mut state_db = DurableStateDb::open(self.composer.database_path(&recreate.profile_id))
+            .map_err(|error| format!("cannot open the state database: {error}"))?;
         // One write, or none: a new identity with no merge flag, or
         // with the sync index of the folder before, would let the next
         // walk read the empty folder as "everything was deleted".
         state_db
             .in_one_write(|state_db| {
-                crate::root_identity::reattach_local(state_db, root, &device_id, now)?;
+                crate::root_identity::reattach_local(state_db, &recreate.root, adopted, now)?;
                 crate::root_identity::merge_after_an_answer(state_db, now)?;
-                state_db.mark_decision_applied(decision.id, now)
+                state_db.mark_decision_applied(recreate.decision_id, now)
             })
             .map_err(|error| format!("cannot record the new root: {error}"))?;
         self.timeline.push(
             constants::timeline::KIND_DECISION,
-            profile_id.to_string(),
+            recreate.profile_id.clone(),
             format!(
-                "Decision {} (root-missing) recreate: re-created {} and merging without deletions",
-                decision.id,
-                root.display()
+                "Decision {} (root-missing) recreate: re-created {}; {}",
+                recreate.decision_id,
+                recreate.root.display(),
+                match sync_mode {
+                    vapor_shared::SyncMode::TwoWay => "merging without deletions".to_string(),
+                    mode => format!(
+                        "{} waits for its confirmation again",
+                        mode.as_config_value()
+                    ),
+                }
             ),
             now,
         );
-        Ok(true)
+        Ok(())
     }
 
     /// Composes again each profile that the runtime suspended, when its
@@ -2172,6 +2334,15 @@ fn inert_runtime(composer: &SlotComposer, profile: &ResolvedProfile) -> DaemonRu
     .expect("an inert runtime with no roots always builds")
 }
 
+/// A worker that makes the local root of a parked profile for the
+/// `recreate` answer `decision_id`.
+struct ParkedRecreate {
+    profile_id: String,
+    root: PathBuf,
+    decision_id: i64,
+    call: crate::provider_jobs::ProviderCall<crate::root_identity::LocalRootLook>,
+}
+
 /// A slot for a profile whose adopted local root is not there: an
 /// inert runtime on the stub provider that never ticks, a `root-missing`
 /// decision in the profile's state DB so the user can ask for the
@@ -2182,52 +2353,92 @@ fn missing_root_placeholder(
     root: PathBuf,
     now: SystemTime,
 ) -> ProfileSlot {
+    use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+    let mode = profile.scope.sync_mode;
     let reason = format!(
-        "local root {} is missing; Vapor waits for it and never re-creates a folder it synced before (answer the root-missing decision to re-create it)",
-        root.display()
+        "local root {} is missing; Vapor waits for it and never re-creates a folder it synced before ({})",
+        root.display(),
+        if crate::root_identity::offers_recreate(RootSide::Local, mode) {
+            "answer the root-missing decision to re-create it"
+        } else {
+            "put it back, or change the folder or the mode of the profile"
+        }
     );
+    let question =
+        crate::root_identity::missing_question(RootSide::Local, &root.display().to_string(), mode);
+    let options = crate::root_identity::missing_options(RootSide::Local, mode);
     let database_path = composer.database_path(&profile.id);
     if let Ok(mut state_db) = DurableStateDb::open(&database_path) {
-        match state_db.open_decision(crate::root_identity::MISSING_DECISION_KIND, Some(&root)) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let question = crate::root_identity::missing_question(
-                    crate::root_identity::RootSide::Local,
-                    &root.display().to_string(),
-                );
-                let options = [crate::state_db::DecisionOption {
-                    key: crate::root_identity::OPTION_RECREATE.to_string(),
-                    label: "Re-create the folder empty and sync the cloud into it".to_string(),
-                }];
-                let evidence = serde_json::json!({
-                    "side": "local",
-                    "root": root.display().to_string(),
-                });
-                match state_db.create_decision(
-                    crate::root_identity::MISSING_DECISION_KIND,
-                    crate::state_db::DecisionScope::Profile,
-                    Some(&root),
-                    &question,
-                    &options,
-                    &evidence,
-                    now,
-                ) {
-                    Ok(id) => composer.timeline.push(
-                        constants::timeline::KIND_DECISION,
-                        profile.id.clone(),
-                        format!("Decision {id} (root-missing) opened: {question}"),
-                        now,
-                    ),
-                    Err(error) => logging::warning(
-                        "Could not open the root-missing decision",
-                        &[("error", error.to_string())],
-                    ),
+        // A question in the words of another mode, or about another
+        // spelling or another path of the local root, goes, and the one
+        // of this mode opens. An answer that waits to be applied is the
+        // question of this start.
+        let answered = state_db
+            .resolved_unapplied_decisions()
+            .is_ok_and(|answers| {
+                answers.iter().any(|decision| {
+                    decision.kind == MISSING_DECISION_KIND
+                        && decision.path.as_deref().is_some_and(|path| {
+                            crate::root_identity::same_local_folder(path, &root)
+                        })
+                })
+            });
+        let mut asked = false;
+        match state_db.decisions(false) {
+            Ok(open) => {
+                for decision in open.into_iter().filter(|decision| {
+                    decision.kind == MISSING_DECISION_KIND
+                        && decision.evidence["side"] == RootSide::Local.label()
+                }) {
+                    if !asked
+                        && decision.path.as_deref() == Some(root.as_path())
+                        && decision.question == question
+                        && decision.options == options
+                    {
+                        asked = true;
+                        continue;
+                    }
+                    if let Err(error) = state_db.withdraw_decision(decision.id, now) {
+                        logging::warning(
+                            "Could not withdraw a root-missing decision of another mode or path",
+                            &[("error", error.to_string())],
+                        );
+                    }
                 }
             }
-            Err(error) => logging::warning(
-                "Could not look up the root-missing decision",
-                &[("error", error.to_string())],
-            ),
+            Err(error) => {
+                logging::warning(
+                    "Could not look up the root-missing decision",
+                    &[("error", error.to_string())],
+                );
+                asked = true;
+            }
+        }
+        if !asked && !answered {
+            let evidence = serde_json::json!({
+                "side": "local",
+                "root": root.display().to_string(),
+            });
+            match state_db.create_decision(
+                MISSING_DECISION_KIND,
+                crate::state_db::DecisionScope::Profile,
+                Some(&root),
+                &question,
+                &options,
+                &evidence,
+                now,
+            ) {
+                Ok(id) => composer.timeline.push(
+                    constants::timeline::KIND_DECISION,
+                    profile.id.clone(),
+                    format!("Decision {id} (root-missing) opened: {question}"),
+                    now,
+                ),
+                Err(error) => logging::warning(
+                    "Could not open the root-missing decision",
+                    &[("error", error.to_string())],
+                ),
+            }
         }
     }
     let state_db = DurableStateDb::open(&database_path).ok();
@@ -2543,6 +2754,14 @@ mod tests {
 
     /// A profile whose adopted local root is gone at start.
     fn parked_profile() -> (TempDir, Arc<ManualClock>, MultiProfileRuntime, PathBuf) {
+        parked_profile_in(SyncMode::TwoWay)
+    }
+
+    /// A profile in `sync_mode` that synced one file, and whose local
+    /// root is not there when the daemon starts again.
+    fn parked_profile_in(
+        sync_mode: SyncMode,
+    ) -> (TempDir, Arc<ManualClock>, MultiProfileRuntime, PathBuf) {
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
         let local_root = temp.path().join("local");
@@ -2556,7 +2775,7 @@ mod tests {
             scope: SyncScope {
                 local_root: Some(local_root.clone()),
                 cloud_root: cloud_root.to_string_lossy().into_owned(),
-                sync_mode: SyncMode::TwoWay,
+                sync_mode,
             },
             enabled: true,
             invalid: None,
@@ -2579,16 +2798,27 @@ mod tests {
         // First start adopts the root and syncs one file.
         {
             let mut multi = start(clock.clone());
-            std::fs::write(local_root.join("kept.txt"), b"kept").expect("seed");
+            if sync_mode != SyncMode::TwoWay {
+                multi
+                    .runtime_for("default")
+                    .expect("runtime")
+                    .acknowledge_one_way_mode(clock.now_system());
+            }
+            // The file starts on the side that the mode sends from.
+            let (from, to) = match sync_mode {
+                SyncMode::PullOnly => (&cloud_root, &local_root),
+                _ => (&local_root, &cloud_root),
+            };
+            std::fs::write(from.join("kept.txt"), b"kept").expect("seed");
             for _ in 0..30 {
                 clock.advance(Duration::from_secs(6));
                 clock.advance_system(Duration::from_secs(6));
                 let report = multi.tick_all(clock.now_system());
-                if !report.any_pending_work && cloud_root.join("kept.txt").exists() {
+                if !report.any_pending_work && to.join("kept.txt").exists() {
                     break;
                 }
             }
-            assert!(cloud_root.join("kept.txt").exists(), "baseline sync");
+            assert!(to.join("kept.txt").exists(), "baseline sync");
         }
         // The volume is unplugged before the next start.
         std::fs::rename(&local_root, temp.path().join("parked")).expect("unplug");
@@ -2718,6 +2948,391 @@ mod tests {
             b"kept"
         );
         assert!(temp.path().join("cloud/kept.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_profile_takes_an_answer_that_names_its_folder_another_way() {
+        // The runtime names a folder by its resolved path, and a parked
+        // profile by the path in the configuration: `/tmp` and
+        // `/private/tmp` on macOS.
+        let (temp, clock, mut multi, local_root) = parked_profile();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).expect("alias");
+        let spelled = alias.join(local_root.file_name().expect("name"));
+        let mut db = DurableStateDb::open(temp.path().join("state/profiles/default/vapor.sqlite"))
+            .expect("open");
+        let parked_question = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.withdraw_decision(parked_question.id, clock.now_system())
+            .expect("withdraw");
+        let answered = db
+            .create_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                crate::state_db::DecisionScope::Profile,
+                Some(&spelled),
+                &parked_question.question,
+                &parked_question.options,
+                &serde_json::json!({ "side": "local", "root": spelled.display().to_string() }),
+                clock.now_system(),
+            )
+            .expect("question");
+        db.resolve_decision(
+            answered,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(local_root.is_dir(), "the answer was not carried out");
+        assert_eq!(multi.failed_profile_count(), 0);
+    }
+
+    #[test]
+    fn a_recreate_for_a_parked_folder_that_came_back_keeps_its_index() {
+        let (temp, clock, mut multi, local_root) = parked_profile();
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let rows = db.sync_index_count().expect("rows");
+        assert!(rows > 0);
+        let decision = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        // The volume comes back before the answer is carried out.
+        std::fs::rename(temp.path().join("parked"), &local_root).expect("plug in");
+        clock.advance(Duration::from_secs(16));
+        clock.advance_system(Duration::from_secs(16));
+        multi.tick_all(clock.now_system());
+        // Read before a scan of the composed profile can write rows again.
+        let kept = DurableStateDb::open(&database)
+            .expect("open")
+            .sync_index_count()
+            .expect("rows");
+        assert_eq!(
+            kept, rows,
+            "the answer dropped the index of the folder that came back"
+        );
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert_eq!(multi.failed_profile_count(), 0);
+        let db = DurableStateDb::open(&database).expect("open");
+        assert!(
+            db.decision(decision.id)
+                .expect("read")
+                .expect("kept")
+                .applied_at
+                .is_some(),
+            "the answer is closed"
+        );
+        assert_eq!(
+            db.sync_index_count().expect("rows"),
+            rows,
+            "the answer dropped the index of the folder that came back"
+        );
+    }
+
+    #[test]
+    fn a_parked_recreate_that_a_change_of_mode_overtakes_adopts_nothing() {
+        use crate::root_identity::{RootSide, recorded_identity};
+        let (temp, clock, mut multi, local_root) = parked_profile();
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let adopted = recorded_identity(&db, RootSide::Local)
+            .expect("read")
+            .expect("adopted");
+        let decision = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        // A worker of the two-way profile makes the folder. Before its
+        // result lands, the profile is parked again in push-only, where
+        // the folder on this device is the source of truth.
+        let made = local_root.clone();
+        let call = crate::provider_jobs::ProviderCall::start(
+            &crate::provider_jobs::ProviderCallMode::Inline,
+            "recreate-local-root",
+            move || {
+                crate::root_identity::look_at_local_root(
+                    &made,
+                    crate::root_identity::LocalRootTask::Answer { recreate: true },
+                    "dev",
+                    SystemTime::now(),
+                )
+            },
+        );
+        multi.parked_recreates.push(ParkedRecreate {
+            profile_id: "default".to_string(),
+            root: local_root.clone(),
+            decision_id: decision.id,
+            call,
+        });
+        assert!(local_root.is_dir(), "the worker made the folder");
+        multi
+            .slots
+            .iter_mut()
+            .find(|slot| slot.profile.id == "default")
+            .expect("slot")
+            .profile
+            .scope
+            .sync_mode = SyncMode::PushOnly;
+        clock.advance(Duration::from_secs(16));
+        clock.advance_system(Duration::from_secs(16));
+        multi.tick_all(clock.now_system());
+        assert_eq!(
+            recorded_identity(
+                &DurableStateDb::open(&database).expect("open"),
+                RootSide::Local
+            )
+            .expect("read")
+            .as_deref(),
+            Some(adopted.as_str()),
+            "the empty folder became the source of truth of a push-only profile"
+        );
+    }
+
+    #[test]
+    fn a_parked_pull_only_recreate_asks_for_the_mirror_again() {
+        // The folder that the answer makes is another root: the mirror
+        // fills it only after the user confirms pull-only for it.
+        let (temp, clock, mut multi, local_root) = parked_profile_in(SyncMode::PullOnly);
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let decision = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        let held = |multi: &mut MultiProfileRuntime| {
+            let runtime = multi.runtime_for("default").expect("composed");
+            // The question names the folder by its resolved path.
+            let root = runtime.sync_scope().local_root.clone();
+            runtime
+                .state_db()
+                .open_decision(crate::one_way::DECISION_KIND, root.as_deref())
+                .expect("query")
+                .is_some()
+                && runtime
+                    .app()
+                    .snapshot()
+                    .reason
+                    .contains("needs your confirmation")
+        };
+        for _ in 0..30 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(local_root.is_dir(), "re-created on request");
+        assert_eq!(multi.failed_profile_count(), 0);
+        assert!(held(&mut multi), "the mirror runs with no confirmation");
+        assert!(
+            !local_root.join("kept.txt").exists(),
+            "the mirror filled the folder before the confirmation"
+        );
+        multi
+            .runtime_for("default")
+            .expect("composed")
+            .acknowledge_one_way_mode(clock.now_system());
+        for _ in 0..30 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            let report = multi.tick_all(clock.now_system());
+            if !report.any_pending_work && local_root.join("kept.txt").exists() {
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read(local_root.join("kept.txt")).expect("downloaded"),
+            b"kept"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_given_before_a_recreate_does_not_cover_the_new_folder() {
+        // The user answers the one-way question while the profile is
+        // parked, and then `recreate`. The confirmation was for the
+        // folder before, and the answer to it is not applied yet when
+        // the new folder is adopted.
+        let (temp, clock, mut multi, local_root) = parked_profile_in(SyncMode::PullOnly);
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let confirmed = db
+            .decisions(true)
+            .expect("history")
+            .into_iter()
+            .find(|decision| decision.kind == crate::one_way::DECISION_KIND)
+            .expect("the confirmation of the first start");
+        db.delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)
+            .expect("never confirmed");
+        let early = db
+            .create_decision(
+                crate::one_way::DECISION_KIND,
+                crate::state_db::DecisionScope::Profile,
+                confirmed.path.as_deref(),
+                &confirmed.question,
+                &confirmed.options,
+                &confirmed.evidence,
+                clock.now_system(),
+            )
+            .expect("the question of the folder before");
+        db.resolve_decision(early, crate::one_way::OPTION_ENABLE, clock.now_system())
+            .expect("enable");
+        let missing = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.resolve_decision(
+            missing.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("recreate");
+        drop(db);
+        for _ in 0..30 {
+            clock.advance(Duration::from_secs(6));
+            clock.advance_system(Duration::from_secs(6));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(local_root.is_dir(), "re-created on request");
+        let runtime = multi.runtime_for("default").expect("composed");
+        assert!(
+            runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains("needs your confirmation"),
+            "the answer for the folder before let the mirror run: {}",
+            runtime.app().snapshot().reason
+        );
+        assert!(
+            !local_root.join("kept.txt").exists(),
+            "the mirror filled the folder before the confirmation"
+        );
+        assert_eq!(
+            runtime
+                .state_db()
+                .decision(early)
+                .expect("read")
+                .expect("kept")
+                .choice
+                .as_deref(),
+            Some("withdrawn")
+        );
+    }
+
+    #[test]
+    fn a_parked_push_only_profile_waits_for_its_local_root_and_makes_no_folder() {
+        // In push-only the folder on this device is the source of truth:
+        // an empty one would empty the cloud folder. The question offers
+        // no answer, and one that an older question offered is refused.
+        let (temp, clock, mut multi, local_root) = parked_profile_in(SyncMode::PushOnly);
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let question = |db: &DurableStateDb| {
+            db.open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+        };
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let decision = question(&db).expect("a root-missing question");
+        assert!(decision.options.is_empty(), "{:?}", decision.options);
+        assert!(
+            decision.question.contains("push-only"),
+            "{}",
+            decision.question
+        );
+        let offered = [crate::state_db::DecisionOption {
+            key: crate::root_identity::OPTION_RECREATE.to_string(),
+            label: "Re-create the folder".to_string(),
+        }];
+        db.update_open_decision(
+            decision.id,
+            &decision.question,
+            &offered,
+            &decision.evidence,
+        )
+        .expect("an older question");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert!(!local_root.exists(), "the answer made a folder");
+        assert_eq!(multi.failed_profile_count(), 1, "the profile still waits");
+        let db = DurableStateDb::open(&database).expect("open");
+        let asked_again = question(&db).expect("the question is open again");
+        assert_eq!(asked_again.id, decision.id);
+        assert!(asked_again.options.is_empty());
+        drop(db);
+        assert!(temp.path().join("cloud/kept.txt").is_file());
+
+        // The folder comes back: the profile goes on, and the question
+        // goes.
+        std::fs::rename(temp.path().join("parked"), &local_root).expect("plug in");
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert_eq!(multi.failed_profile_count(), 0);
+        let db = DurableStateDb::open(&database).expect("open");
+        assert!(question(&db).is_none());
+        assert!(temp.path().join("cloud/kept.txt").is_file());
+        assert!(local_root.join("kept.txt").is_file());
     }
 
     #[test]

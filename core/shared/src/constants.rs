@@ -117,6 +117,10 @@ pub mod state {
     /// A profile with an identity and no place was adopted by an older
     /// build, and reads as "the same place".
     pub const LOCAL_ROOT_PATH_KEY: &str = "root_identity.local_path";
+    /// The size and the modification time of the marker file of the
+    /// adopted local root, when a worker last read it there. The tick
+    /// compares the file with them and reads no content.
+    pub const LOCAL_ROOT_MARKER_KEY: &str = "root_identity.local_marker";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes
     /// one. Written before the folder is made, so a daemon that stops

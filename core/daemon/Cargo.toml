@@ -8,7 +8,8 @@ publish.workspace = true
 [dependencies]
 globset = "=0.4.18"
 md-5 = { workspace = true }
-rusqlite = { workspace = true }
+# `hooks`: the commit hook that keeps a lost batch from landing in part.
+rusqlite = { workspace = true, features = ["hooks"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

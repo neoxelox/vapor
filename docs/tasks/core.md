@@ -303,16 +303,6 @@ a task costs a user.
       of the trash then removes the files of the disk. Older than the
       mount list: the walk that it replaced had the same gap. Found
       by the review of the pull request, 2026-11-29.
-- [ ] E-69 An answer about the cloud root calls the provider on the
-      tick thread. `reattach` and `recreate` for the cloud side run
-      `ensure_cloud_root` and `adopt_root` in the tick that applies the
-      answer, which on Google Drive is one request for each folder of
-      the path. A provider that answers late holds that tick. The
-      first contact with a new cloud folder path already makes and
-      adopts the folder on the worker that checks the root. The answer
-      can take the same way: record that the user answered, and let
-      the next check of the root do the provider calls. Older than
-      2026-11-29; read from the code.
 - [ ] E-70 A cloud folder path that is another spelling of the adopted
       one reads as another place. The engine compares the path as
       text, because only the provider knows what a path means. On a
@@ -338,45 +328,47 @@ a task costs a user.
       failed for good stay for 30 days, as the record of what
       happened, and they name files that are no longer part of the
       profile.
-- [ ] E-80 In `pull-only`, the `root-missing` question for the cloud
-      root offers `recreate` with words that are not true for that
-      mode: "re-create it empty and let this device fill it: nothing
-      is deleted on either side". A `pull-only` profile sends nothing.
-      After `recreate`, and after the confirmation of the mode for
-      the new pair of folders, the mirror moves every file of the
-      device folder to the trash, because the empty cloud folder is
-      the source of truth. A user meets the question when the cloud
-      folder of a `pull-only` profile goes missing, and since
-      2026-11-29 when such a profile gets a cloud folder path that
-      names no folder. It takes two answers, and the trash keeps the
-      files for the retention time. Two ways to fix it: offer no
-      `recreate` in `pull-only`, or keep it with a true text that
-      warns of an action that removes the files of the device.
-      Decided: owner, 2026-11-29: no `recreate` in `pull-only`. The
-      question offers to wait, and the user can change the path or
-      the mode (`docs/specs/2026-11-29-core-cli-round-four.md`). Not
-      built yet. Older than 2026-11-29; seen with the test account.
-- [ ] E-98 Two fixes of the review of the change of a profile's
-      folders (2026-11-29) have no test of their own. One: an answer
-      about a sync root lifts the hold only after its last step that
-      can fail. A test needs a fault in the state database in the
-      middle of an answer, after the one write of the answer landed.
-      Two: an answer drops a scan that is in progress, and a check of
-      the cloud root that is on its way. A test needs a scan that
-      spans ticks and a check that runs on a worker, and the tick
-      harness of the tests runs both inside one tick.
-- [ ] E-99 Two gaps in the check of the cloud root, older than
-      2026-11-29. One: a cloud root that holds as replaced is not
-      checked again. The periodic check leaves the cloud alone while
-      the hold is on that side, and the retry of an unavailable root
-      does not run, because the root counts as there. So the original
-      folder that comes back does not lift the hold, as it does for a
-      root that is missing: only an answer does. Two: a check reads
-      the identity of the root and then ensures the root, so that the
-      provider holds it. A root that is deleted between the two calls
-      is made again, empty, and counts as the adopted root until the
-      next check finds no identity in it. Found by the review of the
-      pull request; read from the code.
+- [ ] E-105 Have the provider take a cloud root without making it.
+      `Provider::ensure_cloud_root` makes a folder that is missing, and
+      it is the one call that makes the provider work in a root. A
+      check that must have the provider take the adopted root (after
+      a start, a hold, or an answer) reads the identity, calls it, and
+      reads the identity again. A root that the user deletes between
+      the first read and the call is made again, empty. It never
+      counts as the adopted root: the read after the call finds
+      another identity, and the profile asks `root-replaced` about it.
+      But the empty folder stays at the path, and on Google Drive a
+      folder that the user restores from the trash then has a
+      namesake. A provider call that takes the root and never makes it
+      would close this. It is a change of the Provider trait, and of
+      the `filesystem` and `gdrive` providers. The Tier 1 test
+      `a_cloud_root_removed_between_its_read_and_its_take_never_counts_as_adopted`
+      shows the window: the folder is removed right after the read of
+      its identity, and the take makes an empty one at the path.
+- [ ] E-117 An answer about a root whose try fails can turn into a
+      second question about the folder that the answer made. Nothing
+      is deleted; the user answers twice. Two cases, each shown on
+      2026-12-05 by a Tier 1 probe:
+      1. A local `recreate` whose write does not land. The worker makes
+         the folder and writes a fresh marker, and the write of the
+         answer fails (a full drive, a stop before the tick that
+         harvests the worker, a tick that is not saved). The next look
+         finds a marker that the profile never recorded and asks
+         `root-replaced`; the `recreate` closes. Probe: the write of
+         the local identity fails once, then 60 ticks. To close it:
+         the tick records the id of the marker before the worker
+         writes it, as the cloud side records that it makes a folder
+         (`root_identity.cloud_pending`), and a look that finds that id
+         adopts the folder as the answer's.
+      2. A cloud `recreate` whose tries keep failing after the folder
+         was made. The record that the profile makes the folder counts
+         for `CLOUD_ROOT_CREATION_RECORD_SECONDS` (210 s), and the
+         waits between tries are 5 s, 60 s, then 600 s. Probe: with
+         three failed adoptions the answer closes after about 685 s
+         and a `root-replaced` question opens; with two it lands. To
+         close it: a try that ends with the folder at the place
+         renews the record, and the record counts until the next try
+         ends, not for a fixed time.
 - [ ] E-111 A cloud root that is removed with everything in it can
       change this device before the root counts as missing. The
       removal reaches the changes feed of the `filesystem` provider
@@ -615,8 +607,10 @@ and did not build:
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check
-      is two requests for each folder of the cloud root's path: 11 520
+      is one request for each folder of the cloud root's path: 5 760
       requests a day for `/Vapor`, on a device where nothing changes.
+      It was two requests for each folder until 2026-11-30, when a
+      check stopped ensuring a root that its provider holds.
       The changes feed already reports a root folder that moved, got
       another name, or went to the trash. A check that follows the
       feed, with the timer as a fallback at a longer interval, costs
@@ -1102,6 +1096,11 @@ is not counted as open work (`README.md`).
       --json`. With it, the token refresh scenario of the Drive leg
       (S106) can prove that the refresh comes before the first
       request. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] E-118 A local root on a volume that hangs stops the tick of
+      every profile once: the first contact of a profile that a live
+      reload adds makes its local folder on the tick thread (one
+      `mkdir`, before its watcher starts). Idea from the review of the
+      reads of the local root on a worker, 2026-12-05.
 - [ ] E-120 Read the hash of a cloud object with no tag one time in
       `two-way`. When the planner prepares an upload over a cloud
       object that carries no tag (a file that came from the cloud, or

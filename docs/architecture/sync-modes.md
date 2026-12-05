@@ -182,7 +182,9 @@ turned the trash off. The rules:
   (`one_way.acknowledged`) for that profile, that mode, and that pair of
   roots; a change of any of the three asks again, and so does a
   return to the mirror after the profile ran `two-way`: both sides
-  changed since, and the old answer does not cover that. `vapor
+  changed since, and the old answer does not cover that. The question
+  about the pair before is withdrawn then, also when it names another
+  local folder. `vapor
   decisions` and the app show the same question, so a hand-edited
   `vapor.json` cannot enable a mirror silently. `vapor profiles add
   --mode` shows the warning on a terminal and records a yes for the
@@ -200,6 +202,32 @@ turned the trash off. The rules:
   profile waits and opens the `root-missing` decision instead. In
   `push-only` the folder is made, and the warning above asks again for
   the new pair of roots before anything is sent.
+- **A missing source of truth is not made again.** When the folder
+  that a mirror copies from goes missing (the cloud folder in
+  `pull-only`, the device folder in `push-only`), the `root-missing`
+  question offers no `recreate`. An empty folder made there would have
+  the mirror remove every file on the other side. The profile waits
+  for the folder, and the user can put it back or give the profile
+  another folder or another mode. A `recreate` that reaches the daemon
+  for that side anyway (a question of an older build) is refused and
+  makes nothing. The other side of a one-way mode, and both sides of
+  `two-way`, keep `recreate`: there the folder that is made is the one
+  that the mirror fills (`data-flow.md` §Root identity).
+- **Another folder is another pair of roots.** An answer to a
+  question about a root adopts a folder with another identity:
+  `reattach` on either side, and `recreate`. The merge with no deletion
+  that such an answer asks for is a rule of `two-way`, and a mirror
+  ignores it. So the answer ends the acknowledgement in the same write
+  that records the new identity, and the profile holds behind a new
+  `one-way-mode` question until the user confirms the mode again. An
+  answer to the question about the pair before that is not applied
+  yet goes with it. A stop of the daemon after the answer changes
+  nothing: the next start holds too. A cloud folder of another
+  provider at the same path is another pair of roots as well, and it
+  asks again when the profile first reaches it. Before that confirmation nothing is removed or
+  overwritten; after it the mirror runs over the new pair. In a
+  one-way mode the `root-replaced` question says so, and so does the
+  `root-missing` question where it offers `recreate`.
 - **An unknown value stops the profile.** A `syncMode` the build does
   not know suspends that profile with the value in its reason. It never
   falls back to `two-way`, which would upload from a folder the user

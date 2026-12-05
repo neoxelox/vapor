@@ -11,7 +11,7 @@
 7. A throttle controller evaluates 1s power, thermal, load, disk, network, and activity samples to select `Idle`, `Light`, `Throttled`, or `Suspended`.
 8. Planner, hash, upload, and reconcile stages acquire strict throttle-gated work permits before starting. A reconcile scan starts in every state but `Suspended`, at the caps of that state. A whole-scope reconcile that is requested while one walks (a rule that changed, dropped events, `vapor reconcile`) gets a walk of its own after it, because the walk under way already passed some folders. A scan spends a planner slot and a read token, yields on slice expiry or throttle changes, and clears compacted subtree boundaries after successful quiet completion. The listing of a cloud folder runs on a thread of its own, and the walk asks for the listings of the next folders ahead: 8 at one time in `Idle` (`RECONCILE_LISTINGS_IN_FLIGHT`), 4 in `Light`, 1 in `Throttled`. The folders are still compared one by one, in the order of the walk, each with the time its listing was asked for. A walk whose slice ends while it waits for a listing is due again at once, so the answer of the cloud is what moves it on and no timer stands between two folders. A compacted subtree is released at the end of its deferral in every state but `Suspended`, so a burst on a device on battery still syncs. In `Idle` it is released as soon as the burst is over, and its scan is due at that moment. A whole-scope reconcile runs at startup, once each 24 hours (`WHOLE_SCOPE_RECONCILE_INTERVAL_SECONDS`), and on the user's request: `vapor reconcile` (the app's Sync now) queues one at once and opens the reconcile boost window. While a queued scan waits, `vapor status` reports `reconcile.state: waiting` with the reason, so a machine in use never looks stuck without saying why.
 9. A live daemon runtime loop wires watcher ingest -> incoming queue drain + symlink resolution -> debounce -> scheduler -> durable queue -> workgate -> reconcile, so the local engine runs as one composed pipeline instead of isolated primitives. The loop is event-nudged: fs-event callbacks and IPC control requests signal a tick waker, and a fully idle daemon relaxes from the 250 ms work cadence to a 1 s cadence. Exactly one daemon may serve a `vapor_dir` (an OS advisory lock on `vapord.lock` enforces it). On a shutdown signal the loop stabilizes every local event still inside its debounce window and writes the resulting intents to the durable queue before exiting (`intents_flushed` in the shutdown log line), so a change reported moments before SIGTERM does not depend on the next startup reconcile to be found. `Pause` semantics: ingest/debounce/durable-flush keep capturing intent state and in-flight work finishes, but no new work is released or leased until `Resume`.
-10. A SQLite durable queue/state DB (WAL, `synchronous = NORMAL`) persists pending and leased intents, recovers interrupted leases on startup (resetting `attempt_count` for leases older than `LEASE_TIMEOUT_MILLIS`) and sweeps stale leases periodically in-run, coalesces scheduler flushes per `(path, kind)` against already-pending rows inside one transaction, requeues retryable failures with exponential backoff/jitter/slower rate-limit delays (with `attempt_count` incremented only by the retry path, not by leasing; a wait of the planner for something else, such as the entries of a removed folder that have to leave first, counts in `wait_count` and uses none of the retries, and such a wait is looked at half as often after each 50 looks, down to once in 5 minutes), durably finalizes terminal failures, and injects a whole-scope startup reconcile (bounded by `STARTUP_RECONSTRUCTION_BARRIER_DEADLINE_MILLIS` to avoid starving non-reconcile work) so volatile pre-DB intent loss is reconstructed conservatively after restart. Every write of one tick is one transaction, and so one write to the log of the database: under a burst of small files a write for each statement cost a fifth of the tick thread, and on macOS each one waits behind the flush of the drive that the transfers of the moment ask for. A daemon that is killed inside a tick loses the writes of that tick and nothing else; its intents are leased or pending again at the next start. A tick that fails or panics keeps what it wrote before. A command that writes to the same database (an answer to a decision) asks for the lock each millisecond, so it gets its turn between two ticks of a busy daemon within a third of a second.
+10. A SQLite durable queue/state DB (WAL, `synchronous = NORMAL`) persists pending and leased intents, recovers interrupted leases on startup (resetting `attempt_count` for leases older than `LEASE_TIMEOUT_MILLIS`) and sweeps stale leases periodically in-run, coalesces scheduler flushes per `(path, kind)` against already-pending rows inside one transaction, requeues retryable failures with exponential backoff/jitter/slower rate-limit delays (with `attempt_count` incremented only by the retry path, not by leasing; a wait of the planner for something else, such as the entries of a removed folder that have to leave first, counts in `wait_count` and uses none of the retries, and such a wait is looked at half as often after each 50 looks, down to once in 5 minutes), durably finalizes terminal failures, and injects a whole-scope startup reconcile (bounded by `STARTUP_RECONSTRUCTION_BARRIER_DEADLINE_MILLIS` to avoid starving non-reconcile work) so volatile pre-DB intent loss is reconstructed conservatively after restart. Every write of one tick is one transaction, and so one write to the log of the database: under a burst of small files a write for each statement cost a fifth of the tick thread, and on macOS each one waits behind the flush of the drive that the transfers of the moment ask for. A daemon that is killed inside a tick loses the writes of that tick and nothing else; its intents are leased or pending again at the next start. A tick that fails or panics keeps what it wrote before. A write of a tick whose error ended the whole transaction (a full drive) takes the tick with it: while the tick is open the database refuses every commit, so no later write of that tick lands on its own, the tick is reported as not saved, and the profile is composed again from the database. A command that writes to the same database (an answer to a decision) asks for the lock each millisecond, so it gets its turn between two ticks of a busy daemon within a third of a second.
 11. Provider selection is injected at runtime startup per profile, so daemon orchestration uses the provider trait boundary instead of hardcoding any cloud type in core engine state. `provider = "filesystem"` (default) selects the real filesystem provider; `provider = "gdrive"` selects `GoogleDriveProvider`. New backends onboard through the checklist in `provider-onboarding.md`.
 12. Non-reconcile work flows through a staged executor that leases durable intents into bounded planner, hash, transfer (upload/download), and apply-delete stages under workgate/throttle caps instead of finishing one leased intent at a time. Every blocking provider call (remote stats and hash probes during planning, `begin_upload`/`begin_download`, transfer-session steps, remote deletes) runs on a small provider-job worker pool, never on the tick thread. Hashing a local file runs on the same workers, and so does every other read of a local file's content: the probe of a cloud deletion reads the local files whose size is the indexed size and whose modification time is not, and a download job reads the local file its payload displaces when the size of that file could match. The tick thread uses such a hash only for a file that still has the size and the modification time the worker saw; a file with no usable hash (larger than one hash step, changed since, unreadable) counts as changed, which keeps it. The reads of a deletion's probe stop when the throttle puts hashing on hold, and a deletion whose check stopped part of the way is tried again; it is not decided on the files nobody read. A file that a transfer writes is durable before it gets its name: its bytes are flushed to the drive first (`vapor_platform::fs_ops::make_durable`). On macOS the costly part of that flush is for the whole drive, so the files that are written at the same moment share one flush; each still waits for a flush that started after its own bytes reached the drive. The same holds for a discard: when the volume of a file refuses a trash folder, a worker copies the file to the trash of the runtime directory and removes the original, and the tick thread only renames. The tick loop dispatches jobs and harvests their outcomes, so provider RTT and a large file stall neither fs-event draining nor debounce nor IPC status, and the upload/download concurrency caps buy real parallel transfers. The calls outside the executor follow the same rule with one thread per call: the changes poll, each directory listing of the reconcile walk, the walk's comparison of a file a crash left set aside with the file at its name, and the cloud-root retry start on one tick and are harvested on a later one (the walk resumes at the directory whose listing landed). An expired changes cursor is dropped, the whole-scope reconcile that repairs the gap is queued, and the next poll is the baseline. No reconcile walk starts while the feed waits for a cursor (the first poll after a start, the baseline after an expiry or after a root that came back), so each listing of a walk is newer than the cursor and a change is in the walk or in the feed. The wait ends with the answer of that poll, whatever it is, and it does not apply to a provider with no feed. When the answer is a failure (the device is offline at the start), a walk may start with no cursor; the baseline that answers later queues one more whole-scope reconcile, which finds a change made between that walk and the baseline. A daemon profile's first cloud-root check runs on a worker at its first tick, and the run state is `starting` until it answers, so IPC answers at once. Transfers remain chunked `TransferSession`s, and each provider owns its chunk size: workers re-check the throttle gates and draw a byte grant from the bandwidth token bucket between steps, so a `Suspended` throttle hands the session back at its checkpoint instead of aborting it, and an empty bucket holds the session until the bucket's wait is over. A step that moves more than its grant (a provider's chunk has a least size, 256 KiB for a Google Drive resumable upload) leaves the bucket in debt for the difference, and the next grant waits until the refill has paid it. A step asks for no more than the session says is left, and a job that moves more than the session said was left when the job began fails as transient: its source grew, and its steps are sized for a payload that no longer is. A session of the `filesystem` provider moves the version of the file it began with, the size and the modification time it found, and no more. At its end the file must still be that version, in the cloud folder for a download and on this device for an upload; else the transfer lands nothing and fails with `SourceChanged`. That failure spends no try: the transfer waits one quiet window at the least, each wait doubles up to the longest retry delay, and the next event of the file (the debounce on this device, the feed of the cloud) makes it due at once. The grace in which an event is taken for the trace of a failed try does not hold for it, since the event comes only when the file stays the same. A scan that asks for the path makes it due too: a daemon that starts again gets no event for a file that stays the same. A file that a program writes with no pause is read one time for each step of the wait, never fails for good, and never counts as blocked in `vapor status`. The hash check of an upload that may replace only the cloud copy it was planned against reads that copy as it was when the upload began, and no more: a copy that another program writes on is a changed copy, and both versions are kept. Bytes read from a file that a program writes at the same time can mix old and new, a version that never was on any device. The Google Drive upload still lands the bytes it read in that case. Cheap stage transitions chain within one tick (lease → plan, permit-acquire → first hash chunk, hash-complete → transfer dispatch), so a small file no longer pays a fixed tick of latency per pipeline stage; durable leasing orders by priority class (`state-schema-migrations.md` §Current schema) so reconcile backlog never starves fresh edits.
 13. A file present on one side only is not always a file to transfer. When the sync index has a row for it and the surviving copy is exactly what was last synced (the rsync quick check on that side, or the provider's hash), the other side deleted it while no daemon was watching, and the walk propagates that deletion: a `Delete` for a file gone from this device, an `ApplyRemoteDelete` (into the trash) for a file gone from the cloud. A surviving copy that changed since the last sync is kept and transferred instead, and a pair the index cannot vouch for is transferred. The same evidence rule holds for a deletion that the watcher reports: with no index row for the path, the planner keeps the cloud object and downloads it again, because Vapor never deletes a cloud object that it did not compare, and a file that is back when the deletion is planned drops the deletion. A modification time never decides that a deletion wins. Besides the sync index, one other thing is evidence: the record of an upload of this device whose outcome was never recorded (§Conflict handling). A cloud object that carries the op-id of such an upload of the path and holds the hash that it sent is what this device sent, so a deletion of the file here reaches the cloud, into the trash of the provider like every deletion, with or without an index row. The walk sends a file gone from this device whose object carries such an op-id to the `Delete` planner, and the planner reads the hash: an object that holds other bytes stays and comes back. Both deletion kinds still pass the executor's own guard. A cloud file with no index row (another device added it to a folder that was deleted here) stays. Only an answer that names the path itself (the side of a `type-mismatch` to remove) stands in for the row. A whole-scope walk after a `reattach` or `recreate` answer runs with `reconcile.merge_without_deletions` set and transfers every one-sided file. The walk also removes the index rows of names that neither side holds any more (a file that left both sides while no daemon watched, the old spelling of a name that both sides respelled), unless the row was written after the cloud listing was asked for. Left in place, such a row would later vouch for a deletion that never happened: the file put back on this device would read as deleted in the cloud and go to the trash. The records of uploads of those names go too, so a file put back in the cloud does not read as deleted here; a record whose path has queued work stays, because its upload can still be out.
@@ -946,9 +946,16 @@ say which reading is right. The rules:
   never silently consumed. An answer whose apply fails (the cloud is
   away, a file is locked) is tried again after 5 seconds, 60 seconds,
   and then each 10 minutes, with one warning for each reason.
-- **Kinds today.** `root-missing` (profile scope, option `recreate`)
-  and `root-replaced` (profile scope, option `reattach`), both under
-  Root identity below;
+- **A question with no option.** Some questions offer nothing to
+  choose: a `root-missing` question in a mode that makes no folder on
+  that side (Root identity below). It is open, it counts in
+  `decisions`, and it closes by itself when its cause goes. `vapor
+  decisions list|show` print what the user can do in place of options,
+  with the command for each, and `resolve` refuses an answer with the
+  same words and changes nothing.
+- **Kinds today.** `root-missing` (profile scope, option `recreate`
+  where the mode allows it) and `root-replaced` (profile scope, option
+  `reattach`), both under Root identity below;
   `type-mismatch` (path scope) for a name that is a file on one side
   and a directory on the other, with `keep-both` (the local side moves
   to a conflict name and the cloud side comes down under the original
@@ -993,8 +1000,8 @@ running.
 
 | Condition | Effect | Way out |
 |---|---|---|
-| A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), or `recreate` |
-| A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back, or `reattach` (merge, no deletions) |
+| A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), another folder or another mode for the profile, or `recreate` (not for the cloud root of a `pull-only` profile or the local root of a `push-only` one) |
+| A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
 | The cloud storage is full | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too |
 | No usable configuration (no `vapor.json`, a file that does not parse, no valid profile) | the daemon stays up, syncs nothing, and creates no folder; the run state is `unconfigured` and the reason says what to fix | `vapor init` (or `vapor profiles add` for the profile alone), or a fix to the file; the first profile composes live |
@@ -1117,20 +1124,62 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   folder is made, and the confirmation of the mode asks again, because
   another pair of folders is another mirror.
 - **Checks.** At every start and every 15 seconds afterwards
-  (`ROOT_CHECK_INTERVAL_SECONDS`), the local root inline and the cloud
-  root through a worker probe. A missing root holds the profile and
-  opens a `root-missing` decision; a present root without the recorded
+  (`ROOT_CHECK_INTERVAL_SECONDS`), each root through a worker: the
+  tick thread reads no marker and makes no folder. For the local root
+  the worker reads the marker, and at a first contact makes the
+  folder and writes the marker; the tick that harvests it applies what
+  it found. A missing root holds the profile and opens a
+  `root-missing` decision; a present root without the recorded
   identity holds the profile and opens a `root-replaced` decision.
-  While held, nothing is leased, the status reason names the decision,
-  and ingest keeps capturing intent durably. A marker that cannot be
+  Each root has its own hold, so a root that comes back lifts its own
+  hold only. While held, nothing is leased, the status reason names
+  the decision, and ingest keeps capturing intent durably. A profile
+  of the daemon leases nothing before the first look at its local
+  root (the status reads "checking the local folder"), unless the
+  marker is the one that a worker read before (below). A marker that cannot be
   read (a folder the OS has not let Vapor into) counts as a root that
-  cannot be reached, not as a replaced one.
+  cannot be reached, not as a replaced one. A root that is held for
+  either question is checked again at the same pace. An event that the
+  watcher gives for the local root itself, of any kind, starts a check
+  of the root at once and is never a transfer: a root that went away
+  can be reported as made or changed.
+- **The provider takes the root it was checked to be.** A provider
+  works in the cloud folder that it took last
+  (`Provider::ensure_cloud_root`), and that call makes a folder that is
+  missing. So a check reads the identity at the path and calls nothing
+  else while the provider holds the adopted root. It has the provider
+  take the root only when the provider does not hold it: at the start
+  of a profile (a new provider), after a hold (a missing or replaced
+  root, a refused sign-in, a transfer that found the root gone), and
+  for each folder that it adopts. Then it reads the identity again
+  after the take. A root that went away between the read and the take
+  was made again by the take, empty: its identity is another one, the
+  profile holds with a `root-replaced` question, and that folder never
+  counts as the root, not even until the next check. When the read
+  after the take finds the adopted identity, the provider takes the
+  root once more, so that it works in the folder that the read found
+  and not in one that the first take made next to it, and the identity
+  is read after that take too. A change of the cloud path composes the
+  profile again, with a new provider. On Google Drive a check of a
+  root that the provider holds costs one request for each folder of
+  the path, and the take costs four more walks of the path. A root adopted with no identity is known by its place alone,
+  and its take is not checked again.
 - **The check before destructive work.** Fifteen seconds is long
   enough for a swapped root to look like a tree of deletions. So the
-  executor reads the local marker again before it leases any intent,
-  and before each deletion in the cloud. A root that is not the adopted
-  one defers the work and marks the root suspect, and the next check
-  opens the decision. The cloud side has the same check before each
+  executor looks at the local marker again before it leases any
+  intent, and before each deletion in the cloud. The tick thread reads
+  no content there: each worker that reads the adopted marker records
+  the size and the modification time of the file
+  (`root_identity.local_marker`), and the check compares the file with
+  them. A marker that is not that file (another size, another time, no
+  file) defers the work and starts a worker that reads it, and the
+  work waits until that read says why: the adopted marker, which lets
+  the work go, or another root, which opens the decision. Doubt holds
+  the work and never lets it go. The record is in the state database,
+  so after a restart it counts for as long as the marker has the same
+  size and time; a marker that was rewritten in the meantime is read
+  again first. A root that is not the adopted one defers the work and
+  marks the root suspect, and the next check opens the decision. The cloud side has the same check before each
   local removal that a cloud state asks for: the worker that finds the
   cloud object gone then reads the identity of the cloud root
   (`Provider::root_identity`), after that answer and never before it.
@@ -1144,14 +1193,109 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   removal and marks the root suspect in the same way.
 - **Return.** The original root coming back (the marker matches again)
   lifts the hold on its own, withdraws the decision, and runs a
-  whole-scope reconcile. A local root missing at daemon start parks the
+  whole-scope reconcile. That holds for a root that was missing and
+  for one that another folder replaced for a while. The sync index
+  stays, because the same root came back: the deletions that the
+  outage queued are dropped (below), and the scan compares each file
+  against its row. A local root missing at daemon start parks the
   profile as a placeholder that the multi-profile runtime composes
-  again when the folder returns, with no restart.
+  again when the folder returns, with no restart. The question of a
+  parked profile is the same one when the configuration names the
+  folder another way (a link to it). A `recreate` answer for a parked
+  profile is carried out by a worker, which makes the folder and its
+  marker; the profile is then composed on it. A folder that came back
+  before the worker ran is the adopted one, and it keeps its index.
 - **Answers.** `reattach` adopts the folder now at the root (a fresh
   marker where there was none) and `recreate` creates the folder empty
   and adopts it. Both set `reconcile.merge_without_deletions` so the
   reconcile that follows merges the two sides and propagates no
-  deletion in either direction, then lift the hold.
+  deletion in either direction, then lift the hold. In a one-way mode
+  the profile then holds for the confirmation of the mode (below). For the local root
+  a worker reads and writes the marker of the answer, and the tick
+  applies what it found. A marker that the worker writes is published
+  as at a first contact, so two profiles that answer for one folder at
+  the same moment adopt one identity. A marker that is another one
+  when the worker reads it back is adopted by no one: the next look
+  says what the folder is. An answer waits until the root gave its
+  first word in this run, and while the marker of the local root cannot
+  be read: an answer given while the daemon was stopped is carried out
+  only after that, and an answer whose root came back in the meantime
+  is closed with no action and keeps the index. A `recreate` of a
+  profile that a start parked checks the mode again when its worker
+  returns: a profile that is now in a mode that offers no `recreate`
+  for that side adopts nothing, and its first look asks.
+- **A one-way mode asks again.** The merge flag is a rule of
+  `two-way`. A mirror ignores it: it makes the target an exact copy of
+  the source, and with an empty sync index it overwrites each file
+  that differs and removes each file that is only on the target. The
+  confirmation of a one-way mode is for one pair of roots, and a
+  folder with another identity is another root. So every answer that
+  adopts a folder (`reattach` on either side, `recreate`, and the
+  `recreate` of a parked profile) ends the confirmation
+  (`one_way.acknowledged`) in the one write that records the new
+  identity, and the profile holds behind a new `one-way-mode`
+  question. The question about the pair before goes in that write,
+  and so does an answer to it that was given and not applied yet: it
+  was for the folder before. A stop after the answer finds no
+  confirmation, so the next start holds too. Nothing is removed or
+  overwritten before the user confirms the mode again
+  (`sync-modes.md`). A question that cannot be written still holds
+  the profile, with the reason in the status, and each tick tries to
+  write it again. The confirmation names the two paths and not the
+  provider, so a cloud folder of another provider, adopted at a first
+  contact, ends it in the same way.
+- **No empty source of truth.** A folder that `recreate` makes is
+  empty. In a one-way mode the side that the mirror copies from is the
+  source of truth, and an empty one would have the mirror remove every
+  file on the other side. So the `root-missing` question offers
+  `recreate` by side and mode:
+
+  | Mode | Local root | Cloud root |
+  |---|---|---|
+  | `two-way` | `recreate` | `recreate` |
+  | `pull-only` | `recreate` (the cloud fills it) | no option |
+  | `push-only` | no option | `recreate` (the device fills it) |
+
+  With no option the profile waits for the folder, and the question
+  says what the user can do: put the folder back, or give the profile
+  another folder or another mode. The question is in the words and
+  with the options of the mode: a profile composed again after a
+  change of mode or of path withdraws an open question of the mode or
+  the path before, and asks again. A `recreate` that reaches the daemon
+  for such a side (a question of another mode, an older build) is
+  refused: the reason goes to the log and the timeline, the question
+  opens again with no option, and nothing is made.
+- **An answer about the cloud root runs on the worker.** The tick
+  thread never calls the provider for an answer. The answered question
+  in the state database is the record of the answer, written by
+  `vapor decisions resolve` as for any question. While the profile
+  holds for the cloud root, the next probe of the root carries the
+  answer out on the worker: for `reattach` it reads the folder at the path, adopts
+  it, and has the provider take it; for `recreate` it makes the
+  folder, adopts it, and has the provider take it. Each adoption reads
+  the identity again after the take. The tick that harvests the probe
+  applies the answer in one write, with the record that it was
+  applied, and lifts the hold after that write. No probe starts while
+  that write waits (a full drive): a write that failed is tried again
+  with the result of the same probe, and no provider call is made
+  twice. A daemon that stops before the probe finds the answered
+  question at its next start, holds for it without a second question,
+  and carries it out. Before the probe of a `recreate` starts, the
+  tick records that the profile makes the folder at that place
+  (`root_identity.cloud_pending`), as for a new cloud folder path, and
+  no probe starts before that record is written. The record is written
+  once for each try, after a probe of this run saw no folder at the
+  place. A try that fails waits (5 seconds, then a minute, then ten);
+  a folder that the failed try made is found by a probe in that wait,
+  and it keeps the hold for the missing root until the next try takes
+  it as the answer's. A daemon that stops
+  after the probe made the folder and before the write of the answer
+  finds that record at its next start: the first probe takes the
+  folder at the place as the answer's, and the answer is applied with
+  no second question. The record counts for the same short time as
+  for a new path; a stop that lasts longer finds a folder that it does
+  not know, and asks `root-replaced` about it. Nothing is deleted
+  either way.
 - **Another folder starts from an empty sync index.** The index
   describes the pair of folders that the profile had. An answer takes
   another folder as one of the two, and so does a first contact with a
@@ -1164,14 +1308,21 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   there, and the scan would carry that deletion to the other side.
   With no row nothing is deleted on either side, and the scan compares
   each file one time, by content. What that costs: a file that was
-  deleted on one side while the profile held comes back. Everything
+  deleted on one side while the profile held comes back. The questions
+  about paths go in the same write, and so does an answer to one that
+  was not applied yet: they name files of the folder before, and an
+  answer would act on the new one. While a root holds, an answer about
+  a path waits: for the root that comes back, or for the answer about
+  the root. Everything
   that an answer writes to the state database is one write, so no
   start finds a new identity next to the index of the folder before.
 - **An answer acts only while the profile holds for its question.**
   An answer can wait for its turn: `recreate` for the cloud root needs
   the cloud, and the device may have no network. The root can settle
   another way in that time: the folder comes back, or the user sets
-  another path. The answer is then closed with no action. Applied to a
+  another path. The answer is then closed with no action, and so is an
+  answer about another path than the one that the profile has now.
+  Applied to a
   profile that runs, it would drop the index and the queued deletions,
   and a file that the user just deleted would come back. `reattach`
   is for a folder that is there: when the folder of the question is
@@ -1186,11 +1337,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   the transfers return to the queue and start again against the
   folders of the answer, and the scan of the answer starts from
   nothing. A provider call that is already on its way cannot be called
-  back, and the word of a check of the cloud root that was on its way
-  is dropped: it read the root as it was before the answer. For the
-  cloud side the answer also has the provider take the folder that is
-  at the path now, in the same tick: until then a provider works on
-  the folder that it took last.
+  back. No check of the cloud root is on its way when an answer about
+  it is applied: the answer rode on the last probe, and a check that
+  started before the user answered lands first, with the word of the
+  root before the answer, which keeps the hold.
 - **An answer about one path waits while the profile is on another
   local folder.** Such an answer acts on that path (a file that goes
   to the trash, a deletion in the cloud), and the path is no part of
@@ -1202,7 +1352,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   every queued intent names a path of the folder before: such an
   intent can never run, because every path of a profile is inside its
   local root. So the queue goes with the index, and with it each open
-  question about one path. That happens at the answer (`reattach`,
+  question about one path, and each answer about one path that was not
+  applied yet: both are recorded as withdrawn, and a withdrawn
+  question never holds back the same question about that path later.
+  That happens at the answer (`reattach`,
   `recreate`), in the same write. A path that is set back before the
   answer loses nothing: the profile is composed again on its adopted
   folder, the question is withdrawn, and the index and the queue are
@@ -1227,6 +1380,15 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   applied: only a stat that answers "no object" finishes a deletion,
   and an intent dropped while its probe ran is honoured when the
   probe returns.
+- **Limits.** The marker is the identity, so a copy of the adopted
+  folder with its marker (a backup put back, a copy that keeps the
+  times) is the adopted folder for every check. The check before
+  destructive work compares the size and the time of the marker file,
+  not its content. Another marker with the same size and the same time
+  passes it: on a filesystem with times in whole seconds or two
+  seconds, a marker that another profile wrote in the same second, or
+  a filesystem that gives every file one time. The content read of the
+  next check finds it, within 15 seconds.
 
 ## Loop prevention (self-write cache)
 

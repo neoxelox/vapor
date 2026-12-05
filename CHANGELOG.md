@@ -86,6 +86,7 @@ in its pull request and in the documents under `docs/`.
 - The many sync, command-line, app, and IPC fixes of the earlier reviews in this cycle. The git history of this file has each one.
 - After an answer about a missing or replaced sync folder, a later scan could move your files to the trash or delete them in the cloud. That is fixed. A new cloud folder path is made and filled with no question (`pull-only` still asks), and a new local folder leaves no errors.
 - Idle boost reaches its raised CPU ceiling on an idle device and no longer starts and stops while Vapor is busy: the CPU thresholds that slow sync now count the load of other programs only. Over its CPU ceiling, Vapor cuts its workers to its share at once, not one worker a second.
+- In a one-way mode, a missing folder that the mirror copies from (the cloud folder in `pull-only`, the device folder in `push-only`) is waited for and no longer offered to be made again empty, so the mirror cannot empty the other side. When you reattach a sync folder of a one-way profile, make it again, or move the profile to another provider, Vapor asks you to confirm the mode again before the mirror changes any file. A replaced cloud folder that is put back resumes by itself, and a sync folder on a slow or network drive no longer holds up the other profiles while Vapor checks it.
 
 ### Docs
 

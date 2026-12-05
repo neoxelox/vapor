@@ -64,6 +64,21 @@ pub fn acknowledge(
         .map(|_| ())
 }
 
+/// Ends the acknowledgement. Every write that adopts another folder as
+/// a root calls it, in that write: another folder is another pair of
+/// roots, and a mirror over it would overwrite and remove what that
+/// folder or the other side holds. The question about the pair before
+/// goes too, and so does an answer to it that was not applied yet: it
+/// was given for the folder before. The profile then holds behind a new
+/// question. Returns how many questions went.
+pub fn end_acknowledgement(
+    state_db: &mut DurableStateDb,
+    now: SystemTime,
+) -> Result<usize, StateDbError> {
+    state_db.delete_state(constants::state::ONE_WAY_ACKNOWLEDGED_KEY)?;
+    state_db.withdraw_questions_of_kind(DECISION_KIND, now)
+}
+
 /// The question, in the words every surface shows. It says which side
 /// is made to match which, what is overwritten, what is removed, and
 /// what has no undo.

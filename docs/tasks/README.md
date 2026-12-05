@@ -120,15 +120,17 @@ decides the order; this is the order by what a user loses.
   of the trash of a cloud folder runs only with the changes poll),
   C6-14 (`vapor run` on Windows).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
-  E-69 (an answer about the cloud root calls the provider on the tick
-  thread), E-70 (another spelling of the adopted cloud folder path
-  reads as another place), E-71 (a local root that is a link and gets
-  another target), E-72 (failed intents keep the paths of a folder
-  that the profile left), E-80 (what `recreate` for the cloud root
-  says and does in `pull-only`), E-98 (two fixes of its review that
-  have no test), E-99 (a replaced cloud root that is not checked again,
-  and a root that a check makes again), P-25 (two devices that make
-  one new Google Drive folder at the same moment).
+  E-70 (another spelling of the adopted cloud folder path reads as
+  another place), E-71 (a local root that is a link and gets another
+  target), E-72 (failed intents keep the paths of a folder that the
+  profile left), P-25 (two devices that make one new Google Drive
+  folder at the same moment).
+- Left by the checks of the cloud root and the answers about it
+  (2026-11-29): `core.md` E-105 (a provider call that takes the root
+  and never makes it).
+- Left by the review of the reads of the local root on a worker
+  (2026-12-05): `core.md` E-117 (an answer whose try fails can turn
+  into a second question).
 - Left by the Drive check for a replaced version (2026-11-29): what
   stays of `core.md` P-12.
 - Left by the Drive check after a create (2026-11-29): `core.md`
