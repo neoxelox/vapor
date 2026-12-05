@@ -333,6 +333,18 @@ fn read_or_empty_object(path: &Path) -> Result<Value, ConfigError> {
     }
 }
 
+/// The value of a key that is `true` or `false`, as `config set` takes
+/// it.
+pub fn parse_switch(key: &str, raw: &str) -> Result<bool, ConfigError> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(ConfigError::Parse(format!(
+            "expected 'true' or 'false' for '{key}', got '{other}'"
+        ))),
+    }
+}
+
 fn parse_value_for_key(key: &str, raw: &str) -> Result<Value, ConfigError> {
     use constants::config::{
         KEY_AUTO_LAUNCH, KEY_IDLE_BOOST, KEY_POST_IGNORE_RULES, KEY_PRE_IGNORE_RULES, KEY_PROFILES,
@@ -343,13 +355,7 @@ fn parse_value_for_key(key: &str, raw: &str) -> Result<Value, ConfigError> {
         key,
         KEY_AUTO_LAUNCH | KEY_USE_GITIGNORE | KEY_USE_VAPORIGNORE
     ) {
-        return match raw {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            other => Err(ConfigError::Parse(format!(
-                "expected 'true' or 'false' for '{key}', got '{other}'"
-            ))),
-        };
+        return parse_switch(key, raw).map(Value::Bool);
     }
     if key == KEY_TIMELINE_LIMIT {
         let parsed = raw.parse::<i64>().map_err(|error| {

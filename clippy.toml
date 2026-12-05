@@ -4,4 +4,10 @@
 disallowed-methods = [
   { path = "std::fs::canonicalize", reason = "use vapor_shared::paths::canonicalize" },
   { path = "std::path::Path::canonicalize", reason = "use vapor_shared::paths::canonicalize" },
+  # The service manager is reached from one place in the CLI, which
+  # checks which install a job serves (see `native_service` in
+  # `core/cli/src/commands/service.rs`). Each path exists on its own OS
+  # only, hence `allow-invalid`.
+  { path = "vapor_platform::service::macos::NativeServiceInstaller::for_current_user", reason = "use vapor_cli::commands::service::native_service", allow-invalid = true },
+  { path = "vapor_platform::service::linux::NativeServiceInstaller::for_current_user", reason = "use vapor_cli::commands::service::native_service", allow-invalid = true },
 ]

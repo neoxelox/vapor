@@ -22,7 +22,7 @@ pub const LABEL_PREFIX: &str = "sh.arn.vapor.contract.";
 
 /// The points of the contract, in the order of a run: the name that a
 /// verdict carries, and the promise of the trait that it checks.
-pub const POINTS: [(&str, &str); 11] = [
+pub const POINTS: [(&str, &str); 12] = [
     ("install", "an install registers the job"),
     (
         "start",
@@ -60,6 +60,10 @@ pub const POINTS: [(&str, &str); 11] = [
     (
         "not-installed",
         "an uninstall and a stop of a job that is not installed succeed and leave it not installed, and a stop after an uninstall ends the process",
+    ),
+    (
+        "held-without-definition",
+        "a job that the service manager holds after its definition left the disk reads as held with no definition, and a job with its definition, or with none at all, does not",
     ),
 ];
 
@@ -121,6 +125,10 @@ pub trait ServiceHost {
     /// a crash does. Does nothing when no process runs.
     fn end_process(&self, job: &Job, installer: &Self::Installer) -> Result<(), String>;
 
+    /// Removes the definition of the installed job from the disk, behind
+    /// the back of the installer and of the service manager.
+    fn remove_definition(&self, job: &Job, installer: &Self::Installer) -> Result<(), String>;
+
     /// How long the service manager may take to do what it was asked.
     fn patience(&self) -> Duration;
 
@@ -162,6 +170,7 @@ pub fn run<H: ServiceHost>(host: &H) -> Vec<Verdict> {
         environment,
         uninstall,
         not_installed,
+        held_without_definition,
     ];
     POINTS
         .iter()
@@ -433,6 +442,36 @@ fn not_installed<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
                 .to_string()
         })?;
         still_not_installed("after the stop that followed the uninstall")
+    })();
+    finish(&installer, outcome)
+}
+
+fn held_without_definition<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
+    let job = Job::for_point(point);
+    let installer = fresh(host, &job)?;
+    let outcome = (|| {
+        let held = |when: &str, expected: bool| -> Result<(), String> {
+            let held = installer
+                .held_without_definition()
+                .map_err(|error| format!("the read {when} failed: {error}"))?;
+            expect(held == expected, || {
+                format!("{when} the job reads as held with no definition: {held}")
+            })
+        };
+        held("before the install", false)?;
+        call("the install", installer.install_and_enable())?;
+        held("after the install", false)?;
+        host.remove_definition(&job, &installer)?;
+        held("after its definition left the disk", true)?;
+        expect(installed_environment(&installer)?.is_empty(), || {
+            "with no definition on disk the installed environment is not empty".to_string()
+        })?;
+        // The definition back, so the end of the point finds the job.
+        call(
+            "the install that writes it back",
+            installer.install_and_enable(),
+        )?;
+        held("after the install that wrote it back", false)
     })();
     finish(&installer, outcome)
 }
@@ -749,6 +788,11 @@ mod tests {
             Ok(())
         }
 
+        fn remove_definition(&self, _job: &Job, installer: &Self::Installer) -> Result<(), String> {
+            installer.lose_definition_for_testing();
+            Ok(())
+        }
+
         fn patience(&self) -> Duration {
             Duration::ZERO
         }
@@ -792,6 +836,10 @@ mod tests {
             FakeHost.end_process(job, installer)
         }
 
+        fn remove_definition(&self, job: &Job, installer: &Self::Installer) -> Result<(), String> {
+            FakeHost.remove_definition(job, installer)
+        }
+
         fn patience(&self) -> Duration {
             Duration::ZERO
         }
@@ -830,6 +878,9 @@ mod tests {
         ) -> Result<Vec<(String, String)>, crate::service::ServiceInstallError> {
             self.0.installed_environment()
         }
+        fn held_without_definition(&self) -> Result<bool, crate::service::ServiceInstallError> {
+            self.0.held_without_definition()
+        }
     }
 
     struct StartsAtInstall;
@@ -847,6 +898,10 @@ mod tests {
 
         fn end_process(&self, job: &Job, installer: &Self::Installer) -> Result<(), String> {
             FakeHost.end_process(job, &installer.0)
+        }
+
+        fn remove_definition(&self, job: &Job, installer: &Self::Installer) -> Result<(), String> {
+            FakeHost.remove_definition(job, &installer.0)
         }
 
         fn patience(&self) -> Duration {

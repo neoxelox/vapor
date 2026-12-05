@@ -23,19 +23,22 @@ pub struct NativeServiceInstaller {
 }
 
 impl NativeServiceInstaller {
+    /// Construct an installer for the user unit of `descriptor`.
+    /// Refuses with [`ServiceInstallError::NotReached`] when `HOME` is
+    /// not the home of the account: the user manager reads units only
+    /// from there, and acts on the unit name of the real job whatever
+    /// file a command wrote.
     pub fn for_current_user(descriptor: ServiceDescriptor) -> Result<Self, ServiceInstallError> {
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| vapor_shared::runtime_paths::home_directory().map(|home| home.join(".config")))
-            .ok_or_else(|| {
-                ServiceInstallError::Backend(Box::new(std::io::Error::other(
-                    "neither XDG_CONFIG_HOME nor HOME is set; cannot resolve the systemd user unit path",
-                )))
-            })?;
-        let unit_path = config_home
-            .join("systemd/user")
-            .join(format!("{}.service", descriptor.label));
+        let home = super::account_home::reached_home(
+            std::env::var_os("HOME").as_deref(),
+            super::account_home::account_home(),
+            "the systemd user manager reads units only under",
+        )?;
+        let unit_path = unit_path_of(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            &home,
+            &descriptor.label,
+        );
         Ok(Self {
             descriptor,
             unit_path,
@@ -52,6 +55,15 @@ impl NativeServiceInstaller {
 
     pub fn descriptor(&self) -> &ServiceDescriptor {
         &self.descriptor
+    }
+
+    /// The command that removes the job by hand, for a unit that the
+    /// user manager holds with no unit file on disk.
+    pub fn manual_removal(&self) -> String {
+        format!(
+            "systemctl --user stop {} && systemctl --user daemon-reload",
+            self.unit_name()
+        )
     }
 
     pub fn unit_path(&self) -> &Path {
@@ -154,6 +166,17 @@ impl NativeServiceInstaller {
             )),
         )))
     }
+}
+
+/// Where the user manager reads the unit `label`: under
+/// `XDG_CONFIG_HOME` when it is set, else under the `.config` of `home`.
+fn unit_path_of(config_home: Option<&std::ffi::OsStr>, home: &Path, label: &str) -> PathBuf {
+    config_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("systemd/user")
+        .join(format!("{label}.service"))
 }
 
 /// Lingering lets the services of a user run while the user has no
@@ -283,6 +306,15 @@ fn unquote(quoted: &str) -> Option<String> {
 }
 
 impl ServiceInstaller for NativeServiceInstaller {
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+        if self.unit_path.exists() {
+            return Ok(false);
+        }
+        let output =
+            self.systemctl(&["show", "--property=LoadState", "--value", &self.unit_name()])?;
+        Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "loaded")
+    }
+
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
         match fs::read_to_string(&self.unit_path) {
             Ok(text) => Ok(unit_environment(&text)),
@@ -479,13 +511,22 @@ mod tests {
 
     #[test]
     fn the_unit_path_follows_xdg_config_home_and_the_label() {
-        let installer = NativeServiceInstaller::for_current_user(descriptor(false)).expect("path");
-        assert!(
-            installer
-                .unit_path()
-                .ends_with("systemd/user/sh.arn.vapor.daemon.service"),
-            "{}",
-            installer.unit_path().display()
+        let home = Path::new("/home/sam");
+        assert_eq!(
+            unit_path_of(None, home, "sh.arn.vapor.daemon"),
+            PathBuf::from("/home/sam/.config/systemd/user/sh.arn.vapor.daemon.service")
+        );
+        assert_eq!(
+            unit_path_of(Some(std::ffi::OsStr::new("")), home, "sh.arn.vapor.daemon"),
+            PathBuf::from("/home/sam/.config/systemd/user/sh.arn.vapor.daemon.service")
+        );
+        assert_eq!(
+            unit_path_of(
+                Some(std::ffi::OsStr::new("/xdg")),
+                home,
+                "sh.arn.vapor.daemon"
+            ),
+            PathBuf::from("/xdg/systemd/user/sh.arn.vapor.daemon.service")
         );
     }
 

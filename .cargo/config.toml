@@ -1,0 +1,7 @@
+# A cargo run in this checkout (a test, `cargo run`) gets the runtime
+# directory of the checkout when the shell sets none, as the scripts
+# under `scripts/` do. A value that the shell sets wins. Nothing reads
+# these at compile time, so a build is the same with them or without.
+[env]
+VAPOR_ENV = "dev"
+VAPOR_DIR = { value = ".vapor", relative = true }

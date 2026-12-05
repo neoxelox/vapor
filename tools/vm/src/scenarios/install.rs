@@ -11,9 +11,12 @@ use vapor_platform::service::contract::{LABEL_PREFIX, POINTS};
 use vapor_shared::constants::service::{DAEMON_LABEL, SUPERVISOR_LABEL};
 
 use crate::guest::{guest_results, guest_stage};
-use crate::scenario::{APP_PATH, CLI_PATH, Ctx, GuestKind, PROCESS_TIMEOUT, Scenario};
+use crate::scenario::{
+    APP_PATH, CLI_PATH, Ctx, DASHBOARD_AUTO_LAUNCH, GuestKind, MAIN_WINDOW, PROCESS_TIMEOUT,
+    STATUS_TIMEOUT, Scenario,
+};
 use crate::service_contract::{PROGRAM, PointResult, Report};
-use crate::ui;
+use crate::ui::{self, Node};
 
 /// The round trip waits through a crash-loop backoff and takes about
 /// 85 s on an idle guest.
@@ -64,6 +67,20 @@ pub fn scenarios() -> Vec<Scenario> {
             proves: "the native `ServiceInstaller` keeps every point of its contract against the real launchd of a Mac",
             guest: GuestKind::Fresh,
             run: service_contract,
+        },
+        Scenario {
+            id: "V31",
+            name: "auto-launch-follows-the-key",
+            proves: "`vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or registers its login item to match, and the switch shows the key after a refused toggle",
+            guest: GuestKind::Fresh,
+            run: auto_launch_follows_the_key,
+        },
+        Scenario {
+            id: "V32",
+            name: "a-sandbox-never-changes-the-real-service",
+            proves: "no command run with another runtime directory or another HOME removes, replaces, or stops the service of the real install",
+            guest: GuestKind::Fresh,
+            run: a_sandbox_never_changes_the_real_service,
         },
     ]
 }
@@ -345,6 +362,319 @@ fn service_contract(ctx: &mut Ctx) -> Result<(), Failure> {
         !ctx.guest
             .succeeds(&format!("launchctl list | grep -qF '{LABEL_PREFIX}'")),
         "launchd still has a job of the contract after the run"
+    );
+    Ok(())
+}
+
+/// The runtime directory of a second install on the same account.
+const OTHER_INSTALL: &str = "/tmp/vapor-other";
+/// A runtime directory that is not the one of the install, as a test
+/// sandbox has.
+const SANDBOX_DIR: &str = "/tmp/vapor-sandbox";
+/// A HOME that is not the home of the account, as a test harness sets.
+const SANDBOX_HOME: &str = "/tmp/vapor-sandbox-home";
+
+fn definition(label: &str) -> String {
+    format!("~/Library/LaunchAgents/{label}.plist")
+}
+
+/// Whether launchd holds neither job, neither definition is on disk,
+/// and no daemon runs.
+fn service_gone(ctx: &Ctx) -> bool {
+    [DAEMON_LABEL, SUPERVISOR_LABEL].iter().all(|label| {
+        !ctx.job_loaded(label)
+            && !ctx
+                .guest
+                .succeeds(&format!("test -e {}", definition(label)))
+    }) && !ctx.process_runs("vapord")
+}
+
+/// The checksums of both definitions on disk.
+fn definitions(ctx: &Ctx) -> Result<String, Failure> {
+    ctx.guest.sh_ok(&format!(
+        "shasum {} {}",
+        definition(DAEMON_LABEL),
+        definition(SUPERVISOR_LABEL)
+    ))
+}
+
+fn auto_launch_key(ctx: &Ctx) -> Result<String, Failure> {
+    Ok(ctx.vapor_ok("config get autoLaunch")?.trim().to_string())
+}
+
+/// Ends the app and starts it again: the app reads `vapor.json` at its
+/// start only.
+fn restart_app(ctx: &Ctx) -> Result<(), Failure> {
+    ctx.guest.sh_ok("pkill -x Vapor; true")?;
+    wait_until(PROCESS_TIMEOUT, "the app to end", || {
+        !ctx.process_runs("Vapor")
+    })?;
+    ctx.launch_app()
+}
+
+fn switch_shows(ctx: &Ctx, on: bool) -> Result<Node, Failure> {
+    ctx.app().wait(
+        DASHBOARD_AUTO_LAUNCH,
+        Some(MAIN_WINDOW),
+        STATUS_TIMEOUT,
+        &format!(
+            "the auto-launch switch to show {}",
+            if on { "on" } else { "off" }
+        ),
+        |node| node.is_on() == on,
+    )
+}
+
+fn auto_launch_follows_the_key(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.install()?;
+    ctx.launch_app()?;
+    ctx.wait_service_running()?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to answer `vapor status`",
+        || ctx.status().is_some(),
+    )?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the first start to register the login item of the app",
+        || ctx.login_item_registered(),
+    )?;
+    ctx.open_main_window()?;
+    switch_shows(ctx, true)?;
+    ctx.shot("switch-on")?;
+
+    // Before, the command wrote the key only, and launchd started the
+    // daemon again at the next login.
+    ctx.vapor_ok("config set autoLaunch false")?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "both jobs, their definitions, and the daemon to go",
+        || service_gone(ctx),
+    )?;
+    ensure!(
+        auto_launch_key(ctx)? == "false",
+        "`vapor config set autoLaunch false` did not write the key"
+    );
+    restart_app(ctx)?;
+    ctx.open_main_window()?;
+    switch_shows(ctx, false)?;
+    // Only the app can remove its own login item: it does at its start.
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the app to remove its login item while the key is off",
+        || !ctx.login_item_registered(),
+    )?;
+    hold_for(
+        Duration::from_secs(5),
+        "no daemon starts while the key is off",
+        || !ctx.process_runs("vapord"),
+    )?;
+    ctx.shot("switch-off")?;
+
+    ctx.vapor_ok("config set autoLaunch true")?;
+    ctx.wait_service_running()?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to answer `vapor status` again",
+        || ctx.status().is_some(),
+    )?;
+    ensure!(
+        auto_launch_key(ctx)? == "true",
+        "`vapor config set autoLaunch true` did not write the key"
+    );
+    restart_app(ctx)?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the app to register its login item again while the key is on",
+        || ctx.login_item_registered(),
+    )?;
+    ctx.open_main_window()?;
+    switch_shows(ctx, true)?;
+
+    // The jobs of another install refuse the toggle of the app. The
+    // switch must then show the key, not the value that was asked for.
+    ctx.vapor_ok("config set autoLaunch false")?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "both jobs, their definitions, and the daemon to go again",
+        || service_gone(ctx),
+    )?;
+    ctx.guest.sh_ok(&format!(
+        "VAPOR_DIR={OTHER_INSTALL} '{CLI_PATH}' service install"
+    ))?;
+    ctx.wait_service_running()?;
+    let before = definitions(ctx)?;
+    restart_app(ctx)?;
+    ctx.open_main_window()?;
+    switch_shows(ctx, false)?;
+    ctx.app().click(DASHBOARD_AUTO_LAUNCH, Some(MAIN_WINDOW))?;
+    wait_until(PROCESS_TIMEOUT, "the app to log the refused toggle", || {
+        ctx.guest
+            .succeeds("grep -q 'Auto-launch toggle failed' ~/.vapor/logs/vapor.log")
+    })?;
+    switch_shows(ctx, false)?;
+    ctx.shot("switch-after-refusal")?;
+    ensure!(
+        auto_launch_key(ctx)? == "false",
+        "the refused toggle changed the key"
+    );
+    ensure!(
+        definitions(ctx)? == before
+            && ctx.guest.succeeds(&format!(
+                "grep -q '{OTHER_INSTALL}' {}",
+                definition(DAEMON_LABEL)
+            )),
+        "the refused toggle changed the jobs of the other install"
+    );
+    Ok(())
+}
+
+/// What a command of a sandbox must leave as it was: the jobs that
+/// launchd holds, their definitions on disk, and the daemon process.
+#[derive(PartialEq, Eq)]
+struct RealService {
+    definitions: String,
+    daemon: String,
+}
+
+impl RealService {
+    fn read(ctx: &Ctx) -> Result<Self, Failure> {
+        Ok(Self {
+            definitions: definitions(ctx)?,
+            daemon: ctx.guest.sh_ok("pgrep -x vapord")?.trim().to_string(),
+        })
+    }
+
+    fn unchanged(&self, ctx: &Ctx, command: &str) -> Result<(), Failure> {
+        for label in [DAEMON_LABEL, SUPERVISOR_LABEL] {
+            ensure!(
+                ctx.guest
+                    .succeeds(&format!("launchctl print gui/$(id -u)/{label} >/dev/null")),
+                "after `{command}`, launchd no longer holds {label}"
+            );
+            ensure!(
+                !ctx.guest.succeeds(&format!(
+                    "launchctl print-disabled gui/$(id -u) | grep -Eq '\"{label}\" => (disabled|true)'"
+                )),
+                "after `{command}`, launchd has {label} as disabled"
+            );
+        }
+        ensure!(
+            Self::read(ctx)? == *self,
+            "after `{command}`, the definitions or the daemon process of the real install changed"
+        );
+        Ok(())
+    }
+}
+
+fn a_sandbox_never_changes_the_real_service(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.install()?;
+    ctx.vapor_ok("service install")?;
+    ctx.wait_service_running()?;
+    wait_until(
+        PROCESS_TIMEOUT,
+        "the daemon to answer `vapor status`",
+        || ctx.status().is_some(),
+    )?;
+    let real = RealService::read(ctx)?;
+    ctx.guest.sh_ok(&format!("mkdir -p {SANDBOX_HOME}"))?;
+
+    let other = "belongs to the install at";
+    let unreached = "the service manager was not reached";
+    // The commands that removed or replaced the real service before.
+    // Each one runs against the service of the real install, and must
+    // change nothing of it.
+    let steps = [
+        (
+            format!("VAPOR_DIR={SANDBOX_DIR}"),
+            "service uninstall",
+            false,
+            other,
+        ),
+        (
+            format!("VAPOR_DIR={SANDBOX_DIR}"),
+            "service install",
+            false,
+            other,
+        ),
+        (
+            format!("VAPOR_DIR={SANDBOX_DIR}"),
+            "config set autoLaunch true",
+            false,
+            other,
+        ),
+        (
+            format!("VAPOR_DIR={SANDBOX_DIR}"),
+            "config set autoLaunch false",
+            true,
+            other,
+        ),
+        (
+            format!("HOME={SANDBOX_HOME}"),
+            "service uninstall",
+            false,
+            unreached,
+        ),
+        (
+            format!("HOME={SANDBOX_HOME}"),
+            "service install",
+            false,
+            unreached,
+        ),
+        (
+            format!("HOME={SANDBOX_HOME}"),
+            "config set autoLaunch false",
+            true,
+            unreached,
+        ),
+        (
+            format!("HOME={SANDBOX_HOME}"),
+            "config set autoLaunch true",
+            false,
+            unreached,
+        ),
+    ];
+    for (environment, arguments, succeeds, says) in steps {
+        let command = format!("{environment} vapor {arguments}");
+        let output = ctx
+            .guest
+            .sh(&format!("{environment} '{CLI_PATH}' {arguments}"))?;
+        // The real service first: on a build without the guards, the
+        // first command already removes it.
+        real.unchanged(ctx, &command)?;
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "on a signal".to_string(), |code| code.to_string());
+        ctx.note(format!("`{command}` exits {code}: {said}"));
+        ensure!(
+            output.status.success() == succeeds,
+            "`{command}` exits {code}, expected {}",
+            if succeeds { "0" } else { "1" }
+        );
+        ensure!(
+            said.contains(says),
+            "`{command}` does not say \"{says}\": {said}"
+        );
+    }
+
+    for environment in [
+        format!("VAPOR_DIR={SANDBOX_DIR}"),
+        format!("HOME={SANDBOX_HOME}"),
+    ] {
+        let key = ctx
+            .guest
+            .sh_ok(&format!("{environment} '{CLI_PATH}' config get autoLaunch"))?;
+        ensure!(
+            key.trim() == "false",
+            "with {environment} the key is `{}`; the refused `true` changed it",
+            key.trim()
+        );
+    }
+    ensure!(
+        auto_launch_key(ctx)? == "true",
+        "a command of a sandbox changed the key of the real install"
     );
     Ok(())
 }

@@ -3,7 +3,9 @@
 //! [`vapor_platform::ServiceInstaller`].
 //!
 //! The public surface is `bootstrap_if_needed`,
-//! `set_auto_launch_enabled`, `register_unexpected_daemon_exit`,
+//! `register_for_auto_launch` and `unregister_for_auto_launch` (the
+//! service steps, before the caller writes the key with
+//! `record_auto_launch`), `register_unexpected_daemon_exit`,
 //! `start_daemon_if_allowed`, `stop_daemon_for_termination`, and
 //! `acknowledge_crash_loop_pause`, over a durable-state and
 //! health-check layer:
@@ -295,7 +297,7 @@ impl DaemonLifecycleManager {
         // the daemon immediately, which would bypass a durable crash-loop
         // pause/backoff on every app launch (the UI shows "paused" while
         // the daemon is actually relaunched).
-        let relaunch_delay = self.current_relaunch_delay(now);
+        let relaunch_delay = self.relaunch_delay(now);
         if relaunch_delay > Duration::ZERO {
             return Ok(DaemonLifecycleActionResult::RelaunchDeferred(
                 relaunch_delay,
@@ -305,10 +307,11 @@ impl DaemonLifecycleManager {
         self.start_daemon_if_allowed_inner(now)
     }
 
-    /// The relaunch delay the crash-loop guard currently imposes
-    /// (`Duration::MAX` when paused indefinitely, zero when a relaunch is
-    /// allowed). Consulted before any install path that would auto-start.
-    fn current_relaunch_delay(&self, now: Instant) -> Duration {
+    /// The relaunch delay the crash-loop guard imposes now:
+    /// `Duration::MAX` while paused, zero when a start may go ahead.
+    /// Consulted before any install, because an install starts the
+    /// daemon.
+    pub fn relaunch_delay(&self, now: Instant) -> Duration {
         self.with_inner(|inner| {
             if inner.crash_loop_guard.is_paused_indefinitely() {
                 Duration::MAX
@@ -318,29 +321,34 @@ impl DaemonLifecycleManager {
         })
     }
 
-    /// Turns auto-launch on or off, and installs or removes the service
-    /// to match.
-    pub fn set_auto_launch_enabled(
+    /// Registers the daemon job and starts the daemon: the service half
+    /// of turning auto-launch on. The key is the caller's to write once
+    /// every step went through.
+    pub fn register_for_auto_launch(
         &self,
-        enabled: bool,
+        now: Instant,
+    ) -> Result<DaemonLifecycleActionResult, DaemonLifecycleError> {
+        // Same guard-before-install ordering as bootstrap_if_needed: an
+        // install on macOS starts the daemon (`RunAtLoad`), which would
+        // relaunch a crash-loop-paused daemon.
+        let relaunch_delay = self.relaunch_delay(now);
+        if relaunch_delay > Duration::ZERO {
+            return Ok(DaemonLifecycleActionResult::RelaunchDeferred(
+                relaunch_delay,
+            ));
+        }
+        self.installer.install_and_enable()?;
+        self.start_daemon_if_allowed_inner(now)
+    }
+
+    /// Removes the daemon job: the service half of turning auto-launch
+    /// off. The key is the caller's to write once every step went
+    /// through.
+    pub fn unregister_for_auto_launch(
+        &self,
         stop_daemon_now: bool,
         now: Instant,
     ) -> Result<DaemonLifecycleActionResult, DaemonLifecycleError> {
-        self.settings.write(enabled)?;
-        if enabled {
-            // Same guard-before-install ordering as bootstrap_if_needed:
-            // enabling autolaunch must not relaunch a crash-loop-paused
-            // daemon via RunAtLoad.
-            let relaunch_delay = self.current_relaunch_delay(now);
-            if relaunch_delay > Duration::ZERO {
-                return Ok(DaemonLifecycleActionResult::RelaunchDeferred(
-                    relaunch_delay,
-                ));
-            }
-            self.installer.install_and_enable()?;
-            return self.start_daemon_if_allowed_inner(now);
-        }
-
         self.installer.disable_and_uninstall()?;
         self.with_inner(|inner| {
             inner.crash_loop_guard.reset();
@@ -357,6 +365,12 @@ impl DaemonLifecycleManager {
             return Ok(DaemonLifecycleActionResult::Stopped);
         }
         Ok(DaemonLifecycleActionResult::Unchanged)
+    }
+
+    /// Writes the `autoLaunch` key.
+    pub fn record_auto_launch(&self, enabled: bool) -> Result<(), DaemonLifecycleError> {
+        self.settings.write(enabled)?;
+        Ok(())
     }
 
     /// Records the crash
@@ -766,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn disabling_auto_launch_without_stop_skips_the_explicit_stop_signal() {
+    fn unregistering_without_stop_skips_the_explicit_stop_signal() {
         // "Without stop" means no explicit stop is sent through the
         // installer. Whether the daemon survives is up to the platform
         // service manager: launchd tears the job down on bootout.
@@ -775,23 +789,24 @@ mod tests {
         let manager = manager_with(installer.clone(), settings.clone());
 
         let result = manager
-            .set_auto_launch_enabled(false, false, Instant::now())
-            .expect("set");
+            .unregister_for_auto_launch(false, Instant::now())
+            .expect("unregister");
 
         assert_eq!(result, DaemonLifecycleActionResult::Unchanged);
         assert_eq!(installer.operations(), vec!["uninstall"]);
-        assert_eq!(settings.read().expect("read"), Some(false));
+        // The key is the caller's, after every step.
+        assert_eq!(settings.read().expect("read"), Some(true));
     }
 
     #[test]
-    fn disabling_auto_launch_with_stop_also_stops_daemon() {
+    fn unregistering_with_stop_also_stops_daemon() {
         let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
         let manager = manager_with(installer.clone(), settings);
 
         let result = manager
-            .set_auto_launch_enabled(false, true, Instant::now())
-            .expect("set");
+            .unregister_for_auto_launch(true, Instant::now())
+            .expect("unregister");
 
         assert_eq!(result, DaemonLifecycleActionResult::Stopped);
         assert_eq!(installer.operations(), vec!["uninstall", "stop"]);
@@ -917,17 +932,21 @@ mod tests {
     }
 
     #[test]
-    fn enabling_auto_launch_after_disable_re_installs_and_starts() {
+    fn registering_installs_and_starts_and_leaves_the_key_alone() {
         let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
-        let manager = manager_with(installer.clone(), settings);
+        let manager = manager_with(installer.clone(), settings.clone());
 
         let result = manager
-            .set_auto_launch_enabled(true, false, Instant::now())
-            .expect("set");
+            .register_for_auto_launch(Instant::now())
+            .expect("register");
         assert_eq!(result, DaemonLifecycleActionResult::Started);
         assert_eq!(installer.operations(), vec!["install", "start"]);
         assert_eq!(installer.status().expect("status"), ServiceStatus::Running);
+        assert_eq!(settings.read().expect("read"), Some(false));
+
+        manager.record_auto_launch(true).expect("record");
+        assert_eq!(settings.read().expect("read"), Some(true));
     }
 
     // --- durable state ---
@@ -1103,6 +1122,9 @@ mod tests {
             &self,
         ) -> Result<Vec<(String, String)>, vapor_platform::ServiceInstallError> {
             self.inner.installed_environment()
+        }
+        fn held_without_definition(&self) -> Result<bool, vapor_platform::ServiceInstallError> {
+            self.inner.held_without_definition()
         }
     }
 

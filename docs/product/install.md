@@ -142,9 +142,9 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
   browser: `<command that prints the token> | vapor init --provider
   gdrive --local ~/Vapor --cloud /Vapor --token -`. A token is never
   taken from the command line.
-- `--auto-launch off` records that Vapor does not start at login. The
-  daemon then runs by hand, with `vapor run`, which is what a container
-  does.
+- `--auto-launch off` records that Vapor does not start at login, and
+  removes the service when one is registered. The daemon then runs by
+  hand, with `vapor run`, which is what a container does.
 - No flag answers the question of a one-way mode. The profile waits
   until `vapor decisions resolve` answers it.
 - The exit code is 0 when Vapor is initialized, and 1 when a step

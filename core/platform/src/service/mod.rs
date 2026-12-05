@@ -7,6 +7,8 @@ use std::error::Error;
 use std::fmt::{self, Display};
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod account_home;
 pub mod contract;
 mod fake;
 pub use fake::InMemoryServiceInstaller;
@@ -73,6 +75,13 @@ pub enum ServiceInstallError {
     /// Operation is not supported on the current OS yet (the native
     /// implementation has not landed).
     Unsupported(&'static str),
+    /// The service manager of this account is out of reach from this
+    /// process, and why: `HOME` is not the home of the account, so a
+    /// definition would land where the service manager never reads it.
+    NotReached(String),
+    /// The job belongs to another install, or to none that can be
+    /// proven, and why. Nothing was asked of the service manager.
+    NotThisInstall(String),
 }
 
 impl Display for ServiceInstallError {
@@ -83,6 +92,10 @@ impl Display for ServiceInstallError {
             }
             Self::Backend(error) => write!(f, "service installer backend failed: {error}"),
             Self::Unsupported(reason) => write!(f, "service installer not supported: {reason}"),
+            Self::NotReached(reason) => {
+                write!(f, "the service manager was not reached: {reason}")
+            }
+            Self::NotThisInstall(reason) => f.write_str(reason),
         }
     }
 }
@@ -123,4 +136,8 @@ pub trait ServiceInstaller: Send + Sync {
     /// installed. A later install reads it so that it does not drop
     /// what an earlier install put there.
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError>;
+    /// Whether the service manager holds the job while its definition
+    /// is not on disk. Such a job can belong to any install, so no
+    /// install may act on it.
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError>;
 }

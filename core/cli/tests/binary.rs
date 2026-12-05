@@ -397,9 +397,10 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
     let local = home.path().join("local");
     let cloud = home.path().join("cloud");
     // `--auto-launch off` in each call that could register a service:
-    // a test never does that to the host. The last call needs none,
-    // and proves why: the answer is in `vapor.json` by then, and it is
-    // read before the service manager is looked at.
+    // a test never does that to the host. The last call needs none: the
+    // answer is in `vapor.json` by then, and the service follows it.
+    // The service manager is reached only from the home of the account,
+    // so from this home an off writes the key and says so.
 
     // Nobody to ask and no folders: a refusal on stderr, nothing on
     // stdout, nothing written.
@@ -448,6 +449,13 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
             ("service", "off"),
         ]
     );
+    let service = &report["steps"][2]["detail"];
+    assert!(
+        service
+            .as_str()
+            .is_some_and(|detail| detail.contains("the service manager was not reached: HOME is")),
+        "{report}"
+    );
     assert_eq!(report["profiles"][0]["id"], "default");
     assert!(report.get("daemon").is_none(), "no daemon runs: {report}");
     assert!(!local.exists(), "init creates no folder");
@@ -459,6 +467,10 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
     let text = stdout(&second);
     assert!(text.starts_with("Vapor is initialized.\n"), "{text}");
     assert!(text.contains("daemon: not running"), "{text}");
+    assert!(
+        text.contains("the service manager was not reached"),
+        "{text}"
+    );
     assert_eq!(
         std::fs::read_to_string(home.path().join("vapor.json")).expect("config"),
         written
@@ -489,6 +501,19 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
     assert_eq!(waiting.status.code(), Some(1), "{}", stderr(&waiting));
     let report = json(&waiting);
     assert_eq!(report["initialized"], false, "{report}");
+    let service = report["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|step| step["step"] == "service")
+        .unwrap_or_else(|| panic!("no service step: {report}"));
+    assert_eq!(service["state"], "off", "{report}");
+    assert!(
+        service["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("was not reached")),
+        "{report}"
+    );
     let sign_in = report["steps"]
         .as_array()
         .expect("steps")
@@ -768,6 +793,23 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
         checks.iter().all(|check| check["name"] != "linger"),
         "{report}"
     );
+    // The throwaway home is not the home of the account, so no service
+    // manager is reached, and the service rows say so.
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        for name in ["auto-launch", service_row()] {
+            let row = checks
+                .iter()
+                .find(|check| check["name"] == name)
+                .unwrap_or_else(|| panic!("no {name} row: {report}"));
+            assert_eq!(row["status"], "warning", "{row}");
+            assert!(
+                row["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("was not reached")),
+                "{row}"
+            );
+        }
+    }
     // The exit code follows the worst check, never the JSON rendering.
     let expected = if report["worstStatus"] == "failure" {
         Some(1)
@@ -777,12 +819,23 @@ fn doctor_json_is_a_check_list_with_a_worst_status() {
     assert_eq!(output.status.code(), expected, "{report}");
 }
 
-/// The row about lingering through the real binary, on the one
-/// platform that has it. The unit file is what `vapor service install`
-/// writes. An empty one will do: the row asks only whether it is there.
+/// The doctor row of the service of this platform.
+fn service_row() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "systemd-unit"
+    } else {
+        "launch-agent"
+    }
+}
+
+/// A unit file under a home that is not the home of the account is one
+/// that the systemd user manager never reads, so the binary reaches no
+/// user manager from there: the unit row says so, and there is no row
+/// about lingering, with a display or without. Which hosts get the row
+/// is the unit tests of `check_linger` and `linger_wanted`.
 #[cfg(target_os = "linux")]
 #[test]
-fn doctor_names_lingering_where_the_unit_is_installed_and_no_desktop_keeps_a_session() {
+fn doctor_reaches_no_user_manager_from_a_home_that_is_not_the_account_home() {
     let home = TempDir::new().expect("home");
     let unit = home.path().join(".config/systemd/user").join(format!(
         "{}.service",
@@ -790,55 +843,29 @@ fn doctor_names_lingering_where_the_unit_is_installed_and_no_desktop_keeps_a_ses
     ));
     std::fs::create_dir_all(unit.parent().expect("a parent")).expect("unit directory");
     std::fs::write(&unit, b"").expect("unit");
-    let linger = |doctor: &mut Command| -> Option<serde_json::Value> {
-        let report = json(&doctor.output().expect("vapor binary runs"));
-        report["checks"]
-            .as_array()
-            .expect("checks array")
-            .iter()
-            .find(|check| check["name"] == "linger")
-            .cloned()
-    };
-    let doctor = || command(home.path(), &["doctor", "--json"]);
-
-    // A server: no display. What the row says is the answer of this
-    // host (on, off, or no answer from `loginctl`), and none of the
-    // three is a failure.
-    let row = linger(
-        doctor()
+    let report = json(
+        &command(home.path(), &["doctor", "--json"])
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env_remove("SSH_CONNECTION"),
-    )
-    .expect("a row on a host with no desktop");
-    assert!(
-        matches!(row["status"].as_str(), Some("ok" | "warning")),
-        "{row}"
+            .env_remove("SSH_CONNECTION")
+            .output()
+            .expect("vapor binary runs"),
     );
+    let checks = report["checks"].as_array().expect("checks array");
+    let row = checks
+        .iter()
+        .find(|check| check["name"] == "systemd-unit")
+        .unwrap_or_else(|| panic!("no unit row: {report}"));
     assert!(
         row["detail"]
             .as_str()
-            .is_some_and(|detail| !detail.is_empty()),
+            .is_some_and(|detail| detail.contains("was not reached")),
         "{row}"
     );
-
-    // A desktop keeps a session open: no row.
-    let row = linger(
-        doctor()
-            .env("DISPLAY", ":0")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("SSH_CONNECTION"),
+    assert!(
+        checks.iter().all(|check| check["name"] != "linger"),
+        "{report}"
     );
-    assert!(row.is_none(), "{row:?}");
-
-    // A display that an SSH session forwards ends with the connection.
-    let row = linger(
-        doctor()
-            .env("DISPLAY", "localhost:10.0")
-            .env_remove("WAYLAND_DISPLAY")
-            .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
-    );
-    assert!(row.is_some(), "a forwarded display is no desktop");
 }
 
 #[test]
@@ -935,4 +962,51 @@ fn run_becomes_the_vapord_next_to_the_cli() {
         !home.path().join("state").exists(),
         "the CLI started no daemon of its own"
     );
+}
+
+/// The option of each limit is its key in kebab-case, so a user and an
+/// app derive one from the other. The command module spells the option
+/// in its messages, and the help of `profiles set` here.
+#[test]
+fn each_limit_of_a_profile_has_the_option_that_its_key_names() {
+    use vapor_cli::commands::profiles::LimitField;
+    let home = TempDir::new().expect("home");
+    let help = stdout(&vapor(home.path(), &["profiles", "set", "--help"]));
+    let options: Vec<&str> = help
+        .split_whitespace()
+        .filter(|word| word.starts_with("--"))
+        .map(|word| word.trim_end_matches(','))
+        .collect();
+    for field in LimitField::ALL {
+        assert!(
+            options.contains(&field.flag().as_str()),
+            "no option {} in {options:?}",
+            field.flag()
+        );
+    }
+    // The four that `add` has, the limits, `--json`, and `--help`: an
+    // option with no field behind it would be read and dropped.
+    let mut distinct = options.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        4 + LimitField::ALL.len() + 2,
+        "{distinct:?}"
+    );
+
+    // A negative number is a value, so the command can refuse it with
+    // the range of the field, and clap does not take it for an option.
+    let negative = vapor(
+        home.path(),
+        &[
+            "profiles",
+            "set",
+            "work",
+            "--idle-boost-min-idle-seconds",
+            "-1",
+        ],
+    );
+    assert_ne!(negative.status.code(), Some(2), "{}", stderr(&negative));
+    assert!(!stderr(&negative).contains("unexpected argument"));
 }

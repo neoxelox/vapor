@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::constants;
 use crate::paths;
@@ -23,13 +23,53 @@ pub fn vapor_directory() -> PathBuf {
         return current_directory.join(constants::runtime::VAPOR_DIRECTORY_NAME);
     }
 
-    if let Some(home) = home_directory() {
-        return home.join(constants::runtime::VAPOR_DIRECTORY_NAME);
-    }
+    unset_vapor_directory()
+}
 
+/// The runtime directory of a build that ships, when nothing sets one:
+/// `~/.vapor`.
+#[cfg(not(debug_assertions))]
+fn unset_vapor_directory() -> PathBuf {
+    if let Some(home) = default_vapor_directory() {
+        return home;
+    }
     env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+}
+
+/// The runtime directory of a debug build, when nothing sets one: the
+/// `.vapor` of the checkout that built it. A debug build never ships, so
+/// a test binary or a `cargo run` never writes under the runtime
+/// directory of the real install. The path of the checkout is compiled
+/// into debug builds only.
+#[cfg(debug_assertions)]
+fn unset_vapor_directory() -> PathBuf {
+    let shared_crate = Path::new(env!("CARGO_MANIFEST_DIR"));
+    shared_crate
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(shared_crate)
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+}
+
+/// `~/.vapor`: the runtime directory of a real install when nothing
+/// sets another one.
+pub fn default_vapor_directory() -> Option<PathBuf> {
+    home_directory().map(|home| home.join(constants::runtime::VAPOR_DIRECTORY_NAME))
+}
+
+/// Whether two spellings name the same directory: through symlinks when
+/// they exist, and by their normalized spelling when one does not exist
+/// yet. A directory that does not exist is an answer, never an error.
+pub fn same_directory(left: &Path, right: &Path) -> bool {
+    match (
+        normalize_override_path(left.to_path_buf()),
+        normalize_override_path(right.to_path_buf()),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 /// Runs `body` while holding an exclusive advisory lock on a sidecar
@@ -186,9 +226,7 @@ fn resolve_ipc_socket_location(
 pub fn secrets_scope() -> Option<String> {
     let directory = vapor_directory();
     let directory = std::path::absolute(&directory).unwrap_or(directory);
-    let default_directory =
-        home_directory().map(|home| home.join(constants::runtime::VAPOR_DIRECTORY_NAME));
-    secrets_scope_for(&directory, default_directory.as_deref())
+    secrets_scope_for(&directory, default_vapor_directory().as_deref())
 }
 
 fn secrets_scope_for(
@@ -618,6 +656,32 @@ mod tests {
         let nested = normalize_override_path(base.join("vapor-link/nested/.vapor"))
             .expect("nested under link");
         assert_eq!(nested, real.join("nested/.vapor"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_spellings_of_one_directory_are_the_same_directory() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().expect("tempdir");
+        let base = paths::canonicalize(temp.path()).expect("canonical temp");
+        let real = base.join("real");
+        fs::create_dir_all(&real).expect("real dir");
+        symlink(&real, base.join("link")).expect("symlink");
+
+        assert!(same_directory(&base.join("link"), &real));
+        assert!(same_directory(&base.join("link/."), &base.join("real/")));
+        // A directory that does not exist yet compares by its spelling,
+        // through the part of the path that exists.
+        assert!(same_directory(
+            &base.join("link/missing"),
+            &real.join("missing")
+        ));
+        assert!(same_directory(
+            &base.join("a/../missing"),
+            &base.join("missing")
+        ));
+        assert!(!same_directory(&real, &base.join("missing")));
+        assert!(!same_directory(&base.join("one"), &base.join("two")));
     }
 
     #[cfg(unix)]

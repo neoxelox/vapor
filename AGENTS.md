@@ -450,6 +450,10 @@ how to read a red run: the `vapor-validate` skill.
   1. `VAPOR_DIR` environment variable (explicit override)
   2. local dev/test/CI default `./.vapor` when `VAPOR_ENV=dev` (the repository scripts set it; nothing else, a `CI` variable included, moves the directory)
   3. normal runtime default `~/.vapor`
+- A debug build never falls back to `~/.vapor`: in step 3 it uses the
+  `.vapor` of the checkout that built it, and `.cargo/config.toml` sets
+  `VAPOR_DIR` and `VAPOR_ENV` for a cargo run in the checkout. The path
+  of the checkout is compiled into debug builds only.
 - Repository scripts must default `VAPOR_DIR` to `./.vapor` so local and CI behavior are consistent.
 - Repository scripts should default `VAPOR_ENV` to `dev` (and `prod` for package flow).
 

@@ -116,6 +116,19 @@ profile without it.
   is what a `check` would find, read with nothing changed; it is what
   an app shows. `answers` is `false` when the daemon's process runs and
   its socket gives no answer, and absent when no process runs.
+  `autoLaunchAgrees` is `false` when the key and the registered jobs
+  disagree (a hand edit of `vapor.json`), and absent when the service
+  manager was not reached. Then `status` and `health` are
+  `not-reached`, and `note` says why.
+- The key `autoLaunch` and the service agree at every door. `service
+  install` and `config set autoLaunch true` register both jobs;
+  `service uninstall`, `config set autoLaunch false`, and `init
+  --auto-launch off` remove them. Each writes the key last, after the
+  service agrees. A job of another install, or one that cannot be
+  proven to be this install's, is never changed: the command refuses,
+  or for `false` writes the key and says that the job stays. A `HOME`
+  that is not the home of the account reaches no service manager.
+  `service bootstrap` removes nothing.
 - `service start` / `restart`: act on the registered service
   definition only. With none registered (auto-launch off, or a host
   that never ran `service install`) both answer `not-installed` with
@@ -142,7 +155,8 @@ profile without it.
   `suspended`, and `--json` returns the daemon's ack for the app shim.
 - `doctor`: reports platform-specific sanity checks: inotify watch limits on
   Linux, Task Scheduler task presence on Windows, LaunchAgent plist presence
-  on macOS, `VAPOR_DIR` permissions, daemon binary location + version.
+  on macOS, `VAPOR_DIR` permissions, daemon binary location + version, and
+  whether `autoLaunch` and the registered service agree (`auto-launch`).
 - Who counts as a user on a host with no input signal is the `userActivity`
   key of `vapor.json`, not a flag (`docs/product/configuration.md`).
 

@@ -39,6 +39,11 @@ import VaporCore
     }
 
     func unregister() throws {
+      // Each start with auto-launch off asks for the removal, and
+      // macOS answers an item that is not there with an error.
+      if service.status == .notRegistered || service.status == .notFound {
+        return
+      }
       try service.unregister()
     }
 

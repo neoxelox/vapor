@@ -65,9 +65,9 @@ setting changed in one place survives a save in another.
 - **On the next start**: `deviceId`. `vapor status` reports
   `restartRequired`, naming the key, until the daemon restarts.
   `vapor service restart` applies it.
-- **Elsewhere**: `autoLaunch` is acted on by `vapor service install`
-  and `uninstall` (which also set it) and by the app at startup through
-  `vapor service bootstrap`. `language` is read by the app only.
+- **At once, on the service**: `vapor config set autoLaunch` registers
+  or removes the service in the same command (`autoLaunch` below).
+- **Elsewhere**: `language` is read by the app only.
 
 `vapor config set` prints which case applies to the key it changed.
 
@@ -77,6 +77,25 @@ setting changed in one place survives a save in another.
 
 Starts Vapor at login and keeps the daemon running in the background.
 Default `true`.
+
+The key and the service agree. `vapor config set autoLaunch false`
+removes the daemon job and the supervisor job and stops the daemon, as
+`vapor service uninstall` does; `true` registers them and starts it,
+as `vapor service install` does. The switch of the app and `vapor init
+--auto-launch` do the same. A step that fails leaves the key as it was.
+
+- A hand edit of the file changes no job. `vapor service status` and
+  `vapor doctor` say when the key and the service disagree.
+- On a Mac, the login item of the app is the app's own. After `false`
+  from a terminal, the app opens one more time at the next login,
+  removes its login item, and starts no daemon. After `true`, the app
+  adds its login item again at its next start.
+- A service that another install registered stays. `true` is refused
+  and names the command that removes it there; `false` writes the key
+  and says that the service stays.
+- From a shell whose `HOME` is not the home of the account, the
+  service manager is out of reach. `false` writes the key and says so,
+  and `true` is refused.
 
 ### `provider`
 

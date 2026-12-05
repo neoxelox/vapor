@@ -382,15 +382,23 @@ final class AppShellViewModel: ObservableObject {
           )
         }
       } catch {
+        // A refused toggle leaves the key as it was: the switch shows
+        // the key, not the value that was asked for.
+        let persistedValue = daemonLifecycleManager.autoLaunchEnabled
         Task { @MainActor [weak self] in
           guard let self else {
             return
           }
 
+          self.state.autoLaunchEnabled = persistedValue
+          self.configuration.autoLaunch = persistedValue
           self.state.syncState = .error
           logger.error(
             "Auto-launch toggle failed",
-            metadata: ["error": String(describing: error)]
+            metadata: [
+              "error": String(describing: error),
+              "persisted_value": String(persistedValue),
+            ]
           )
         }
       }
