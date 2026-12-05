@@ -202,23 +202,28 @@ What you do to keep a stage short. What the worker does is in
 - A stage is one to three tasks that share files. A stage that grows
   is split: the new part is a small stage right after, in the same
   thread. Its brief tells the worker to make the branch with
-  `git switch -c <branch> --no-track origin/main`. Name each added
-  stage in the next owner message.
+  `git fetch origin && git switch -c <branch> --no-track origin/main`.
+  Name each added stage in the next owner message.
 - No stage waits for a merge before it builds ("Start a worker").
 - Check a PR when it opens, not at "ready". At "ready", read only what
   changed since the head that you checked. After a rebase, compare the
   patch before and after it (`git range-diff`). Do not read the whole
   diff again.
-- After a merge, test each open branch against the new `main`:
-  `git merge-tree --write-tree --name-only origin/main
-  origin/<branch>`. A PR with no conflict needs nothing from its
-  worker: update its branch from GitHub at its turn (`gh api -X PUT
-  repos/<owner>/<repo>/pulls/<n>/update-branch -f
-  expected_head_sha=<sha>`), and tell the worker to pull before a
-  later push. A worker with a conflict rebases with its next push, and
+- After a merge, run `git fetch origin`, then test each open branch
+  against the new `main`: `git merge-tree --write-tree --name-only
+  origin/main origin/<branch>`. A PR with no conflict needs nothing
+  from its worker: update its branch from GitHub at its turn (`gh api
+  -X PUT repos/<owner>/<repo>/pulls/<n>/update-branch -f
+  expected_head_sha=<sha>`), watch it (`watch_pull_request`) so that
+  the end of its checks wakes you, and tell the worker to pull before
+  a later push. A worker with a conflict rebases with its next push, and
   makes no push for the conflict alone.
 - Before each merge, read the run of `main` for the merge before it.
-  A red `main` gets its fix before the next merge.
+  The runs of `main` go one after the other, so that run can still
+  wait when the next PR is ready. Then the nine checks of the next PR,
+  on a branch that holds that `main`, test the same code, and they are
+  enough for the merge. A red `main` gets its fix before the next
+  merge.
 - GitHub gives the repository a small number of macOS runners at a
   time (five on 2026-12-05), and each push takes three of them. In a
   fleet, the macOS queue is the longest wait, so each worker puts
@@ -264,8 +269,11 @@ answer (`AGENTS.md` §1.2). A worker never designs with the owner.
 
 ## T3 tools
 
-**Start a worker.** Use one thread per stage. Do not use
-`create_threads`, and do not use `delegate_task`, for stage work.
+**Start a worker.** Use one thread per stage. A small stage that
+follows a split or a finding ("Keep a stage short") goes to the thread
+of the stage that it follows, as a brief sent with `t3_thread_send`.
+Do not use `create_threads`, and do not use `delegate_task`, for stage
+work.
 
 ```
 t3_thread_launch({
@@ -283,11 +291,14 @@ t3_thread_launch({
   ID, and plain words.
 - A stage starts from `origin/main`. A stage that needs the code of
   an open stage does not wait for the merge. When your check passed
-  the head of that PR, the worker builds on that head. It opens no PR
-  before the merge. After the merge it runs `git fetch origin && git
-  rebase --onto origin/main <that head>`, so that its one commit holds
-  only its own change, and then opens its PR. If the first PR gets a
-  new head, send the worker the new head.
+  the head of that PR, the worker builds on that head: launch it as
+  above, and its brief names the head (item 7). It opens no PR before
+  the merge. After the merge it runs `git fetch origin && git rebase
+  --onto origin/main <that head>`, so that its one commit holds only
+  its own change, and then opens its PR. If the first PR gets a new
+  head that the stage needs, send it: the worker runs `git rebase
+  --onto <new head> <old head>`, and the rebase after the merge uses
+  the new head.
 - `modelSelection`: see "Which model a worker gets" and "Which
   thinking level". Omit the modes, so that the worker inherits yours.
 - The parallel limit counts the workers that build. A stage whose PR
@@ -359,11 +370,16 @@ Include:
    card, the owner's reply, word for word, and its date. Then: "Open
    the PR with `vapor-pr` when the stage is complete and `format`,
    `lint`, `test`, and, when the stage needs it, `e2e` were green one
-   time. The long runs that the stage needs (Tier VM, a soak, a check
-   with the Google Drive test account) start after the PR opens, next
-   to CI and the review. The request covers this one PR and the pushes
-   of its branch. Every push to an open PR starts nine CI jobs, so put
-   every fix that is ready into one push. Do not merge.";
+   time. The long runs that the stage needs (Tier VM, a soak, `perf`,
+   a check with the Google Drive test account) start after the PR
+   opens, next to CI and the review. The request covers this one PR
+   and the pushes of its branch. Every push to an open PR starts nine
+   CI jobs, so put every fix that is ready into one push. Do not
+   merge." For a stage that builds on the head of another PR, add:
+   "Start with `git fetch origin && git reset --hard <that head>`.
+   Open no PR before that PR merges. When I tell you that it merged,
+   run `git fetch origin && git rebase --onto origin/main <that
+   head>`, then `vapor-pr`.";
 8. the Coordination block, filled in.
 
 **Local run isolation.** A worker's checkout has its own `.vapor/`, so
@@ -393,8 +409,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
 
 - Report with t3_thread_send({threadId:<id>, environmentId:<env>, mode:"queue",
   message:"[<KEY> <ID>] <message>"}). Report when you have a question, when you are
-  blocked, when the PR is ready, when it fails, and when it merges. Keep each report
-  short: what happened, what you need, the PR URL.
+  blocked, when the PR opens, when it is ready, when it fails, and when it merges.
+  Keep each report short: what happened, what you need, the PR URL.
 - Say "blocked" only when you cannot continue because of something outside your
   control (a decision, another stage, an account). Waiting for a place for a Tier VM
   guest is "queued": do not report it as blocked.
@@ -500,24 +516,30 @@ worker's claim is not evidence. Check it.
   that touches a rule of `AGENTS.md` §3 to §5.
 - **Scope.** A worker that needs a file outside its list must ask you
   first. You decide, and you tell the owner of that file.
-- **Check every PR when it opens** ("Keep a stage short" says what
-  you read again at "ready"):
+- **Check every PR when it opens:**
   - read the diff against the brief, the spec, and the contracts list;
-  - read the final report, and check each decision in it. A wrong
-    decision goes back to the worker;
-  - check that the ladder that `vapor-validate` asks for really ran and
-    passed (the PR body, the CI logs, the scenario output), and that a
-    new scenario covers each new behaviour;
-  - check that the adversarial review ran on the reviewer that you
-    gave the stage, or that the final report says why it could not,
-    and that each finding has a verdict with evidence;
+  - check that the local ladder that `vapor-validate` asks for really
+    ran and passed (the PR body, the scenario output), and that a new
+    scenario covers each new behaviour;
   - check the documentation duties of `vapor-docs`: one `CHANGELOG.md`
-    line, the tasks closed, each related finding fixed, and each other one
-    added as a TODO task or a BACKLOG entry;
+    line, the tasks closed, each related finding inside the changed
+    functions fixed, each one outside them sent to you for a small PR
+    after it, and each other one added as a TODO task or a BACKLOG
+    entry;
   - read the diff, the commit message, the branch name, and the PR
     text for personal information (`AGENTS.md` §6.1);
   - look for conflicts with other open PRs: the same files, the same
     names, or behaviour that contradicts another stage.
+- **Check it again when it is ready.** Read only what changed since
+  the head that you checked ("Keep a stage short"), and what did not
+  exist at the open:
+  - read the final report, and check each decision in it. A wrong
+    decision goes back to the worker;
+  - check that the CI checks and each long run that the stage needs
+    are green;
+  - check that the adversarial review ran on the reviewer that you
+    gave the stage, or that the final report says why it could not,
+    and that each finding has a verdict with evidence.
 - **The adversarial review is the worker's.** It runs when the PR
   opens, sized to the change, and again only when later commits change
   the PR a lot (`vapor-pr` step 5). You start none. Your check above
@@ -537,7 +559,10 @@ worker's claim is not evidence. Check it.
   2. Test each open branch against the new `main`, and update each
      PR or call its worker as "Keep a stage short" says. A worker with
      no PR yet rebases when it opens one.
-  3. Start the stages that the merge unblocks.
+  3. Start the stages that the merge unblocks. Tell each worker that
+     builds on the merged PR that it merged, so that it rebases and
+     opens its PR. When a small stage follows in the thread of the
+     merged stage, send its brief there.
 - **Lessons.** When a worker makes a mistake that a rule could prevent
   (for example, it runs a test against `~/.vapor`), add the rule to
   every later brief.
@@ -549,20 +574,23 @@ worker's claim is not evidence. Check it.
    - **Question:** answer it yourself when the spec, the code, or a
      sensible default can settle it. Ask the owner only for a real
      owner decision.
+   - **PR open:** check the PR ("Check every PR when it opens"). Its
+     building place frees ("Start work as soon as it can start").
    - **Ready:** check that the worker wrote its final report in its
-     thread. If not, ask for it. Check the PR yourself (the list
-     above). Check it on GitHub. Mark the stage **Ready to merge**
-     only when there is no conflict, the branch holds the latest
-     `main`, the nine checks are green, and no changes are requested.
+     thread. If not, ask for it. Check the PR again ("Check it again
+     when it is ready"). Check it on GitHub. Mark the stage **Ready to
+     merge** only when there is no conflict, the branch holds the
+     latest `main`, the nine checks are green, each long run that the
+     stage needs is green, and no changes are requested.
      A branch that is only behind `main` you update from GitHub at its
      turn ("Keep a stage short").
      Do not add an owner item for it. With the owner's permission to
      merge, merge it ("Merge with the owner's permission").
    - **Conflict or red checks:** send the worker back.
    - **Stopped on a usage limit:** see "No usage left".
-   - **Merged:** mark the stage done, settle the thread, and do the
-     three steps of "After a merge". If you merged it yourself, the
-     three steps are done: only settle the thread.
+   - **Merged:** mark the stage done, and do the three steps of
+     "After a merge". If you merged it yourself, the three steps are
+     done. Settle the thread, unless a small stage follows in it.
 3. Update the status file.
 4. End the turn with an owner message or an internal line (below).
 
@@ -590,7 +618,8 @@ With the permission:
    (`pull_request_read` with `include:["checks","threads","comments"]`):
    open, no conflict, the latest `main` (`behindBy` 0), nine green
    checks, no open review thread, no human comment without an answer,
-   and no changes requested.
+   and no changes requested. Read the run of `main` for the merge
+   before too ("Keep a stage short").
 3. Merge as a squash, with the head that you read:
    `pull_request_merge({number, repository, method:"squash",
    expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
@@ -702,8 +731,9 @@ Its "Now" cell says in a few words what the PR does.
 
 When two or more PRs are ready, add one line under the table:
 `**Merge order:** #41, then #43`. After each merge, the other PRs need
-a rebase and a CI run before they are ready again. Put first the PR
-that unblocks the most stages.
+an update from GitHub, or a rebase when they have a conflict, and a CI
+run before they are ready again. Put first the PR that unblocks the
+most stages.
 
 ```
 | Stage | State | PR | Now |
@@ -733,7 +763,7 @@ that unblocks the most stages.
 | Question | Waiting for the coordinator's answer |
 | **Blocked** | Cannot continue because of something external, not the owner: the merge of another stage, an account, a usage limit. Never use it for a queue. |
 | In review | PR open. Checks or the review are running, or the branch is behind `main`. |
-| **Ready to merge** | Work finished. Final report written. GitHub: no conflict, latest `main`, nine green checks, no changes requested. No owner card. |
+| **Ready to merge** | Work finished. Final report written. Each long run that the stage needs is green. GitHub: no conflict, latest `main`, nine green checks, no changes requested. No owner card. |
 
 ### Next and Done
 

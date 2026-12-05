@@ -114,10 +114,12 @@ the branch.
 - No marker may remain:
   `grep -n '^<<<<<<<\|^=======\|^>>>>>>>' <files>`.
 
-**What runs after a rebase** (owner, 2026-12-05):
+**What runs after a rebase** (owner, 2026-12-05). This holds for a
+change whose ladder was green before the rebase. A change whose ladder
+has not run yet runs it in step 3.
 
 - No conflict, and the study above found no overlap: nothing runs
-  again on this machine. Push with the force command of step 3.
+  again on this machine. Go to the push of step 3.
 - A conflict in documents only: the short path below.
 - A conflict in code, or an overlap that the study found: Tier 1 and
   the Tier E2E or Tier VM scenarios that cover the files with the
@@ -146,16 +148,17 @@ Then:
    `./scripts/swift/test.sh build`.
 4. Push with the force command of step 3.
 
-CI gives `test` and `build` the mode `passed`. The PR is ready when
-the nine checks are green, a few minutes later (owner, 2026-12-05).
+CI gives `test` and `build` the mode `passed`, so the nine checks are
+green a few minutes later (owner, 2026-12-05).
 
 ## 3. Validate, push, open
 
-1. Run the `vapor-validate` ladder one time on the rebased tree:
-   `format`, `lint`, `test`, and `e2e` when the change needs it. A
-   later rebase follows step 2. Stage each fix by name and fold it
-   into the single commit with `git commit --amend --no-edit`. Before
-   the push, `git status --porcelain` shows no tracked change.
+1. Run the `vapor-validate` ladder one time: `format`, `lint`,
+   `test`, and `e2e` when the change needs it. When it was green
+   before a rebase, step 2 says what runs again. Stage each fix by
+   name and fold it into the single commit with `git commit --amend
+   --no-edit`. Before the push, `git status --porcelain` shows no
+   tracked change.
 2. Confirm the `vapor-docs` duties. Read the diff, the message, and
    the branch name for personal information (`AGENTS.md` §6.1).
 3. Push, then open the PR ready for review, labelled with its dominant
@@ -361,15 +364,17 @@ claim with a test or an e2e scenario. Then classify and act:
 
 - Real defect or gap in the diff: fix it, with the test or scenario
   that would have caught it.
-- Real, but older than the PR (owner, 2026-12-05):
-  - inside the functions that the PR changes: fix it here;
-  - related, but outside them: it does not go into the open PR. It is
-    a small PR of its own right after this one, with no task. A
-    worker of a coordinator tells the coordinator, who makes it the
-    next stage of the same thread (`vapor-coordinate`). With no
-    coordinator, name it in the report and ask the owner for that PR;
-  - not related: a TODO task under `docs/tasks/`, or a BACKLOG entry
-    when it is an idea.
+- Real, but older than the PR, and related to the change:
+  - In a coordinated build, fix it here when it is inside the
+    functions that the PR changes. A finding outside them does not go
+    into the open PR: it is a small PR of its own right after this
+    one, with no task (owner, 2026-12-05). Tell the coordinator, who
+    makes it the next stage of the same thread (`vapor-coordinate`).
+  - With no coordinator, fix it here when the fix is small
+    (`AGENTS.md` §8). When it is not, name it in the report and ask
+    the owner for a PR of its own.
+- Real, but older than the PR, and not related: a TODO task under
+  `docs/tasks/`, or a BACKLOG entry when it is an idea.
 - Wrong premise: decline it, with the evidence.
 - Style or preference: apply it only when `AGENTS.md`, a spec, or a
   skill backs it.

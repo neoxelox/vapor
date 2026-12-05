@@ -215,6 +215,13 @@ accepted them. D32 is the owner's, from 2026-11-29.
   After each merge under D28, the run of `main` was green. Not
   checked: a red `main` after a rebase with no conflict, and its fix
   before the next merge.
+- Round 6: the runs of `main` go one after the other, so the run of
+  the merge before can still wait when the next pull request is ready.
+  The nine checks of that pull request, on a branch that holds that
+  `main`, test the same code. On 2026-12-05 a push by branch name
+  reached `main`, because the upstream of the branch was `main`. Since
+  then every push names its target, and a branch from `origin/main` is
+  made with `--no-track`.
 - Round 6: `./scripts/lint.sh docs` on the change. The three changed
   skills load: each symlink under `.claude/skills/` resolves, the front
   matter parses, and each `description` is still true.
