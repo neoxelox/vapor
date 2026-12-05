@@ -757,7 +757,9 @@ impl ReconcileWalker {
     /// the old spelling of a name that both sides respelled. Such a row
     /// would later vouch for a deletion that never happened: the file
     /// put back on this device would read as "deleted in the cloud" and
-    /// go to the trash. With no row, the file is new and is kept.
+    /// go to the trash. With no row, the file is new and is kept. The
+    /// record of an upload of such a name goes too, for the same
+    /// reason: a cloud file put back would read as "deleted here".
     ///
     /// A row written after the cloud listing was asked for stays: the
     /// listing is older than the transfer that wrote it. So does the
@@ -766,7 +768,8 @@ impl ReconcileWalker {
     /// that an edit made under the rule is this device's change when
     /// the rule goes. Such a row is marked, because it is no evidence
     /// for a deletion: a file removed under the rule was not removed
-    /// from sync, and the cloud copy comes back. The row of a name
+    /// from sync, and the cloud copy comes back. Its records of uploads
+    /// go, as no evidence either. The row of a name
     /// that the provider leaves out of the cloud listing (`left_out`)
     /// stays too, with no mark.
     fn forget_names_that_left_both_sides(
@@ -789,9 +792,11 @@ impl ReconcileWalker {
         }
         let mut removed = 0usize;
         // A synced folder with no synced file under it has only its
-        // folder row.
+        // folder row. A file whose first upload has no outcome yet has
+        // only the record of that upload.
         let mut names = state_db.sync_index_names_in(directory)?;
         names.extend(state_db.synced_folder_names_in(directory)?);
+        names.extend(state_db.upload_record_names_in(directory)?);
         for name in names {
             if hidden.contains(&name) {
                 state_db.mark_sync_index_hidden(&directory.join(&name), listed_at)?;

@@ -1979,24 +1979,28 @@ impl DurableStateDb {
     /// a file that is gone when the rule goes was removed in that time,
     /// and that is not a deletion to carry to the cloud. The mark goes
     /// when a transfer writes the row again, or when a walk finds the
-    /// file here with no rule on it.
+    /// file here with no rule on it. The records of uploads at and
+    /// under `path` go: for the same reason, an object that one of them
+    /// sent is no evidence of what this device did to the file.
     pub fn mark_sync_index_hidden(
         &mut self,
         path: &Path,
         at: SystemTime,
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
-        Ok(self.connection.execute(
+        let path_text = path_to_text(path)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let marked = transaction.execute(
             "UPDATE sync_index SET hidden_since_ms = ?1
              WHERE hidden_since_ms IS NULL
                AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
-            params![
-                system_time_to_millis(at)?,
-                path_to_text(path)?,
-                lower,
-                upper
-            ],
-        )?)
+            params![system_time_to_millis(at)?, path_text, lower, upper],
+        )?;
+        let mut records = upload_records_under(&transaction, &lower, &upper)?;
+        records.extend(upload_record_of(&transaction, &path_text)?);
+        delete_upload_records(&transaction, &records)?;
+        transaction.commit()?;
+        Ok(marked)
     }
 
     /// Whether the row of `path` carries the mark of
@@ -2227,8 +2231,9 @@ impl DurableStateDb {
 
     /// Removes the row of `path` and every row under it, where the row
     /// was last written before `before`, and the records of uploads of
-    /// those paths that were written before `before` too. Returns the
-    /// rows removed.
+    /// those paths that were written before `before` too. The record of
+    /// a path with queued work stays: an upload that is out can land
+    /// after `before`. Returns the rows removed.
     pub fn remove_sync_index_tree_written_before(
         &mut self,
         path: &Path,
@@ -2252,8 +2257,13 @@ impl DurableStateDb {
         )?;
         let mut records = upload_records_under(&transaction, &lower, &upper)?;
         records.extend(upload_record_of(&transaction, &path_text)?);
-        records.retain(|record| record.updated_at_ms < before_ms);
-        delete_upload_records(&transaction, &records)?;
+        let mut gone = Vec::with_capacity(records.len());
+        for record in records {
+            if record.updated_at_ms < before_ms && !has_queued_intent(&transaction, &record.path)? {
+                gone.push(record);
+            }
+        }
+        delete_upload_records(&transaction, &gone)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -2344,6 +2354,25 @@ impl DurableStateDb {
             .prepare_cached("SELECT remote_id FROM sync_folders WHERE path_text = ?")?
             .query_row(params![path_to_text(path)?], |row| row.get(0))
             .optional()?)
+    }
+
+    /// The names directly inside `directory` that hold the record of
+    /// an upload, at the name or under it.
+    pub fn upload_record_names_in(
+        &self,
+        directory: &Path,
+    ) -> Result<std::collections::BTreeSet<String>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        Ok(upload_records_under(&self.connection, &lower, &upper)?
+            .into_iter()
+            .filter_map(|record| {
+                record.path[lower.len()..]
+                    .split(std::path::MAIN_SEPARATOR)
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .collect())
     }
 
     /// The names directly inside `directory` that the index holds as a
@@ -3947,6 +3976,15 @@ fn upload_records_under(
         }
     }
     Ok(records)
+}
+
+/// Whether an intent at exactly `path_text` is pending or leased.
+fn has_queued_intent(connection: &Connection, path_text: &str) -> Result<bool, StateDbError> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT 1 FROM queue_intents WHERE path_text = ? AND state IN (?, ?) LIMIT 1",
+        )?
+        .exists(params![path_text, STATE_PENDING, STATE_LEASED])?)
 }
 
 fn delete_upload_records(
@@ -5560,6 +5598,13 @@ mod tests {
         record_an_upload(&mut database, &late, "op-late", 20);
         let sibling = root.join("photos2/c.jpg");
         record_an_upload(&mut database, &sibling, "op-c", 2);
+        // An upload that is still out: its intent is queued, and the
+        // object can land after the listing.
+        let out = root.join("photos/out.jpg");
+        record_an_upload(&mut database, &out, "op-out", 2);
+        database
+            .enqueue_intent(&out, PendingIntentKind::Upload, timestamp_ms(2))
+            .expect("enqueue");
 
         database
             .remove_sync_index_tree_written_before(&root.join("photos"), timestamp_ms(10))
@@ -5569,7 +5614,43 @@ mod tests {
             recorded(&database, &late),
             Some((vec!["op-late".to_string()], timestamp_ms(20)))
         );
+        assert_eq!(
+            recorded(&database, &out),
+            Some((vec!["op-out".to_string()], timestamp_ms(2)))
+        );
         assert!(recorded(&database, &sibling).is_some(), "the other folder");
+    }
+
+    #[test]
+    fn a_hidden_mark_takes_the_records_at_and_under_its_path() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        // A file whose first upload has no outcome: a record, no row.
+        let new = root.join("drafts/new.txt");
+        record_an_upload(&mut database, &new, "op-new", 2);
+        let file = root.join("a.secret");
+        seed_row(&mut database, &file, 1);
+        record_an_upload(&mut database, &file, "op-a", 2);
+        let other = root.join("b.txt");
+        record_an_upload(&mut database, &other, "op-b", 2);
+        assert_eq!(
+            database
+                .upload_record_names_in(&root)
+                .expect("names")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec!["a.secret", "b.txt", "drafts"]
+        );
+
+        for hidden in [root.join("drafts"), file.clone()] {
+            database
+                .mark_sync_index_hidden(&hidden, timestamp_ms(5))
+                .expect("mark");
+        }
+        assert_eq!(recorded(&database, &new), None);
+        assert_eq!(recorded(&database, &file), None);
+        assert!(database.sync_index_was_hidden(&file).expect("mark"));
+        assert!(recorded(&database, &other).is_some());
     }
 
     #[test]

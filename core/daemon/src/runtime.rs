@@ -814,11 +814,17 @@ impl DaemonRuntime {
         let committed = self.state_db.commit_batch();
         match outcome {
             Ok(report) => {
-                committed.map_err(DaemonRuntimeError::TickNotSaved)?;
+                if let Err(error) = committed {
+                    self.staged_executor.discard_held_uploads();
+                    return Err(DaemonRuntimeError::TickNotSaved(error));
+                }
                 self.staged_executor.release_uploads();
                 report
             }
-            Err(panic) => std::panic::resume_unwind(panic),
+            Err(panic) => {
+                self.staged_executor.discard_held_uploads();
+                std::panic::resume_unwind(panic)
+            }
         }
     }
 
@@ -10264,15 +10270,27 @@ mod tests {
     fn a_file_deleted_here_while_away_after_an_unrecorded_upload_is_deleted_in_the_cloud() {
         // A save went up, the daemon stopped before it stored the
         // outcome, and the user deleted the file while no daemon ran.
-        // The object changed since the index row, and the record of
-        // the upload says this device sent what it holds: the deletion
-        // reaches the cloud. A program that kept the tag and wrote
-        // other bytes is no such upload, and that file comes back.
-        for other_bytes in [None, Some(&b"another program wrote this"[..])] {
+        // The object changed since the index row, or the file is new
+        // and has no row, and the record of the upload says this device
+        // sent what it holds: the deletion reaches the cloud. A program
+        // that kept the tag and wrote other bytes is no such upload,
+        // and that file comes back.
+        let another_program = Some(&b"another program wrote this"[..]);
+        for (with_a_row, other_bytes) in [
+            (true, None),
+            (true, another_program),
+            (false, None),
+            (false, another_program),
+        ] {
             let fixture = OfflineFixture::new();
             let local = fixture.watch_root.join("gone.txt");
-            std::fs::write(&local, b"deleted offline").expect("seed");
-            drop(fixture.run(&[&local]));
+            if with_a_row {
+                std::fs::write(&local, b"deleted offline").expect("seed");
+                drop(fixture.run(&[&local]));
+            } else {
+                std::fs::write(fixture.watch_root.join("seed.txt"), b"seed").expect("seed");
+                drop(fixture.run(&[]));
+            }
 
             std::fs::write(&local, b"a later save").expect("save");
             let provider = vapor_providers::FilesystemProvider::with_root(&fixture.cloud_root)
@@ -10295,13 +10313,13 @@ mod tests {
             let sent = provider.content_hash(&remote_path).expect("hash");
             {
                 let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
-                let row = db.sync_index(&local).expect("index").expect("row");
-                db.set_upload_record(
-                    &local,
-                    &[("op-lost".to_string(), sent)],
-                    row.updated_at + Duration::from_millis(1),
-                )
-                .expect("record");
+                let row = db.sync_index(&local).expect("index");
+                assert_eq!(row.is_some(), with_a_row);
+                let at = row.map_or_else(SystemTime::now, |row| {
+                    row.updated_at + Duration::from_millis(1)
+                });
+                db.set_upload_record(&local, &[("op-lost".to_string(), sent)], at)
+                    .expect("record");
             }
             let cloud = fixture.cloud_root.join("gone.txt");
             if let Some(other_bytes) = other_bytes {
@@ -10313,7 +10331,10 @@ mod tests {
             let second = fixture.run(&[]);
             match other_bytes {
                 None => {
-                    assert!(!cloud.exists(), "the deletion reaches the cloud");
+                    assert!(
+                        !cloud.exists(),
+                        "an index row: {with_a_row}: the deletion reaches the cloud"
+                    );
                     assert!(!local.exists(), "and the file does not come back");
                 }
                 Some(other_bytes) => {
@@ -12594,6 +12615,55 @@ mod tests {
         std::fs::remove_file(&local).expect("remove in scope");
         drop(fixture.run(&[]));
         assert!(!cloud.exists(), "a removal in scope reaches the cloud");
+    }
+
+    #[test]
+    fn a_new_file_removed_under_an_ignore_rule_stays_in_the_cloud_after_an_unrecorded_upload() {
+        // The first upload of a new file landed and the daemon stopped
+        // before it stored the outcome: a record, no index row. A rule
+        // then hides the file and it is removed here. What was removed
+        // under the rule was not removed from sync, whatever the record
+        // says: when the rule goes, the cloud copy stays and comes back.
+        let fixture = offline_fixture_with_synced("seed.txt", b"seed");
+        let (local, cloud) = (
+            fixture.watch_root.join("a.secret"),
+            fixture.cloud_root.join("a.secret"),
+        );
+        std::fs::write(&local, b"a first save").expect("save");
+        let provider =
+            vapor_providers::FilesystemProvider::with_root(&fixture.cloud_root).expect("provider");
+        let remote_path = vapor_providers::RemotePath::root()
+            .join("a.secret")
+            .expect("path");
+        let mut upload = provider
+            .begin_upload(vapor_providers::UploadRequest {
+                local_source: local.clone(),
+                remote_path: remote_path.clone(),
+                op_id: "op-lost".to_string(),
+                precondition: vapor_providers::RemotePrecondition::None,
+            })
+            .expect("upload");
+        while !matches!(
+            upload.step(u64::MAX).expect("step"),
+            vapor_providers::TransferStep::Completed(_)
+        ) {}
+        let sent = provider.content_hash(&remote_path).expect("hash");
+        DurableStateDb::open(&fixture.database_path)
+            .expect("open")
+            .set_upload_record(&local, &[("op-lost".to_string(), sent)], SystemTime::now())
+            .expect("record");
+
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "*.secret\n").expect("rule");
+        drop(fixture.run(&[]));
+        std::fs::remove_file(&local).expect("remove under the rule");
+        drop(fixture.run(&[]));
+        assert_eq!(std::fs::read(&cloud).expect("cloud"), b"a first save");
+
+        std::fs::remove_file(fixture.watch_root.join(".vaporignore")).expect("rule gone");
+        let runtime = fixture.run(&[]);
+        assert_eq!(std::fs::read(&cloud).expect("cloud"), b"a first save");
+        assert_eq!(std::fs::read(&local).expect("local"), b"a first save");
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
     }
 
     #[test]

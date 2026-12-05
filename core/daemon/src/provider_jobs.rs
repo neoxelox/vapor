@@ -543,6 +543,13 @@ impl ProviderJobPool {
         }
     }
 
+    /// Ends the hold and drops the uploads it kept: the writes of the
+    /// tick that dispatched them were not saved, so their records are
+    /// not on disk.
+    pub fn discard_held_uploads(&mut self) {
+        self.held_uploads = None;
+    }
+
     pub fn dispatch(&mut self, intent_id: i64, context: JobContext, kind: ProviderJobKind) {
         let generation = self.gates.generation.load(Ordering::SeqCst);
         let job = QueuedJob {
@@ -1435,6 +1442,29 @@ mod tests {
         );
         assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_dropped_hold_sends_none_of_its_uploads() {
+        let provider = Arc::new(StubProvider::new());
+        let mut pool = ProviderJobPool::inline();
+        pool.hold_uploads();
+        pool.dispatch(
+            1,
+            context(provider.clone()),
+            ProviderJobKind::Upload(UploadRequest {
+                local_source: std::path::PathBuf::from("a.txt"),
+                remote_path: RemotePath::root().join("a.txt").expect("path"),
+                op_id: "op-up".to_string(),
+                precondition: vapor_providers::RemotePrecondition::None,
+            }),
+        );
+        pool.discard_held_uploads();
+        // The hold of the next tick starts empty.
+        pool.hold_uploads();
+        pool.release_uploads();
+        assert!(pool.harvest().is_empty());
+        assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

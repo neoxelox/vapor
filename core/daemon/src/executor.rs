@@ -703,6 +703,10 @@ impl StagedExecutor {
         self.jobs.release_uploads();
     }
 
+    pub fn discard_held_uploads(&mut self) {
+        self.jobs.discard_held_uploads();
+    }
+
     pub fn snapshot(&self) -> StagedExecutorSnapshot {
         let mut snapshot = StagedExecutorSnapshot::default();
         for execution in self.active.values() {
@@ -4270,6 +4274,24 @@ fn continue_plan_delete(
                 && state_db
                     .sync_index_was_hidden(&plan.local_path)
                     .unwrap_or(true);
+            // A hash read that failed for now decides nothing: the
+            // object may be exactly what this device saw. The deletion
+            // asks again, and keeps its index row and its record.
+            if remote_entry.content_hash.is_none()
+                && let Some(Err(error)) = &probe.content_hash
+                && !matches!(
+                    error.kind.retry_classification(),
+                    RetryFailureKind::Permanent
+                )
+            {
+                return PlanOutcome::Fail {
+                    failure: error.kind.retry_classification(),
+                    message: format!(
+                        "cannot read the hash of the remote file before delete: {}",
+                        error.message
+                    ),
+                };
+            }
             let remote_hash = remote_entry
                 .content_hash
                 .clone()
@@ -10024,6 +10046,8 @@ mod tests {
         answer_of_the_next_upload_lost: Arc<std::sync::atomic::AtomicBool>,
         /// Every deletion fails, as when the cloud does not answer.
         deletions_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// Every read of a hash fails, as when the cloud does not answer.
+        hash_reads_fail: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// An upload that lands and whose answer does not come.
@@ -10115,6 +10139,15 @@ mod tests {
             self.noted
                 .hash_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .noted
+                .hash_reads_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the cloud did not answer",
+                ));
+            }
             self.inner.content_hash(path)
         }
         fn begin_upload(
@@ -10908,6 +10941,47 @@ mod tests {
             );
             assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_hash_that_cannot_be_read_now_keeps_a_deletion_waiting() {
+        // The hash of the object says whether the deletion is of the
+        // content that this device saw. A read that fails for now says
+        // nothing: the deletion tries again, nothing comes down, and
+        // the index row and the record of the upload stay.
+        let (mut fixture, noted, local) =
+            fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+        seed_synced_index(&mut fixture, &local, b"base");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        std::fs::remove_file(&local).expect("the user deletes the file");
+        noted
+            .hash_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        assert_eq!(fixture.run_to_quiescence(32).retried, 1);
+        assert!(fixture.cloud_root.join("doc.txt").exists());
+        assert!(!local.exists(), "nothing comes down");
+        assert!(
+            fixture
+                .state_db
+                .sync_index(&local)
+                .expect("index")
+                .is_some()
+        );
+        assert!(upload_record(&fixture.state_db, &local).is_some());
     }
 
     #[test]
