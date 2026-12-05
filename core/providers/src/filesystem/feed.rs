@@ -1599,14 +1599,16 @@ mod tests {
         let (dir, feed, _handle, tags) = feed_fixture();
         let root = dir.path();
         let shelf = PathBuf::from(root.to_string_lossy().to_uppercase()).join("Shelf");
-        let mut spellings = vec![(root.to_path_buf(), shelf, "Shelf")];
+        let upper = (root.to_path_buf(), shelf, "Shelf");
         #[cfg(target_os = "macos")]
-        {
+        let spellings = {
             let canonical = vapor_shared::paths::canonicalize(root).expect("root");
             let long = Path::new("/System/Volumes/Data")
                 .join(canonical.strip_prefix("/").expect("absolute"));
-            spellings.push((long, canonical.join("drawer"), "drawer"));
-        }
+            vec![upper, (long, canonical.join("drawer"), "drawer")]
+        };
+        #[cfg(not(target_os = "macos"))]
+        let spellings = vec![upper];
         for (edge_root, point, expected) in spellings {
             let cursor = expect_page(
                 feed.poll_within(
