@@ -657,7 +657,10 @@ fn fs_event_kind(kind: WatchEventKind) -> FsEventKind {
     }
 }
 
-fn normalize_event_path(watch_root: &Path, event_path: &Path) -> Option<PathBuf> {
+/// The path of an event as the daemon records it: absolute, with no `.`
+/// or `..` step, UTF-8, and inside `watch_root`. `None` for an event the
+/// daemon drops.
+pub fn normalize_event_path(watch_root: &Path, event_path: &Path) -> Option<PathBuf> {
     let candidate = if event_path.is_absolute() {
         event_path.to_path_buf()
     } else {

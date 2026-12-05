@@ -1,0 +1,49 @@
+[package]
+name = "vapor-fuzz-libfuzzer"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# cargo-fuzz drives the targets of `vapor-fuzz` with libFuzzer. The
+# build needs the nightly toolchain, so this crate is a workspace of its
+# own: no other tier builds it, and it never ships. Run it with
+# `./scripts/fuzz.sh`.
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+vapor-fuzz = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "config_file"
+path = "fuzz_targets/config_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "event_path"
+path = "fuzz_targets/event_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ignore_rules"
+path = "fuzz_targets/ignore_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false

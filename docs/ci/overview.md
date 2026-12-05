@@ -37,6 +37,17 @@ GitHub Actions workflows are defined in `.github/workflows/`:
   refused anywhere else.
   Every run uploads the soak and the latency reports, with the daemon
   logs of the latency suite, as the `perf-reports-<os>` artifact.
+  The `fuzz` job of the same workflow runs on `ubuntu-latest`, next to
+  the matrix: `./scripts/fuzz.sh --install` adds the pinned nightly
+  toolchain and `cargo-fuzz` (the script refuses this anywhere but a
+  GitHub-hosted runner), then `./scripts/fuzz.sh` runs each parser's
+  target under libFuzzer for five minutes and prints how many inputs
+  it ran. A fault fails the job and uploads the input that failed as
+  the `fuzz-findings` artifact. A run with no fault uploads the corpus
+  it grew, merged with the seeds and minimized, as `fuzz-corpus`. A
+  run by hand may give each target more time (`fuzz_seconds`); a
+  release cannot pass it. The job installs no action that the
+  others do not use.
 - `soak.yml`: Tier S, a release gate and on demand, never a PR gate: a
   matrix of soak cells (mode, load, faults, throttle) over
   `macos-latest` and `ubuntu-latest`, each uploading its report,
@@ -217,7 +228,12 @@ does not change. `./scripts/lint.sh` runs `cargo deny check` against
 `deny.toml`: RustSec advisories and yanked crates, licenses, and crate
 sources. A new advisory can turn lint red on a change that did not
 touch a dependency; the fix is a dependency update, or an entry in
-`deny.toml` `ignore` with the reason.
+`deny.toml` `ignore` with the reason. The cargo-fuzz crate
+(`tools/fuzz/libfuzzer/`) is outside the workspace and builds with a
+copy of the workspace's `Cargo.lock`. Cargo resolves the crates that
+only it adds (`libfuzzer-sys` and what it needs) at each run, and lint
+checks their advisories, bans, and sources but not their licenses,
+because the crate never ships.
 
 ## Action allowlist
 

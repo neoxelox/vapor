@@ -1,0 +1,25 @@
+[package]
+name = "vapor-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Development tool, never shipped: one fuzz target for each parser that
+# reads input Vapor did not write. Each target is a plain function over
+# bytes that builds on stable. Tier 1 replays the corpus through them;
+# `libfuzzer/` drives the same functions with cargo-fuzz in the perf
+# gate; `./scripts/fuzz.sh` runs both kinds of run.
+
+[dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+vapor-daemon = { path = "../../core/daemon" }
+vapor-ipc = { path = "../../core/ipc" }
+vapor-shared = { path = "../../core/shared" }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lib]
+path = "src/lib.rs"

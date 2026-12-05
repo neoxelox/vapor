@@ -652,6 +652,8 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S135 | the files that a disk hid in a folder of this device are in sync again when it leaves, with no `vapor reconcile`, after a scan that ran while the disk was there: an edit made in the cloud meanwhile comes down, nothing lands on the disk, and a file that the user removes after the disk left leaves the cloud and stays gone (needs a disk image) |
 | S136 | a disk that leaves a folder of the cloud folder asks for a walk of that folder: an edit made on this device while the disk hid the cloud copy reaches the cloud with no `vapor reconcile`, and nothing lands on the disk (needs a disk image) |
 | S137 | an upload whose cloud folder gets a disk mounted over it while the bytes are sent writes nothing on the disk and leaves no staged file behind when the disk leaves; the file lands after that (needs a disk image) |
+| S144 | an ignore file with a byte that is not UTF-8 still hides what its rules name, at the start and for a live write, and the daemon log names the file |
+| S147 | 160 folders that each hold the common Node `.gitignore` keep every rule: a `.env` in the first and in the last folder stays on this device, and a plain file in each folder syncs |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

@@ -21,6 +21,26 @@ that the newer clippy rejects, and the difference costs a CI run.
   newer stable is out. It does not fail on it: the lint of the old
   toolchain is still worth its result.
 
+## The nightly of the fuzz job
+
+One job uses a nightly toolchain: the `fuzz` job of `perf.yml`.
+`cargo-fuzz` builds with sanitizer flags that only nightly accepts.
+Every crate that ships, and every other job, builds on stable.
+
+- The date of the nightly and the version of `cargo-fuzz` are pinned
+  at the top of `scripts/fuzz.sh`, so two runs of the gate build the
+  same way, and a broken nightly cannot turn a release red.
+- Move the date when the workspace needs a newer compiler than the
+  pinned nightly (a new stable release, or a crate whose minimum
+  version passes it), or when `cargo-fuzz` needs a newer nightly. Take
+  the nightly of a day on which `./scripts/fuzz.sh` passes in a
+  `perf.yml` run by hand.
+- The script installs both only on a GitHub-hosted runner
+  (`--install`). A contributor's host runs the same targets on stable:
+  `./scripts/fuzz.sh --stable`.
+- `tools/fuzz/libfuzzer/` is outside the workspace and has no
+  `rust-toolchain.toml`, so no other build ever asks for the nightly.
+
 Tier VM (`docs/development/vm-verification.md`) was verified in
 November 2026 with:
 

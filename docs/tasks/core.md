@@ -932,10 +932,6 @@ runners. What remains before Linux ships a surface:
 
 ## Tests and tools
 
-- [ ] CT-9 Add a `cargo-fuzz` harness for parsers: ignore-rule parser,
-      IPC frame parser, JSON config loader, path normalization. Short
-      corpus committed in-tree; long runs ride the Tier-2 release
-      gate. Not a PR gate.
 - [ ] CT-12 A Tier 1 test of a profile that ends while the daemon
       runs with transfer workers on. The end of a runtime on its own
       thread, and a profile with the same id that waits for that end
@@ -1141,6 +1137,12 @@ is not counted as open work (`README.md`).
       of a create for a path with a row too, and the provider reads
       the later folder of a path as well. Found by the review of the
       pull request, 2026-12-05.
+- [ ] E-131 Read the ignore files inside a folder that a machine
+      fills (`node_modules`, `build`, `target`, and the others that the
+      walk for ignore files skips) when the rules let that folder sync.
+      Today the walk never enters such a folder, so a `.gitignore` in
+      it does not apply, and its files sync by the rules above it.
+      Found by the fuzz targets of the parsers, 2026-12-05.
 - [ ] E-132 Report a `deviceId` that a person edits while the daemon
       starts. `bootstrap.rs` resolves the id from `vapor.json` and runs
       with it. Later, when the reloader starts to watch the file, it

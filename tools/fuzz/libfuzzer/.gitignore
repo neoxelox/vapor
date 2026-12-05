@@ -1,0 +1,3 @@
+# scripts/fuzz.sh copies the workspace's Cargo.lock here before each
+# build, so the targets run against the versions that ship.
+/Cargo.lock

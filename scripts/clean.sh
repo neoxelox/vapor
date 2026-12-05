@@ -64,6 +64,8 @@ paths=(
   "$ROOT_DIR/debug"
   "$ROOT_DIR/dist"
   "$ROOT_DIR/.vapor"
+  "$ROOT_DIR/tools/fuzz/libfuzzer/target"
+  "$ROOT_DIR/tools/fuzz/libfuzzer/Cargo.lock"
   "$ROOT_DIR/apps/macos/.build"
   "$ROOT_DIR/apps/macos/.swiftpm"
   "$ROOT_DIR/apps/macos/dist"

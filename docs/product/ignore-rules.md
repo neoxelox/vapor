@@ -30,13 +30,19 @@ source can override an earlier one.
 
 - A `.gitignore` or a `.vaporignore` applies to the folder it is in
   and to everything below it, as in git. Every such file under the
-  local root is read.
+  local root is read, and the number of rules has no limit.
 - `.vaporignore` is for rules that are about sync and have no place in
   a repository's `.gitignore`. It sits after `.gitignore`, so it can
   bring back a file that a `.gitignore` hides.
 - A `!rule` in `postIgnoreRules` wins over everything else.
 - An ignore file inside a folder that the rules so far already hide is
   not read: a vendored package cannot bring its own files back.
+- Vapor reads no ignore file inside a folder that a machine fills:
+  `.git`, `.npm`, `.parcel-cache`, `.pnpm-store`, `.turbo`, `.vite`,
+  `.yarn`, `build`, `coverage`, `dist`, `node_modules`, `out`,
+  `storybook-static`, and `target`. It reads none there even when your
+  rules let such a folder sync. The rules for what is in it come from
+  the ignore files above it.
 
 ## How a rule is read
 
@@ -53,6 +59,20 @@ build/           # a folder named build, and not a file of that name
 - A file under a hidden folder cannot be shown again. `logs/` followed
   by `!logs/keep.txt` still hides `keep.txt`. Hide the contents
   instead: `logs/*` followed by `!logs/keep.txt`.
+- `\` in a rule makes the next character plain, as in git: `\*.txt`
+  names a file called `*.txt`. In the path of a file, `\` separates
+  names on Windows only. On macOS and Linux it is a character of a
+  name, and a rule for `a\b.txt` writes it as `a\\b.txt`.
+- The name of the folder that holds an ignore file is a name, not a
+  pattern. The rules of `Photos [2024]/.vaporignore` apply under that
+  folder, and under no other.
+- An ignore file is read as UTF-8 text. A byte that is not UTF-8 (a
+  character that an older editor saved as Latin-1) matches no
+  character of a name, and the rest of its rule holds: `[eé]tude.txt`
+  saved as Latin-1 still hides `etude.txt`. The daemon log names the
+  file and the count of such lines, at INFO.
+- A byte-order mark at the start of an ignore file, which some editors
+  write, is not a part of the first rule.
 
 ## The built-in list
 
@@ -83,7 +103,9 @@ The full list is `DEFAULT_PRE_IGNORE_RULES` in
   under it. It is Vapor's own runtime state or the trash of a volume.
   `.vaporignore` is a different name and syncs like any file.
 - Vapor's own working files never sync: `.vapor-tmp-*`,
-  `*.vapor-meta.json`, and `.vapor-root`.
+  `*.vapor-meta.json`, and `.vapor-root`. Vapor reserves these names
+  for folders too: a folder with such a name never syncs, with
+  everything in it.
 
 ## When a rule changes
 

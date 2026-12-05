@@ -1,0 +1,33 @@
+{
+  "autoLaunch": true,
+  "useGitignore": true,
+  "useVaporignore": false,
+  "localRoot": "~/Sync",
+  "cloudRoot": "/Volumes/Cloud/Sync",
+  "preIgnoreRules": [
+    "node_modules/",
+    ".DS_Store"
+  ],
+  "postIgnoreRules": [
+    "!keep.log"
+  ],
+  "language": "en",
+  "timelineLimit": 200,
+  "provider": "filesystem",
+  "syncMode": "two-way",
+  "resourceLimits": {
+    "cpuPercent": 20,
+    "memoryPercent": 10,
+    "concurrentTransfers": 2
+  },
+  "idleBoost": {
+    "enabled": true,
+    "minIdleSeconds": 120
+  },
+  "trash": {
+    "enabled": true,
+    "retentionDays": 30,
+    "useSystem": false
+  },
+  "userActivity": "auto"
+}

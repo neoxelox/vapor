@@ -1406,6 +1406,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-fuzz"
+version = "0.2.0-alpha.3"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "vapor-daemon",
+ "vapor-ipc",
+ "vapor-shared",
+]
+
+[[package]]
 name = "vapor-ipc"
 version = "0.2.0-alpha.3"
 dependencies = [

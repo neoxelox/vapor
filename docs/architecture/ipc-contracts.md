@@ -111,7 +111,9 @@ Concretely:
   entries that fit the frame and sets `truncated: true` when it left
   older ones out; `timelineLimit` (at most 10 000) bounds the buffer
   itself. The diagnostics answer is bounded the same way and has its
-  own `truncated`.
+  own `truncated`. An answer that still does not fit in a frame goes
+  as a short `Backend` error that gives its size and the limit, and
+  the session goes on.
 - Server-side connection hygiene: at most
   `MAX_CONCURRENT_CONNECTIONS` concurrent sessions are served (excess
   connections are dropped at accept), and a session idle longer than

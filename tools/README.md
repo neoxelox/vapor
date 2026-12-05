@@ -17,6 +17,14 @@ and `test` cover them, but never ship in a release artifact.
   `docs/development/vm-verification.md`; procedure the `vapor-vm`
   skill.
 
+- `fuzz/`: `vapor-fuzz`, one fuzz target for each parser that reads
+  input Vapor did not write, the corpus of each under `fuzz/corpus/`,
+  the Tier 1 replay of that corpus, and the bounded run on stable.
+  `fuzz/libfuzzer/` drives the same targets under `cargo-fuzz`; it is
+  outside the workspace because it needs a nightly toolchain. Entry
+  point `./scripts/fuzz.sh`; process doc
+  `docs/architecture/testing-strategy.md` (Fuzz tests).
+
 - `soak/`: `vapor-soak`, the Tier S driver: hours of seeded file
   churn on both sides of a real daemon, fault injection, and a
   model-checked no-loss oracle after every phase. Reuses the harness

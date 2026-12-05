@@ -41,6 +41,13 @@ if ! cargo deny --version >/dev/null 2>&1; then
 fi
 echo "[rust-lint] cargo deny check for ${MANIFEST}"
 cargo deny --manifest-path "$MANIFEST" check
+# The cargo-fuzz crate is outside the workspace and builds with the
+# workspace's lock (scripts/fuzz.sh). It never ships, so its licenses
+# are not checked; the crates it adds are.
+FUZZ_MANIFEST="$ROOT_DIR/tools/fuzz/libfuzzer/Cargo.toml"
+cp "$ROOT_DIR/Cargo.lock" "$ROOT_DIR/tools/fuzz/libfuzzer/Cargo.lock"
+echo "[rust-lint] cargo deny check advisories bans sources for ${FUZZ_MANIFEST}"
+cargo deny --manifest-path "$FUZZ_MANIFEST" --config "$ROOT_DIR/deny.toml" check advisories bans sources
 
 if [[ -n "$toolchain_notice" ]]; then
   echo "$toolchain_notice"
