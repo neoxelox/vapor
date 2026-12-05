@@ -304,8 +304,9 @@ names (`vapor-coordinate`).
   `shared` isolation the reviewer reads this worktree. Its result
   returns to your thread.
 - Give the reviewer the thinking level `xhigh`, or the highest level
-  that its model lists on that instance when it has no `xhigh`. With
-  no `options` it runs at the default level of its model, which is
+  that its model lists on that instance when it has no `xhigh`. A
+  Gemini Neon reviewer gets `high` (owner, 2026-12-05). With no
+  `options` it runs at the default level of its model, which can be
   lower.
 - Where no such tool exists, or the other family cannot run (no usage
   left, a provider error), your own subagents review. In T3 Code,
