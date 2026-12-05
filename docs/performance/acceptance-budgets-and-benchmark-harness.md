@@ -176,7 +176,7 @@ libFuzzer.
 `./scripts/soak.sh --release --mode two-way --load steady --faults
 crash --throttle walk`, twelve minutes by default
 (`VAPOR_PERF_SOAK_DURATION` overrides). The `steady` load is the
-`mixed` load with no storm and no folder rename: the budgets of the
+`mixed` load with no storm and no folder operation: the budgets of the
 cell were measured with its stream of operations, and a Tier 1 test
 keeps that stream as it was. `perf.sh` asserts on its report:
 

@@ -660,14 +660,18 @@ impl Driver {
                     self.state = RunState::Failed;
                     self.message = format!("driver failed: {error}");
                 }
-                // The preserved sandbox must stay inspectable: leave the
-                // volumes mounted (`./scripts/clean.sh` detaches them).
-                for image in [self.image.take(), self.local_image.take()]
-                    .into_iter()
-                    .flatten()
-                {
-                    std::mem::forget(image);
-                }
+            }
+        }
+        let preserve =
+            self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
+        if preserve {
+            // A preserved sandbox keeps its trees: the volumes stay
+            // mounted (`./scripts/clean.sh` detaches them).
+            for image in [self.image.take(), self.local_image.take()]
+                .into_iter()
+                .flatten()
+            {
+                std::mem::forget(image);
             }
         }
         self.write_report()?;
@@ -675,7 +679,7 @@ impl Driver {
         println!("[soak] {}", self.message);
         println!("[soak] report: {}", self.report_path.display());
         let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
-        if self.state == RunState::Finished && self.violations.is_empty() && !self.cfg.keep {
+        if !preserve {
             // The report outlives the sandbox it describes.
             let kept = runner::e2e_root(&self.cfg.repo_root).join("soak-last-report.json");
             let _ = fs::copy(&self.report_path, &kept);
@@ -1254,6 +1258,16 @@ impl Driver {
         let creates = pass == 0 && storm.fresh();
         let mut skipped = 0usize;
         for (index, path) in storm.files.iter().enumerate() {
+            // A fault's extra operation can move or remove a storm file
+            // between two passes. A rewrite of that path would make a
+            // file that the daemon brought back look like a new write.
+            if !creates
+                && !self.model.files.contains_key(path)
+                && !self.model.to_be_reverted.contains_key(path)
+            {
+                skipped += 1;
+                continue;
+            }
             let op = if creates {
                 Op::Create {
                     path: path.clone(),
@@ -1938,7 +1952,11 @@ pub fn verify(sandbox: &Path) -> Result<Vec<Violation>, Failure> {
     let status_text = fs::read_to_string(sandbox.join("soak-status.json"))?;
     let status: Status = serde_json::from_str(&status_text)?;
     let _ = status;
-    let local = sandbox.join("local");
+    let local = if sandbox.join("local-volume-mnt").join("local").exists() {
+        sandbox.join("local-volume-mnt").join("local")
+    } else {
+        sandbox.join("local")
+    };
     let cloud = if sandbox.join("cloud-volume-mnt").join("Vapor").exists() {
         sandbox.join("cloud-volume-mnt").join("Vapor")
     } else {

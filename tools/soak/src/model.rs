@@ -358,7 +358,8 @@ impl Model {
         }
 
         // 2. Every expected file exists with the expected content on
-        //    both sides; deleted paths are gone from both.
+        //    both sides. A path the model no longer holds is not
+        //    checked here.
         for (path, expected) in &self.files {
             for (side, tree) in [("local", &local), ("cloud", &cloud)] {
                 match tree.get(path) {

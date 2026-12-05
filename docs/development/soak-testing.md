@@ -60,8 +60,9 @@ files the daemon removed already skips them.
 
 1. Pass 0 writes every file of the storm folder: a folder of the side
    with 200 files or more (the daemon's storm threshold for one
-   folder), or else a new folder `storm-<hex>` of 240 small files. The
-   daemon takes the folder in as one scan.
+   folder), or else a new folder `storm-<hex>` of 240 small files,
+   each named with the folder's `<hex>`. The daemon takes the folder
+   in as one scan.
 2. The driver waits, 45 seconds at most, until the daemon has a
    transfer under the folder in work (a leased intent in the state
    database).
@@ -92,15 +93,17 @@ storm.
 A folder with files gets another name in its place, a name that
 differs in case only, or another place: a folder of the side that is
 not under it and does not hold it already, or a new folder. The move
-is one rename(2). A rename onto a name that is taken is refused and
-skipped, as a user's file manager asks first. `steady` has no folder
-operation.
+is one rename(2). A rename or a move of a file or a folder onto a
+name that the volume holds already (on a volume that folds case, in
+any spelling) is refused and skipped, as a user's file manager asks
+first. `steady` has no folder operation.
 
 ## Two writers in one phase
 
 In `both-churn` the two sides write at once, so each owns half of the
-files, and a path has one writer all the same. The seed picks one of
-two splits for each phase:
+files, and a path has one writer all the same. In a load with folder
+operations the seed picks one of two splits for each phase; `steady`
+always splits file by file and draws nothing for it:
 
 - Every other file to each side, so both sides write in the same
   folders. A folder operation or a subtree removal would take files of
@@ -130,7 +133,10 @@ order:
    files (paths, sizes, content hashes; ignored and provider-internal
    names excluded).
 2. **No loss, no wrong content.** Every path in the model exists on
-   both sides with the recorded hash; a deleted path is gone from both.
+   both sides with the recorded hash. A path that the model no longer
+   holds has no check of its own: on one side it fails check 1, but a
+   file that comes back on both sides with content the workload wrote
+   passes every check.
 3. **Contested paths.** For the conflict phase only: both payloads
    survive somewhere (canonical or a replicated `~conflict-` copy) and
    the canonical is one of the two.

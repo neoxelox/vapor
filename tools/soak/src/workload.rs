@@ -466,6 +466,13 @@ fn apply_to_tree(
         }
         Op::Rename { from, to } | Op::Move { from, to } => {
             let destination = full(to);
+            // rename(2) replaces a file at the new name, and on a volume
+            // that folds case it replaces one of another spelling that
+            // the model holds apart. A user's file manager asks first,
+            // so the workload never replaces.
+            if !case_only(from, to) && fs::symlink_metadata(&destination).is_ok() {
+                return Err(Failure::new(format!("{to} exists already")));
+            }
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -865,8 +872,11 @@ pub fn plan_storm(rng: &mut Rng, shape: &LoadShape, owned: &[String]) -> Storm {
         Some((dir, files)) => (dir, files, Vec::new()),
         None => {
             let dir = rng.name("storm");
+            // The folder's tag in each name keeps the files of two
+            // storms apart when a move brings them into one folder.
+            let tag = dir.trim_start_matches("storm-");
             let files: Vec<String> = (0..shape.storm_files)
-                .map(|index| format!("{dir}/gen-{index:03}.txt"))
+                .map(|index| format!("{dir}/gen-{tag}-{index:03}.txt"))
                 .collect();
             let sizes = files
                 .iter()
@@ -1175,6 +1185,20 @@ mod tests {
         };
         let refused = apply(dir.path(), &onto, 7, 6, 0).expect_err("taken");
         assert!(!refused.removed_its_file);
+        assert!(dir.path().join("c/three.txt").is_file());
+
+        // A file moved onto a file that exists is refused as well, and
+        // both keep their content.
+        let onto_file = Op::Move {
+            from: "c/three.txt".to_string(),
+            to: "c/b/two.txt".to_string(),
+        };
+        let refused = apply(dir.path(), &onto_file, 7, 6, 0).expect_err("taken");
+        assert!(!refused.removed_its_file);
+        assert_eq!(
+            fs::read(dir.path().join("c/b/two.txt")).expect("read"),
+            content_for(7, "a/b/two.txt", 2, 100)
+        );
         assert!(dir.path().join("c/three.txt").is_file());
 
         // A change of case only is a rename on every volume.
