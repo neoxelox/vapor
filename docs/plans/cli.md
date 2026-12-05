@@ -117,14 +117,15 @@ profile without it.
   an app shows. `answers` is `false` when the daemon's process runs and
   its socket gives no answer, and absent when no process runs.
   `autoLaunchAgrees` is `false` when the key and the registered jobs
-  disagree (a hand edit of `vapor.json`), and absent when the service
+  disagree (a hand edit of `vapor.json`), and `null` when the service
   manager was not reached. Then `status` and `health` are
   `not-reached`, and `note` says why.
 - The key `autoLaunch` and the service agree at every door. `service
   install` and `config set autoLaunch true` register both jobs;
   `service uninstall`, `config set autoLaunch false`, and `init
   --auto-launch off` remove them. Each writes the key last, after the
-  service agrees. A job of another install, or one that cannot be
+  service agrees, and a step that fails leaves the key and the jobs as
+  they were. A job of another install, or one that cannot be
   proven to be this install's, is never changed: the command refuses,
   or for `false` writes the key and says that the job stays. A `HOME`
   that is not the home of the account reaches no service manager.

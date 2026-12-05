@@ -466,6 +466,10 @@ fn held_without_definition<H: ServiceHost>(host: &H, point: &str) -> Result<(), 
         expect(installed_environment(&installer)?.is_empty(), || {
             "with no definition on disk the installed environment is not empty".to_string()
         })?;
+        let status = status_of(&installer)?;
+        expect(status == ServiceStatus::NotInstalled, || {
+            format!("with no definition on disk the status is {status:?}, not NotInstalled")
+        })?;
         // The definition back, so the end of the point finds the job.
         call(
             "the install that writes it back",

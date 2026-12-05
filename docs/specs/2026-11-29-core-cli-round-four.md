@@ -169,8 +169,8 @@ D22 is built as the coordinator approved it on 2026-12-05.
 
 - One function serves every door: `vapor config set autoLaunch`,
   `vapor service install` and `uninstall`, and `vapor init`. It writes
-  the key last. A step that fails leaves the key as it was and removes
-  what that call registered.
+  the key last. A step that fails leaves the key as it was and puts
+  back what that call registered or removed.
 - `vapor service bootstrap` removes nothing (coordinator, 2026-12-05).
   A key that is off at the start of the app leaves the jobs as they
   are. `vapor service status` (`autoLaunchAgrees`) and the

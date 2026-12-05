@@ -59,21 +59,13 @@ public enum VaporBuildInfo {
 
   #if DEBUG
     private static func versionInRepository() -> String? {
-      let versionURL = repositoryRootURL().appendingPathComponent("VERSION")
+      let versionURL = VaporPaths.checkoutDirectoryURL().appendingPathComponent("VERSION")
       guard let contents = try? String(contentsOf: versionURL, encoding: .utf8) else {
         return nil
       }
 
       let version = contents.trimmingCharacters(in: .whitespacesAndNewlines)
       return version.isEmpty ? nil : version
-    }
-
-    private static func repositoryRootURL() -> URL {
-      var url = URL(fileURLWithPath: #filePath)
-      for _ in 0..<5 {
-        url.deleteLastPathComponent()
-      }
-      return url
     }
   #endif
 }

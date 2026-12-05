@@ -82,7 +82,8 @@ The key and the service agree. `vapor config set autoLaunch false`
 removes the daemon job and the supervisor job and stops the daemon, as
 `vapor service uninstall` does; `true` registers them and starts it,
 as `vapor service install` does. The switch of the app and `vapor init
---auto-launch` do the same. A step that fails leaves the key as it was.
+--auto-launch` do the same. A step that fails leaves the key and the
+jobs as they were.
 
 - A hand edit of the file changes no job. `vapor service status` and
   `vapor doctor` say when the key and the service disagree.

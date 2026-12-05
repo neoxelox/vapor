@@ -305,14 +305,32 @@ fn unquote(quoted: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `systemctl show` describes a unit that systemd holds: one
+/// still loaded, or one whose process runs on after a `daemon-reload`
+/// dropped its file (`LoadState=not-found`). A unit that ended stays
+/// listed as `failed` until it is reset, and holds nothing.
+fn unit_is_held(show: &str) -> bool {
+    let value = |key: &str| {
+        show.lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    value("LoadState") == Some("loaded")
+        || !matches!(value("ActiveState"), None | Some("inactive" | "failed"))
+}
+
 impl ServiceInstaller for NativeServiceInstaller {
     fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
         if self.unit_path.exists() {
             return Ok(false);
         }
-        let output =
-            self.systemctl(&["show", "--property=LoadState", "--value", &self.unit_name()])?;
-        Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "loaded")
+        // A user manager that does not answer holds no unit.
+        let output = self.systemctl(&[
+            "show",
+            "--property=LoadState,ActiveState",
+            &self.unit_name(),
+        ])?;
+        Ok(output.status.success() && unit_is_held(&String::from_utf8_lossy(&output.stdout)))
     }
 
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
@@ -392,6 +410,19 @@ mod tests {
             args,
             ["enable-linger".to_string(), current_uid().to_string()]
         );
+    }
+
+    #[test]
+    fn a_unit_with_no_file_is_held_while_it_is_loaded_or_its_process_runs() {
+        let held = |load: &str, active: &str| {
+            unit_is_held(&format!("LoadState={load}\nActiveState={active}\n"))
+        };
+        assert!(held("loaded", "inactive"));
+        assert!(held("not-found", "active"));
+        assert!(held("not-found", "deactivating"));
+        assert!(!held("not-found", "inactive"));
+        assert!(!held("not-found", "failed"));
+        assert!(!unit_is_held(""));
     }
 
     fn descriptor(keep_alive: bool) -> ServiceDescriptor {

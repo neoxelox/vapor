@@ -292,25 +292,39 @@ fn detect_launchd(full: bool) -> (bool, Option<String>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let plist = launch_agent_plist_path();
-        if plist.exists() {
-            return (
-                false,
-                Some(format!(
-                    "{} already exists (a real Vapor install?); the round-trip would uninstall it",
-                    plist.display()
-                )),
-            );
-        }
+        let launchctl_print = |target: &str| {
+            Command::new("launchctl")
+                .args(["print", target])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
         let domain = launchd_domain_target();
-        let available = Command::new("launchctl")
-            .args(["print", &domain])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if !available {
+        // Either job of a real install, by its plist or by what launchd
+        // holds: the round-trip removes both labels on its way out.
+        for (label, plist) in [
+            (
+                vapor_shared::constants::service::DAEMON_LABEL,
+                launch_agent_plist_path(),
+            ),
+            (
+                vapor_shared::constants::service::SUPERVISOR_LABEL,
+                supervisor_plist_path(),
+            ),
+        ] {
+            if plist.exists() || launchctl_print(&format!("{domain}/{label}")) {
+                return (
+                    false,
+                    Some(format!(
+                        "{label} is installed (a real Vapor install?); the round-trip would \
+                         uninstall it"
+                    )),
+                );
+            }
+        }
+        if !launchctl_print(&domain) {
             return (
                 false,
                 Some(format!(

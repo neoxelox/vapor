@@ -583,7 +583,9 @@ fn a_sandbox_never_changes_the_real_service(ctx: &mut Ctx) -> Result<(), Failure
     let unreached = "the service manager was not reached";
     // The commands that removed or replaced the real service before.
     // Each one runs against the service of the real install, and must
-    // change nothing of it.
+    // change nothing of it. The `false` that writes the key of a sandbox
+    // comes before the refused `true`, so the last read of that key
+    // shows what the `true` did.
     let steps = [
         (
             format!("VAPOR_DIR={SANDBOX_DIR}"),
@@ -599,14 +601,14 @@ fn a_sandbox_never_changes_the_real_service(ctx: &mut Ctx) -> Result<(), Failure
         ),
         (
             format!("VAPOR_DIR={SANDBOX_DIR}"),
-            "config set autoLaunch true",
-            false,
+            "config set autoLaunch false",
+            true,
             other,
         ),
         (
             format!("VAPOR_DIR={SANDBOX_DIR}"),
-            "config set autoLaunch false",
-            true,
+            "config set autoLaunch true",
+            false,
             other,
         ),
         (

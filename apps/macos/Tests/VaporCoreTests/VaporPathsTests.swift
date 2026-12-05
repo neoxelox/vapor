@@ -30,17 +30,49 @@ func resolvesVaporDirectoryToCurrentDirectoryForDevEnvironment() {
 func onlyVaporEnvDevPicksTheRepoLocalDirectory() {
   let devDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
     .appendingPathComponent(".vapor", isDirectory: true)
-  let homeDir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".vapor", isDirectory: true)
+  let unset = VaporPaths.resolveVaporDirectoryURL(environment: [:]).path
 
   #expect(
     VaporPaths.resolveVaporDirectoryURL(environment: ["VAPOR_ENV": "dev"]).path == devDir.path)
   // A CI runner gets no special treatment: only VAPOR_ENV or VAPOR_DIR
   // move the directory.
-  #expect(VaporPaths.resolveVaporDirectoryURL(environment: ["CI": "true"]).path == homeDir.path)
-  #expect(
-    VaporPaths.resolveVaporDirectoryURL(environment: ["VAPOR_ENV": "prod"]).path == homeDir.path)
+  #expect(VaporPaths.resolveVaporDirectoryURL(environment: ["CI": "true"]).path == unset)
+  #expect(VaporPaths.resolveVaporDirectoryURL(environment: ["VAPOR_ENV": "prod"]).path == unset)
 }
+
+#if DEBUG
+  /// A file manager whose home is a folder that the test gives.
+  private final class FileManagerWithHome: FileManager, @unchecked Sendable {
+    let home: URL
+
+    init(home: URL) {
+      self.home = home
+      super.init()
+    }
+
+    override var homeDirectoryForCurrentUser: URL { home }
+  }
+
+  /// A test or a debug app with no runtime directory never writes under
+  /// the home folder: it uses the `.vapor` of the checkout that built it.
+  @Test
+  func aDebugBuildWithNoRuntimeDirectoryUsesTheCheckoutAndNotTheHome() {
+    let home = FileManager.default.temporaryDirectory
+      .appendingPathComponent("vapor-paths-home-\(UUID().uuidString)", isDirectory: true)
+    let resolved = VaporPaths.resolveVaporDirectoryURL(
+      environment: [:],
+      fileManager: FileManagerWithHome(home: home)
+    )
+
+    #expect(!resolved.path.hasPrefix(home.path))
+    // This file is apps/macos/Tests/VaporCoreTests/VaporPathsTests.swift.
+    var checkout = URL(fileURLWithPath: #filePath)
+    for _ in 0..<5 {
+      checkout.deleteLastPathComponent()
+    }
+    #expect(resolved.path == checkout.appendingPathComponent(".vapor", isDirectory: true).path)
+  }
+#endif
 
 @Test
 func normalizesRelativeDirectoryPathsAgainstCurrentDirectory() {

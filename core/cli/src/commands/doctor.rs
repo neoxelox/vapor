@@ -21,6 +21,9 @@
 //!   and written, its cloud root can be listed (filesystem provider),
 //!   and it is signed in (a provider with an account). A refused macOS
 //!   privacy permission is named with where to allow it.
+//! - `auto-launch` (macOS, Linux): `autoLaunch` and the jobs of this
+//!   install agree, and no job that is not this install's holds the
+//!   labels.
 //! - `launch-agent` (macOS): the LaunchAgent plist is present at the
 //!   documented path.
 //! - `systemd-unit` (Linux): the user unit of the daemon is present.

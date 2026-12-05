@@ -180,7 +180,13 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     }
 
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
-        Ok(self.lock().status)
+        let inner = self.lock();
+        // The native installers read the definition first.
+        Ok(if inner.definition_lost {
+            ServiceStatus::NotInstalled
+        } else {
+            inner.status
+        })
     }
 
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {

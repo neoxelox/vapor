@@ -215,7 +215,7 @@ The key `autoLaunch` and the two jobs agree, whatever changes them:
 - `vapor config set autoLaunch true`, `vapor service install`, and the
   switch register both jobs and start the daemon.
 - The CLI writes the key last. A step that fails leaves the key as it
-  was, and removes what that call registered.
+  was, and puts back what that call registered or removed.
 - `vapor service bootstrap`, which the app runs at its start, registers
   the jobs when the key is on and removes nothing when it is off. A
   hand edit of `vapor.json` changes no job; `vapor service status` and
@@ -240,8 +240,9 @@ directory in `VAPOR_DIR`; one with no `VAPOR_DIR` serves `~/.vapor`.
   `false` writes the key and says so; `true`, `install`, and
   `uninstall` refuse.
 - A job that launchd holds with no plist on disk can belong to any
-  install. Every command refuses it and names the command that removes
-  it by hand (`launchctl bootout gui/<uid>/<label>`).
+  install. `true`, `install`, and `uninstall` refuse it, and `false`
+  writes the key and leaves it. Each names the command that removes it
+  by hand (`launchctl bootout gui/<uid>/<label>`).
 
 Scenarios `V31` and `V32` of Tier VM check these rules against the
 launchd of a guest.
