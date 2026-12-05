@@ -30,6 +30,17 @@ pub enum AuthError {
         profile: String,
         provider: String,
     },
+    /// The store cannot take the sign-in of this profile now, and says
+    /// why: a locked login keychain, or none.
+    CannotStoreNow {
+        profile: String,
+        reason: String,
+    },
+    /// The store refused the sign-in of this profile, and says why.
+    CannotStore {
+        profile: String,
+        reason: String,
+    },
     Store(SecretStoreError),
 }
 
@@ -50,6 +61,14 @@ impl Display for AuthError {
             Self::NoSignIn { profile, provider } => write!(
                 f,
                 "profile '{profile}' uses the {provider} provider, which needs no sign-in"
+            ),
+            Self::CannotStoreNow { profile, reason } => write!(
+                f,
+                "the sign-in of profile '{profile}' cannot be stored now: {reason}"
+            ),
+            Self::CannotStore { profile, reason } => write!(
+                f,
+                "the sign-in of profile '{profile}' cannot be stored: {reason}"
             ),
             Self::Store(error) => write!(f, "secret store error: {error}"),
         }
@@ -145,6 +164,43 @@ pub fn login_into(
     store_sign_in(store, &profile.id, &profile.provider_kind, token)
 }
 
+/// Signs `profile` in with the token that `token` gets: the browser
+/// sign-in, or a read of stdin. The store is asked first, so a store
+/// that cannot take the sign-in now says why before the browser opens
+/// or a token is read. The write refuses it all the same when the store
+/// changed in the meantime.
+pub fn login_with(
+    store: &dyn SecretStore,
+    profile: &ResolvedProfile,
+    token: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    can_store(store, &profile.id).map_err(|error| error.to_string())?;
+    let token = token()?;
+    login_into(store, profile, &token).map_err(|error| error.to_string())
+}
+
+/// Whether the store can take a sign-in for `profile_id` now. A sign-in
+/// asks this before the browser opens or a token is read.
+pub fn can_store(store: &dyn SecretStore, profile_id: &str) -> Result<(), AuthError> {
+    store
+        .ready_for_write()
+        .map_err(|error| refused(profile_id, error))
+}
+
+fn refused(profile_id: &str, error: SecretStoreError) -> AuthError {
+    match error {
+        SecretStoreError::Unavailable(reason) => AuthError::CannotStoreNow {
+            profile: profile_id.to_string(),
+            reason,
+        },
+        SecretStoreError::Backend(reason) => AuthError::CannotStore {
+            profile: profile_id.to_string(),
+            reason: reason.to_string(),
+        },
+        error => AuthError::Store(error),
+    }
+}
+
 /// Stores a sign-in under a profile id and a provider. `vapor init`
 /// signs in before the profile exists, under the id the profile gets,
 /// so the folder step can look into the account.
@@ -154,8 +210,9 @@ pub fn store_sign_in(
     provider: &str,
     token: &str,
 ) -> Result<(), AuthError> {
-    store.set(&key(profile_id, provider), token)?;
-    Ok(())
+    store
+        .set(&key(profile_id, provider), token)
+        .map_err(|error| refused(profile_id, error))
 }
 
 /// Whether a sign-in is stored for this profile id and provider. The
@@ -839,6 +896,83 @@ mod tests {
                 ("work", "gdrive", constants::auth::STATE_SIGNED_IN),
                 ("local", "filesystem", constants::auth::STATE_NOT_NEEDED),
             ]
+        );
+    }
+
+    #[test]
+    fn a_store_that_cannot_take_the_sign_in_says_so_before_the_token() {
+        let store = InMemorySecretStore::new();
+        let config = config_with(&[("work", "gdrive")]);
+        let profile = select_profile(&config, Some("work")).expect("work");
+        store
+            .set(&key(&profile.id, &profile.provider_kind), "ya29.before")
+            .expect("set");
+        store.refuse_writes(Some("the login keychain is locked"));
+
+        let refused = login_with(&store, &profile, || {
+            panic!("no browser opens and no token is read")
+        })
+        .expect_err("the store refuses");
+        assert_eq!(
+            refused,
+            "the sign-in of profile 'work' cannot be stored now: the login keychain is locked"
+        );
+        assert_eq!(
+            store
+                .get(&key(&profile.id, &profile.provider_kind))
+                .expect("kept"),
+            "ya29.before",
+            "the sign-in that was stored stays"
+        );
+
+        store.refuse_writes(None);
+        login_with(&store, &profile, || Ok("ya29.after".to_string())).expect("login");
+        assert_eq!(
+            store
+                .get(&key(&profile.id, &profile.provider_kind))
+                .expect("stored"),
+            "ya29.after"
+        );
+    }
+
+    /// A store that answers and refuses the write: one sentence with its
+    /// reason, and the sign-in that it holds stays.
+    #[test]
+    fn a_refused_write_is_one_sentence_with_the_reason_of_the_store() {
+        struct Refusing(InMemorySecretStore);
+        impl SecretStore for Refusing {
+            fn get(&self, name: &str) -> Result<String, SecretStoreError> {
+                self.0.get(name)
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), SecretStoreError> {
+                Err(SecretStoreError::Backend("remove the item first".into()))
+            }
+            fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
+                self.0.delete(name)
+            }
+            fn list(&self) -> Result<Vec<String>, SecretStoreError> {
+                self.0.list()
+            }
+        }
+        let store = Refusing(InMemorySecretStore::new());
+        let config = config_with(&[("work", "gdrive")]);
+        let profile = select_profile(&config, Some("work")).expect("work");
+        store
+            .0
+            .set(&key(&profile.id, &profile.provider_kind), "ya29.before")
+            .expect("set");
+
+        let refused = login_with(&store, &profile, || Ok("ya29.after".to_string()))
+            .expect_err("the store refuses");
+        assert_eq!(
+            refused,
+            "the sign-in of profile 'work' cannot be stored: remove the item first"
+        );
+        assert_eq!(
+            store
+                .get(&key(&profile.id, &profile.provider_kind))
+                .expect("kept"),
+            "ya29.before"
         );
     }
 

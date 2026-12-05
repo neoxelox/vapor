@@ -13,11 +13,6 @@ impl NativeSecretStore {
         ))
     }
 
-    /// For a background process; nothing to turn off in the stub.
-    pub fn without_prompts(self) -> Self {
-        self
-    }
-
     /// Every process writes its own secrets here: no backend on this
     /// OS ties an item to the binary that created it.
     pub fn writing_through_the_daemon(self) -> Self {

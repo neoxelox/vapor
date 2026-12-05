@@ -23,8 +23,9 @@ fn main() {
         match vapor_platform::secrets::run_helper(&arguments[1..], &mut std::io::stdin()) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("vapord: {error}");
-                std::process::exit(1);
+                let (code, line) = vapor_platform::secrets::helper_failure(&error);
+                eprintln!("{line}");
+                std::process::exit(code);
             }
         }
     }

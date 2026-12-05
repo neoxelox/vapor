@@ -179,7 +179,12 @@ a LaunchAgent and a logon task run while the user is logged in.
 
 Per-provider OAuth tokens and other credentials. `get`, `set`,
 `delete`, `list`, plus `is_persistent` so a surface can tell the user
-when a value will not outlive the process.
+when a value will not outlive the process, and `ready_for_write`,
+which a sign-in asks before it opens the browser or reads a token, so
+a person never gives a consent that the store then refuses. The macOS
+store answers it with the state of the login keychain (none, or
+locked). The other stores answer yes, and their `set` gives the reason
+when it fails.
 
 A read has three failures, and a caller must keep them apart.
 `NotFound`: the store answered, and the secret is not there.
@@ -193,7 +198,7 @@ third is a new sign-in.
 
 | OS | Native API | Status |
 |---|---|---|
-| macOS | Keychain Services (`SecItem*` through `security-framework-sys` and `core-foundation`) | Shipped. One generic-password item per secret under the `sh.arn.vapor` service, created by `vapord` (`vapor auth login` hands it the value on standard input), so the daemon reads a token with no dialog. A background read never opens one. Chosen when `VAPOR_SECRETS_COMMAND` is not set. Details: `docs/operations/provider-auth-operations.md`. |
+| macOS | Keychain Services (`SecItem*` through `security-framework-sys` and `core-foundation`) | Shipped. One generic-password item per secret under the `sh.arn.vapor` service, created by `vapord` (`vapor auth login` hands it the value on standard input), so the daemon reads a token with no dialog. No process opens a keychain dialog: a call that would need one fails with a reason. A write with no login keychain, or a locked one, is refused before anything is removed. Chosen when `VAPOR_SECRETS_COMMAND` is not set. Details: `docs/operations/provider-auth-operations.md`. |
 | Windows | Credential Manager | Stub. `for_current_user` returns `Unsupported`. |
 | Linux (desktop) | Secret Service through libsecret's `secret-tool` CLI (`lookup` / `store` / `clear` / `search`), items filed under the attribute `service = sh.arn.vapor` | Shipped. Chosen when `DBUS_SESSION_BUS_ADDRESS` is set, `secret-tool` is on `PATH`, and `VAPOR_SECRETS_COMMAND` is not. |
 | macOS and Linux, with `VAPOR_SECRETS_COMMAND` | The external program that the variable names (a `pass`, vault, or `age` wrapper): `<command> get <name>` prints the secret, `<command> set <name>` reads it on stdin, `<command> delete <name>`, `<command> list` prints one name per line; exit 1 means not found | Shipped (`core/platform/src/secrets/command.rs`). When the variable is set, the program is the store, and the keychain or the Secret Service is not read. A program that is missing or fails is a store that cannot be asked, never a reason to use the other store; so is one that does not answer the daemon within 30 s, which the daemon then ends. Never a plaintext file. Windows does not read the variable yet (`docs/tasks/core.md`). |
@@ -206,10 +211,13 @@ in use.
 
 Every consumer opens the store through `open_store(SecretAccess)`:
 
-- `SecretAccess::Interactive` is for a process a person is at (`vapor
-  auth login`): the store may ask them. `SecretAccess::Background` is
-  the daemon's: a read that would open a dialog fails, and the profile
-  holds for a sign-in. A dialog nobody sees would block the read.
+- `SecretAccess::Interactive` is for a process a person runs (`vapor
+  auth login`): on macOS the daemon binary next to it writes and
+  removes the items, so that the daemon can read them.
+  `SecretAccess::Background` is the daemon's: it reads and writes in
+  its own process, and a secrets program gets a time limit. Neither
+  opens a dialog: a call that would need one fails, and its error says
+  what to do.
 - A runtime directory other than the default one gets its own scope
   (`ScopedSecretStore`): every name carries the prefix
   `dir-<hash of the directory>.`, and the store lists and removes only

@@ -80,6 +80,14 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, name: &str) -> Result<(), SecretStoreError>;
     fn list(&self) -> Result<Vec<String>, SecretStoreError>;
 
+    /// Whether the store takes a write now. A sign-in asks before it
+    /// starts, so a person never gives a consent that the store then
+    /// refuses. A store with no state of its own answers yes, and its
+    /// `set` gives the reason when it fails.
+    fn ready_for_write(&self) -> Result<(), SecretStoreError> {
+        Ok(())
+    }
+
     /// Whether values written via `set` survive process exit. The
     /// in-memory fake returns `false`; every native store returns
     /// `true`. Surfaces that store user-visible secrets propagate this
@@ -116,8 +124,6 @@ pub fn run_helper(
     arguments: &[String],
     input: &mut dyn std::io::Read,
 ) -> Result<(), SecretStoreError> {
-    // A person runs the command that asked: the keychain may ask them
-    // (to replace an item that another build created, for one).
     let (request, namespace) = match arguments {
         [action, name, namespace] if !namespace.is_empty() => {
             (vec![action.clone(), name.clone()], Some(namespace.as_str()))
@@ -144,6 +150,65 @@ fn helper_store(
     })
 }
 
+/// How a helper request that failed ends: its exit status and the line
+/// it writes to standard error. [`helper_error`] reads them back.
+pub fn helper_failure(error: &SecretStoreError) -> (i32, String) {
+    use vapor_shared::constants::secrets::{HELPER_EXIT_FAILED, HELPER_EXIT_UNAVAILABLE};
+    match error {
+        SecretStoreError::Unavailable(reason) => (HELPER_EXIT_UNAVAILABLE, reason.clone()),
+        SecretStoreError::Backend(error) => (HELPER_EXIT_FAILED, error.to_string()),
+        other => (HELPER_EXIT_FAILED, other.to_string()),
+    }
+}
+
+/// The error of a helper request that `writer` ran and that ended with
+/// `code` and `stderr`. A store that did not answer stays one, so the
+/// caller holds and asks for no new sign-in. A refusal carries the
+/// reason of the helper alone: a person reads it.
+pub fn helper_error(
+    writer: &std::path::Path,
+    action: &str,
+    code: Option<i32>,
+    stderr: &str,
+) -> SecretStoreError {
+    let stderr = stderr.trim();
+    if code == Some(vapor_shared::constants::secrets::HELPER_EXIT_UNAVAILABLE) {
+        return SecretStoreError::Unavailable(stderr.to_string());
+    }
+    if !stderr.is_empty() {
+        return SecretStoreError::Backend(stderr.into());
+    }
+    let program = writer.file_name().map_or_else(
+        || writer.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    SecretStoreError::Backend(
+        match code {
+            Some(code) => format!("{program} could not {action} the secret (exit status {code})"),
+            None => format!("{program} could not {action} the secret: a signal ended it"),
+        }
+        .into(),
+    )
+}
+
+/// The reason the macOS store gives when the home directory of the
+/// process has no login keychain: a test or a tool with a home of its
+/// own, a service account. macOS answers a write there with a dialog
+/// that offers to reset the keychains, so the store never writes.
+pub fn no_login_keychain() -> String {
+    format!(
+        "macOS has no login keychain for the home directory of this process, so it cannot \
+         keep a sign-in: run Vapor as a user who has logged in to this Mac, or set {} to a \
+         program that keeps secrets",
+        vapor_shared::constants::env::VAPOR_SECRETS_COMMAND
+    )
+}
+
+/// The reason the macOS store gives while the login keychain is locked:
+/// how a user unlocks it, in one line.
+pub const LOCKED_LOGIN_KEYCHAIN: &str =
+    "the login keychain is locked; unlock it in Keychain Access (File > Unlock Keychain \"login\")";
+
 fn serve_helper_request(
     store: &dyn SecretStore,
     arguments: &[String],
@@ -164,15 +229,17 @@ fn serve_helper_request(
     }
 }
 
-/// How a process may reach the secret store.
+/// How a process may reach the secret store. Neither way opens a
+/// dialog: a call that would need one fails, and its error says what
+/// to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretAccess {
-    /// A person is at the process (`vapor auth login`): the store may
-    /// ask them.
+    /// A process that a person runs (`vapor auth login`): on macOS the
+    /// daemon binary next to it writes and removes the items, so the
+    /// daemon can read them.
     Interactive,
-    /// A background process (the daemon): a read that would open a
-    /// dialog fails instead. The caller holds for a sign-in; a dialog
-    /// nobody sees would block the read until someone answers it.
+    /// The daemon: it reads and writes in its own process, and a
+    /// secrets program gets a time limit.
     Background,
 }
 
@@ -240,7 +307,7 @@ fn open_store_from(
     let native = NativeSecretStore::for_current_user()?;
     let native = match access {
         SecretAccess::Interactive => native.writing_through_the_daemon(),
-        SecretAccess::Background => native.without_prompts(),
+        SecretAccess::Background => native,
     };
     Ok(scoped(native, scope))
 }
@@ -293,6 +360,10 @@ impl<S: SecretStore> SecretStore for ScopedSecretStore<S> {
             .collect())
     }
 
+    fn ready_for_write(&self) -> Result<(), SecretStoreError> {
+        self.inner.ready_for_write()
+    }
+
     fn is_persistent(&self) -> bool {
         self.inner.is_persistent()
     }
@@ -307,11 +378,22 @@ impl<S: SecretStore> SecretStore for ScopedSecretStore<S> {
 #[derive(Debug, Default)]
 pub struct InMemorySecretStore {
     inner: Mutex<BTreeMap<String, String>>,
+    refusal: Mutex<Option<String>>,
 }
 
 impl InMemorySecretStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// While `reason` is set, the store refuses a write with it, as a
+    /// store that cannot be asked does (a locked keychain), and gives
+    /// it when asked before a write. What it holds stays.
+    pub fn refuse_writes(&self, reason: Option<&str>) {
+        *self
+            .refusal
+            .lock()
+            .expect("InMemorySecretStore mutex poisoned") = reason.map(str::to_string);
     }
 }
 
@@ -326,11 +408,24 @@ impl SecretStore for InMemorySecretStore {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), SecretStoreError> {
+        self.ready_for_write()?;
         self.inner
             .lock()
             .expect("InMemorySecretStore mutex poisoned")
             .insert(name.to_string(), value.to_string());
         Ok(())
+    }
+
+    fn ready_for_write(&self) -> Result<(), SecretStoreError> {
+        match self
+            .refusal
+            .lock()
+            .expect("InMemorySecretStore mutex poisoned")
+            .clone()
+        {
+            Some(reason) => Err(SecretStoreError::Unavailable(reason)),
+            None => Ok(()),
+        }
     }
 
     fn delete(&self, name: &str) -> Result<(), SecretStoreError> {
@@ -373,6 +468,20 @@ mod tests {
         ));
         store.delete(&a).expect("deleting a missing secret is fine");
 
+        // The answer before a write and the write agree: a store that
+        // cannot take one now (a locked keychain) says why, and refuses
+        // the write.
+        if let Err(refusal) = store.ready_for_write() {
+            assert!(
+                matches!(&refusal, SecretStoreError::Unavailable(reason) if !reason.is_empty()),
+                "{refusal}"
+            );
+            assert!(
+                store.set(&a, "one").is_err(),
+                "a store that answered no refuses the write"
+            );
+            return;
+        }
         store.set(&a, "one").expect("set a");
         store.set(&b, "two").expect("set b");
         assert_eq!(store.get(&a).expect("get a"), "one");
@@ -411,6 +520,22 @@ mod tests {
         let store = InMemorySecretStore::new();
         exercise_contract(&store, "contract");
         assert!(!store.is_persistent());
+    }
+
+    #[test]
+    fn a_store_that_refuses_writes_says_so_first_and_keeps_what_it_holds() {
+        let store = InMemorySecretStore::new();
+        store.set("kept", "stored before").expect("set");
+        store.refuse_writes(Some("the login keychain is locked"));
+        exercise_contract(&store, "contract");
+        assert!(matches!(
+            store.set("kept", "new"),
+            Err(SecretStoreError::Unavailable(reason)) if reason == "the login keychain is locked"
+        ));
+        assert_eq!(store.get("kept").expect("kept"), "stored before");
+
+        store.refuse_writes(None);
+        exercise_contract(&store, "contract");
     }
 
     #[test]
@@ -572,6 +697,35 @@ mod tests {
         );
     }
 
+    /// The helper and the process that runs it agree on how a failure
+    /// ends. A store that did not answer stays one across the two
+    /// processes, with its reason alone, so the caller holds and asks
+    /// for no new sign-in. Anything else is a refusal with the reason of
+    /// the helper, and a helper that gave none is named.
+    #[test]
+    fn a_helper_failure_reaches_its_caller_with_its_kind() {
+        let writer = std::path::Path::new("/Applications/Vapor.app/Contents/MacOS/vapord");
+        let (code, line) = helper_failure(&SecretStoreError::Unavailable(no_login_keychain()));
+        assert!(matches!(
+            helper_error(writer, HELPER_SET, Some(code), &format!("{line}\n")),
+            SecretStoreError::Unavailable(reason) if reason == no_login_keychain()
+        ));
+
+        let (code, line) =
+            helper_failure(&SecretStoreError::Backend("keychain error -25244".into()));
+        let refused = helper_error(writer, HELPER_SET, Some(code), &line);
+        assert!(
+            matches!(&refused, SecretStoreError::Backend(reason) if reason.to_string() == "keychain error -25244"),
+            "{refused}"
+        );
+        // A helper that a signal ended has no exit status and no reason.
+        let ended = helper_error(writer, HELPER_DELETE, None, "");
+        assert!(
+            matches!(&ended, SecretStoreError::Backend(reason) if reason.to_string().starts_with("vapord could not")),
+            "{ended}"
+        );
+    }
+
     /// The native store runs the same contract against the real login
     /// keychain under a throwaway service name, so Vapor's own entries
     /// are never touched and the test leaves nothing behind.
@@ -586,10 +740,6 @@ mod tests {
         let store = NativeSecretStore::with_namespace(&service);
         assert!(store.is_persistent());
         exercise_contract(&store, "contract");
-        // The daemon's reads never open a dialog. An item this binary
-        // made needs none, so the contract holds the same way.
-        let background = NativeSecretStore::with_namespace(&service).without_prompts();
-        exercise_contract(&background, "background");
         // Entries are scoped by service: a sibling namespace sees nothing.
         let other = NativeSecretStore::with_namespace(&format!("{service}.other"));
         store.set("scoped", "v").expect("set");

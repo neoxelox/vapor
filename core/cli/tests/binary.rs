@@ -9,9 +9,14 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
+/// The secrets program of every test that sets none of its own:
+/// `false` finds no secret and keeps none, so no test reaches the
+/// keychain or a secret store of whoever runs the tests.
+const NO_STORE: &str = "false";
+
 /// Runs the binary with the throwaway directory as its runtime
-/// directory and as its home directory, so neither a `~` path nor the
-/// login keychain of whoever runs the tests is in reach.
+/// directory and as its home directory, so no `~` path is in reach, and
+/// with a secrets program that keeps nothing.
 fn vapor(home: &Path, args: &[&str]) -> Output {
     command(home, args).output().expect("vapor binary runs")
 }
@@ -26,6 +31,10 @@ fn command(home: &Path, args: &[&str]) -> Command {
         .env("VAPOR_ENV", "dev")
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env(
+            vapor_shared::constants::env::VAPOR_SECRETS_COMMAND,
+            NO_STORE,
+        )
         // Where the systemd units of a user are looked for before the
         // home directory: with it set, `vapor doctor` would read the
         // units of whoever runs the tests.
@@ -482,7 +491,7 @@ fn init_sets_an_install_up_and_a_second_run_changes_nothing() {
 }
 
 #[test]
-fn init_exits_one_while_a_step_waits_for_a_person() {
+fn init_exits_one_when_nobody_can_sign_in_here() {
     let home = TempDir::new().expect("home");
     // A provider with an account, no terminal for the browser, and no
     // token on stdin: nobody can sign in here, and the command says so
@@ -512,9 +521,10 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
         .find(|step| step["step"] == "sign-in")
         .unwrap_or_else(|| panic!("no sign-in step: {report}"));
     match sign_in["state"].as_str() {
-        // The host has a secret store: the profile is written, the
-        // sign-in waits for a person, and the steps go on to the
-        // service, which this home does not reach.
+        // A store that outlives the command, as the secrets program
+        // does: the profile is written, the sign-in waits for a person,
+        // and the steps go on to the service, which this home does not
+        // reach.
         Some("waits") => {
             assert_eq!(report["profiles"][0]["provider"], "gdrive", "{report}");
             let service = report["steps"]
@@ -531,16 +541,12 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
                 "{report}"
             );
         }
-        // The host has none (a bare Linux runner, Windows): a sign-in
-        // would be gone when the command ends, so the step fails with
-        // that reason and nothing is written.
+        // A host with no secrets program (Windows): a sign-in would be
+        // gone when the command ends, so the step fails with that
+        // reason and nothing is written.
         Some("failed") => {
-            assert!(
-                sign_in["detail"]
-                    .as_str()
-                    .is_some_and(|detail| detail.contains("keeps no sign-in")),
-                "{report}"
-            );
+            let detail = sign_in["detail"].as_str().expect("a reason");
+            assert!(detail.contains("keeps no sign-in"), "{report}");
             assert_eq!(report["profiles"], serde_json::json!([]), "{report}");
         }
         other => panic!("the sign-in step must wait or fail, got {other:?}: {report}"),
@@ -562,9 +568,9 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
 ///
 /// The first question goes to `vapor doctor`, which reads no secret. A
 /// build that ignored the variable fails there, before any command
-/// writes one: on macOS a write for a home directory with no keychain
-/// waits on a dialog of the system. Each command also has a time
-/// limit, so nothing that waits can hold the suite.
+/// writes one, so no write reaches the keychain of the host. Each
+/// command also has a time limit, so nothing that waits can hold the
+/// suite.
 #[cfg(unix)]
 #[test]
 fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
