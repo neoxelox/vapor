@@ -6,7 +6,8 @@ VERSION_FILE="$ROOT_DIR/VERSION"
 CARGO_TOML="$ROOT_DIR/Cargo.toml"
 CARGO_LOCK="$ROOT_DIR/Cargo.lock"
 CHANGELOG_FILE="$ROOT_DIR/CHANGELOG.md"
-RELEASE_BRANCH="main"
+MAIN_BRANCH="main"
+REMOTE="origin"
 
 usage() {
   cat <<'EOF'
@@ -16,16 +17,22 @@ Commands:
   current                    Print the current version from VERSION
   metadata                   Print build metadata as shell KEY=value pairs
   check-sync                 Fail if Cargo.toml does not match VERSION
+  check-release <commit>     Fail unless the subject of <commit> is "release: v<its VERSION>",
+                             with or without the " (#N)" of a squash merge
   sync                       Sync Cargo.toml from VERSION
-  set <version>              Prepare a release commit/tag for X.Y.Z or X.Y.Z-(alpha|beta|rc).N
-  bump <major|minor|patch>   Prepare a stable release commit/tag after bumping a stable version
+  set <version>              Prepare the release commit of X.Y.Z or X.Y.Z-(alpha|beta|rc).N
+  bump <major|minor|patch>   Prepare the release commit of the next stable version
   prerelease <alpha|beta|rc> [number]
-                             Prepare a prerelease commit/tag by setting or incrementing that track
-                             of the current prerelease
-  release                    Prepare a stable release commit/tag by stripping the prerelease suffix
+                             Prepare the release commit of that prerelease track: the next
+                             number of the current track, or the first of a later track
+  release                    Prepare the release commit of the stable version of a prerelease
+  tag [--gated <commit>]     Tag the merged release commit of VERSION on origin/main
 
-Every command that prepares a release refuses a version that does not
-sort above the current one.
+A command that prepares a release commits on a new branch,
+release/v<version>, from a clean main that equals origin/main. main
+does not move: the branch reaches it through a pull request, and `tag`
+tags the commit of the merge. Every command that prepares a release
+refuses a version that does not sort above the current one.
 EOF
 }
 
@@ -41,6 +48,9 @@ VERSION_PRERELEASE_LABEL=""
 VERSION_PRERELEASE_NUMBER=""
 CURRENT_VERSION=""
 CURRENT_BRANCH=""
+REMOTE_MAIN=""
+REMOTE_HAS_BRANCH=false
+REMOTE_HAS_TAG=false
 
 parse_version() {
   local version="$1"
@@ -260,11 +270,60 @@ load_current_branch() {
   [[ -n "$CURRENT_BRANCH" ]] || die "release preparation requires a checked-out git branch"
 }
 
-ensure_release_branch() {
+ensure_on_main() {
   load_current_branch
 
-  if [[ "$CURRENT_BRANCH" != "$RELEASE_BRANCH" ]]; then
-    die "release preparation must run from '$RELEASE_BRANCH' so pushed tags satisfy the release workflow"
+  if [[ "$CURRENT_BRANCH" != "$MAIN_BRANCH" ]]; then
+    die "release preparation must run from '$MAIN_BRANCH': the release branch starts there"
+  fi
+}
+
+release_branch_name() {
+  printf 'release/v%s\n' "$1"
+}
+
+fetch_main() {
+  git -C "$ROOT_DIR" fetch --quiet --no-tags "$REMOTE" "+refs/heads/$MAIN_BRANCH:refs/remotes/$REMOTE/$MAIN_BRANCH" \
+    || die "cannot fetch '$MAIN_BRANCH' from '$REMOTE'"
+}
+
+# One call to the remote for the refs that a release step checks.
+read_remote_refs() {
+  local branch="$1" tag_name="$2" listing sha ref
+
+  listing="$(git -C "$ROOT_DIR" ls-remote "$REMOTE" "refs/heads/$MAIN_BRANCH" "refs/heads/$branch" "refs/tags/$tag_name")" \
+    || die "cannot list the refs of '$REMOTE'"
+
+  while read -r sha ref; do
+    case "$ref" in
+      "refs/heads/$MAIN_BRANCH") REMOTE_MAIN="$sha" ;;
+      "refs/heads/$branch") REMOTE_HAS_BRANCH=true ;;
+      "refs/tags/$tag_name") REMOTE_HAS_TAG=true ;;
+    esac
+  done <<< "$listing"
+}
+
+# The release branch starts from the commit that its pull request
+# merges into, so the tree that the gate tests is the tree that merges.
+ensure_main_matches_origin() {
+  local local_main
+
+  [[ -n "$REMOTE_MAIN" ]] || die "'$REMOTE' has no branch '$MAIN_BRANCH'"
+  local_main="$(git -C "$ROOT_DIR" rev-parse "refs/heads/$MAIN_BRANCH")"
+
+  if [[ "$local_main" != "$REMOTE_MAIN" ]]; then
+    die "'$MAIN_BRANCH' is at ${local_main:0:12} but '$REMOTE/$MAIN_BRANCH' is at ${REMOTE_MAIN:0:12}; a release starts from a '$MAIN_BRANCH' that equals '$REMOTE/$MAIN_BRANCH'"
+  fi
+}
+
+ensure_release_branch_does_not_exist() {
+  local branch="$1"
+
+  if git -C "$ROOT_DIR" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+    die "branch '$branch' already exists; delete it (git branch -D $branch) to prepare the release again"
+  fi
+  if [[ "$REMOTE_HAS_BRANCH" == true ]]; then
+    die "branch '$branch' already exists on '$REMOTE'"
   fi
 }
 
@@ -311,12 +370,16 @@ PY
   fi
 }
 
+# Reads REMOTE_HAS_TAG, so read_remote_refs runs first.
 ensure_tag_does_not_exist() {
   local version="$1"
   local tag_name="v$version"
 
   if git -C "$ROOT_DIR" rev-parse -q --verify "refs/tags/$tag_name" >/dev/null 2>&1; then
     die "tag '$tag_name' already exists"
+  fi
+  if [[ "$REMOTE_HAS_TAG" == true ]]; then
+    die "tag '$tag_name' already exists on '$REMOTE'"
   fi
 }
 
@@ -336,7 +399,7 @@ set_version_and_sync() {
 
 prepare_release_version() {
   local version="$1"
-  local release_commit_message push_command
+  local release_commit_message branch
   local staged_paths=(VERSION Cargo.toml CHANGELOG.md)
 
   load_current_version
@@ -350,10 +413,14 @@ prepare_release_version() {
     die "version '$version' sorts below the current '$CURRENT_VERSION'; a release never goes back"
   fi
 
-  ensure_release_branch
+  branch="$(release_branch_name "$version")"
+  ensure_on_main
   ensure_clean_worktree_except_changelog
   ensure_changelog_entry_exists "$version"
+  read_remote_refs "$branch" "v$version"
+  ensure_main_matches_origin
   ensure_tag_does_not_exist "$version"
+  ensure_release_branch_does_not_exist "$branch"
 
   set_version_and_sync "$version" >/dev/null
 
@@ -367,14 +434,115 @@ prepare_release_version() {
     die "no release changes were staged"
   fi
 
+  # The new branch takes the staged files with it; main stays where it is.
+  git -C "$ROOT_DIR" switch --quiet -c "$branch"
   release_commit_message="release: v$version"
   git -C "$ROOT_DIR" commit -m "$release_commit_message"
-  git -C "$ROOT_DIR" tag -a "v$version" -m "$release_commit_message"
 
-  push_command="git push origin \"$CURRENT_BRANCH\" --follow-tags"
+  printf '[version] committed %s on the branch %s; %s did not move\n' "$release_commit_message" "$branch" "$MAIN_BRANCH"
+  printf '[version] next:\n'
+  printf '[version]   1. run the release gate on this commit: ./scripts/release.sh\n'
+  printf '[version]   2. push the branch: git push %s refs/heads/%s:refs/heads/%s\n' "$REMOTE" "$branch" "$branch"
+  printf '[version]   3. open its pull request: gh pr create --base %s --head %s --title "%s" --label release --body "VERSION, the Cargo metadata, and the CHANGELOG.md section of v%s."\n' \
+    "$MAIN_BRANCH" "$branch" "$release_commit_message" "$version"
+  printf '[version]   4. merge it before anything else reaches %s: the gate tested this tree\n' "$MAIN_BRANCH"
+  printf '[version]   5. tag the merged commit: ./scripts/version.sh tag\n'
+}
 
-  printf '[version] prepared %s and tag v%s\n' "$release_commit_message" "$version"
-  printf '[version] push when ready: %s\n' "$push_command"
+# A release commit's subject: the one that prepare_release_version
+# writes, or the one that a squash merge of its pull request makes.
+is_release_subject() {
+  local version="$1" subject="$2" suffix
+
+  [[ "$subject" == "release: v$version"* ]] || return 1
+  suffix="${subject#"release: v$version"}"
+  [[ -z "$suffix" || "$suffix" =~ ^\ \(#[1-9][0-9]*\)$ ]]
+}
+
+commit_version() {
+  git -C "$ROOT_DIR" show "$1:VERSION" 2>/dev/null | tr -d '[:space:]'
+}
+
+check_release_commit() {
+  local commit="$1" sha version subject
+
+  sha="$(git -C "$ROOT_DIR" rev-parse -q --verify "$commit^{commit}")" || die "'$commit' names no commit"
+  version="$(commit_version "$sha")" || die "commit ${sha:0:12} has no VERSION file"
+  subject="$(git -C "$ROOT_DIR" log -1 --format=%s "$sha")"
+
+  is_release_subject "$version" "$subject" \
+    || die "commit ${sha:0:12} ('$subject') is not the release commit of v$version"
+}
+
+refuse_ungated() {
+  local tag_name="$1" commit="$2" reason="$3"
+
+  printf '[version] %s is not tagged: %s\n' "$tag_name" "$reason" >&2
+  printf '[version] to tag the merged commit %s:\n' "$commit" >&2
+  printf '[version]   1. run the release gate on a checkout of it: git switch --detach %s && ./scripts/release.sh\n' "$commit" >&2
+  printf '[version]   2. tag it: ./scripts/version.sh tag --gated %s\n' "$commit" >&2
+  exit 1
+}
+
+# Tags the commit that the merge of the release pull request made. The
+# tag goes on that commit only when its tree is the tree of the release
+# branch that the gate tested, or when --gated names it after a gate on
+# that commit.
+tag_release() {
+  local gated="" version tag_name branch main_ref sha subject
+  local release_commit="" release_subject="" merged_version prepared_tree gated_sha
+
+  case "$#" in
+    0) ;;
+    2)
+      [[ "$1" == "--gated" ]] || die "usage: ./scripts/version.sh tag [--gated <commit>]"
+      gated="$2"
+      ;;
+    *) die "usage: ./scripts/version.sh tag [--gated <commit>]" ;;
+  esac
+
+  load_current_version
+  version="$CURRENT_VERSION"
+  tag_name="v$version"
+  branch="$(release_branch_name "$version")"
+  main_ref="refs/remotes/$REMOTE/$MAIN_BRANCH"
+
+  read_remote_refs "$branch" "$tag_name"
+  ensure_tag_does_not_exist "$version"
+  fetch_main
+
+  while IFS=$'\t' read -r sha subject; do
+    if is_release_subject "$version" "$subject"; then
+      release_commit="$sha"
+      release_subject="$subject"
+      break
+    fi
+  done < <(git -C "$ROOT_DIR" log --first-parent --fixed-strings --grep="release: $tag_name" --format='%H%x09%s' "$main_ref")
+
+  [[ -n "$release_commit" ]] \
+    || die "'$REMOTE/$MAIN_BRANCH' holds no release commit of $tag_name; merge the pull request of '$branch' first"
+
+  merged_version="$(commit_version "$release_commit")" \
+    || die "the release commit ${release_commit:0:12} of $tag_name has no VERSION file"
+  [[ "$merged_version" == "$version" ]] \
+    || die "the release commit ${release_commit:0:12} of $tag_name holds VERSION '$merged_version', not '$version'"
+
+  if [[ -n "$gated" ]]; then
+    gated_sha="$(git -C "$ROOT_DIR" rev-parse -q --verify "$gated^{commit}")" \
+      || die "--gated names '$gated', which is no commit"
+    [[ "$gated_sha" == "$release_commit" ]] \
+      || die "--gated names ${gated_sha:0:12}, but the release commit of $tag_name on '$REMOTE/$MAIN_BRANCH' is ${release_commit:0:12}"
+  else
+    prepared_tree="$(git -C "$ROOT_DIR" rev-parse -q --verify "refs/heads/$branch^{tree}")" \
+      || refuse_ungated "$tag_name" "$release_commit" "this checkout has no branch '$branch', whose tree the gate tested"
+    [[ "$(git -C "$ROOT_DIR" rev-parse "$release_commit^{tree}")" == "$prepared_tree" ]] \
+      || refuse_ungated "$tag_name" "$release_commit" "the merged commit does not hold the tree of '$branch', which the gate tested: other changes reached '$MAIN_BRANCH' before the merge"
+  fi
+
+  git -C "$ROOT_DIR" tag -a "$tag_name" -m "release: $tag_name" "$release_commit"
+
+  printf '[version] tagged %s on %s (%s)\n' "$tag_name" "${release_commit:0:12}" "$release_subject"
+  printf '[version] push the tag alone when ready: git push %s refs/tags/%s\n' "$REMOTE" "$tag_name"
 }
 
 print_metadata() {
@@ -496,6 +664,10 @@ case "$COMMAND" in
   check-sync)
     check_sync
     ;;
+  check-release)
+    [[ $# -eq 2 ]] || die "usage: ./scripts/version.sh check-release <commit>"
+    check_release_commit "$2"
+    ;;
   sync)
     load_current_version
     sync_cargo_from_version "$CURRENT_VERSION"
@@ -520,6 +692,10 @@ case "$COMMAND" in
     [[ $# -eq 1 ]] || die "usage: ./scripts/version.sh release"
     TARGET_VERSION="$(release_version)"
     prepare_release_version "$TARGET_VERSION"
+    ;;
+  tag)
+    shift
+    tag_release "$@"
     ;;
   help|-h|--help)
     usage

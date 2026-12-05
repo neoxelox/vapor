@@ -1,6 +1,6 @@
 ---
 name: vapor-release
-description: Prepares and cuts a Vapor release with scripts/version.sh and the tag-driven GitHub workflow, including the preconditions (clean main, CHANGELOG), the one permitted push, the protected-environment and action-allowlist checks, and post-run verification. Use only when the project owner asks to cut, prepare, or rehearse a release, or when editing release.yml or the release docs.
+description: Prepares and cuts a Vapor release with scripts/version.sh and the tag-driven GitHub workflow, including the preconditions (a quiet, clean main, CHANGELOG), the release branch and its pull request, the tag after the merge, the protected-environment and action-allowlist checks, and post-run verification. Use only when the project owner asks to cut, prepare, or rehearse a release, or when editing release.yml or the release docs.
 license: GPL-3.0-only
 ---
 
@@ -13,41 +13,45 @@ form; the runbook wins on any disagreement.
 
 ## Preconditions
 
-1. On `main`, up to date with `origin/main`, and clean except
-   `CHANGELOG.md` (`scripts/version.sh` refuses otherwise).
-2. `CHANGELOG.md` holds a `## [<version>] - YYYY-MM-DD` section with
+1. On `main`, equal to `origin/main`, and clean except `CHANGELOG.md`
+   (`scripts/version.sh` refuses otherwise).
+2. A quiet `main`: nothing else merges between the gate and the merge
+   of the release pull request. The gate tests the release commit, and
+   the tag step tags only that tree.
+3. `CHANGELOG.md` holds a `## [<version>] - YYYY-MM-DD` section with
    the lines of the release. A person moves them there from
    `Unreleased`; the script only checks that the section exists and
    stops with "CHANGELOG.md missing section" when it does not.
-3. `./scripts/release.sh` green on the commit being released: the
-   format check, lint, Tier 1, the e2e suite once per provider, and
-   the Tier VM suite. Tier VM is the last leg and needs Tart and the
-   guest image on this Mac: check `./scripts/vm.sh --list` and
-   `tart list` before the gate starts (`vapor-vm`). The
-   Google Drive leg of the e2e suite runs here, with the dedicated
-   test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
+4. `./scripts/release.sh` green on the release commit, on its branch,
+   before the push: the format check, lint, Tier 1, the e2e suite once
+   per provider, and the Tier VM suite. Tier VM is the last leg and
+   needs Tart and the guest image on this Mac: check
+   `./scripts/vm.sh --list` and `tart list` before the gate starts
+   (`vapor-vm`). The Google Drive leg of the e2e suite runs here, with
+   the dedicated test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
    client, exported or in `.env`. The gate asks Google first, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    It never runs in CI and never against a personal account.
    Outside a release an agent uses that account for a Drive check with
    no question (`AGENTS.md` §9.8).
-   A red gate stops the release: the fix goes through a pull request
-   (`vapor-pr`), and the release starts again from the merged `main`.
-4. The target version sorts above the current one. `version.sh` refuses
+   A red gate stops the release: delete the release branch, fix through
+   a pull request (`vapor-pr`), and start again from the merged `main`.
+   The same version can be prepared again, because `main` never got it.
+5. The target version sorts above the current one. `version.sh` refuses
    anything else, `prerelease` on a stable version (use `set
    <version>-rc.1`), and `bump` on a prerelease (use `release` or
    `set`).
-5. The release environment is protected before any secret is added:
+6. The release environment is protected before any secret is added:
    one `v*` tag rule and no branch rule, a required reviewer, and
    `can_admins_bypass` set to `false` once a second admin exists. New
    environments are created unprotected and nothing warns you. Check
    with the `gh api` commands in the runbook.
-6. A stable tag needs `VAPOR_GDRIVE_CLIENT_ID` and
+7. A stable tag needs `VAPOR_GDRIVE_CLIENT_ID` and
    `VAPOR_GDRIVE_CLIENT_SECRET` in the platform's release environment:
    the package job compiles them into the binaries and refuses a stable
    tag without them. A prerelease without them ships without Google
    Drive sign-in.
-6. Every third-party action a workflow references is on the repository
+8. Every third-party action a workflow references is on the repository
    allowlist and SHA-pinned; add the pattern before the workflow
    references it, including actions nested in a composite action.
 
@@ -57,22 +61,51 @@ form; the runbook wins on any disagreement.
   every member's lockfile entry are synced from it by the script.
 - The tag must equal `v$(cat VERSION)`.
 - `scripts/version.sh` is the only entrypoint:
-  `current`, `check-sync`, `sync`, `set <version>`,
-  `bump major|minor|patch`, `prerelease alpha|beta|rc [n]`, `release`.
-  The `set`/`bump`/`prerelease`/`release` forms create the release-prep
-  commit and the tag.
+  `current`, `check-sync`, `check-release <commit>`, `sync`,
+  `set <version>`, `bump major|minor|patch`,
+  `prerelease alpha|beta|rc [n]`, `release`, `tag [--gated <commit>]`.
+  The `set`/`bump`/`prerelease`/`release` forms commit the release-prep
+  commit `release: v<version>` on a new branch, `release/v<version>`.
+  `main` does not move and no tag is made.
 
-## The one push
+## The flow
 
-An explicit release request from the owner authorises exactly one push:
-`git push origin main --follow-tags` for the release-prep commit and its
-tag. Nothing else. The tag triggers `release.yml`: preflight (tag
-format, `VERSION` match, ancestry on `main`, the changelog section),
-then `lint`, `test`, `perf`, and `soak` as reusable workflows, then one
-`package (<platform>)` job per shipping platform, each of which pauses
-for its environment's required reviewer before the signing certificate
-is imported, then `publish`, which assembles the draft release from
-every platform's assets. The soak is the long leg: nine cells of 45
+No step pushes to `main`. The release-prep commit reaches it through a
+pull request, like every other commit (owner, 2026-12-05).
+
+1. `./scripts/version.sh set|bump|prerelease|release` commits on
+   `release/v<version>` and prints the next commands.
+2. `./scripts/release.sh` on that commit.
+3. `git push origin refs/heads/release/v<version>:refs/heads/release/v<version>`.
+4. The pull request, title `release: v<version>`, label `release`. The
+   nine checks run on it. A red check stops the release as a red gate
+   does: close the pull request and delete the branch. It merges as a
+   squash, as every pull request does, and the rules of `AGENTS.md` §10
+   say who merges.
+5. `./scripts/version.sh tag` fetches `origin/main` and tags the
+   release commit there: the subject is `release: v<version>`, with or
+   without ` (#N)`; it holds `VERSION`; its tree is the tree of the
+   local `release/v<version>`; and the tag exists on neither side.
+6. `git push origin refs/tags/v<version>`: the tag alone.
+
+When the tree differs, something else reached `main` before the merge.
+The tag step refuses and prints the two steps of the one override: run
+`./scripts/release.sh` on a checkout of the merged commit, then
+`./scripts/version.sh tag --gated <commit>`. The step checks that
+`<commit>` is the release commit of `origin/main`.
+
+An explicit release request from the owner authorises the pushes of
+this flow: the release branch and the tag. Nothing else.
+
+## The release workflow
+
+The tag triggers `release.yml`: preflight (tag format, `VERSION`
+match, ancestry on `main`, the subject of the release commit, the
+changelog section), then `lint`, `test`, `perf`, and `soak` as
+reusable workflows, then one `package (<platform>)` job per shipping
+platform, each of which pauses for its environment's required
+reviewer before the signing certificate is imported, then `publish`,
+which assembles the draft release from every platform's assets. The soak is the long leg: nine cells of 45
 minutes side by side on macOS and Linux runners, so the gates take
 about an hour. A paused run is not a broken run. Signing follows the
 tag on every platform: a stable tag refuses to package without the

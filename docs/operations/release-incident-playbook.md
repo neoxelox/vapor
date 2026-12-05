@@ -87,12 +87,40 @@ Detection:
 
 Mitigation:
 
-- Update `CHANGELOG.md` entry to match tag.
-- Push corrective commit and create new tag; do not rewrite existing release tag.
+- Correct `CHANGELOG.md` through a pull request, then release a new version with the flow of `release-process.md`; do not rewrite the existing release tag.
 
 Recovery verification:
 
 - Release notes section aligns with tagged version.
+
+## 6) The tag step refuses the merged release commit
+
+Detection:
+
+- `./scripts/version.sh tag` says that the merged commit does not hold the tree of `release/v<version>`, or that the checkout has no such branch.
+
+Mitigation:
+
+- Another change reached `main` between the gate and the merge, so the gate did not test the merged tree. Follow the two steps that the refusal prints: run `./scripts/release.sh` on a checkout of the merged commit, then `./scripts/version.sh tag --gated <commit>`.
+- A red gate there stops the release. The fix goes through a pull request, and the next release takes the next version, because `main` already holds this one.
+
+Recovery verification:
+
+- The tag points at the release commit of `origin/main`, and the release workflow passes preflight.
+
+## 7) A tag on another commit than the release commit
+
+Detection:
+
+- Release preflight fails with "is not the release commit": the tag is on a commit of `main` that holds the same `VERSION` but is not the merge of the release pull request.
+
+Mitigation:
+
+- The run stops before any gate, so no release exists. With the incident owner's approval, delete the tag (`git push origin :refs/tags/v<version>`, then `git tag -d v<version>`), make it again with `./scripts/version.sh tag`, and push the tag alone.
+
+Recovery verification:
+
+- The new run passes preflight.
 
 ## Incident command checklist
 

@@ -80,6 +80,14 @@ jobs:
             exit 1
           fi
 
+      # Every later commit of main holds the same VERSION, so the subject
+      # is what tells the release commit, the one its pull request merged.
+      - name: Verify the tag commit is the release commit
+        run: |
+          set -euo pipefail
+
+          ./scripts/version.sh check-release "$GITHUB_SHA"
+
       - name: Validate changelog section matches tag
         env:
           RELEASE_VERSION: ${{ steps.release_meta.outputs.release_version }}
