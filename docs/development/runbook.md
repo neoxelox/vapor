@@ -136,8 +136,8 @@ Fast facts for local dev:
 - **No sleeps for timing.** Use test-injectable clock abstractions;
   retry decorators are banned.
 - **`--json` shape locks:** every `--json` command has an explicit
-  assertion test on its serialized shape (`insta` snapshots are still
-  an open task). An intentional schema change updates that test in the
+  assertion test on its serialized shape (`insta` snapshots are an
+  idea in the backlog). An intentional schema change updates that test in the
   same change set; CI fails the PR otherwise.
 - **Flaky test?** Fix it or remove it in the same PR. We do not carry
   flaky tests forward: the agent's feedback loop depends on

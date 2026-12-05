@@ -81,7 +81,7 @@ in its pull request and in the documents under `docs/`.
 - A long changelog section no longer fails a release: the release body is cut at GitHub's limit and links the changelog.
 - The many sync, command-line, app, and IPC fixes of the earlier reviews in this cycle. The git history of this file has each one.
 - After an answer about a missing or replaced sync folder, a later scan could move your files to the trash or delete them in the cloud. That is fixed. A new cloud folder path is made and filled with no question (`pull-only` still asks), and a new local folder leaves no errors.
-- Idle boost reaches its raised CPU ceiling on an idle device and no longer starts and stops while Vapor is busy: the CPU thresholds that slow sync now count the load of other programs only.
+- Idle boost reaches its raised CPU ceiling on an idle device and no longer starts and stops while Vapor is busy: the CPU thresholds that slow sync now count the load of other programs only. Over its CPU ceiling, Vapor is back under it in a second or two.
 
 ### Docs
 

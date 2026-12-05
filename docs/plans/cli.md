@@ -213,8 +213,8 @@ specific scope is:
 
 - **Tested**: argument parsing (`clap`), exit code discipline,
   `--json` output shape via explicit assertion tests (one per `--json`
-  command; `insta` snapshots are an open task), IPC client correctness
-  against a fake daemon,
+  command; `insta` snapshots are an idea in the backlog), IPC client
+  correctness against a fake daemon,
   `vapor doctor` detection logic, the `vapor service` round-trip
   (install → start → status → crash-loop supervision → acknowledge →
   stop → uninstall) on macOS CI via the `--full` phase of

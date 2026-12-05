@@ -447,8 +447,8 @@ harness running:
    day it was saved, the harness sets the clock, and macOS then runs
    the maintenance work that was due: XProtect scans and Spotlight
    took 45 to 60% of the CPU for more than a minute, 8 minutes after
-   the start of the guest. The daemon gives `light` at 35% and
-   `throttled` at 60%, whoever uses the CPU.
+   the start of the guest. The daemon gives `light` when the CPU load
+   outside Vapor is 35% and `throttled` when it is 60%.
 
 A wait until the daemon counts the user as away removes the first
 cause only. With a higher ceiling the second goes too, but the file

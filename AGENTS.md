@@ -358,9 +358,9 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
   - Never hide an error, weaken a type, loosen an assertion, or add a
     suppression to make a check pass.
   - Precedent is not a defence. Existing code that breaks an invariant
-    in §3 to §6 does not license more of it: fix it when the fix is
-    small and in the area being changed, otherwise report it and add a
-    task under `docs/tasks/`.
+    in §3 to §6 does not license more of it: fix it in the same change
+    when it is related to that change, otherwise report it and add a
+    TODO task under `docs/tasks/`.
   - A finding is fixed where it is found. A bug or an improvement
     that a change finds, and that is related to that change, is fixed
     in the same change, with no task of its own. A finding that the
@@ -689,8 +689,8 @@ of the following:
   made the callback 100× slower" checks. Distinct from the SLO perf
   suite (Tier 2).
 - **`--json` shape locks** for every `vapor … --json` command: explicit
-  assertion tests today; `insta` snapshots are open work
-  (`docs/tasks/core.md`).
+  assertion tests. `insta` snapshots are an idea in the backlog of
+  `docs/tasks/core.md`.
 
 ### 9.3) What must NOT be tested
 

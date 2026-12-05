@@ -322,8 +322,8 @@ same breath as a logic fix.
 ### Snapshot tests for CLI (Tier 1)
 
 Every `vapor … --json` command has an explicit shape test that asserts
-the serialized output field by field (`insta` snapshots are an open task,
-see `docs/tasks/core.md`). Wire-format drift fails the PR; an
+the serialized output field by field (`insta` snapshots are an idea in
+the backlog of `docs/tasks/core.md`). Wire-format drift fails the PR; an
 intentional change updates the test in the same change set.
 
 Commands to snapshot:

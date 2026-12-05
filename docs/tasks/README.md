@@ -137,22 +137,20 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values), L1-16 (the command does
-  not say when a limit changes nothing), `core.md` E-89 (two provider
-  tests fail when Tier 1 runs as root in the Linux container).
+  after the merge with the top-level values), `core.md` E-89 (two
+  provider tests fail when Tier 1 runs as root in the Linux
+  container).
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
   script the Drive provider). P-25 says what the check changed for
   two cloud root folders.
-- A run that repeats the session: `core.md` TR-13. Real providers in a
-  guest: `macos.md` MT-6.
+- Real providers in a guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
-  `macos.md` MT-8 (a guest that takes whichever place is free), MT-9
-  (work with the lock of the tier that has no time limit), MT-10 (the
-  cause of Tart's internal error). Found while the pace of the daemon
-  was measured in a guest: `core.md` E-92 (a throttle state with the
-  reason of another state), E-93 (an upload that waited for room
-  stayed queued; seen one time).
+  `macos.md` MT-9 (work with the lock of the tier that has no time
+  limit), MT-10 (the cause of Tart's internal error). Found while the
+  pace of the daemon was measured in a guest: `core.md` E-92 (a
+  throttle state with the reason of another state), E-93 (an upload
+  that waited for room stayed queued; seen one time).
 - Found by the CI and the review of the contract of the service
   installer (2026-11-30): `core.md` E-111 (a cloud root that is
   removed with everything in it can send a file of this device to the
@@ -242,8 +240,8 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 
 Status: pending.
 
-- `cli.md` L5-2 and L5-3: headless / server ergonomics (Docker
-  recipe, deployment recipes).
+- The Docker and deployment recipes (`cli.md` L5-2, L5-3) are in the
+  backlog.
 - `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
   with the app onboarding (`macos.md` O-1).
 

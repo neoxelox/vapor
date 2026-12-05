@@ -118,10 +118,11 @@ struct ThrottleCandidate {
     priority: u8,
 }
 
-/// Keeps the daemon's own CPU under its ceiling by measurement. Each
-/// sample above the ceiling takes one worker from every concurrency
-/// cap; each sample clearly below gives one back. The ceiling is then
-/// a limit the daemon holds itself to, not only a scale for the caps.
+/// Keeps the daemon's own CPU under its ceiling by measurement. A
+/// sample above the ceiling cuts the widest concurrency cap in
+/// proportion to the excess, and takes one worker at least; each
+/// sample clearly below gives one back. The ceiling is then a limit
+/// the daemon holds itself to, not only a scale for the caps.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CpuRegulator {
     steps_down: usize,
@@ -134,16 +135,21 @@ impl CpuRegulator {
     pub fn observe(&mut self, own_cpu_percent: u8, ceiling_percent: u8, widest_cap: usize) {
         if own_cpu_percent > ceiling_percent {
             if !self.exhausted(widest_cap) {
-                self.steps_down += 1;
+                // The CPU of the sample came from the cap that held:
+                // keep the share of it that the ceiling allows. One
+                // worker a sample would leave a wide cap above the
+                // ceiling for as many seconds as it has workers.
+                let current = widest_cap - self.steps_down;
+                let allowed = current * usize::from(ceiling_percent) / usize::from(own_cpu_percent);
+                self.steps_down = widest_cap - allowed.clamp(1, current - 1);
             }
         } else if u16::from(own_cpu_percent) * 4 <= u16::from(ceiling_percent) * 3 {
             // Below three quarters of the ceiling: room to give back.
             // The band in between holds, so the caps do not flap.
             self.steps_down = self.steps_down.saturating_sub(1);
         }
-        // The steps stay when a throttle state narrows the caps: the
-        // workers come back one a sample when the state relaxes, not
-        // all at once.
+        // The steps stay when a throttle state narrows the caps, so the
+        // state that relaxes gets back no more than the regulator left.
     }
 
     /// The cap after regulation. A zero stays zero.
@@ -796,12 +802,111 @@ mod tests {
         assert_eq!(decision.state, ThrottleState::Throttled);
         assert_eq!(decision.host_state, ThrottleState::Idle);
 
-        let on_battery = controller.evaluate(ThrottleInputs {
-            on_battery: true,
-            ..busy
-        });
-        assert_eq!(on_battery.state, ThrottleState::Throttled);
-        assert_eq!(on_battery.host_state, ThrottleState::Light);
+        // Each input but the own CPU, alone: the host state of a daemon
+        // over its ceiling is the state that a daemon under it gets.
+        type Setup = fn(&mut ThrottleController, &mut ThrottleInputs);
+        let cases: [(&str, Setup, ThrottleState); 15] = [
+            (
+                "low power",
+                |_, i| i.low_power_mode = true,
+                ThrottleState::Throttled,
+            ),
+            (
+                "fair heat",
+                |_, i| i.thermal_pressure = ThermalPressure::Fair,
+                ThrottleState::Light,
+            ),
+            (
+                "serious heat",
+                |_, i| i.thermal_pressure = ThermalPressure::Serious,
+                ThrottleState::Throttled,
+            ),
+            (
+                "critical heat",
+                |_, i| i.thermal_pressure = ThermalPressure::Critical,
+                ThrottleState::Suspended,
+            ),
+            (
+                "other CPU at 35%",
+                |_, i| i.system_cpu_load_percent = 75,
+                ThrottleState::Light,
+            ),
+            (
+                "other CPU at 60%",
+                |_, i| i.system_cpu_load_percent = 100,
+                ThrottleState::Throttled,
+            ),
+            (
+                "elevated disk",
+                |_, i| i.disk_pressure = ResourcePressure::Elevated,
+                ThrottleState::Light,
+            ),
+            (
+                "severe disk",
+                |_, i| i.disk_pressure = ResourcePressure::Severe,
+                ThrottleState::Throttled,
+            ),
+            (
+                "some network errors",
+                |_, i| {
+                    i.network_error_rate_percent =
+                        constants::engine::LIGHT_NETWORK_ERROR_RATE_PERCENT
+                },
+                ThrottleState::Light,
+            ),
+            (
+                "many network errors",
+                |_, i| {
+                    i.network_error_rate_percent =
+                        constants::engine::THROTTLED_NETWORK_ERROR_RATE_PERCENT
+                },
+                ThrottleState::Throttled,
+            ),
+            (
+                "slow link",
+                |c, _| c.set_link_capacity_kbps(Some(constants::engine::LIGHT_LINK_CAPACITY_KBPS)),
+                ThrottleState::Light,
+            ),
+            (
+                "very slow link",
+                |c, _| {
+                    c.set_link_capacity_kbps(Some(constants::engine::THROTTLED_LINK_CAPACITY_KBPS))
+                },
+                ThrottleState::Throttled,
+            ),
+            ("battery", |_, i| i.on_battery = true, ThrottleState::Light),
+            (
+                "user",
+                |_, i| i.user_active = true,
+                ThrottleState::Throttled,
+            ),
+            ("nothing", |_, _| {}, ThrottleState::Idle),
+        ];
+        for (name, setup, expected) in cases {
+            let mut over = ThrottleController::default();
+            over.set_vapor_cpu_ceiling_exceeded(Some(15));
+            let mut under = ThrottleController::default();
+            let mut inputs = busy;
+            setup(&mut over, &mut inputs);
+            setup(&mut under, &mut inputs);
+
+            let over = over.evaluate(inputs);
+            let under = under.evaluate(inputs);
+            assert_eq!(
+                under.state, expected,
+                "{name}: the state with the own CPU under its ceiling"
+            );
+            assert_eq!(
+                over.host_state, expected,
+                "{name}: the host state with the own CPU over its ceiling"
+            );
+            let published = if expected == ThrottleState::Suspended {
+                ThrottleState::Suspended
+            } else {
+                ThrottleState::Throttled
+            };
+            assert_eq!(over.state, published, "{name}: the published state");
+        }
 
         let user_active = controller.evaluate(ThrottleInputs {
             user_active: true,
@@ -860,40 +965,163 @@ mod tests {
     }
 
     #[test]
-    fn the_cpu_regulator_takes_a_worker_above_the_ceiling_and_gives_it_back_below() {
+    fn the_cpu_regulator_cuts_to_the_share_of_the_ceiling_and_gives_back_one_a_sample() {
         let mut regulator = CpuRegulator::default();
-        assert_eq!(regulator.apply(4), 4);
+        assert_eq!(regulator.apply(8), 8);
 
-        // Above the ceiling: one worker a sample, never the last one.
-        for expected in [3, 2, 1, 1, 1] {
-            regulator.observe(20, 15, 4);
-            assert_eq!(regulator.apply(4), expected);
-        }
-        assert!(regulator.exhausted(4));
+        // Twice the ceiling: half the workers go in one sample.
+        regulator.observe(30, 15, 8);
+        assert_eq!(regulator.apply(8), 4);
         assert_eq!(regulator.apply(0), 0, "a suspended zero stays zero");
         assert_eq!(regulator.apply(1), 1);
 
-        // Between three quarters of the ceiling and the ceiling: hold.
-        regulator.observe(13, 15, 4);
-        assert_eq!(regulator.apply(4), 1);
-
-        // Clearly below: one worker back a sample.
-        for expected in [2, 3, 4, 4] {
-            regulator.observe(5, 15, 4);
-            assert_eq!(regulator.apply(4), expected);
-        }
-        assert!(!regulator.exhausted(4));
-
-        // A throttle state narrows the caps: the steps stay, so the
-        // workers come back one a sample after the state relaxes.
-        for _ in 0..6 {
-            regulator.observe(50, 15, 8);
-        }
-        regulator.observe(50, 15, 1);
-        assert_eq!(regulator.steps_down(), 6);
-        assert_eq!(regulator.apply(1), 1);
-        regulator.observe(2, 15, 1);
+        // Just above the ceiling: one worker still goes.
+        regulator.observe(16, 15, 8);
         assert_eq!(regulator.apply(8), 3);
+
+        // Between three quarters of the ceiling and the ceiling: hold.
+        regulator.observe(13, 15, 8);
+        assert_eq!(regulator.apply(8), 3);
+
+        // Clearly below: one worker back a sample, up to the full cap.
+        for expected in [4, 5, 6, 7, 8, 8] {
+            regulator.observe(5, 15, 8);
+            assert_eq!(regulator.apply(8), expected);
+        }
+        assert!(!regulator.exhausted(8));
+
+        // A throttle state narrows the caps: the steps stay, and the
+        // wider state comes back with the same workers less.
+        regulator.observe(30, 15, 8);
+        regulator.observe(50, 15, 1);
+        assert_eq!(regulator.steps_down(), 4);
+        regulator.observe(2, 15, 1);
+        assert_eq!(regulator.apply(8), 5);
+    }
+
+    #[test]
+    fn a_sample_over_the_ceiling_takes_a_worker_or_more_and_never_the_last() {
+        for ceiling in [5u8, 15, 50, 90] {
+            for widest in 1..=32usize {
+                for steps_down in 0..widest {
+                    for own in ceiling.saturating_add(1)..=100 {
+                        let mut regulator = CpuRegulator { steps_down };
+                        let before = regulator.apply(widest);
+                        regulator.observe(own, ceiling, widest);
+                        let after = regulator.apply(widest);
+                        assert!(
+                            after >= 1 && (after < before || before == 1),
+                            "{own}% over {ceiling}% at {before} of {widest}: {after}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_the_widest_cap_at_twice_the_ceiling_one_sample_leaves_half_or_less() {
+        for ceiling in [5u8, 15, 50] {
+            for widest in 2..=32usize {
+                let mut regulator = CpuRegulator::default();
+                regulator.observe(ceiling * 2, ceiling, widest);
+                let left = regulator.apply(widest);
+                assert!(left * 2 <= widest, "{left} of {widest} at {ceiling}%");
+            }
+        }
+    }
+
+    #[test]
+    fn one_worker_stays_at_ten_times_the_ceiling() {
+        for (own, ceiling) in [(50u8, 5u8), (100, 10)] {
+            for widest in 1..=32usize {
+                let mut regulator = CpuRegulator::default();
+                for _ in 0..widest {
+                    regulator.observe(own, ceiling, widest);
+                    assert!(regulator.apply(widest) >= 1, "{widest}");
+                }
+                assert_eq!(regulator.apply(widest), 1, "{widest}");
+                assert!(regulator.exhausted(widest), "{widest}");
+            }
+        }
+    }
+
+    /// How many samples a model daemon spends above its ceiling with
+    /// workers left to take, from the widest cap. Its CPU follows its
+    /// workers, at `cost` percent each, up to the whole device.
+    fn samples_over(widest: usize, ceiling: u8, cost: f64) -> usize {
+        let mut regulator = CpuRegulator::default();
+        let mut over = 0;
+        loop {
+            let cap = regulator.apply(widest);
+            let own = (cap as f64 * cost).round().min(100.0) as u8;
+            if own <= ceiling || cap == 1 {
+                return over;
+            }
+            over += 1;
+            regulator.observe(own, ceiling, widest);
+        }
+    }
+
+    #[test]
+    fn when_the_cpu_follows_the_workers_the_excess_lasts_two_samples_at_most() {
+        for ceiling in [15u8, 50] {
+            for widest in 2..=32usize {
+                for twentieths in 1..=2_000u32 {
+                    let cost = f64::from(twentieths) / 20.0;
+                    let load = widest as f64 * cost;
+                    if load <= f64::from(ceiling) || load > 100.0 {
+                        continue;
+                    }
+                    let over = samples_over(widest, ceiling, cost);
+                    assert!(
+                        over <= 2,
+                        "{over} samples at {cost}% a worker, {widest} wide, over {ceiling}%"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_saturated_cpu_at_least_halves_a_wide_cap_each_sample() {
+        // The device is full, so the reading hides how far over the
+        // ceiling the work is: one worker alone takes 60% here. The
+        // boosted tier of a 4-wide host is 12 workers, of an 8-wide
+        // host 26.
+        assert_eq!(samples_over(12, 50, 60.0), 3);
+        assert_eq!(samples_over(26, 50, 60.0), 4);
+        // Two workers over the ceiling, one under it.
+        assert_eq!(samples_over(12, 50, 30.0), 3);
+        assert_eq!(samples_over(26, 50, 30.0), 4);
+    }
+
+    #[test]
+    fn a_steady_load_that_needs_half_the_workers_settles_in_a_band_of_one() {
+        for ceiling in [15u8, 50] {
+            for widest in [4usize, 8, 12, 26] {
+                let half = widest / 2;
+                // Half the workers hold the ceiling.
+                let cost = f64::from(ceiling) / half as f64;
+                let mut regulator = CpuRegulator::default();
+                let mut caps = Vec::new();
+                for sample in 0..60 {
+                    let cap = regulator.apply(widest);
+                    if sample >= 5 {
+                        caps.push(cap);
+                    }
+                    let own = (cap as f64 * cost).round().min(100.0) as u8;
+                    regulator.observe(own, ceiling, widest);
+                }
+                let low = *caps.iter().min().unwrap();
+                let high = *caps.iter().max().unwrap();
+                assert!(high - low <= 1, "{low}..={high} of {widest} at {ceiling}%");
+                assert!(
+                    (half - 1..=half).contains(&low),
+                    "{low} of {widest} at {ceiling}%"
+                );
+            }
+        }
     }
 
     #[test]

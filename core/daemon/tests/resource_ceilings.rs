@@ -311,6 +311,29 @@ impl Daemon {
         }
     }
 
+    fn widest_cap(&mut self) -> usize {
+        let runtime = self.multi.runtime_for(PROFILE).expect("profile");
+        let caps = runtime.app().workgate_snapshot().caps;
+        caps.planner_workers
+            .max(caps.hash_workers)
+            .max(caps.upload_concurrency)
+            .max(caps.download_concurrency)
+    }
+
+    /// One tick in which the daemon's CPU follows its workers, at
+    /// `cost` percent each, up to what the 5% of other load leaves.
+    /// Gives the CPU that the host read.
+    fn tick_at(&mut self, cost: f64) -> u8 {
+        let own = (self.widest_cap() as f64 * cost).round().min(95.0) as u8;
+        {
+            let mut inputs = self.host.0.lock().expect("host readings");
+            inputs.vapor_cpu_load_percent = own;
+            inputs.system_cpu_load_percent = own + 5;
+        }
+        self.tick();
+        own
+    }
+
     /// Ticks under the same workload until every file is in the cloud
     /// with its content.
     fn converge(&mut self) {
@@ -461,6 +484,68 @@ fn over_its_boosted_ceiling_the_daemon_is_throttled_at_that_ceiling_and_boost_st
     );
     assert_eq!(held.boost, "active", "{held:?}");
     assert_eq!(base_ceilings(&held), (50, 20, 80), "{held:?}");
+}
+
+/// A daemon that holds its boosted ceiling with the widest tier of
+/// this host.
+fn boosted() -> Daemon {
+    let mut daemon = Daemon::start(Cell::global(Budget::Default, Workload::Heavy, true));
+    let held = daemon.settle();
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert_eq!(held.boost, "active", "{held:?}");
+    assert_eq!(held.cpu_percent, 50, "{held:?}");
+    daemon
+}
+
+#[test]
+fn a_boosted_tier_over_its_ceiling_is_back_under_it_within_two_samples_and_stays() {
+    let mut daemon = boosted();
+    // The whole tier would take 90% of the CPU.
+    let cost = 90.0 / daemon.widest_cap() as f64;
+    let mut over = 0;
+    while daemon.tick_at(cost) > 50 {
+        over += 1;
+        assert!(over <= 2, "{over} samples over the ceiling");
+    }
+    let mut caps = Vec::new();
+    for _ in 0..SETTLE_TICKS {
+        assert!(daemon.tick_at(cost) <= 50);
+        caps.push(daemon.widest_cap());
+        let held = daemon.held();
+        assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+        assert_eq!(held.boost, "active", "{held:?}");
+    }
+    let low = caps.iter().min().unwrap();
+    let high = caps.iter().max().unwrap();
+    assert!(high - low <= 1, "the cap swings from {low} to {high}");
+    daemon.converge();
+}
+
+#[test]
+fn a_saturated_cpu_halves_a_boosted_tier_each_sample_down_to_one_worker() {
+    let mut daemon = boosted();
+    let widest = daemon.widest_cap();
+    let halvings = usize::BITS - (widest - 1).leading_zeros();
+    // One worker alone is over the ceiling, so the whole device is
+    // busy and the reading hides how far over the work is.
+    let mut samples = 0;
+    while daemon.widest_cap() > 1 {
+        daemon.tick_at(60.0);
+        samples += 1;
+        assert!(
+            samples <= halvings as usize,
+            "{samples} samples from {widest} workers"
+        );
+    }
+    daemon.tick_at(60.0);
+    let held = daemon.held();
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
+    assert_eq!(
+        held.reason, "Vapor CPU load is 60%, above its ceiling of 50%",
+        "{held:?}"
+    );
+    assert_eq!(held.boost, "active", "{held:?}");
+    daemon.converge();
 }
 
 #[test]
