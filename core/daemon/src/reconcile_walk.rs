@@ -559,10 +559,12 @@ impl ReconcileWalker {
             // entry is in no comparison until then, and this folder
             // is walked again after as long as that work has been due
             // so far: a long transfer is not asked about each second.
+            // A clock that went back gives no such time, and the
+            // longest wait.
             if let Some(since) = state_db.work_in_progress_since_at_or_under(&local_path)? {
                 let wait = now
                     .duration_since(since)
-                    .unwrap_or_default()
+                    .unwrap_or(SPELLING_WAIT_LONGEST)
                     .clamp(SPELLING_WAIT_SHORTEST, SPELLING_WAIT_LONGEST);
                 crate::logging::info(
                     "A rename to the cloud's spelling of a name waits for the work that runs under it",
@@ -1747,8 +1749,12 @@ impl ReconcileWalker {
 }
 
 /// The shortest and the longest time until the walk looks again at a
-/// name whose rename on this device waits for work in flight.
-const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(2);
+/// name whose rename on this device waits for work in flight. The walk
+/// that looks again covers the folder that holds the name and all that
+/// is under it, which near the root is most of the scope. Work that
+/// keeps starting under the name gives the shortest wait each time, so
+/// that wait is not a second or two.
+const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
 const SPELLING_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Sets aside a name that the walk cannot judge now: the provider

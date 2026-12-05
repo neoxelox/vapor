@@ -975,6 +975,13 @@ impl StagedExecutor {
                                 now,
                             )?;
                         }
+                        crate::logging::debug(
+                            "The move of a renamed entry to the cloud waits for the work under its name",
+                            &[
+                                ("from", respelling.old.display().to_string()),
+                                ("to", respelling.new.display().to_string()),
+                            ],
+                        );
                         state_db.requeue_leased(
                             intent.id,
                             now + RESPELL_WAIT,
@@ -3049,10 +3056,12 @@ impl StagedExecutor {
     }
 
     /// What is in work at, under, or above the two names of an entry
-    /// that this device renamed. Only work that runs now counts: an
-    /// intent that waits in the queue for its next try holds no move.
-    /// An intent that was leased and not planned yet has done nothing,
-    /// and waits for the move when it is planned.
+    /// that this device renamed. Work counts when the executor has it
+    /// in hand past its plan, also while it waits for a worker or the
+    /// throttle holds it: it ends under the name that it was planned
+    /// with. An intent that waits in the queue for its next try holds
+    /// no move. An intent that was leased and not planned yet has done
+    /// nothing, and waits for the move when it is planned.
     ///
     /// The move of a single file counts by the path it takes its cloud
     /// object from too: a copy of a file of the folder, made somewhere
@@ -13211,12 +13220,15 @@ mod tests {
         );
     }
 
-    /// The names in `directory` as the volume stores them.
+    /// The names in `directory` as the volume stores them, without the
+    /// files that Vapor keeps there for itself: where a volume has no
+    /// extended attributes, the tag of an object is a file next to it.
     fn stored_names_in(directory: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(directory)
             .expect("read the folder")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !vapor_providers::filesystem::is_internal_file_name(name))
             .collect();
         names.sort();
         names
@@ -13295,6 +13307,8 @@ mod tests {
     fn a_change_of_capitals_does_not_wait_for_an_upload_that_fails_each_time() {
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
             return;
         }
         {
@@ -13354,7 +13368,12 @@ mod tests {
     fn run_the_queue_to_its_end(fixture: &mut Fixture) {
         let later = fixture_now() + Duration::from_secs(60);
         let mut walks = Vec::new();
+        // An intent that waits is leased again at once here. Work that
+        // never ends must fail the test, not hold it.
+        let mut leases_left = 64;
         while let Some(intent) = fixture.state_db.lease_next_ready(later).expect("lease") {
+            leases_left -= 1;
+            assert!(leases_left > 0, "the queue does not come to an end");
             if intent.kind == PendingIntentKind::ReconcileSubtree {
                 walks.push(intent);
                 continue;
@@ -13383,6 +13402,8 @@ mod tests {
         // work, and each intent is planned from its start.
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
             return;
         }
         held.release();
@@ -13436,6 +13457,8 @@ mod tests {
         // before the index rows followed.
         let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
         if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
             return;
         }
         held.release();

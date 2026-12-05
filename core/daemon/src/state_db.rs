@@ -6372,6 +6372,16 @@ mod tests {
             .is_some()
         {}
         assert_eq!(since(&database), Some(timestamp_ms(5)));
+
+        // The walk asks the same of one file. The work at the path
+        // itself counts, and a name that only starts like it does not.
+        let since_at = |name: &str| {
+            database
+                .work_in_progress_since_at_or_under(&root.join(name))
+                .expect("read")
+        };
+        assert_eq!(since_at("Photos/a.jpg"), Some(timestamp_ms(5)));
+        assert_eq!(since_at("Photos.tx"), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! watcher reports as fragments the engine has to reassemble.
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::diskimage::{DiskImage, ImageFs};
@@ -372,8 +373,10 @@ fn local_case_rename(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
-    // On its way for seconds at the rate that a sandbox pins.
-    const LARGE_BYTES: usize = 24 * 1024 * 1024;
+    // On its way for about 18 seconds at the rate that a sandbox pins:
+    // the daemon has to plan the move of the folder in that time, also
+    // on a host that many scenarios load.
+    const LARGE_BYTES: usize = 48 * 1024 * 1024;
     const NOTES: i64 = 5;
     const SETTLES_WITHIN: Duration = Duration::from_secs(120);
     let home = ctx.primary.clone();
@@ -434,20 +437,68 @@ fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
         inode_of(&home.cloud.join("Docs/note-1.txt"))? == note_inode,
         "the cloud folder must be the same one moved, not sent again"
     );
-    // An exact comparison: the index must name no file by the old
-    // spelling of the folder.
-    ensure!(
-        ctx.db()
-            .scalar_i64("SELECT COUNT(*) FROM sync_index WHERE path_text GLOB '*/docs/*'")
-            == Some(0),
-        "the sync index still names a file under the old spelling of the folder"
-    );
+    ensure_the_index_names_the_folder_one_way(&ctx.db(), "docs", "Docs", &files)?;
     let decisions = ctx.cli().json(&["decisions", "list", "--json"])?;
     ensure!(
         decisions["decisions"].as_array().is_some_and(Vec::is_empty),
         "a rename must not ask a question: {decisions}"
     );
+    ensure_the_move_waited_for_the_upload(&home)?;
     ensure_the_rename_was_one_move(ctx)
+}
+
+/// The sync index must name each file under the new spelling of its
+/// folder, and none under the old one. The name of the folder is
+/// compared, not the whole path: the sandbox is under a checkout
+/// whose own path can hold any name.
+pub(crate) fn ensure_the_index_names_the_folder_one_way(
+    db: &crate::db::StateDb,
+    old: &str,
+    new: &str,
+    files: &[String],
+) -> Result<(), Failure> {
+    let names_in = |folder: &str| {
+        let mut names: Vec<String> = db
+            .rows("SELECT path_text FROM sync_index")
+            .iter()
+            .map(Path::new)
+            .filter(|path| {
+                path.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == folder)
+            })
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    };
+    ensure!(
+        names_in(old).is_empty(),
+        "the sync index still names a file under the old spelling of the folder: {:?}",
+        names_in(old)
+    );
+    ensure!(
+        names_in(new) == files,
+        "the sync index must name each file one time under the new spelling of the folder: {:?}",
+        names_in(new)
+    );
+    Ok(())
+}
+
+/// Proves that the run met the race that it is for: the daemon planned
+/// the move of the folder while the upload ran, and made it wait. With
+/// an upload that ended before the plan, a daemon with no such wait
+/// gives the same end state, and the run proves nothing.
+pub(crate) fn ensure_the_move_waited_for_the_upload(
+    home: &crate::sandbox::Home,
+) -> Result<(), Failure> {
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.contains("The move of a renamed entry to the cloud waits for the work under its name"),
+        "the daemon did not plan the move of the folder while the upload ran, so the run \
+         proves nothing"
+    );
+    Ok(())
 }
 
 fn cloud_case_rename(ctx: &mut Ctx) -> Result<(), Failure> {

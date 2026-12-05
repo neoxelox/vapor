@@ -423,19 +423,24 @@ copy of a file that nobody else touched. Three rules keep the order:
 - The move that carries a spelling to the cloud waits while work runs
   at, under, or above the two names (a probe, a hash, an upload, a
   download, a move, a removal), as the move of any renamed folder does.
-  Only work that a worker has now holds the move. An intent that waits
-  in the queue for its next try does not, so a file that fails each
-  time cannot keep a folder under its old name in the cloud. Queued
-  intents under the old spelling are planned after the move, against
-  rows that already have the new spelling.
+  Work holds the move from its plan to its end, also while it waits
+  for a worker or while the throttle holds it: it ends under the name
+  that it was planned with. An intent that waits in the queue for its
+  next try holds no move, so a file that fails each time cannot keep a
+  folder under its old name in the cloud. Queued intents under the old
+  spelling are planned after the move, against rows that already have
+  the new spelling.
 - The walk that gives a local entry the cloud's spelling waits in the
   same way. While an intent other than a walk is in work at or under
   the entry, the walk leaves the name as it is and queues one more walk
-  of the folder that holds the entry. That walk is due after as long as
-  the oldest of that work has been due, at least 2 seconds and at most
-  5 minutes, so the walks get rarer while a long transfer runs. The
-  queue keeps one such walk for a folder, it is a durable intent, and
-  it runs under the throttle state as every walk does.
+  of the folder that holds the entry. That walk covers the folder and
+  all under it, which near the root is most of the scope. It is due
+  after as long as the oldest of that work has been due, at least 10
+  seconds and at most 5 minutes, so the walks get rarer while a long
+  transfer runs. The queue keeps one such walk for a folder, it is a
+  durable intent, and it runs under the throttle state as every walk
+  does. While work keeps starting under the entry, the entry keeps its
+  old spelling on this device.
 
 The echo check itself has no rule for spellings: a write is an echo
 only when its own record names it.

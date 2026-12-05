@@ -949,14 +949,13 @@ fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
         file_holds(&home.local.join("Docs/big.bin"), &payload),
         "big.bin changed on this device"
     );
-    // An exact comparison: the index must name no file by the old
-    // spelling of the folder.
-    ensure!(
-        ctx.db_for(&home)
-            .scalar_i64("SELECT COUNT(*) FROM sync_index WHERE path_text GLOB '*/docs/*'")
-            == Some(0),
-        "the sync index still names a file under the old spelling of the folder"
-    );
+    crate::scenarios::structure::ensure_the_index_names_the_folder_one_way(
+        &ctx.db_for(&home),
+        "docs",
+        "Docs",
+        &local_names,
+    )?;
+    crate::scenarios::structure::ensure_the_move_waited_for_the_upload(&home)?;
     let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
     ensure!(
         log.matches("Moved the cloud object to the name that this device has for it")
