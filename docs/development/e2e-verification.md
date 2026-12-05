@@ -661,6 +661,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S147 | 160 folders that each hold the common Node `.gitignore` keep every rule: a `.env` in the first and in the last folder stays on this device, and a plain file in each folder syncs |
 | S148 | with Google Drive, an idle profile sends no request about its cloud folder between two polls of the changes feed, and the feed polls each 5 s |
 | S149 | with Google Drive, a cloud folder that gets another name, another place, or goes to the trash holds the profile behind a root-missing question at the report of the changes feed, the device keeps its files, a folder that is put back lifts the hold, and recreate makes a new folder with the files of the device |
+| S151 | an edit of a synced file that another device puts in the cloud with the same bytes, while this device still sends it, ends with one file on both sides: no conflict copy, no warning, and nothing sent a second time |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

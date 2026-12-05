@@ -450,6 +450,10 @@ struct TransferPlan {
     /// bytes that the index has no row for. The upload counts one
     /// mirror revert when it lands; one that sends nothing counts none.
     reverts_the_cloud: bool,
+    /// A guard of this upload failed one time, and the upload gate
+    /// looked at the cloud object again. A second guard that fails is
+    /// a conflict.
+    a_guard_failed: bool,
 }
 
 /// A cloud object as a probe of the planner saw it.
@@ -2082,19 +2086,41 @@ impl StagedExecutor {
                     }))
                 }
                 ProviderJobOutcome::TransferFailed { error, phase } => {
-                    app.release_work(permit);
-                    if error.kind == vapor_shared::ProviderErrorKind::SourceChanged {
+                    let a_guard_failed = phase == TransferPhase::Step
+                        && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
+                        && env.sync_mode == vapor_shared::SyncMode::TwoWay;
+                    if error.kind == vapor_shared::ProviderErrorKind::SourceChanged
+                        || a_guard_failed
+                    {
                         // The try landed nothing, so its op-id proves
                         // nothing. Without it, the record keeps its room
                         // for an earlier upload of the path.
                         forget_upload_try(state_db, &plan.local_path, &plan.op_id);
                     }
-                    if phase == TransferPhase::Step
-                        && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
-                        && env.sync_mode == vapor_shared::SyncMode::TwoWay
-                    {
-                        // The remote changed underneath the guarded
-                        // upload: a race lost by this side. Keep both.
+                    if a_guard_failed && !plan.a_guard_failed {
+                        // The cloud object changed underneath the
+                        // guarded upload. The refusal does not say what
+                        // the object holds now, and it can hold the
+                        // bytes of this upload: another device sent the
+                        // same edit. One look at the object, on a
+                        // worker, and the upload gate judges it as it
+                        // judges a first look. What the planner knew of
+                        // the object is out of date.
+                        crate::logging::info(
+                            "The cloud object changed while this device sent its version; reading what it holds now",
+                            &[("path", plan.local_path.display().to_string())],
+                        );
+                        let mut plan = plan;
+                        plan.a_guard_failed = true;
+                        plan.remote_unchanged_since_sync = false;
+                        return Ok(Some(self.dispatch_upload_preflight(
+                            app, env, intent, permit, plan, now_inst,
+                        )));
+                    }
+                    app.release_work(permit);
+                    if a_guard_failed {
+                        // The object changed a second time while this
+                        // device sent its version: keep both.
                         self.finish_as_conflict(app, state_db, env, &intent, now, report)?;
                         return Ok(None);
                     }
@@ -2819,30 +2845,46 @@ impl StagedExecutor {
             // identical content is silent convergence; divergent
             // content is a genuine conflict (deterministic resolution
             // for first-sync overlaps and index loss).
-            self.jobs.dispatch(
-                intent.id,
-                job_context(app, env, &self.clock, &self.root_identity),
-                ProviderJobKind::Probe(crate::provider_jobs::ProbeRequest {
-                    remote_path: plan.remote_path.clone(),
-                    // The stat carries the remote mtime the index records
-                    // when the content turns out to be identical.
-                    want_stat: true,
-                    hash: crate::provider_jobs::ProbeHash::Always,
-                    want_subtree_listing: false,
-                    stat_also: None,
-                    local_hashes_if_absent: None,
-                    cloud_root_identity_of: None,
-                }),
-            );
-            return Ok(Some(ActiveExecution {
-                intent,
-                stage: ActiveStage::UploadPreflight { permit, plan },
-                stage_started_inst: now_inst,
-            }));
+            return Ok(Some(self.dispatch_upload_preflight(
+                app, env, intent, permit, plan, now_inst,
+            )));
         }
         self.dispatch_upload(
             app, state_db, env, intent, permit, plan, now, now_inst, report,
         )
+    }
+
+    /// Sends the look at the cloud object of an upload that the upload
+    /// gate judges: what the object holds, read on a worker.
+    fn dispatch_upload_preflight(
+        &mut self,
+        app: &DaemonApp,
+        env: &ExecutionEnv<'_>,
+        intent: DurableIntentRecord,
+        permit: crate::workgate::WorkPermit,
+        plan: TransferPlan,
+        now_inst: Instant,
+    ) -> ActiveExecution {
+        self.jobs.dispatch(
+            intent.id,
+            job_context(app, env, &self.clock, &self.root_identity),
+            ProviderJobKind::Probe(crate::provider_jobs::ProbeRequest {
+                remote_path: plan.remote_path.clone(),
+                // The stat carries the remote mtime the index records
+                // when the content turns out to be identical.
+                want_stat: true,
+                hash: crate::provider_jobs::ProbeHash::Always,
+                want_subtree_listing: false,
+                stat_also: None,
+                local_hashes_if_absent: None,
+                cloud_root_identity_of: None,
+            }),
+        );
+        ActiveExecution {
+            intent,
+            stage: ActiveStage::UploadPreflight { permit, plan },
+            stage_started_inst: now_inst,
+        }
     }
 
     /// A copy to the trash reads and writes the whole item. Under
@@ -4102,6 +4144,7 @@ fn plan_intent(
                 remote_size: None,
                 seen_object: None,
                 reverts_the_cloud: false,
+                a_guard_failed: false,
             };
             // Best-effort: probe the remote object's op-id so the sync
             // index records the writer's id, not this device's download
@@ -4238,6 +4281,7 @@ fn plan_delete(
         remote_size: None,
         seen_object: None,
         reverts_the_cloud: false,
+        a_guard_failed: false,
     };
     // Every mode probes first: the stat tells a directory (which
     // expands into per-entry deletes, since no provider deletes a tree
@@ -4751,6 +4795,7 @@ fn plan_upload(
         remote_size: None,
         seen_object: None,
         reverts_the_cloud: false,
+        a_guard_failed: false,
     };
     let mirror = match env.sync_mode {
         vapor_shared::SyncMode::TwoWay => false,
@@ -10355,6 +10400,7 @@ mod tests {
             remote_size: None,
             seen_object: None,
             reverts_the_cloud: false,
+            a_guard_failed: false,
         };
         let mut env = ExecutionEnv {
             local_root: Some(&fixture.local_root),
@@ -13596,14 +13642,18 @@ mod tests {
         }
     }
 
-    /// Wraps the filesystem provider, and plays a program that writes
-    /// the local file of an upload while the upload reads it: right
-    /// after the upload began, for as many uploads as `writes_left`
-    /// says.
+    /// What a [`WriterDuringUpload`] does: it gets the number of the
+    /// upload, from 1, the local file that the upload reads, and the
+    /// cloud object that it writes.
+    type WriteDuringUpload = dyn Fn(usize, &Path, &Path) + Send + Sync;
+
+    /// Wraps the filesystem provider, and plays a writer that acts
+    /// while an upload is on its way: right after the upload began.
     struct WriterDuringUpload {
         inner: FilesystemProvider,
+        cloud_root: PathBuf,
         begins: Arc<std::sync::atomic::AtomicUsize>,
-        writes_left: Arc<std::sync::atomic::AtomicUsize>,
+        writes: Box<WriteDuringUpload>,
     }
 
     impl vapor_providers::Provider for WriterDuringUpload {
@@ -13635,21 +13685,14 @@ mod tests {
             &self,
             request: UploadRequest,
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
-            use std::io::Write;
             use std::sync::atomic::Ordering;
-            self.begins.fetch_add(1, Ordering::SeqCst);
+            // One thread runs the test, so the count is the number of
+            // this upload.
+            let upload = self.begins.fetch_add(1, Ordering::SeqCst) + 1;
             let source = request.local_source.clone();
+            let object = self.cloud_root.join(request.remote_path.as_str());
             let session = self.inner.begin_upload(request)?;
-            // One thread runs the test, so the look and the count agree.
-            if self.writes_left.load(Ordering::SeqCst) > 0 {
-                self.writes_left.fetch_sub(1, Ordering::SeqCst);
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&source)
-                    .expect("the program opens its file")
-                    .write_all(&[9_u8; 1024])
-                    .expect("the program writes");
-            }
+            (self.writes)(upload, &source, &object);
             Ok(session)
         }
         fn begin_download(
@@ -13673,13 +13716,32 @@ mod tests {
     /// A fixture whose uploads meet a program that writes their file,
     /// `writes` times; and its count of uploads begun.
     fn fixture_with_a_writer(writes: usize) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>) {
+        fixture_with_a_writer_that(move |upload, source, _| {
+            use std::io::Write;
+            if upload <= writes {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(source)
+                    .expect("the program opens its file")
+                    .write_all(&[9_u8; 1024])
+                    .expect("the program writes");
+            }
+        })
+    }
+
+    /// A fixture whose uploads meet `writes` right after each one
+    /// began ([`WriterDuringUpload`]); and its count of uploads begun.
+    fn fixture_with_a_writer_that(
+        writes: impl Fn(usize, &Path, &Path) + Send + Sync + 'static,
+    ) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>) {
         let begins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = begins.clone();
         let fixture = Fixture::with_provider(move |cloud_root| {
             Box::new(WriterDuringUpload {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                cloud_root: cloud_root.to_path_buf(),
                 begins: counted,
-                writes_left: Arc::new(std::sync::atomic::AtomicUsize::new(writes)),
+                writes: Box::new(writes),
             })
         });
         (fixture, begins)
@@ -13919,5 +13981,142 @@ mod tests {
             "the mark of the wait survives the redaction of the path: {reason:?}"
         );
         assert!(!reason.contains("bearer"), "{reason:?}");
+    }
+
+    /// A fixture with `doc.txt` that this device edited to `edit`, and
+    /// another device that acts on the cloud object right after each
+    /// upload of this device began: `other_device` gets the number of
+    /// the upload, from 1, and the object. With `synced`, the file was
+    /// synced with that content before the edit. With none, it is new
+    /// and the cloud has no object. The second value is the count of
+    /// uploads begun.
+    fn fixture_with_another_device_during_the_upload(
+        synced: Option<&[u8]>,
+        edit: &[u8],
+        other_device: impl Fn(usize, &Path) + Send + Sync + 'static,
+    ) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>, PathBuf) {
+        let (mut fixture, begins) =
+            fixture_with_a_writer_that(move |upload, _, object| other_device(upload, object));
+        let local = fixture.local_root.join("doc.txt");
+        if let Some(synced) = synced {
+            std::fs::write(fixture.cloud_root.join("doc.txt"), synced).expect("cloud");
+            seed_synced_index(&mut fixture, &local, synced);
+        }
+        std::fs::write(&local, edit).expect("local");
+        (fixture, begins, local)
+    }
+
+    /// Another device sends the bytes that this device sends, while the
+    /// upload of this device is on its way. The guard of the upload
+    /// fails, and nobody has two versions.
+    fn a_guard_that_fails_over_the_same_bytes_ends_with_one_file(synced: Option<&[u8]>) {
+        let edit = b"the same edit on two devices";
+        let (mut fixture, begins, local) =
+            fixture_with_another_device_during_the_upload(synced, edit, |_, object| {
+                std::fs::write(object, b"the same edit on two devices")
+                    .expect("the other device writes");
+            });
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(
+            fixture.conflict_copies_of("doc"),
+            Vec::<PathBuf>::new(),
+            "the same bytes on both sides are no conflict"
+        );
+        assert_eq!(std::fs::read(&local).expect("local"), edit);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("cloud"),
+            edit
+        );
+        assert_eq!(
+            begins.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "nothing is sent a second time"
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert_eq!(row.content_hash, hash_hex_of_bytes(edit));
+        assert!(
+            row.matches_remote(edit.len() as u64, time_of_the_object(&fixture, "doc.txt")),
+            "the quick check of the cloud can pass from now on"
+        );
+        assert_eq!(
+            fixture.state_db.list_queue_intents(100).expect("queue"),
+            vec![],
+            "nothing is left to do for the file"
+        );
+    }
+
+    #[test]
+    fn a_guard_that_fails_over_the_same_bytes_makes_no_conflict_copy_of_a_synced_file() {
+        a_guard_that_fails_over_the_same_bytes_ends_with_one_file(Some(b"the synced version"));
+    }
+
+    #[test]
+    fn a_guard_that_fails_over_the_same_bytes_makes_no_conflict_copy_of_a_new_file() {
+        a_guard_that_fails_over_the_same_bytes_ends_with_one_file(None);
+    }
+
+    #[test]
+    fn a_guard_that_fails_over_other_bytes_keeps_both_versions() {
+        let (mut fixture, begins, local) = fixture_with_another_device_during_the_upload(
+            Some(b"the synced version"),
+            b"the edit of this device",
+            |_, object| {
+                std::fs::write(object, b"the edit of another device")
+                    .expect("the other device writes");
+            },
+        );
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        let copies = fixture.conflict_copies_of("doc");
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(
+            std::fs::read(&copies[0]).expect("copy"),
+            b"the edit of this device"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("cloud"),
+            b"the edit of another device"
+        );
+        assert_eq!(begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_guard_that_fails_a_second_time_keeps_both_versions() {
+        // The other device removes the file while the first upload is
+        // on its way, and writes it again while the second one is.
+        let (mut fixture, begins, local) = fixture_with_another_device_during_the_upload(
+            Some(b"the synced version"),
+            b"the edit of this device",
+            |upload, object| match upload {
+                1 => std::fs::remove_file(object).expect("the other device removes"),
+                _ => std::fs::write(object, b"the file of another device")
+                    .expect("the other device writes"),
+            },
+        );
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(
+            begins.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the upload is sent again one time, and no third time"
+        );
+        let copies = fixture.conflict_copies_of("doc");
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(
+            std::fs::read(&copies[0]).expect("copy"),
+            b"the edit of this device"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("cloud"),
+            b"the file of another device"
+        );
     }
 }

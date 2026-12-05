@@ -95,6 +95,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: save_after_an_unrecorded_upload,
         },
         Scenario {
+            id: "S151",
+            name: "same-bytes-from-another-device-during-an-upload",
+            proves: "an edit of a synced file that another device puts in the cloud with the same bytes, while this device still sends it, ends with one file on both sides: no conflict copy, no warning, and nothing sent a second time",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: same_bytes_from_another_device_during_an_upload,
+        },
+        Scenario {
             id: "S32",
             name: "state-db-lost",
             proves: "with the state DB deleted, a restart rebuilds the index from both trees without losing a file or inventing a conflict copy for identical content",
@@ -402,6 +410,60 @@ fn slow_write_into_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "a file that one program wrote made a conflict copy"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn same_bytes_from_another_device_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The overwrite is on its way for about 12 seconds at the rate
+    // that a sandbox pins: its guard reads the old object, then the
+    // new bytes go.
+    const BYTES: usize = 16 * 1024 * 1024;
+    const SETTLES_WITHIN: Duration = Duration::from_secs(90);
+    let home = ctx.primary.clone();
+    let (file, object) = (home.local.join("big.bin"), home.cloud.join("big.bin"));
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&file, vec![1_u8; BYTES])?;
+    ctx.converge_from(&mark, 1, SETTLES_WITHIN)?;
+    ctx.wait_same_content(&file, &object, SETTLES_WITHIN)?;
+    ctx.settle(SETTLES_WITHIN)?;
+
+    // The same edit on two devices. This device saves it and starts to
+    // send it.
+    let edit: Vec<u8> = (0..BYTES).map(|index| (index % 251) as u8).collect();
+    write_file(&file, &edit)?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload of the edit to stage its file in the cloud folder",
+        || temp_file_present(&home.cloud),
+    )?;
+    // The other device lands it first, in one step, as a provider puts
+    // a file in place.
+    let from_the_other_device = home.dir.join("big-from-another-device.bin");
+    fs::write(&from_the_other_device, &edit)?;
+    fs::rename(&from_the_other_device, &object)?;
+    let landed = fs::metadata(&object)?.modified()?;
+    ctx.settle(SETTLES_WITHIN)?;
+
+    ensure!(
+        !conflict_copy_exists(&home.local, "big") && !conflict_copy_exists(&home.cloud, "big"),
+        "the same bytes from two devices made a conflict copy"
+    );
+    ensure!(
+        fs::read(&file)? == edit && fs::read(&object)? == edit,
+        "a side does not hold the edit"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.contains("The cloud object changed while this device sent its version"),
+        "the upload of this device ended before the other device wrote, so the run proves \
+         nothing"
+    );
+    ensure!(
+        fs::metadata(&object)?.modified()? == landed,
+        "the cloud object is not the file that the other device wrote: the edit was sent a \
+         second time"
+    );
     Ok(())
 }
 
