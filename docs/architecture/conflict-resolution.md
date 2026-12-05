@@ -37,6 +37,23 @@ The copies sync like any file, so every device ends up with the same
 three files under the same names. Which version holds the name does not
 depend on the device you look from.
 
+One writer gets no copy after a stop. A daemon can stop after its
+upload reached the cloud and before it stored the outcome, and the user
+can save the file again before the next start. The two sides then
+differ from what was last recorded, but the edit in the cloud is this
+device's own: the device recorded that upload, its op-id and its
+content, before it went out. The newest save goes over it, guarded, and
+holds the name on both sides (`data-flow.md` §Conflict handling). A
+copy is made when somebody else wrote (another device, or a program
+that changed or moved the file), and when no record proves the upload:
+a file that changed after its hash was read, a state database that was
+set aside, a provider that keeps no tag (`data-flow.md` §Conflict
+handling has the list). The first upload of a new file and a file
+whose folder got another name are proved too. The upload leaves only
+once its record is saved. A deletion of the file after such an upload
+reaches the cloud when the object is exactly what the record says, and
+any other object stays and comes back.
+
 All of this is about the content of one file. A name is another
 matter. When both sides gave one file or one folder another name or
 another place before either synced, no copy is made and no time is

@@ -54,12 +54,19 @@ Target modules with heavy coverage expected in `core/daemon`:
   download that meets a cloud object with an op-id of this device
   that the index row does not hold tells the provider, whatever the
   local file holds; content of another writer and a path with no base
-  give no call; the move of a folder that this device renamed waits
+  give no call; a save that follows a recorded upload of this install
+  with no recorded outcome goes over it with no copy, every other
+  writer keeps both, and a record leaves with the next outcome of its
+  path and proves nothing once the row is newer; a `push-only` upload
+  sends nothing that the cloud holds
+  already; a row with no remote time lets the content decide, never
+  the tag; the move of a folder that this device renamed waits
   for a deletion that is in work under its old name, and is given up
   for an upload that is in work under its new one; an upload whose file
   changed while it was read waits with no try spent, is due with the
-  next event of its file, and is read one time for each step of its
-  wait while the file goes on changing.
+  next event of its file, is read one time for each step of its
+  wait while the file goes on changing, and takes its op-id out of
+  the record of the uploads of the path.
 - `local_hash.rs`: which local files a worker reads (the quick check
   and the size decide); a hash is not used for a file that changed
   after it was read.

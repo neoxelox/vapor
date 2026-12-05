@@ -12,6 +12,7 @@ use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
 };
+use crate::scenarios::structure::inode_of;
 use crate::scenarios::sync::start_primary;
 use crate::wait;
 use crate::{Failure, ensure};
@@ -94,6 +95,32 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: push_only_same_size_divergence,
+        },
+        Scenario {
+            id: "S117",
+            name: "push-only-rename-is-one-move",
+            proves: "in push-only, renaming a synced file on this device moves its cloud object (same inode): the file is not sent again, and nothing goes to the trash of the cloud folder",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: push_only_rename_is_one_move,
+        },
+        Scenario {
+            id: "S118",
+            name: "push-only-sends-only-what-differs",
+            proves: "push-only sends no file whose bytes the cloud folder holds already: a first sync onto a folder that holds the same files and a save of the same bytes keep each cloud object (same inode), and a file that differs is replaced",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: push_only_sends_only_what_differs,
+        },
+        Scenario {
+            id: "S130",
+            name: "push-only-counts-no-revert-for-what-it-does-not-send",
+            proves: "a push-only first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::KnownGap(
+                "a push-only scan counts a revert for each upload that it queues, and the upload then sends nothing for a file whose bytes the cloud holds",
+            ),
+            run: push_only_counts_no_revert_for_what_it_does_not_send,
         },
         Scenario {
             id: "S30",
@@ -639,6 +666,122 @@ fn push_only_cloud_only_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "push-only brought a cloud-only folder down"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn push_only_rename_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "push-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let before = home.local.join("plan.txt");
+    let mark = ctx.mark();
+    write_file(&before, "the plan of the quarter\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(&before, &home.cloud.join("plan.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cloud_inode = inode_of(&home.cloud.join("plan.txt"))?;
+
+    let after = home.local.join("archive/plan-final.txt");
+    fs::create_dir_all(home.local.join("archive"))?;
+    fs::rename(&before, &after)?;
+    ctx.wait_exists(
+        &home.cloud.join("archive/plan-final.txt"),
+        Duration::from_secs(60),
+    )?;
+    ctx.wait_absent(&home.cloud.join("plan.txt"), Duration::from_secs(60))?;
+    ctx.settle(Duration::from_secs(60))?;
+    ensure!(
+        inode_of(&home.cloud.join("archive/plan-final.txt"))? == cloud_inode,
+        "the cloud object must be the same one moved, not a file sent again"
+    );
+    ensure!(
+        fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
+            .map(|mut days| days.next().is_none())
+            .unwrap_or(true),
+        "a rename must not put the old name in the trash of the cloud folder"
+    );
+    Ok(())
+}
+
+fn push_only_sends_only_what_differs(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    let same = ["a.txt", "b.txt", "notes/c.txt"];
+    for name in same {
+        let body = format!("the same {name} on both sides\n");
+        write_file(&home.local.join(name), &body)?;
+        write_file(&home.cloud.join(name), &body)?;
+    }
+    write_file(&home.local.join("d.txt"), "this device's d\n")?;
+    write_file(&home.cloud.join("d.txt"), "the cloud's d\n")?;
+    let inodes = same
+        .iter()
+        .map(|name| inode_of(&home.cloud.join(name)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "push-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    ctx.wait_same_content(
+        &home.local.join("d.txt"),
+        &home.cloud.join("d.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        read_string(&home.cloud.join("d.txt"))? == "this device's d\n",
+        "push-only must replace the cloud's d.txt with this device's"
+    );
+    for (name, inode) in same.iter().zip(&inodes) {
+        ensure!(
+            inode_of(&home.cloud.join(name))? == *inode,
+            "{name}: the cloud held these bytes, and nothing was to be sent"
+        );
+    }
+
+    // A save of the same bytes.
+    let mark = ctx.mark();
+    write_file(&home.local.join("a.txt"), "the same a.txt on both sides\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        inode_of(&home.cloud.join("a.txt"))? == inodes[0],
+        "a save of the same bytes must send nothing"
+    );
+    Ok(())
+}
+
+fn push_only_counts_no_revert_for_what_it_does_not_send(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    let same = ["a.txt", "b.txt", "notes/c.txt"];
+    for name in same {
+        let body = format!("the same {name} on both sides\n");
+        write_file(&home.local.join(name), &body)?;
+        write_file(&home.cloud.join(name), &body)?;
+    }
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "push-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let db = ctx.db();
+    ctx.wait_until(CONVERGE_TIMEOUT, "a row for each file", || {
+        db.sync_index_count().unwrap_or(0) >= same.len() as i64
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let status = ctx
+        .cli()
+        .status()
+        .ok_or_else(|| Failure::new("status did not answer"))?;
+    ensure!(
+        status.mirror.reverts == 0,
+        "the mirror sent nothing, and status counts {} reverts",
+        status.mirror.reverts
+    );
     Ok(())
 }
 

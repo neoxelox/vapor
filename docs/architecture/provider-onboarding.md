@@ -102,6 +102,22 @@ also carries the object's size and mtime when the backend reports them
 tell an in-place edit of a tagged object from an echo. An entry carries
 a content hash when the listing has one.
 
+A provider writes the tag of an upload with its content: the
+filesystem provider sets the xattr on the staging file, or writes the
+side-file, before the rename that commits the file, and Google Drive
+sends `appProperties` in the request that commits the content. Before
+an upload goes out, the engine records its op-id and the content hash
+of what it sends, and it takes a cloud object for exactly what that
+upload sent only when the object carries that op-id and holds that hash
+(`data-flow.md` §Conflict handling). So a tag without its content is
+harmless: a tag that lands in a step of its own, before or after the
+content, and a tag that a program kept while it wrote other bytes,
+come with another hash, and prove nothing. The contract suite checks
+that a reader sees the old tag with the old content between the steps
+of an upload and after an aborted one, and the new tag with the new
+content after a completed one. The provider treats the op-id as opaque
+text and stores it whole.
+
 ## Onboarding checklist
 
 1. **Module.** `core/providers/src/<name>/mod.rs`; constructor takes

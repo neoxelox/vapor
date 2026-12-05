@@ -111,9 +111,6 @@ decides the order; this is the order by what a user loses.
   (the staged file of an upload that a disk covered stays behind),
   P-27 (two small gaps of the provider next to a disk in the cloud
   folder).
-- Left by the quick check of a row with no time (2026-11-29):
-  `core.md` E-91 (the planner of a deletion still takes a row with no
-  remote time as proof that the cloud copy did not change).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
@@ -132,9 +129,8 @@ decides the order; this is the order by what a user loses.
   have no test), E-99 (a replaced cloud root that is not checked again,
   and a root that a check makes again), P-25 (two devices that make
   one new Google Drive folder at the same moment).
-- Left by the Drive check for a replaced version (2026-11-29):
-  `core.md` E-77 (one writer gets a conflict copy when the daemon is
-  killed between an upload and its record), and what stays of P-12.
+- Left by the Drive check for a replaced version (2026-11-29): what
+  stays of `core.md` P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
   after the merge with the top-level values).
@@ -170,7 +166,7 @@ and did not build, by what a user loses:
 - Renames that still cost more than one step: `core.md` P-21 (a
   folder that this device made, until a scan), P-15 and P-16 (the
   file-by-file path that stays).
-- The rest: `core.md` E-50, E-52, E-53, E-55.
+- The rest: `core.md` E-50, E-52, E-53.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
 
@@ -190,6 +186,21 @@ build, by what a user loses:
 - Found by its review, in older code: `core.md` E-87 (a local folder
   is removed on an answer of the cloud that is out of date), E-88 (a
   copy of a folder is paired on a volume that folds case).
+
+### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
+
+Status: open. A save that follows an upload with no recorded outcome
+goes over it, and a `push-only` mirror sends only what the cloud does
+not hold (`docs/architecture/data-flow.md` §Conflict handling). What
+the change found and did not build:
+
+- A deletion that acts on an old read: `core.md` E-119 (a writer
+  between the probe and the cloud deletion loses its version to the
+  trash of the provider).
+- A count that says too much: `core.md` E-95 (a mirror revert is
+  counted for an upload that sends nothing).
+- One writer that still gets a copy: `core.md` P-46 (a file changed
+  after its hash was read).
 
 ### Wave 9: macOS app UX
 

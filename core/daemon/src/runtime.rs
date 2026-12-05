@@ -792,7 +792,12 @@ impl DaemonRuntime {
         // while the memory of the runtime moved on (the cursor of the
         // changes feed, the changes the scheduler handed over). That
         // error has a name of its own, and the caller ends this runtime.
+        //
+        // An upload leaves only after the commit: the record that this
+        // device writes before an upload is then on disk, whatever stops
+        // the daemon while the upload is out.
         self.state_db.begin_batch()?;
+        self.staged_executor.hold_uploads();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
             // After the last harvest of the tick and inside its batch:
@@ -809,10 +814,17 @@ impl DaemonRuntime {
         let committed = self.state_db.commit_batch();
         match outcome {
             Ok(report) => {
-                committed.map_err(DaemonRuntimeError::TickNotSaved)?;
+                if let Err(error) = committed {
+                    self.staged_executor.discard_held_uploads();
+                    return Err(DaemonRuntimeError::TickNotSaved(error));
+                }
+                self.staged_executor.release_uploads();
                 report
             }
-            Err(panic) => std::panic::resume_unwind(panic),
+            Err(panic) => {
+                self.staged_executor.discard_held_uploads();
+                std::panic::resume_unwind(panic)
+            }
         }
     }
 
@@ -6977,6 +6989,25 @@ mod tests {
             fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
             (fixture, owed, file)
         };
+        // The commit of the next tick fails, as on a full drive. The
+        // batch of that tick is the one that is open here.
+        let tick_not_saved = |fixture: &mut BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db_mut()
+                .begin_batch()
+                .expect("the batch of the tick");
+            fixture
+                .runtime
+                .state_db_mut()
+                .fail_the_commit_of_the_open_batch();
+            fixture.clock.advance(Duration::from_millis(250));
+            fixture.now_ms += 250;
+            let outcome = fixture
+                .runtime
+                .tick_with_inputs(timestamp_ms(fixture.now_ms), ThrottleInputs::default());
+            assert!(matches!(outcome, Err(DaemonRuntimeError::TickNotSaved(_))));
+        };
         // The clock is in the hands of the test, so the upload lands
         // in the same tick of every run. This run counts to it.
         let (mut counted, _owed, _file) = seeded();
@@ -6987,34 +7018,33 @@ mod tests {
             assert!(ticks_to_the_upload < 100, "the upload lands");
         }
 
-        let (mut fixture, owed, file) = seeded();
+        // The tick that sends the upload is not saved, and the record
+        // of the upload with it: the upload does not leave.
+        let (mut fixture, _owed, file) = seeded();
         for _ in 1..ticks_to_the_upload {
             fixture.tick(250);
         }
+        tick_not_saved(&mut fixture);
         assert!(!fixture.cloud_root.join("doc.txt").exists());
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index(&file)
+                .expect("index")
+                .is_none()
+        );
 
-        // The commit of the next tick fails, as on a full drive. The
-        // batch of that tick is the one that is open here.
-        fixture
-            .runtime
-            .state_db_mut()
-            .begin_batch()
-            .expect("the batch of the tick");
-        fixture
-            .runtime
-            .state_db_mut()
-            .fail_the_commit_of_the_open_batch();
-        fixture.clock.advance(Duration::from_millis(250));
-        fixture.now_ms += 250;
-        let outcome = fixture
-            .runtime
-            .tick_with_inputs(timestamp_ms(fixture.now_ms), ThrottleInputs::default());
-        assert!(matches!(outcome, Err(DaemonRuntimeError::TickNotSaved(_))));
-
-        // The upload landed in that tick, and the provider reported
-        // its work. The index row and the record were one write, and
-        // it is gone as one: the next start plans the upload again.
+        // The upload landed, and the tick that harvests it is not
+        // saved. The provider reported its work. The index row and the
+        // record were one write, and it is gone as one: the next start
+        // plans the upload again.
+        let (mut fixture, owed, file) = seeded();
+        for _ in 0..ticks_to_the_upload {
+            fixture.tick(250);
+        }
         assert!(fixture.cloud_root.join("doc.txt").is_file());
+        tick_not_saved(&mut fixture);
         assert!(owed.changes.lock().expect("lock").is_empty());
         assert!(
             fixture
@@ -10038,6 +10068,9 @@ mod tests {
         pub(super) watch_root: PathBuf,
         pub(super) cloud_root: PathBuf,
         database_path: PathBuf,
+        /// The clock of the last start. A start comes after it in
+        /// time, as a daemon that starts again does.
+        last_clock: Mutex<Option<Arc<crate::clock::ManualClock>>>,
     }
 
     impl OfflineFixture {
@@ -10055,7 +10088,22 @@ mod tests {
                 watch_root,
                 cloud_root,
                 database_path,
+                last_clock: Mutex::new(None),
             }
+        }
+
+        /// A clock that starts after the end of the last start.
+        fn clock_of_a_new_start(&self) -> Arc<crate::clock::ManualClock> {
+            use crate::clock::Clock as _;
+            let mut last = self.last_clock.lock().expect("lock");
+            let now = SystemTime::now();
+            let start = match last.as_ref() {
+                Some(clock) => now.max(clock.now_system() + Duration::from_secs(1)),
+                None => now,
+            };
+            let clock = Arc::new(crate::clock::ManualClock::new(Instant::now(), start));
+            *last = Some(clock.clone());
+            clock
         }
 
         fn scope(&self) -> SyncScope {
@@ -10079,7 +10127,7 @@ mod tests {
             sync_mode: vapor_shared::SyncMode,
         ) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
             use crate::clock::Clock as _;
-            let clock = Arc::new(crate::clock::ManualClock::at_now());
+            let clock = self.clock_of_a_new_start();
             let mut runtime = DaemonRuntime::build(
                 SyncScope {
                     sync_mode,
@@ -10122,7 +10170,7 @@ mod tests {
                     .enqueue_intent(path, PendingIntentKind::Upload, timestamp_ms(0))
                     .expect("enqueue");
             }
-            let clock = Arc::new(crate::clock::ManualClock::at_now());
+            let clock = self.clock_of_a_new_start();
             let mut runtime = DaemonRuntime::build(
                 SyncScope {
                     sync_mode,
@@ -10216,6 +10264,86 @@ mod tests {
             "data preservation wins over a deletion the other side outran"
         );
         assert!(cloud.exists());
+    }
+
+    #[test]
+    fn a_file_deleted_here_while_away_after_an_unrecorded_upload_is_deleted_in_the_cloud() {
+        // A save went up, the daemon stopped before it stored the
+        // outcome, and the user deleted the file while no daemon ran.
+        // The object changed since the index row, or the file is new
+        // and has no row, and the record of the upload says this device
+        // sent what it holds: the deletion reaches the cloud. A program
+        // that kept the tag and wrote other bytes is no such upload,
+        // and that file comes back.
+        let another_program = Some(&b"another program wrote this"[..]);
+        for (with_a_row, other_bytes) in [
+            (true, None),
+            (true, another_program),
+            (false, None),
+            (false, another_program),
+        ] {
+            let fixture = OfflineFixture::new();
+            let local = fixture.watch_root.join("gone.txt");
+            if with_a_row {
+                std::fs::write(&local, b"deleted offline").expect("seed");
+                drop(fixture.run(&[&local]));
+            } else {
+                std::fs::write(fixture.watch_root.join("seed.txt"), b"seed").expect("seed");
+                drop(fixture.run(&[]));
+            }
+
+            std::fs::write(&local, b"a later save").expect("save");
+            let provider = vapor_providers::FilesystemProvider::with_root(&fixture.cloud_root)
+                .expect("provider");
+            let remote_path = vapor_providers::RemotePath::root()
+                .join("gone.txt")
+                .expect("path");
+            let mut upload = provider
+                .begin_upload(vapor_providers::UploadRequest {
+                    local_source: local.clone(),
+                    remote_path: remote_path.clone(),
+                    op_id: "op-lost".to_string(),
+                    precondition: vapor_providers::RemotePrecondition::None,
+                })
+                .expect("upload");
+            while !matches!(
+                upload.step(u64::MAX).expect("step"),
+                vapor_providers::TransferStep::Completed(_)
+            ) {}
+            let sent = provider.content_hash(&remote_path).expect("hash");
+            {
+                let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+                let row = db.sync_index(&local).expect("index");
+                assert_eq!(row.is_some(), with_a_row);
+                let at = row.map_or_else(SystemTime::now, |row| {
+                    row.updated_at + Duration::from_millis(1)
+                });
+                db.set_upload_record(&local, &[("op-lost".to_string(), sent)], at)
+                    .expect("record");
+            }
+            let cloud = fixture.cloud_root.join("gone.txt");
+            if let Some(other_bytes) = other_bytes {
+                std::fs::write(&cloud, other_bytes).expect("a write that keeps the tag");
+                OfflineFixture::touch_later(&cloud);
+            }
+            std::fs::remove_file(&local).expect("delete while away");
+
+            let second = fixture.run(&[]);
+            match other_bytes {
+                None => {
+                    assert!(
+                        !cloud.exists(),
+                        "an index row: {with_a_row}: the deletion reaches the cloud"
+                    );
+                    assert!(!local.exists(), "and the file does not come back");
+                }
+                Some(other_bytes) => {
+                    assert_eq!(std::fs::read(&cloud).expect("kept"), other_bytes);
+                    assert_eq!(std::fs::read(&local).expect("back"), other_bytes);
+                }
+            }
+            assert_eq!(second.state_db().failed_depth().expect("failed"), 0);
+        }
     }
 
     #[test]
@@ -12487,6 +12615,55 @@ mod tests {
         std::fs::remove_file(&local).expect("remove in scope");
         drop(fixture.run(&[]));
         assert!(!cloud.exists(), "a removal in scope reaches the cloud");
+    }
+
+    #[test]
+    fn a_new_file_removed_under_an_ignore_rule_stays_in_the_cloud_after_an_unrecorded_upload() {
+        // The first upload of a new file landed and the daemon stopped
+        // before it stored the outcome: a record, no index row. A rule
+        // then hides the file and it is removed here. What was removed
+        // under the rule was not removed from sync, whatever the record
+        // says: when the rule goes, the cloud copy stays and comes back.
+        let fixture = offline_fixture_with_synced("seed.txt", b"seed");
+        let (local, cloud) = (
+            fixture.watch_root.join("a.secret"),
+            fixture.cloud_root.join("a.secret"),
+        );
+        std::fs::write(&local, b"a first save").expect("save");
+        let provider =
+            vapor_providers::FilesystemProvider::with_root(&fixture.cloud_root).expect("provider");
+        let remote_path = vapor_providers::RemotePath::root()
+            .join("a.secret")
+            .expect("path");
+        let mut upload = provider
+            .begin_upload(vapor_providers::UploadRequest {
+                local_source: local.clone(),
+                remote_path: remote_path.clone(),
+                op_id: "op-lost".to_string(),
+                precondition: vapor_providers::RemotePrecondition::None,
+            })
+            .expect("upload");
+        while !matches!(
+            upload.step(u64::MAX).expect("step"),
+            vapor_providers::TransferStep::Completed(_)
+        ) {}
+        let sent = provider.content_hash(&remote_path).expect("hash");
+        DurableStateDb::open(&fixture.database_path)
+            .expect("open")
+            .set_upload_record(&local, &[("op-lost".to_string(), sent)], SystemTime::now())
+            .expect("record");
+
+        std::fs::write(fixture.watch_root.join(".vaporignore"), "*.secret\n").expect("rule");
+        drop(fixture.run(&[]));
+        std::fs::remove_file(&local).expect("remove under the rule");
+        drop(fixture.run(&[]));
+        assert_eq!(std::fs::read(&cloud).expect("cloud"), b"a first save");
+
+        std::fs::remove_file(fixture.watch_root.join(".vaporignore")).expect("rule gone");
+        let runtime = fixture.run(&[]);
+        assert_eq!(std::fs::read(&cloud).expect("cloud"), b"a first save");
+        assert_eq!(std::fs::read(&local).expect("local"), b"a first save");
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
     }
 
     #[test]

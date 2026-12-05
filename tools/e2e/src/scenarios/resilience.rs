@@ -13,7 +13,9 @@ use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::logs;
 use crate::oracle::sha256_of;
-use crate::scenario::{CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, write_file};
+use crate::scenario::{
+    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
+};
 use crate::scenarios::sync::start_primary;
 use crate::wait;
 use crate::{Failure, ensure};
@@ -75,6 +77,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: state_db_of_another_build,
+        },
+        Scenario {
+            id: "S116",
+            name: "save-after-an-unrecorded-upload",
+            proves: "an upload that reached the cloud in a daemon that stopped before it recorded the outcome, followed by one more save while the daemon is down, ends with the newest save under the name on both sides and no conflict copy (a state database put back from before the upload stands in for the kill)",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: save_after_an_unrecorded_upload,
         },
         Scenario {
             id: "S32",
@@ -648,6 +658,128 @@ fn state_db_of_another_build(ctx: &mut Ctx) -> Result<(), Failure> {
         conflicts.is_empty(),
         "identical content on both sides produced conflict copies: {conflicts:?}"
     );
+    Ok(())
+}
+
+fn save_after_an_unrecorded_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let doc = home.local.join("doc.txt");
+    let object = home.cloud.join("doc.txt");
+    let first = start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&doc, "the first save\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(&doc, &object, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+
+    // The state database before the next upload. Put back after that
+    // upload, with the record that the daemon writes when it sends an
+    // upload, it is the database of a daemon that was killed after the
+    // upload reached the cloud and before it recorded the outcome: a
+    // kill in that moment is the same state, and it is not a moment a
+    // scenario can hit for sure.
+    let database = home.state_db();
+    let state_dir = database.parent().unwrap_or(&home.dir).to_path_buf();
+    let saved = home.dir.join("state-before-the-upload");
+    copy_database_files(&state_dir, &saved, &database)?;
+
+    let second = ctx.start_daemon()?;
+    let mark = ctx.mark();
+    write_file(&doc, "the second save\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_same_content(&doc, &object, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(second)?;
+    // The op-id and the content hash of the second upload, as its
+    // record held them before the outcome replaced the record.
+    let (path, op_id, content_hash) = {
+        let connection = rusqlite::Connection::open(&database)
+            .map_err(|error| Failure::new(format!("open the state DB: {error}")))?;
+        connection
+            .query_row(
+                "SELECT path_text, last_op_id, content_hash FROM sync_index
+                 WHERE path_text LIKE '%/doc.txt'",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|error| Failure::new(format!("read the row of doc.txt: {error}")))?
+    };
+    for entry in fs::read_dir(&state_dir)?.flatten() {
+        if is_database_file(&entry.path(), &database) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    copy_database_files(&saved, &state_dir, &database)?;
+    {
+        let connection = rusqlite::Connection::open(&database)
+            .map_err(|error| Failure::new(format!("open the state DB: {error}")))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or_default();
+        connection
+            .execute(
+                "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    constants::state::upload_record_key(&path),
+                    constants::state::upload_record_value(&path, &[(op_id, content_hash)]),
+                    now_ms
+                ],
+            )
+            .map_err(|error| Failure::new(format!("write the record of the upload: {error}")))?;
+    }
+
+    // The user saves once more while no daemon runs.
+    write_file(&doc, "the third save\n")?;
+    ctx.start_daemon()?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the third save to reach the cloud",
+        || fs::read_to_string(&object).ok().as_deref() == Some("the third save\n"),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let copies: Vec<String> = [&home.local, &home.cloud]
+        .into_iter()
+        .flat_map(|root| fs::read_dir(root).into_iter().flatten().flatten())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("~conflict-"))
+        .collect();
+    ensure!(
+        copies.is_empty(),
+        "one writer must get no conflict copy: {copies:?}"
+    );
+    ensure!(
+        read_string(&doc)? == "the third save\n",
+        "the newest save must hold the name on this device"
+    );
+    Ok(())
+}
+
+/// Whether `path` is the state database or a file that SQLite keeps
+/// next to it (the log and the index of its log).
+fn is_database_file(path: &Path, database: &Path) -> bool {
+    let (Some(name), Some(base)) = (path.file_name(), database.file_name()) else {
+        return false;
+    };
+    name.to_string_lossy()
+        .starts_with(base.to_string_lossy().as_ref())
+}
+
+fn copy_database_files(from: &Path, to: &Path, database: &Path) -> Result<(), Failure> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)?.flatten() {
+        if is_database_file(&entry.path(), database) {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
     Ok(())
 }
 

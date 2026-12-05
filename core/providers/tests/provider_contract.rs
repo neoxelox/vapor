@@ -268,6 +268,85 @@ fn contract_write_preconditions_are_honored() {
 }
 
 #[test]
+fn contract_an_upload_lands_its_tag_with_its_content() {
+    // The engine takes an object for an upload of this install when it
+    // carries the op-id and holds the hash that the upload recorded. A
+    // reader sees the tag and the content of one upload, never the tag
+    // of one with the content of another.
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let name = under_test.name;
+        let path = RemotePath::new("tagged.bin").expect("path");
+        let tag = |op_id: &str| under_test.stores_op_ids.then(|| op_id.to_string());
+        let mut reads = 0;
+        let mut seen = || {
+            reads += 1;
+            let entry = provider
+                .stat(&path)
+                .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
+                .unwrap_or_else(|| panic!("{name}: the object must stat"));
+            let destination = scratch.path().join(format!("seen-{reads}.bin"));
+            provider
+                .begin_download(DownloadRequest {
+                    remote_path: path.clone(),
+                    destination: destination.clone(),
+                })
+                .and_then(drive)
+                .unwrap_or_else(|error| panic!("{name}: download failed: {error}"));
+            (
+                entry.op_id,
+                std::fs::read(&destination).expect("downloaded"),
+            )
+        };
+        let begin = |content: &[u8], op_id: &str| {
+            let source = scratch.path().join(format!("source-{op_id}.bin"));
+            std::fs::write(&source, content).expect("seed source");
+            provider
+                .begin_upload(UploadRequest {
+                    local_source: source,
+                    remote_path: path.clone(),
+                    op_id: op_id.to_string(),
+                    precondition: RemotePrecondition::None,
+                })
+                .unwrap_or_else(|error| panic!("{name}: begin upload failed: {error}"))
+        };
+
+        let old = b"the first version".to_vec();
+        drive(begin(&old, "op-old"))
+            .unwrap_or_else(|error| panic!("{name}: first upload failed: {error}"));
+        let before = (tag("op-old"), old);
+        assert_eq!(seen(), before, "{name}");
+
+        // Between the steps of an upload, and after one that stopped
+        // before its end, the object is the one before it.
+        let new = vec![7_u8; 200 * 1024];
+        let mut session = begin(&new, "op-new");
+        let mut steps = 0;
+        while let TransferStep::Progressed { .. } = session
+            .step(16 * 1024)
+            .unwrap_or_else(|error| panic!("{name}: step failed: {error}"))
+        {
+            assert_eq!(seen(), before, "{name}: between the steps of an upload");
+            steps += 1;
+            if steps == 2 {
+                session.abort();
+                break;
+            }
+        }
+        drop(session);
+        if steps == 2 {
+            assert_eq!(seen(), before, "{name}: after an aborted upload");
+        }
+
+        // A completed upload has its tag with its content.
+        drive(begin(&new, "op-new"))
+            .unwrap_or_else(|error| panic!("{name}: second upload failed: {error}"));
+        assert_eq!(seen(), (tag("op-new"), new), "{name}");
+    }
+}
+
+#[test]
 fn contract_changes_feed_reports_new_writes_or_is_unadvertised() {
     for under_test in providers_under_test() {
         let provider = under_test.provider.as_ref();

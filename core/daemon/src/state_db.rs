@@ -1327,6 +1327,103 @@ impl DurableStateDb {
         Ok(changed > 0)
     }
 
+    /// The record of the uploads that this install sent for `path` and
+    /// whose outcome no index row records yet. `None` when `path` has no
+    /// record.
+    /// The record lives next to the row of its path: whatever removes
+    /// or moves that row removes or moves the record with it.
+    pub fn upload_record(&self, path: &Path) -> Result<Option<UploadRecord>, StateDbError> {
+        let Some(record) = upload_record_of(&self.connection, &path_to_text(path)?)? else {
+            return Ok(None);
+        };
+        let uploads = constants::state::parse_upload_record(&record.value)
+            .map(|(_, uploads)| {
+                uploads
+                    .into_iter()
+                    .map(|(op_id, hash)| (op_id.to_string(), hash.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(UploadRecord {
+            uploads,
+            recorded_at: millis_to_system_time(record.updated_at_ms)?,
+        }))
+    }
+
+    /// Writes the record of `path` with `uploads`, newest first, keeping
+    /// as many of them as an entry holds. Writes nothing and returns
+    /// `false` for a path that a record cannot hold: one with a line
+    /// break (the value keeps the path on its first line), and one too
+    /// long for an entry.
+    pub fn set_upload_record(
+        &mut self,
+        path: &Path,
+        uploads: &[(String, String)],
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        let path_text = path_to_text(path)?;
+        if path_text.contains('\n') {
+            return Ok(false);
+        }
+        let mut uploads = uploads.to_vec();
+        uploads.truncate(constants::state::UPLOAD_RECORDS_PER_PATH);
+        let mut value = constants::state::upload_record_value(&path_text, &uploads);
+        while value.len() > constants::state::MAX_STATE_VALUE_LENGTH && uploads.len() > 1 {
+            uploads.pop();
+            value = constants::state::upload_record_value(&path_text, &uploads);
+        }
+        if value.len() > constants::state::MAX_STATE_VALUE_LENGTH {
+            return Ok(false);
+        }
+        self.set_state(
+            &constants::state::upload_record_key(&path_text),
+            &value,
+            now,
+        )?;
+        Ok(true)
+    }
+
+    /// Removes the upload `op_id` from the record of `path`: a try that
+    /// landed nothing proves nothing. The other uploads of the record
+    /// and its time stay, and a record with no upload left goes.
+    pub fn forget_upload_of_record(
+        &mut self,
+        path: &Path,
+        op_id: &str,
+    ) -> Result<(), StateDbError> {
+        let Some(record) = upload_record_of(&self.connection, &path_to_text(path)?)? else {
+            return Ok(());
+        };
+        let Some((_, uploads)) = constants::state::parse_upload_record(&record.value) else {
+            return Ok(());
+        };
+        let kept: Vec<(String, String)> = uploads
+            .iter()
+            .filter(|(recorded, _)| *recorded != op_id)
+            .map(|(recorded, hash)| (recorded.to_string(), hash.to_string()))
+            .collect();
+        if kept.len() == uploads.len() {
+            return Ok(());
+        }
+        if kept.is_empty() {
+            return delete_upload_records(&self.connection, std::slice::from_ref(&record));
+        }
+        self.connection.execute(
+            "UPDATE state_entries SET value = ?1 WHERE key = ?2",
+            params![
+                constants::state::upload_record_value(&record.path, &kept),
+                record.key
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the record of `path`.
+    pub fn forget_upload_record(&mut self, path: &Path) -> Result<(), StateDbError> {
+        let record = upload_record_of(&self.connection, &path_to_text(path)?)?;
+        delete_upload_records(&self.connection, record.as_slice())
+    }
+
     fn enqueue_intent_with_available_at(
         &mut self,
         path: &Path,
@@ -1460,6 +1557,17 @@ pub struct SyncIndexEntry {
     /// object gets another name or place, so it says which synced file
     /// a cloud entry under another path is.
     pub remote_id: Option<String>,
+}
+
+/// The uploads that this install sent for one path and whose outcome no
+/// index row records yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadRecord {
+    /// Newest first: the op-id of each upload and the content hash of
+    /// what it sent.
+    pub uploads: Vec<(String, String)>,
+    /// When the last of them was recorded.
+    pub recorded_at: SystemTime,
 }
 
 /// A name of this device that still has to go to the cloud as one move
@@ -1733,7 +1841,9 @@ impl DurableStateDb {
     }
 
     /// Moves the row of `from` to `to`: the same file under a new name
-    /// or in a new place. A row already at `to` is replaced.
+    /// or in a new place. A row already at `to` is replaced. The record
+    /// of the uploads of `from` moves with the row, and the record of
+    /// `to` goes with the row it had.
     pub fn rekey_sync_index(&mut self, from: &Path, to: &Path) -> Result<(), StateDbError> {
         if from == to {
             return Ok(());
@@ -1755,6 +1865,15 @@ impl DurableStateDb {
                 "UPDATE sync_index SET path_text = ?, fold_key = ? WHERE path_text = ?",
                 params![to, vapor_shared::paths::fold_name(&to), from],
             )?;
+            let record = upload_record_of(&transaction, &from)?;
+            move_upload_records(
+                &transaction,
+                record
+                    .into_iter()
+                    .map(|record| (record, to.clone()))
+                    .collect(),
+                std::slice::from_ref(&to),
+            )?;
         }
         transaction.commit()?;
         Ok(())
@@ -1763,6 +1882,9 @@ impl DurableStateDb {
     /// Moves every row under the folder `from` to the same place under
     /// `to`, and with them the folder rows of `from` and of the folders
     /// under it: the same folder under a new name or in a new place.
+    /// The records of the uploads under `from` move too, those of paths
+    /// with no row included, and a row that a moved row replaces takes
+    /// its record with it.
     pub fn rekey_sync_index_under(&mut self, from: &Path, to: &Path) -> Result<(), StateDbError> {
         if from == to {
             return Ok(());
@@ -1771,6 +1893,26 @@ impl DurableStateDb {
         self.one_spelling.get_mut().clear();
         let to = format!("{}{}", path_to_text(to)?, std::path::MAIN_SEPARATOR);
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let target = |path: &str| format!("{to}{}", &path[lower.len()..]);
+        let replaced = {
+            let mut statement = transaction.prepare_cached(
+                "SELECT path_text FROM sync_index WHERE path_text >= ?1 AND path_text < ?2",
+            )?;
+            let rows = statement.query_map(params![lower, upper], |row| row.get::<_, String>(0))?;
+            let mut replaced = Vec::new();
+            for row in rows {
+                replaced.push(target(&row?));
+            }
+            replaced
+        };
+        let moves = upload_records_under(&transaction, &lower, &upper)?
+            .into_iter()
+            .map(|record| {
+                let to = target(&record.path);
+                (record, to)
+            })
+            .collect();
+        move_upload_records(&transaction, moves, &replaced)?;
         transaction.execute(
             "DELETE FROM sync_index WHERE path_text IN (
                  SELECT ?1 || substr(path_text, ?2) FROM sync_index
@@ -1872,24 +2014,28 @@ impl DurableStateDb {
     /// a file that is gone when the rule goes was removed in that time,
     /// and that is not a deletion to carry to the cloud. The mark goes
     /// when a transfer writes the row again, or when a walk finds the
-    /// file here with no rule on it.
+    /// file here with no rule on it. The records of uploads at and
+    /// under `path` go: for the same reason, an object that one of them
+    /// sent is no evidence of what this device did to the file.
     pub fn mark_sync_index_hidden(
         &mut self,
         path: &Path,
         at: SystemTime,
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
-        Ok(self.connection.execute(
+        let path_text = path_to_text(path)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let marked = transaction.execute(
             "UPDATE sync_index SET hidden_since_ms = ?1
              WHERE hidden_since_ms IS NULL
                AND (path_text = ?2 OR (path_text >= ?3 AND path_text < ?4))",
-            params![
-                system_time_to_millis(at)?,
-                path_to_text(path)?,
-                lower,
-                upper
-            ],
-        )?)
+            params![system_time_to_millis(at)?, path_text, lower, upper],
+        )?;
+        let mut records = upload_records_under(&transaction, &lower, &upper)?;
+        records.extend(upload_record_of(&transaction, &path_text)?);
+        delete_upload_records(&transaction, &records)?;
+        transaction.commit()?;
+        Ok(marked)
     }
 
     /// Whether the row of `path` carries the mark of
@@ -1940,19 +2086,27 @@ impl DurableStateDb {
         )?)
     }
 
-    /// Removes the row of `path` and every row under it.
+    /// Removes the row of `path` and every row under it, with the
+    /// records of their uploads.
     pub fn remove_sync_index_tree(&mut self, path: &Path) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
-        self.connection.execute(
+        let path_text = path_to_text(path)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        transaction.execute(
             "DELETE FROM sync_folders
              WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
-            params![path_to_text(path)?, lower, upper],
+            params![path_text, lower, upper],
         )?;
-        Ok(self.connection.execute(
+        let removed = transaction.execute(
             "DELETE FROM sync_index
              WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
-            params![path_to_text(path)?, lower, upper],
-        )?)
+            params![path_text, lower, upper],
+        )?;
+        let mut records = upload_records_under(&transaction, &lower, &upper)?;
+        records.extend(upload_record_of(&transaction, &path_text)?);
+        delete_upload_records(&transaction, &records)?;
+        transaction.commit()?;
+        Ok(removed)
     }
 
     /// Whether any synced file lies under the folder `directory`.
@@ -2111,49 +2265,60 @@ impl DurableStateDb {
     }
 
     /// Removes the row of `path` and every row under it, where the row
-    /// was last written before `before`. Returns the rows removed.
+    /// was last written before `before`, and the records of uploads of
+    /// those paths that were written before `before` too. The record of
+    /// a path with queued work stays: an upload that is out can land
+    /// after `before`. Returns the rows removed.
     pub fn remove_sync_index_tree_written_before(
         &mut self,
         path: &Path,
         before: SystemTime,
     ) -> Result<usize, StateDbError> {
         let (lower, upper) = rows_under_bounds(path)?;
-        self.connection.execute(
+        let path_text = path_to_text(path)?;
+        let before_ms = system_time_to_millis(before)?;
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        transaction.execute(
             "DELETE FROM sync_folders
              WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
                AND updated_at_ms < ?4",
-            params![
-                path_to_text(path)?,
-                lower,
-                upper,
-                system_time_to_millis(before)?
-            ],
+            params![path_text, lower, upper, before_ms],
         )?;
-        Ok(self.connection.execute(
+        let removed = transaction.execute(
             "DELETE FROM sync_index
              WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
                AND updated_at_ms < ?4",
-            params![
-                path_to_text(path)?,
-                lower,
-                upper,
-                system_time_to_millis(before)?
-            ],
-        )?)
+            params![path_text, lower, upper, before_ms],
+        )?;
+        let mut records = upload_records_under(&transaction, &lower, &upper)?;
+        records.extend(upload_record_of(&transaction, &path_text)?);
+        let mut gone = Vec::with_capacity(records.len());
+        for record in records {
+            if record.updated_at_ms < before_ms && !has_queued_intent(&transaction, &record.path)? {
+                gone.push(record);
+            }
+        }
+        delete_upload_records(&transaction, &gone)?;
+        transaction.commit()?;
+        Ok(removed)
     }
 
-    /// Removes the row of the file `path`, and the row of a folder at
-    /// that path.
+    /// Removes the row of the file `path` with the record of its
+    /// uploads, and the row of a folder at that path.
     pub fn remove_sync_index(&mut self, path: &Path) -> Result<(), StateDbError> {
         let path_text = path_to_text(path)?;
-        self.connection.execute(
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        transaction.execute(
             "DELETE FROM sync_index WHERE path_text = ?",
             params![path_text],
         )?;
-        self.connection.execute(
+        transaction.execute(
             "DELETE FROM sync_folders WHERE path_text = ?",
             params![path_text],
         )?;
+        let record = upload_record_of(&transaction, &path_text)?;
+        delete_upload_records(&transaction, record.as_slice())?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2226,6 +2391,25 @@ impl DurableStateDb {
             .optional()?)
     }
 
+    /// The names directly inside `directory` that hold the record of
+    /// an upload, at the name or under it.
+    pub fn upload_record_names_in(
+        &self,
+        directory: &Path,
+    ) -> Result<std::collections::BTreeSet<String>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        Ok(upload_records_under(&self.connection, &lower, &upper)?
+            .into_iter()
+            .filter_map(|record| {
+                record.path[lower.len()..]
+                    .split(std::path::MAIN_SEPARATOR)
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .collect())
+    }
+
     /// The names directly inside `directory` that the index holds as a
     /// synced folder.
     pub fn synced_folder_names_in(&self, directory: &Path) -> Result<Vec<String>, StateDbError> {
@@ -2286,6 +2470,13 @@ impl DurableStateDb {
         transaction.execute("DELETE FROM sync_folders", [])?;
         transaction.execute("DELETE FROM name_carries", [])?;
         transaction.execute("DELETE FROM name_aliases", [])?;
+        // The records of uploads that had no outcome name objects of
+        // the pair of folders before.
+        let prefix = constants::state::UPLOAD_RECORD_KEY_PREFIX;
+        transaction.execute(
+            "DELETE FROM state_entries WHERE key >= ?1 AND key < ?2",
+            params![prefix, key_after_prefix(prefix)],
+        )?;
         transaction.commit()?;
         Ok(rows)
     }
@@ -3747,6 +3938,143 @@ fn validate_attempt_count(value: i64) -> Result<u32, StateDbError> {
 /// the primary key, and the last code point of Unicode ends it.
 fn key_after_prefix(prefix: &str) -> String {
     format!("{prefix}\u{10FFFF}")
+}
+
+/// An upload record as `state_entries` holds it.
+struct StoredUploadRecord {
+    key: String,
+    path: String,
+    value: String,
+    updated_at_ms: i64,
+}
+
+/// The upload record of the path `path_text`, if there is one. Two
+/// paths can share a key, so a record counts only when its value names
+/// the path.
+fn upload_record_of(
+    connection: &Connection,
+    path_text: &str,
+) -> Result<Option<StoredUploadRecord>, StateDbError> {
+    let key = constants::state::upload_record_key(path_text);
+    let entry = connection
+        .query_row(
+            "SELECT value, updated_at_ms FROM state_entries WHERE key = ?",
+            params![key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(entry.and_then(|(value, updated_at_ms)| {
+        let path = constants::state::parse_upload_record(&value)?.0.to_string();
+        (path == path_text).then_some(StoredUploadRecord {
+            key,
+            path,
+            value,
+            updated_at_ms,
+        })
+    }))
+}
+
+/// The upload records of the paths under the folder whose rows
+/// [`rows_under_bounds`] gives as `lower` and `upper`. The key of a
+/// record is a hash of its path, so the records are read by the prefix
+/// of their keys and kept by the path in their values. An install has
+/// a record only for an upload whose outcome is not recorded yet.
+fn upload_records_under(
+    connection: &Connection,
+    lower: &str,
+    upper: &str,
+) -> Result<Vec<StoredUploadRecord>, StateDbError> {
+    let prefix = constants::state::UPLOAD_RECORD_KEY_PREFIX;
+    let mut statement = connection.prepare_cached(
+        "SELECT key, value, updated_at_ms FROM state_entries WHERE key >= ?1 AND key < ?2",
+    )?;
+    let rows = statement.query_map(params![prefix, key_after_prefix(prefix)], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut records = Vec::new();
+    for row in rows {
+        let (key, value, updated_at_ms) = row?;
+        let Some((path, _)) = constants::state::parse_upload_record(&value) else {
+            continue;
+        };
+        if path >= lower && path < upper {
+            records.push(StoredUploadRecord {
+                key,
+                path: path.to_string(),
+                value,
+                updated_at_ms,
+            });
+        }
+    }
+    Ok(records)
+}
+
+/// Whether an intent at exactly `path_text` is pending or leased.
+fn has_queued_intent(connection: &Connection, path_text: &str) -> Result<bool, StateDbError> {
+    Ok(connection
+        .prepare_cached(
+            "SELECT 1 FROM queue_intents WHERE path_text = ? AND state IN (?, ?) LIMIT 1",
+        )?
+        .exists(params![path_text, STATE_PENDING, STATE_LEASED])?)
+}
+
+fn delete_upload_records(
+    connection: &Connection,
+    records: &[StoredUploadRecord],
+) -> Result<(), StateDbError> {
+    for record in records {
+        connection.execute(
+            "DELETE FROM state_entries WHERE key = ?",
+            params![record.key],
+        )?;
+    }
+    Ok(())
+}
+
+/// Moves the records that `moves` names to their new paths, each with
+/// its uploads and its time, and removes the records that sat at those
+/// paths and at `replaced`: paths whose rows a moved row replaces. A
+/// record is read against the row of its path, and a row that another
+/// row replaced takes its record with it.
+fn move_upload_records(
+    connection: &Connection,
+    moves: Vec<(StoredUploadRecord, String)>,
+    replaced: &[String],
+) -> Result<(), StateDbError> {
+    let mut stale = Vec::new();
+    for path in replaced.iter().chain(moves.iter().map(|(_, to)| to)) {
+        stale.extend(upload_record_of(connection, path)?);
+    }
+    delete_upload_records(connection, &stale)?;
+    for (record, _) in &moves {
+        connection.execute(
+            "DELETE FROM state_entries WHERE key = ?",
+            params![record.key],
+        )?;
+    }
+    for (record, to) in moves {
+        let value = format!("{to}{}", &record.value[record.path.len()..]);
+        // A path that a record cannot hold goes with no record, as at
+        // the dispatch of an upload.
+        if to.contains('\n') || value.len() > constants::state::MAX_STATE_VALUE_LENGTH {
+            continue;
+        }
+        connection.execute(
+            "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                            updated_at_ms = excluded.updated_at_ms",
+            params![
+                constants::state::upload_record_key(&to),
+                value,
+                record.updated_at_ms
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_state_key(key: &str) -> Result<(), StateDbError> {
@@ -5214,6 +5542,272 @@ mod tests {
             .remove_sync_index(&root.join("Elsewhere"))
             .expect("remove");
         assert_eq!(place_of(&database, "id-2026"), None);
+    }
+
+    /// A row for `path`, written at `at_ms`.
+    fn seed_row(database: &mut DurableStateDb, path: &Path, at_ms: u64) {
+        database
+            .set_sync_index(path, "hash", 4, None, None, "op-row", timestamp_ms(at_ms))
+            .expect("row");
+    }
+
+    /// A record of one upload of `path`, `op_id`, written at `at_ms`.
+    fn record_an_upload(database: &mut DurableStateDb, path: &Path, op_id: &str, at_ms: u64) {
+        assert!(
+            database
+                .set_upload_record(
+                    path,
+                    &[(op_id.to_string(), format!("hash-{op_id}"))],
+                    timestamp_ms(at_ms),
+                )
+                .expect("record")
+        );
+    }
+
+    /// The op-ids that the record of `path` holds, and its time.
+    fn recorded(database: &DurableStateDb, path: &Path) -> Option<(Vec<String>, SystemTime)> {
+        database.upload_record(path).expect("read").map(|record| {
+            let op_ids = record.uploads.into_iter().map(|(op_id, _)| op_id).collect();
+            (op_ids, record.recorded_at)
+        })
+    }
+
+    #[test]
+    fn a_removed_row_takes_the_record_of_its_uploads_with_it() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let (file, other) = (root.join("a.txt"), root.join("b.txt"));
+        for path in [&file, &other] {
+            seed_row(&mut database, path, 1);
+            record_an_upload(&mut database, path, "op-1", 2);
+        }
+        database.remove_sync_index(&file).expect("remove");
+        assert_eq!(recorded(&database, &file), None);
+        assert_eq!(
+            recorded(&database, &other),
+            Some((vec!["op-1".to_string()], timestamp_ms(2))),
+            "another path keeps its record"
+        );
+    }
+
+    #[test]
+    fn a_removed_tree_takes_the_records_at_and_under_it_with_it() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let synced = root.join("photos/a.jpg");
+        seed_row(&mut database, &synced, 1);
+        record_an_upload(&mut database, &synced, "op-a", 2);
+        // A new file: a record and no row.
+        let new = root.join("photos/2026/new.jpg");
+        record_an_upload(&mut database, &new, "op-new", 3);
+        // A folder whose name starts with the same letters.
+        let sibling = root.join("photos2/c.jpg");
+        record_an_upload(&mut database, &sibling, "op-c", 4);
+        let file = root.join("top.txt");
+        seed_row(&mut database, &file, 1);
+        record_an_upload(&mut database, &file, "op-top", 5);
+
+        database
+            .remove_sync_index_tree(&root.join("photos"))
+            .expect("remove");
+        assert_eq!(recorded(&database, &synced), None);
+        assert_eq!(recorded(&database, &new), None);
+        assert!(recorded(&database, &sibling).is_some(), "the other folder");
+
+        // The tree of a file is the file.
+        database.remove_sync_index_tree(&file).expect("remove");
+        assert_eq!(recorded(&database, &file), None);
+        assert!(recorded(&database, &sibling).is_some());
+    }
+
+    #[test]
+    fn a_tree_removed_by_age_takes_the_records_older_than_its_bound() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let old = root.join("photos/old.jpg");
+        seed_row(&mut database, &old, 1);
+        record_an_upload(&mut database, &old, "op-old", 2);
+        // An upload sent after the bound: the listing that called the
+        // name gone came before it.
+        let late = root.join("photos/late.jpg");
+        record_an_upload(&mut database, &late, "op-late", 20);
+        let sibling = root.join("photos2/c.jpg");
+        record_an_upload(&mut database, &sibling, "op-c", 2);
+        // An upload that is still out: its intent is queued, and the
+        // object can land after the listing.
+        let out = root.join("photos/out.jpg");
+        record_an_upload(&mut database, &out, "op-out", 2);
+        database
+            .enqueue_intent(&out, PendingIntentKind::Upload, timestamp_ms(2))
+            .expect("enqueue");
+
+        database
+            .remove_sync_index_tree_written_before(&root.join("photos"), timestamp_ms(10))
+            .expect("remove");
+        assert_eq!(recorded(&database, &old), None);
+        assert_eq!(
+            recorded(&database, &late),
+            Some((vec!["op-late".to_string()], timestamp_ms(20)))
+        );
+        assert_eq!(
+            recorded(&database, &out),
+            Some((vec!["op-out".to_string()], timestamp_ms(2)))
+        );
+        assert!(recorded(&database, &sibling).is_some(), "the other folder");
+    }
+
+    #[test]
+    fn a_try_that_landed_nothing_leaves_the_rest_of_the_record_as_it_was() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/doc.txt");
+        let uploads =
+            ["op-c", "op-b", "op-a"].map(|op_id| (op_id.to_string(), format!("hash-{op_id}")));
+        assert!(
+            database
+                .set_upload_record(&path, &uploads, timestamp_ms(4))
+                .expect("record")
+        );
+        database
+            .forget_upload_of_record(&path, "op-b")
+            .expect("forget");
+        assert_eq!(
+            recorded(&database, &path),
+            Some((
+                vec!["op-c".to_string(), "op-a".to_string()],
+                timestamp_ms(4)
+            ))
+        );
+        // An op-id that the record does not hold changes nothing.
+        database
+            .forget_upload_of_record(&path, "op-other")
+            .expect("forget");
+        assert_eq!(
+            recorded(&database, &path).map(|(ids, _)| ids.len()),
+            Some(2)
+        );
+        for op_id in ["op-c", "op-a"] {
+            database
+                .forget_upload_of_record(&path, op_id)
+                .expect("forget");
+        }
+        assert_eq!(recorded(&database, &path), None, "no upload left");
+    }
+
+    #[test]
+    fn a_hidden_mark_takes_the_records_at_and_under_its_path() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        // A file whose first upload has no outcome: a record, no row.
+        let new = root.join("drafts/new.txt");
+        record_an_upload(&mut database, &new, "op-new", 2);
+        let file = root.join("a.secret");
+        seed_row(&mut database, &file, 1);
+        record_an_upload(&mut database, &file, "op-a", 2);
+        let other = root.join("b.txt");
+        record_an_upload(&mut database, &other, "op-b", 2);
+        assert_eq!(
+            database
+                .upload_record_names_in(&root)
+                .expect("names")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec!["a.secret", "b.txt", "drafts"]
+        );
+
+        for hidden in [root.join("drafts"), file.clone()] {
+            database
+                .mark_sync_index_hidden(&hidden, timestamp_ms(5))
+                .expect("mark");
+        }
+        assert_eq!(recorded(&database, &new), None);
+        assert_eq!(recorded(&database, &file), None);
+        assert!(database.sync_index_was_hidden(&file).expect("mark"));
+        assert!(recorded(&database, &other).is_some());
+    }
+
+    #[test]
+    fn a_rekeyed_row_takes_the_record_of_its_uploads_with_its_time() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let (from, to) = (root.join("report.txt"), root.join("final.txt"));
+        seed_row(&mut database, &from, 1);
+        record_an_upload(&mut database, &from, "op-report", 5);
+        // The row at the new name goes, and so does its record.
+        seed_row(&mut database, &to, 1);
+        record_an_upload(&mut database, &to, "op-final", 7);
+
+        database.rekey_sync_index(&from, &to).expect("rekey");
+        assert_eq!(recorded(&database, &from), None);
+        assert_eq!(
+            recorded(&database, &to),
+            Some((vec!["op-report".to_string()], timestamp_ms(5)))
+        );
+
+        // A row that goes to a name with a record and comes with none
+        // takes that record away.
+        let (bare, taken) = (root.join("bare.txt"), root.join("taken.txt"));
+        seed_row(&mut database, &bare, 1);
+        record_an_upload(&mut database, &taken, "op-taken", 3);
+        database.rekey_sync_index(&bare, &taken).expect("rekey");
+        assert_eq!(recorded(&database, &taken), None);
+
+        // With no row at the old name, nothing moves.
+        let lone = root.join("lone.txt");
+        record_an_upload(&mut database, &lone, "op-lone", 3);
+        database
+            .rekey_sync_index(&lone, &root.join("elsewhere.txt"))
+            .expect("rekey");
+        assert!(recorded(&database, &lone).is_some());
+        assert_eq!(recorded(&database, &root.join("elsewhere.txt")), None);
+    }
+
+    #[test]
+    fn a_rekeyed_folder_takes_the_records_under_it_with_their_times() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let synced = root.join("photos/a.jpg");
+        seed_row(&mut database, &synced, 1);
+        record_an_upload(&mut database, &synced, "op-a", 3);
+        // A new file: a record and no row.
+        let new = root.join("photos/2026/b.jpg");
+        record_an_upload(&mut database, &new, "op-b", 4);
+        // The row that the moved row of a.jpg replaces, and its record.
+        let replaced = root.join("Archive/a.jpg");
+        seed_row(&mut database, &replaced, 1);
+        record_an_upload(&mut database, &replaced, "op-old-a", 9);
+        // A file of the new folder that no moved row replaces.
+        let kept = root.join("Archive/keep.jpg");
+        record_an_upload(&mut database, &kept, "op-keep", 6);
+        let sibling = root.join("photos2/c.jpg");
+        record_an_upload(&mut database, &sibling, "op-c", 2);
+
+        database
+            .rekey_sync_index_under(&root.join("photos"), &root.join("Archive"))
+            .expect("rekey");
+        assert_eq!(recorded(&database, &synced), None);
+        assert_eq!(recorded(&database, &new), None);
+        assert_eq!(
+            recorded(&database, &replaced),
+            Some((vec!["op-a".to_string()], timestamp_ms(3)))
+        );
+        assert_eq!(
+            recorded(&database, &root.join("Archive/2026/b.jpg")),
+            Some((vec!["op-b".to_string()], timestamp_ms(4)))
+        );
+        assert!(recorded(&database, &kept).is_some());
+        assert!(recorded(&database, &sibling).is_some(), "the other folder");
+
+        // A row that comes with no record takes the record of the row
+        // it replaces away.
+        let lone = root.join("Lone/x.jpg");
+        seed_row(&mut database, &lone, 1);
+        let target = root.join("Other/x.jpg");
+        seed_row(&mut database, &target, 1);
+        record_an_upload(&mut database, &target, "op-x", 5);
+        database
+            .rekey_sync_index_under(&root.join("Lone"), &root.join("Other"))
+            .expect("rekey");
+        assert_eq!(recorded(&database, &target), None);
     }
 
     #[test]

@@ -434,6 +434,20 @@ struct TransferPlan {
     /// For a download, the size of the remote object as the planner's
     /// probe saw it. It decides whether the download is a small one.
     remote_size: Option<u64>,
+    /// For an upload, the cloud object at its path as the planner's
+    /// probe saw it. An upload that sends no bytes records its time and
+    /// its tag, so the quick check of the next look passes.
+    seen_object: Option<SeenObject>,
+}
+
+/// A cloud object as a probe of the planner saw it.
+#[derive(Clone, Debug)]
+struct SeenObject {
+    modified_at: SystemTime,
+    op_id: Option<String>,
+    /// What the object holds, when the stat, a hash, or an index row
+    /// that still describes it says so.
+    content_hash: Option<String>,
 }
 
 enum ActiveStage {
@@ -538,6 +552,12 @@ enum PendingPlan {
         plan: TransferPlan,
         index: Option<crate::state_db::SyncIndexEntry>,
     },
+    /// `push-only` upload: waiting on the remote stat (+ conditional
+    /// hash) to learn what the cloud object holds.
+    MirrorUpload {
+        plan: TransferPlan,
+        index: Option<crate::state_db::SyncIndexEntry>,
+    },
     /// Two-way delete guard: waiting on the remote stat to decide
     /// delete vs preserve-and-download.
     Delete {
@@ -561,6 +581,14 @@ enum PendingPlan {
     DownloadUnchangedCheck {
         plan: TransferPlan,
         index: crate::state_db::SyncIndexEntry,
+    },
+    /// A download whose remote object carries a tag of an upload of
+    /// this device that no index row holds: waiting on the remote hash,
+    /// because an object that holds what that upload sent is older than
+    /// the local file, which then goes up instead.
+    DownloadOwnWriteCheck {
+        plan: TransferPlan,
+        index: Option<crate::state_db::SyncIndexEntry>,
     },
     /// Two-way remote-delete apply: stat decides whether the deletion
     /// is stale (remote recreated) before the local guard runs.
@@ -661,6 +689,22 @@ impl StagedExecutor {
                 constants::engine::PROVIDER_JOB_WORKERS_MAX,
             );
         self.jobs = crate::provider_jobs::ProviderJobPool::threaded(worker_cap, waker);
+    }
+
+    /// Keeps the uploads dispatched from now on away from the worker
+    /// threads until [`Self::release_uploads`]: the runtime holds them
+    /// until the writes of its tick, the record of each upload among
+    /// them, are saved.
+    pub fn hold_uploads(&mut self) {
+        self.jobs.hold_uploads();
+    }
+
+    pub fn release_uploads(&mut self) {
+        self.jobs.release_uploads();
+    }
+
+    pub fn discard_held_uploads(&mut self) {
+        self.jobs.discard_held_uploads();
     }
 
     pub fn snapshot(&self) -> StagedExecutorSnapshot {
@@ -1335,6 +1379,9 @@ impl StagedExecutor {
                     PendingPlan::Upload { plan, index } => {
                         continue_plan_upload(state_db, plan, index, &probe, now)
                     }
+                    PendingPlan::MirrorUpload { plan, index } => {
+                        continue_plan_mirror_upload(state_db, plan, index, &probe, now)
+                    }
                     PendingPlan::Delete { plan, index } => continue_plan_delete(
                         state_db,
                         env.sync_mode,
@@ -1353,6 +1400,9 @@ impl StagedExecutor {
                     PendingPlan::DownloadUnchangedCheck { plan, index } => {
                         continue_download_unchanged_check(state_db, plan, index, &probe, now)
                     }
+                    PendingPlan::DownloadOwnWriteCheck { plan, index } => {
+                        continue_download_own_write_check(state_db, plan, index, &probe, now)
+                    }
                     PendingPlan::ApplyRemoteDelete => {
                         continue_apply_remote_delete(env, state_db, &intent, &probe, now)
                     }
@@ -1362,14 +1412,16 @@ impl StagedExecutor {
                 };
                 // One continuation may ask for one more fact: a download
                 // hashes the remote object after the stat found a local
-                // file it may be the moved copy of, or the content it
-                // may still hold. The permit stays held across it; the
-                // check stage itself never asks again.
+                // file it may be the moved copy of, the content it may
+                // still hold, or an upload of this device it may hold.
+                // The permit stays held across it; the check stage
+                // itself never asks again.
                 if let PlanOutcome::Probe {
                     request,
                     pending:
                         pending @ (PendingPlan::DownloadMoveCheck { .. }
-                        | PendingPlan::DownloadUnchangedCheck { .. }),
+                        | PendingPlan::DownloadUnchangedCheck { .. }
+                        | PendingPlan::DownloadOwnWriteCheck { .. }),
                 } = plan_outcome
                 {
                     self.jobs.dispatch(
@@ -1398,6 +1450,12 @@ impl StagedExecutor {
 
             ActiveStage::UploadPreflight { permit, plan } => match outcome {
                 ProviderJobOutcome::Probe(probe) => {
+                    let cloud_op_id = probe
+                        .stat
+                        .as_ref()
+                        .and_then(|stat| stat.as_ref().ok())
+                        .and_then(|entry| entry.as_ref())
+                        .and_then(|entry| entry.op_id.as_deref());
                     // Whatever the local file holds now: the object
                     // may be an upload of this device that no index
                     // row records.
@@ -1408,14 +1466,23 @@ impl StagedExecutor {
                             env,
                             &plan,
                             remote_hash,
-                            probe
-                                .stat
-                                .as_ref()
-                                .and_then(|stat| stat.as_ref().ok())
-                                .and_then(|entry| entry.as_ref())
-                                .and_then(|entry| entry.op_id.as_deref()),
+                            cloud_op_id,
                         );
                     }
+                    let unrecorded_upload_of_this_install = match &probe.content_hash {
+                        Some(Ok(remote_hash)) => {
+                            state_db.sync_index(&plan.local_path).is_ok_and(|index| {
+                                holds_an_unrecorded_upload_of_this_install(
+                                    state_db,
+                                    &plan.local_path,
+                                    index.as_ref(),
+                                    cloud_op_id,
+                                    remote_hash,
+                                )
+                            })
+                        }
+                        _ => false,
+                    };
                     match probe.content_hash {
                         Some(Ok(remote_hash))
                             if Some(&remote_hash) == plan.content_hash.as_ref() =>
@@ -1446,6 +1513,25 @@ impl StagedExecutor {
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
+                        Some(Ok(remote_hash)) if unrecorded_upload_of_this_install => {
+                            // The cloud holds what an upload of this
+                            // device sent, and the daemon stopped
+                            // before it recorded the outcome. That
+                            // upload read the local file, so what the
+                            // file holds now was saved later, also
+                            // when it is the content of the last sync:
+                            // it goes over the object, guarded. Only
+                            // another writer makes a conflict.
+                            crate::logging::info(
+                                "The cloud holds an earlier upload of this device that the index did not record; the newer local save goes over it",
+                                &[("path", intent.path.display().to_string())],
+                            );
+                            let mut plan = plan;
+                            plan.precondition = RemotePrecondition::HashEquals(remote_hash);
+                            self.dispatch_upload(
+                                app, state_db, env, intent, permit, plan, now, now_inst,
+                            )
+                        }
                         Some(Ok(remote_hash)) if plan.remote_unchanged_since_sync => {
                             // The object is what this device last wrote (its
                             // tag, size, and time say so), and the index had
@@ -1453,7 +1539,9 @@ impl StagedExecutor {
                             // now is that guard.
                             let mut plan = plan;
                             plan.precondition = RemotePrecondition::HashEquals(remote_hash);
-                            self.dispatch_upload(app, env, intent, permit, plan, now_inst)
+                            self.dispatch_upload(
+                                app, state_db, env, intent, permit, plan, now, now_inst,
+                            )
                         }
                         Some(Ok(remote_hash))
                             if plan.last_synced_hash.is_some()
@@ -1486,7 +1574,9 @@ impl StagedExecutor {
                             // the change is local-only: a guarded overwrite.
                             let mut plan = plan;
                             plan.precondition = RemotePrecondition::HashEquals(remote_hash);
-                            self.dispatch_upload(app, env, intent, permit, plan, now_inst)
+                            self.dispatch_upload(
+                                app, state_db, env, intent, permit, plan, now, now_inst,
+                            )
                         }
                         Some(Ok(_)) => {
                             // Both copies moved away from the last sync (or
@@ -1503,7 +1593,9 @@ impl StagedExecutor {
                             // re-creation is caught rather than overwritten.
                             let mut plan = plan;
                             plan.precondition = RemotePrecondition::Absent;
-                            self.dispatch_upload(app, env, intent, permit, plan, now_inst)
+                            self.dispatch_upload(
+                                app, state_db, env, intent, permit, plan, now, now_inst,
+                            )
                         }
                         Some(Err(error)) => {
                             app.release_work(permit);
@@ -1635,7 +1727,7 @@ impl StagedExecutor {
                             ("error", error.message),
                         ],
                     );
-                    self.dispatch_upload(app, env, intent, permit, plan, now_inst)
+                    self.dispatch_upload(app, state_db, env, intent, permit, plan, now, now_inst)
                 }
                 ProviderJobOutcome::Move(Err(error)) => {
                     app.release_work(permit);
@@ -1702,9 +1794,8 @@ impl StagedExecutor {
                             && intent.path == respelling.new;
                         // The upload that carried the move is one of
                         // the uploads that the comparison of the
-                        // folder stands for. Planned again, the upload
-                        // of a mirror would send its file one more
-                        // time.
+                        // folder stands for. Planned again, it would
+                        // cost one more look at its cloud object.
                         let replaced_by_the_comparison = comparison_replaces_uploads
                             && matches!(
                                 intent.kind,
@@ -1902,6 +1993,12 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::TransferFailed { error, phase } => {
                     app.release_work(permit);
+                    if error.kind == vapor_shared::ProviderErrorKind::SourceChanged {
+                        // The try landed nothing, so its op-id proves
+                        // nothing. Without it, the record keeps its room
+                        // for an earlier upload of the path.
+                        forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                    }
                     if phase == TransferPhase::Step
                         && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
                         && env.sync_mode == vapor_shared::SyncMode::TwoWay
@@ -2524,24 +2621,41 @@ impl StagedExecutor {
             self.complete(state_db, &intent, report)?;
             return Ok(None);
         }
-        if let RemotePrecondition::HashEquals(expected) = &plan.precondition
-            && plan.content_hash.as_deref() == Some(expected.as_str())
+        // What the cloud holds, as the planner learned it: the guard of
+        // a two-way overwrite, or what a mirror's probe read. A two-way
+        // upload whose guard is still open compares at its preflight.
+        let the_cloud_holds = match &plan.precondition {
+            RemotePrecondition::HashEquals(expected) => Some(expected.clone()),
+            _ if env.sync_mode == vapor_shared::SyncMode::PushOnly => plan
+                .seen_object
+                .as_ref()
+                .and_then(|seen| seen.content_hash.clone()),
+            _ => None,
+        };
+        if let Some(hash) = the_cloud_holds
+            && plan.content_hash.as_deref() == Some(hash.as_str())
         {
             // The local bytes are exactly what the cloud holds (a
             // rewrite with the same content, a second event for a file
             // a move just placed): nothing to transfer. The index
             // keeps the current local mtime so the quick check stays
-            // cheap.
+            // cheap, and the time and the tag of the object as the
+            // planner saw it, so the quick check of the cloud passes
+            // too.
             app.release_work(permit);
-            let hash = expected.clone();
-            let remote_modified_at = state_db
-                .sync_index(&plan.local_path)
-                .ok()
-                .flatten()
-                .and_then(|index| index.remote_modified_at);
-            // The object was not looked at here: the row keeps the
-            // tag it has.
-            let op_id = op_id_of_an_object_left_as_it_is(state_db, &plan, None);
+            let remote_modified_at = match &plan.seen_object {
+                Some(seen) => Some(seen.modified_at),
+                None => state_db
+                    .sync_index(&plan.local_path)
+                    .ok()
+                    .flatten()
+                    .and_then(|index| index.remote_modified_at),
+            };
+            let op_id = op_id_of_an_object_left_as_it_is(
+                state_db,
+                &plan,
+                plan.seen_object.as_ref().map(|seen| seen.op_id.as_deref()),
+            );
             record_upload_index(
                 state_db,
                 &plan,
@@ -2581,7 +2695,10 @@ impl StagedExecutor {
                 .or_else(|| RemotePath::from_local(env.local_root?, &source.path))
             {
                 Some(from) => from,
-                None => return self.dispatch_upload(app, env, intent, permit, plan, now_inst),
+                None => {
+                    return self
+                        .dispatch_upload(app, state_db, env, intent, permit, plan, now, now_inst);
+                }
             };
             self.jobs.dispatch(
                 intent.id,
@@ -2630,7 +2747,7 @@ impl StagedExecutor {
                 stage_started_inst: now_inst,
             }));
         }
-        self.dispatch_upload(app, env, intent, permit, plan, now_inst)
+        self.dispatch_upload(app, state_db, env, intent, permit, plan, now, now_inst)
     }
 
     /// A copy to the trash reads and writes the whole item. Under
@@ -2710,15 +2827,35 @@ impl StagedExecutor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_upload(
         &mut self,
         app: &mut DaemonApp,
+        state_db: &mut DurableStateDb,
         env: &mut ExecutionEnv<'_>,
         intent: DurableIntentRecord,
         permit: crate::workgate::WorkPermit,
         plan: TransferPlan,
+        now: SystemTime,
         now_inst: Instant,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
+        // Only `two-way` asks whether the cloud holds an upload of this
+        // install with no recorded outcome.
+        if env.sync_mode == vapor_shared::SyncMode::TwoWay
+            && let Some(content_hash) = &plan.content_hash
+            && let Err(error) =
+                record_upload(state_db, &plan.local_path, &plan.op_id, content_hash, now)
+        {
+            // The record only helps: with none, a stop after the commit
+            // keeps both versions, and the upload goes all the same.
+            crate::logging::warning(
+                "Could not record an upload before it went out",
+                &[
+                    ("path", plan.local_path.display().to_string()),
+                    ("error", error.to_string()),
+                ],
+            );
+        }
         let request = UploadRequest {
             local_source: plan.local_path.clone(),
             remote_path: plan.remote_path.clone(),
@@ -3509,19 +3646,12 @@ fn finish_respelling(
         // and a file gets the comparison of an upload. In `two-way`
         // that comparison sends what this device changed, fetches what
         // the cloud changed, and moves no bytes for a file that both
-        // sides left as it was. The upload of a mirror compares
-        // nothing and always sends, so it runs only for a file that
-        // this device changed.
+        // sides left as it was. In `push-only` it puts back what the
+        // cloud changed and moves no bytes for a file that the cloud
+        // holds as this device does.
         let follow_up = match fs::symlink_metadata(&respelling.new) {
             Ok(metadata) if metadata.is_dir() => Some(PendingIntentKind::ReconcileSubtree),
-            Ok(metadata)
-                if metadata.is_file()
-                    && env.sync_mode.allows_local_to_remote()
-                    && (env.sync_mode == vapor_shared::SyncMode::TwoWay
-                        || state_db.sync_index(&respelling.new)?.is_none_or(|row| {
-                            !row.matches_local(metadata.len(), metadata.modified().ok())
-                        })) =>
-            {
+            Ok(metadata) if metadata.is_file() && env.sync_mode.allows_local_to_remote() => {
                 Some(PendingIntentKind::Upload)
             }
             _ => None,
@@ -3795,6 +3925,7 @@ fn plan_intent(
             state_db,
             env.move_hints,
             env.local_changes_pending,
+            env.sync_mode,
             intent,
             remote_path,
             op_id,
@@ -3835,6 +3966,7 @@ fn plan_intent(
                 hashed_local_state: None,
                 remote_op_id: None,
                 remote_size: None,
+                seen_object: None,
             };
             // Best-effort: probe the remote object's op-id so the sync
             // index records the writer's id, not this device's download
@@ -3950,6 +4082,7 @@ fn plan_delete(
     state_db: &mut DurableStateDb,
     move_hints: &mut MoveHints,
     local_changes_pending: bool,
+    sync_mode: vapor_shared::SyncMode,
     intent: &DurableIntentRecord,
     remote_path: RemotePath,
     op_id: String,
@@ -3968,6 +4101,7 @@ fn plan_delete(
         hashed_local_state: None,
         remote_op_id: None,
         remote_size: None,
+        seen_object: None,
     };
     // Every mode probes first: the stat tells a directory (which
     // expands into per-entry deletes, since no provider deletes a tree
@@ -4000,10 +4134,13 @@ fn plan_delete(
             reason: "waiting in case a queued upload is this file renamed",
         };
     }
+    // Only a two-way deletion compares the object with its row, or
+    // with the record of an upload whose outcome was never recorded: a
+    // mirror removes the object whatever it holds.
     let hash = match &index {
-        Some(index) => ProbeHash::IfDivergedFrom {
-            index_op_id: index.last_op_id.clone(),
-        },
+        _ if sync_mode != vapor_shared::SyncMode::TwoWay => ProbeHash::Never,
+        Some(index) => probe_hash_for(index),
+        None if upload_record(state_db, &intent.path).is_some() => hash_of_any_object(),
         None => ProbeHash::Never,
     };
     PlanOutcome::Probe {
@@ -4143,23 +4280,77 @@ fn continue_plan_delete(
                 && state_db
                     .sync_index_was_hidden(&plan.local_path)
                     .unwrap_or(true);
+            // A hash read that failed for now decides nothing: the
+            // object may be exactly what this device saw. The deletion
+            // asks again, and keeps its index row and its record.
+            if remote_entry.content_hash.is_none()
+                && let Some(Err(error)) = &probe.content_hash
+                && !matches!(
+                    error.kind.retry_classification(),
+                    RetryFailureKind::Permanent
+                )
+            {
+                return PlanOutcome::Fail {
+                    failure: error.kind.retry_classification(),
+                    message: format!(
+                        "cannot read the hash of the remote file before delete: {}",
+                        error.message
+                    ),
+                };
+            }
+            let remote_hash = remote_entry
+                .content_hash
+                .clone()
+                .or_else(|| probe.content_hash_ok());
+            // An upload of this device that landed while its outcome was
+            // never recorded: the object is exactly what it sent, its
+            // op-id and its hash, so the deletion is of this content.
+            let sent_by_an_unrecorded_upload = !out_of_sight
+                && remote_hash.as_deref().is_some_and(|remote_hash| {
+                    holds_an_unrecorded_upload_of_this_install(
+                        state_db,
+                        &plan.local_path,
+                        index.as_ref(),
+                        remote_entry.op_id.as_deref(),
+                        remote_hash,
+                    )
+                });
+            if sent_by_an_unrecorded_upload {
+                crate::logging::info(
+                    "Deleting a cloud file that an upload of this device sent and never recorded",
+                    &[("path", plan.local_path.display().to_string())],
+                );
+                return PlanOutcome::RemoteDelete(plan);
+            }
             let unchanged = match &index {
                 Some(_) if out_of_sight => intent.names_path,
                 Some(index) => {
                     // The op-id tag alone is not proof (an in-place write
                     // keeps it); the size-and-mtime quick check has to
                     // agree, else the hash decides.
-                    if remote_entry.op_id.as_deref() == Some(index.last_op_id.as_str())
-                        && remote_quick_check_passes(index, remote_entry)
-                    {
-                        true
-                    } else {
-                        let remote_hash = remote_entry
-                            .content_hash
-                            .clone()
-                            .or_else(|| probe.content_hash_ok());
-                        remote_hash.as_deref() == Some(index.content_hash.as_str())
-                    }
+                    is_the_recorded_object(index, remote_entry)
+                        || {
+                            let compared = known_hash(&index.content_hash).is_some()
+                                && remote_hash.as_deref() == Some(index.content_hash.as_str());
+                            if compared
+                                && index.remote_modified_at.is_none()
+                                && let Err(error) = state_db.set_sync_index_remote_state(
+                                    &plan.local_path,
+                                    remote_entry.modified_at,
+                                    remote_entry.op_id.as_deref().unwrap_or(""),
+                                )
+                            {
+                                // The comparison gives the row the time of
+                                // its object, so a retry of the deletion
+                                // need not read it again. Without it, the
+                                // retry reads it again.
+                                crate::logging::warning(
+                                    "Could not record the time of a cloud object that a deletion compared",
+                                    &[("error", error.to_string())],
+                                );
+                            }
+                            compared
+                        }
                 }
                 // No row: this device never compared the cloud object
                 // with anything, so it cannot know that the deletion
@@ -4396,9 +4587,11 @@ fn continue_plan_directory_delete(
     PlanOutcome::Noop("directory delete expanded into per-entry deletes")
 }
 
-/// Plans an upload with the two-way conflict guard: two-way mode probes
-/// the remote (continuing in [`continue_plan_upload`]); one-way modes
-/// skip the guard entirely: strict mirror overwrites by design.
+/// Plans an upload. Two-way mode probes the remote for its conflict
+/// guard (continuing in [`continue_plan_upload`]). A `push-only` mirror
+/// probes it to send only what the cloud does not hold already
+/// (continuing in [`continue_plan_mirror_upload`]), and overwrites with
+/// no guard: strict mirror overwrites by design.
 fn plan_upload(
     env: &ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -4420,10 +4613,13 @@ fn plan_upload(
         hashed_local_state: None,
         remote_op_id: None,
         remote_size: None,
+        seen_object: None,
     };
-    if env.sync_mode != vapor_shared::SyncMode::TwoWay {
-        return PlanOutcome::Upload(plan);
-    }
+    let mirror = match env.sync_mode {
+        vapor_shared::SyncMode::TwoWay => false,
+        vapor_shared::SyncMode::PushOnly => true,
+        vapor_shared::SyncMode::PullOnly => return PlanOutcome::Upload(plan),
+    };
 
     let index = match state_db.sync_index(&intent.path) {
         Ok(index) => index,
@@ -4435,22 +4631,112 @@ fn plan_upload(
         }
     };
     let hash = match &index {
-        Some(index) => ProbeHash::IfDivergedFrom {
-            index_op_id: index.last_op_id.clone(),
-        },
+        Some(index) if mirror && index.remote_modified_at.is_some() => {
+            ProbeHash::IfMirrorDivergedFrom {
+                index_op_id: index.last_op_id.clone(),
+            }
+        }
+        Some(index) => probe_hash_for(index),
+        // With no row, the mirror needs the content of any object that
+        // is there.
+        None if mirror => hash_of_any_object(),
         None => ProbeHash::Never,
     };
-    PlanOutcome::Probe {
-        request: Box::new(ProbeRequest {
-            remote_path: plan.remote_path.clone(),
-            want_stat: true,
-            hash,
-            want_subtree_listing: false,
-            stat_also: None,
-            local_hashes_if_absent: None,
-            cloud_root_identity_of: None,
-        }),
-        pending: PendingPlan::Upload { plan, index },
+    let request = Box::new(ProbeRequest {
+        remote_path: plan.remote_path.clone(),
+        want_stat: true,
+        hash,
+        want_subtree_listing: false,
+        stat_also: None,
+        local_hashes_if_absent: None,
+        cloud_root_identity_of: None,
+    });
+    let pending = if mirror {
+        PendingPlan::MirrorUpload { plan, index }
+    } else {
+        PendingPlan::Upload { plan, index }
+    };
+    PlanOutcome::Probe { request, pending }
+}
+
+/// Continuation of [`plan_upload`] for a `push-only` mirror. The upload
+/// gate compares the local hash with what the planner learned of the
+/// cloud object, and sends only when the two differ or the object's
+/// content is not known. An absent object gets the guard of a fresh
+/// create, so the gate can make the upload one move of the object of a
+/// renamed file.
+fn continue_plan_mirror_upload(
+    state_db: &mut DurableStateDb,
+    mut plan: TransferPlan,
+    index: Option<crate::state_db::SyncIndexEntry>,
+    probe: &ProbeResult,
+    now: SystemTime,
+) -> PlanOutcome {
+    let Some(stat) = probe.stat.as_ref() else {
+        return PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: "internal error: upload probe carried no remote stat".to_string(),
+        };
+    };
+    match stat {
+        Ok(None) => {
+            plan.precondition = RemotePrecondition::Absent;
+            PlanOutcome::Upload(plan)
+        }
+        Ok(Some(remote_entry))
+            if remote_entry.kind == vapor_providers::RemoteEntryKind::Directory =>
+        {
+            // A file here, a folder in the cloud. The walk that found
+            // them queued the removal of the folder next to this
+            // upload, and the upload waits for it. Asking for the walk
+            // again would make it queue both again, a loop with no
+            // pause for as long as the folder stays.
+            match state_db.queued_kinds_at(&plan.local_path) {
+                Ok(kinds) if kinds.contains(&PendingIntentKind::Delete) => PlanOutcome::Defer {
+                    delay: Duration::from_secs(constants::engine::TYPE_CLASH_WAIT_SECONDS),
+                    reason: "waiting for the mirror to remove the cloud folder under this name",
+                },
+                Ok(_) => compare_folder_of_a_type_clash(
+                    state_db,
+                    &plan.local_path,
+                    now,
+                    "the cloud holds a folder under this name; its folder is compared",
+                ),
+                Err(error) => PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the queue at a file and folder clash: {error}"),
+                },
+            }
+        }
+        Ok(Some(remote_entry)) => {
+            // The row says what the object holds only while the object
+            // is the one the row recorded: its tag, its size, and its
+            // time. A row with no remote time cannot say it. An object
+            // with no tag is the one of a row that recorded none when
+            // its size and its time agree: the probe read no hash of
+            // it, and the mirror sends when they do not agree.
+            let described_by_the_row = index
+                .as_ref()
+                .filter(|row| {
+                    remote_entry.op_id.as_deref().unwrap_or("") == row.last_op_id
+                        && row.matches_remote(remote_entry.size_bytes, remote_entry.modified_at)
+                })
+                .and_then(|row| known_hash(&row.content_hash).map(str::to_string));
+            plan.seen_object = Some(SeenObject {
+                modified_at: remote_entry.modified_at,
+                op_id: remote_entry.op_id.clone(),
+                content_hash: remote_entry
+                    .content_hash
+                    .clone()
+                    .or_else(|| probe.content_hash_ok())
+                    .or(described_by_the_row),
+            });
+            PlanOutcome::Upload(plan)
+        }
+        Err(error) => PlanOutcome::Fail {
+            failure: error.kind.retry_classification(),
+            message: format!("cannot stat remote before upload: {}", error.message),
+        },
     }
 }
 
@@ -4485,6 +4771,16 @@ fn continue_plan_upload(
             "the cloud holds a folder under this name; its folder is compared",
         );
     }
+    if let Ok(Some(remote_entry)) = stat {
+        plan.seen_object = Some(SeenObject {
+            modified_at: remote_entry.modified_at,
+            op_id: remote_entry.op_id.clone(),
+            content_hash: remote_entry
+                .content_hash
+                .clone()
+                .or_else(|| probe.content_hash_ok()),
+        });
+    }
     match stat {
         Ok(None) => {
             // Remote absent. With an index this is either a cloud
@@ -4501,10 +4797,7 @@ fn continue_plan_upload(
             PlanOutcome::Upload(plan)
         }
         Ok(Some(remote_entry)) => match index {
-            Some(index)
-                if remote_entry.op_id.as_deref() == Some(index.last_op_id.as_str())
-                    && remote_quick_check_passes(&index, remote_entry) =>
-            {
+            Some(index) if is_the_recorded_object(&index, remote_entry) => {
                 // Remote unchanged since our last sync: overwrite,
                 // guarded against the tiny window between the probe and
                 // the upload landing. The op-id alone is not proof: an
@@ -4608,10 +4901,6 @@ fn compare_folder_of_a_type_clash(
     }
 }
 
-/// The remote object still has the size and mtime the index recorded,
-/// or the index never recorded a remote mtime (a row written before the
-/// provider reported one), in which case the op-id has to carry the
-/// decision on its own as it always did.
 /// A content hash that the sync index recorded, or `None` for an empty
 /// one. An empty hash is "not known": it is never a value to compare,
 /// since no object's hash equals it and every guard built on it fails.
@@ -4619,12 +4908,41 @@ fn known_hash(hash: &str) -> Option<&str> {
     (!hash.is_empty()).then_some(hash)
 }
 
-fn remote_quick_check_passes(
+/// Whether the cloud object is the one the index row recorded: its
+/// tag, and the size and the time the row has for it. The tag alone is
+/// no proof, since a program that keeps the tag can have written since,
+/// and a row with no time of its object cannot vouch for one. The
+/// probe of such a row reads the hash ([`probe_hash_for`]), and the
+/// content decides.
+fn is_the_recorded_object(
     index: &crate::state_db::SyncIndexEntry,
     remote_entry: &vapor_providers::RemoteEntry,
 ) -> bool {
-    index.remote_modified_at.is_none()
-        || index.matches_remote(remote_entry.size_bytes, remote_entry.modified_at)
+    remote_entry.op_id.as_deref() == Some(index.last_op_id.as_str())
+        && index.matches_remote(remote_entry.size_bytes, remote_entry.modified_at)
+}
+
+/// The hash that a planner's probe reads for a path with `index`: the
+/// hash of an object whose tag is not the row's, and of any object when
+/// the row has no time of its object. A stat that carries the hash
+/// answers for it, with no request of its own.
+fn probe_hash_for(index: &crate::state_db::SyncIndexEntry) -> ProbeHash {
+    if index.remote_modified_at.is_none() {
+        hash_of_any_object()
+    } else {
+        ProbeHash::IfDivergedFrom {
+            index_op_id: index.last_op_id.clone(),
+        }
+    }
+}
+
+/// A probe that reads the hash of whatever object is at the path, when
+/// its stat carries none: no object carries an empty tag, so every
+/// object diverges from it.
+fn hash_of_any_object() -> ProbeHash {
+    ProbeHash::IfDivergedFrom {
+        index_op_id: String::new(),
+    }
 }
 
 /// Continuation of the Download planner probe: record the remote
@@ -4696,6 +5014,43 @@ fn continue_plan_download(
     }
     plan.remote_op_id = remote_entry.and_then(|entry| entry.op_id.clone());
     plan.remote_size = remote_entry.map(|entry| entry.size_bytes);
+    // An object that an upload of this install wrote, with no record of
+    // the outcome: a local file at the path was saved after that upload
+    // read it, so nothing comes down. Its hash says whether the object
+    // still holds what the upload sent.
+    if let Some(remote) = remote_entry
+        && env.sync_mode == vapor_shared::SyncMode::TwoWay
+        && let Some(index) = may_hold_an_unrecorded_upload(state_db, &plan.local_path, remote)
+    {
+        match remote.content_hash.as_deref() {
+            Some(hash)
+                if holds_an_unrecorded_upload_of_this_install(
+                    state_db,
+                    &plan.local_path,
+                    index.as_ref(),
+                    remote.op_id.as_deref(),
+                    hash,
+                ) =>
+            {
+                return send_the_local_save_instead(state_db, &plan.local_path, now);
+            }
+            Some(_) => {}
+            None => {
+                return PlanOutcome::Probe {
+                    request: Box::new(ProbeRequest {
+                        remote_path: plan.remote_path.clone(),
+                        want_stat: true,
+                        hash: ProbeHash::Always,
+                        want_subtree_listing: false,
+                        stat_also: None,
+                        local_hashes_if_absent: None,
+                        cloud_root_identity_of: None,
+                    }),
+                    pending: PendingPlan::DownloadOwnWriteCheck { plan, index },
+                };
+            }
+        }
+    }
     // An object with the size of the content last synced here, while
     // the local file is here: the object may have been touched and not
     // changed (a `touch`, a rewrite with the same bytes). Its content
@@ -4801,6 +5156,101 @@ fn continue_download_unchanged_check(
         keep_local_file_of_unchanged_remote(state_db, &plan, &index, remote, now)
     } else {
         PlanOutcome::Download(plan)
+    }
+}
+
+/// The index row, or none, of a download target whose cloud object
+/// carries the op-id of a recorded upload of this path that no row
+/// holds, while a regular file is at the target. Whether the object
+/// still holds what that upload sent is for its hash to say.
+fn may_hold_an_unrecorded_upload(
+    state_db: &DurableStateDb,
+    target: &Path,
+    remote: &vapor_providers::RemoteEntry,
+) -> Option<Option<crate::state_db::SyncIndexEntry>> {
+    let op_id = remote.op_id.as_deref()?;
+    let record = upload_record(state_db, target)?;
+    let index = state_db.sync_index(target).ok()?;
+    (record.uploads.iter().any(|(recorded, _)| recorded == op_id)
+        && index.as_ref().is_none_or(|index| index.last_op_id != op_id)
+        && fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
+        && crate::name_collision::exactly_present(target))
+    .then_some(index)
+}
+
+/// Continuation of the check for an upload of this install: the hash
+/// of the object says whether it holds what that upload sent. When it
+/// does not, the check of an untouched object follows, as the planner
+/// makes it.
+fn continue_download_own_write_check(
+    state_db: &mut DurableStateDb,
+    mut plan: TransferPlan,
+    index: Option<crate::state_db::SyncIndexEntry>,
+    probe: &ProbeResult,
+    now: SystemTime,
+) -> PlanOutcome {
+    let Some(remote) = probe
+        .stat
+        .as_ref()
+        .and_then(|stat| stat.as_ref().ok())
+        .and_then(|entry| entry.as_ref())
+    else {
+        return PlanOutcome::Download(plan);
+    };
+    plan.remote_op_id = remote.op_id.clone();
+    plan.remote_size = Some(remote.size_bytes);
+    let Some(hash) = remote
+        .content_hash
+        .clone()
+        .or_else(|| probe.content_hash_ok())
+    else {
+        return PlanOutcome::Download(plan);
+    };
+    if holds_an_unrecorded_upload_of_this_install(
+        state_db,
+        &plan.local_path,
+        index.as_ref(),
+        remote.op_id.as_deref(),
+        &hash,
+    ) {
+        return send_the_local_save_instead(state_db, &plan.local_path, now);
+    }
+    match index {
+        Some(index)
+            if remote.size_bytes == index.size_bytes
+                && known_hash(&index.content_hash) == Some(hash.as_str()) =>
+        {
+            keep_local_file_of_unchanged_remote(state_db, &plan, &index, remote, now)
+        }
+        _ => PlanOutcome::Download(plan),
+    }
+}
+
+/// The cloud object holds an upload of this device that the index did
+/// not record, and the local file was saved after it: the download
+/// ends with nothing fetched, and the upload of the local file is
+/// queued. The upload gate sends the file over the object, guarded, or
+/// records the pair when the file still holds those bytes.
+fn send_the_local_save_instead(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    now: SystemTime,
+) -> PlanOutcome {
+    match state_db.enqueue_intents_coalesced(
+        &[(local_path.to_path_buf(), PendingIntentKind::Upload, now)],
+        crate::safeguards::IntentSource::Fresh,
+    ) {
+        Ok(_) => {
+            crate::logging::info(
+                "The cloud holds an earlier upload of this device that the index did not record; the local file goes up instead of a download",
+                &[("path", local_path.display().to_string())],
+            );
+            PlanOutcome::Noop("the cloud holds an earlier upload of this device")
+        }
+        Err(error) => PlanOutcome::Fail {
+            failure: RetryFailureKind::Transient,
+            message: format!("cannot queue the upload of the local file: {error}"),
+        },
     }
 }
 
@@ -5345,6 +5795,7 @@ fn resolve_upload_conflict(
             &[("error", error.to_string())],
         );
     }
+    forget_upload_record(state_db, &intent.path);
     if let Err(error) = state_db.enqueue_intents_coalesced(
         &[(conflict_local.clone(), PendingIntentKind::Upload, now)],
         crate::safeguards::IntentSource::Fresh,
@@ -5637,6 +6088,7 @@ fn write_sync_index_entry(
             &[("error", error.to_string())],
         );
     }
+    forget_upload_record(state_db, &plan.local_path);
 }
 
 /// Records the id that the provider has for the cloud object of the
@@ -5788,6 +6240,7 @@ fn forget_deleted_path(state_db: &mut DurableStateDb, local_path: &Path) {
             &[("error", error.to_string())],
         );
     }
+    forget_upload_record(state_db, local_path);
 }
 
 /// The size and the modification time of the file at `path`; `None`
@@ -6450,15 +6903,29 @@ fn stretched_wait(delay: Duration, waits: u32) -> Duration {
 }
 
 fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: SystemTime) -> String {
+    op_id_for(
+        env.device_id,
+        env.profile_id,
+        intent.id,
+        intent.tries(),
+        now,
+    )
+}
+
+fn op_id_for(
+    device_id: &str,
+    profile_id: &str,
+    intent_id: i64,
+    tries: u32,
+    now: SystemTime,
+) -> String {
     let now_ms = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     format!(
-        "{}{}-a{}-t{now_ms}",
-        own_op_id_prefix(env.device_id, env.profile_id),
-        intent.id,
-        intent.tries()
+        "{}{intent_id}-a{tries}-t{now_ms}",
+        own_op_id_prefix(device_id, profile_id),
     )
 }
 
@@ -6466,6 +6933,116 @@ fn allocate_op_id(env: &ExecutionEnv<'_>, intent: &DurableIntentRecord, now: Sys
 /// with, and no op-id of another device or another profile does.
 pub(crate) fn own_op_id_prefix(device_id: &str, profile_id: &str) -> String {
     format!("{device_id}-{}-op", profile_tag(profile_id))
+}
+
+/// The uploads that this install sent for `local_path` and whose
+/// outcome no index row records yet; `None` when there is no record of
+/// this path.
+fn upload_record(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+) -> Option<crate::state_db::UploadRecord> {
+    state_db.upload_record(local_path).ok().flatten()
+}
+
+/// Records an upload of `local_path` before it goes out: its op-id and
+/// the content hash of what it sends. The tick that dispatches the
+/// upload writes the record, and the upload leaves once that tick is
+/// saved, so the record is on disk before the provider commits. The
+/// uploads of a path that no outcome recorded stay in the record, up
+/// to a few: a later upload that failed before its commit does not
+/// hide an earlier one that landed.
+/// A path that a record cannot hold (a line break in it, or too long)
+/// goes with no record, and a stop after its commit keeps both
+/// versions.
+fn record_upload(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    op_id: &str,
+    content_hash: &str,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let mut uploads = vec![(op_id.to_string(), content_hash.to_string())];
+    if let Some(earlier) = upload_record(state_db, local_path) {
+        // The entry has one time, the one of its last upload. Uploads
+        // recorded before the index row was written prove nothing, and
+        // the time of this upload must not give them back their weight.
+        let row_is_newer = state_db
+            .sync_index(local_path)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.updated_at > earlier.recorded_at);
+        if !row_is_newer {
+            uploads.extend(earlier.uploads);
+        }
+    }
+    state_db.set_upload_record(local_path, &uploads, now)?;
+    Ok(())
+}
+
+/// The outcome of `local_path` is in its index row now, or the row is
+/// gone: what the record of its uploads proved is known or moot.
+fn forget_upload_record(state_db: &mut DurableStateDb, local_path: &Path) {
+    if let Err(error) = state_db.forget_upload_record(local_path) {
+        // Harmless: a record older than the row of its path proves
+        // nothing.
+        crate::logging::warning(
+            "Could not remove the record of an upload",
+            &[("error", error.to_string())],
+        );
+    }
+}
+
+/// The upload `op_id` of `local_path` landed nothing: it leaves the
+/// record of the uploads of the path, and the other uploads stay.
+fn forget_upload_try(state_db: &mut DurableStateDb, local_path: &Path, op_id: &str) {
+    if let Err(error) = state_db.forget_upload_of_record(local_path, op_id) {
+        // Harmless: the op-id stays in the record, and an op-id that no
+        // object carries proves nothing.
+        crate::logging::warning(
+            "Could not remove a try that landed nothing from the record of an upload",
+            &[("error", error.to_string())],
+        );
+    }
+}
+
+/// Whether the cloud object at `local_path` holds an upload of this
+/// install that no index row recorded. This install recorded the
+/// upload before it went out: the object carries its op-id and holds
+/// the bytes that it sent. With an index row, the row holds another
+/// op-id and was not written since the record. With none, the path had
+/// no row since the record, the first upload of a new file: whatever
+/// removes or moves a row removes or moves the record of its path with
+/// it. A daemon stopped between the commit of that upload and the
+/// record of its outcome. Every save of the local file after that
+/// upload is newer than what the cloud holds, since the upload read
+/// the file.
+///
+/// A tag of another device, another install, or another path, content
+/// that a program which keeps the tag wrote later, an older object that
+/// came back with its old tag, and an upload with no record are none
+/// of this.
+fn holds_an_unrecorded_upload_of_this_install(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    cloud_op_id: Option<&str>,
+    cloud_hash: &str,
+) -> bool {
+    let Some(cloud_op_id) = cloud_op_id else {
+        return false;
+    };
+    if index.is_some_and(|index| index.last_op_id == cloud_op_id) {
+        return false;
+    }
+    let Some(record) = upload_record(state_db, local_path) else {
+        return false;
+    };
+    index.is_none_or(|index| record.recorded_at >= index.updated_at)
+        && record
+            .uploads
+            .iter()
+            .any(|(op_id, hash)| op_id == cloud_op_id && hash == cloud_hash)
 }
 
 /// A profile id as it goes into an op-id: short and of a fixed length,
@@ -6638,6 +7215,8 @@ mod tests {
         local_changes_pending: bool,
         /// The trash of the profile, for the tests that have one.
         trash: Option<Arc<crate::trash::LocalTrash>>,
+        device_id: &'static str,
+        profile_id: &'static str,
     }
 
     impl Fixture {
@@ -6676,6 +7255,8 @@ mod tests {
                 clock,
                 local_changes_pending: false,
                 trash: None,
+                device_id: "testdev",
+                profile_id: "default",
             }
         }
 
@@ -6731,8 +7312,8 @@ mod tests {
                     local_root: Some(&self.local_root),
                     cloud_root: self.cloud_root_text.as_deref(),
                     sync_mode: self.sync_mode,
-                    device_id: "testdev",
-                    profile_id: "default",
+                    device_id: self.device_id,
+                    profile_id: self.profile_id,
                     hash_algorithm,
                     bandwidth: &self.bandwidth,
                     move_hints: &mut MoveHints::default(),
@@ -6819,8 +7400,8 @@ mod tests {
                     local_root: Some(&self.local_root),
                     cloud_root: self.cloud_root_text.as_deref(),
                     sync_mode: self.sync_mode,
-                    device_id: "testdev",
-                    profile_id: "default",
+                    device_id: self.device_id,
+                    profile_id: self.profile_id,
                     hash_algorithm,
                     bandwidth: &self.bandwidth,
                     move_hints: &mut MoveHints::default(),
@@ -8171,6 +8752,124 @@ mod tests {
         assert_eq!(queued[0].kind, PendingIntentKind::Download);
     }
 
+    /// A synced `doc.txt` whose cloud object holds `in_the_cloud` and
+    /// carries the tag of the row, and whose row has no time of its
+    /// object: a row written before the provider reported one.
+    fn fixture_with_a_row_with_no_time(in_the_cloud: &[u8]) -> (Fixture, PathBuf, PathBuf) {
+        let mut fixture = Fixture::new();
+        let local_file = fixture.local_root.join("doc.txt");
+        let cloud_file = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&cloud_file, in_the_cloud).expect("the object");
+        fixture
+            .tags
+            .write_op_id(&cloud_file, "op-ours")
+            .expect("the tag of the row");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local_file,
+                &hash_hex_of_bytes(b"last synced"),
+                11,
+                None,
+                None,
+                "op-ours",
+                timestamp_ms(0),
+            )
+            .expect("seed sync index");
+        (fixture, local_file, cloud_file)
+    }
+
+    #[test]
+    fn a_deletion_compares_the_content_of_an_object_whose_row_has_no_time() {
+        // A program that keeps the tag wrote the object in place, and
+        // the user removed the file on this device. The row has no time
+        // of its object, so the tag is all that says the object did not
+        // change: the content decides, and the edit stays.
+        let (mut fixture, local_file, cloud_file) = fixture_with_a_row_with_no_time(b"cloud  edit");
+        run_intent(&mut fixture, &local_file, PendingIntentKind::Delete);
+        assert_eq!(
+            std::fs::read(&cloud_file).expect("remote bytes"),
+            b"cloud  edit",
+            "an edit that kept the tag is not deleted unseen"
+        );
+        let queued = fixture.state_db.list_queue_intents(4).expect("queue");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, PendingIntentKind::Download);
+
+        // The object that the row describes is deleted, after the
+        // comparison of its content.
+        let (mut fixture, local_file, cloud_file) = fixture_with_a_row_with_no_time(b"last synced");
+        run_intent(&mut fixture, &local_file, PendingIntentKind::Delete);
+        assert!(
+            !cloud_file.exists(),
+            "the deletion of the synced content goes on"
+        );
+    }
+
+    #[test]
+    fn a_deletion_that_compared_an_object_gives_its_row_the_time_of_the_object() {
+        // A row with no time of its object: the deletion reads the hash
+        // of the object and records the time it saw, so a try that
+        // comes after a failed one needs no second read.
+        let (mut fixture, noted, local) =
+            fixture_with_the_same_content_on_both_sides(Some("op-ours"));
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                &hash_hex_of_bytes(b"our edit"),
+                8,
+                None,
+                None,
+                "op-ours",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+        std::fs::remove_file(&local).expect("the user removes the file");
+        noted
+            .deletions_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        assert_eq!(fixture.run_to_quiescence(32).retried, 1);
+
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert!(row.matches_remote(8, time_of_the_object(&fixture, "doc.txt")));
+    }
+
+    #[test]
+    fn an_upload_over_an_object_whose_row_has_neither_hash_nor_time_keeps_both() {
+        // The tag is the one thing that says the object is what this
+        // device last synced, and the tag alone is no proof: the local
+        // edit and the content of the cloud are both kept.
+        let (mut fixture, local_file, cloud_file) = fixture_with_a_row_with_no_time(b"cloud  edit");
+        fixture
+            .state_db
+            .set_sync_index(&local_file, "", 11, None, None, "op-ours", timestamp_ms(0))
+            .expect("a row with no hash");
+        std::fs::write(&local_file, b"a local edit").expect("local edit");
+
+        run_intent(&mut fixture, &local_file, PendingIntentKind::Upload);
+
+        assert_eq!(
+            std::fs::read(&cloud_file).expect("remote bytes"),
+            b"cloud  edit"
+        );
+        let copies = fixture.conflict_copies_of("doc");
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(&copies[0]).expect("copy"), b"a local edit");
+    }
+
     #[test]
     fn upload_with_a_tag_preserving_in_place_remote_edit_is_not_a_blind_overwrite() {
         // The remote still carries our op-id tag (an in-place write on
@@ -8240,9 +8939,23 @@ mod tests {
         vapor_providers::tags::OpIdTagStore::new(caps)
             .write_op_id(&cloud_file, "op-ours")
             .expect("tag the remote like our own upload did");
+        // The upload recorded the time of its object, as every upload
+        // does: with no hash, the tag and the time are what say that the
+        // object is the one it wrote.
+        let object_time = std::fs::metadata(&cloud_file)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
         fixture
             .state_db
-            .set_sync_index(&local_file, "", 13, None, None, "op-ours", timestamp_ms(0))
+            .set_sync_index(
+                &local_file,
+                "",
+                13,
+                None,
+                Some(object_time),
+                "op-ours",
+                timestamp_ms(0),
+            )
             .expect("seed a sync index row with no hash");
         std::fs::write(&local_file, b"the second version").expect("local edit");
 
@@ -9289,6 +10002,7 @@ mod tests {
             hashed_local_state: None,
             remote_op_id: None,
             remote_size: None,
+            seen_object: None,
         };
         let mut env = ExecutionEnv {
             local_root: Some(&fixture.local_root),
@@ -9338,7 +10052,54 @@ mod tests {
     struct Noted {
         writes: Arc<std::sync::Mutex<Vec<[String; 4]>>>,
         uploads: Arc<std::sync::atomic::AtomicUsize>,
+        /// How many times the engine asked for the hash of an object.
+        hash_requests: Arc<std::sync::atomic::AtomicUsize>,
+        /// A stat that carries the hash of the object, as a listing of
+        /// Google Drive does.
+        hashes_in_stat: Arc<std::sync::atomic::AtomicBool>,
+        /// Bytes that another program writes into the cloud object in
+        /// place, keeping its tag, just before the next upload starts.
+        written_before_the_next_upload: Arc<std::sync::Mutex<Option<InPlaceWrite>>>,
+        /// The next upload lands, and its answer is lost: what a daemon
+        /// that stops between the commit and its record leaves.
+        answer_of_the_next_upload_lost: Arc<std::sync::atomic::AtomicBool>,
+        /// Every deletion fails, as when the cloud does not answer.
+        deletions_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// Every read of a hash fails, as when the cloud does not answer.
+        hash_reads_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// The next uploads land nothing, as when a program writes their
+        /// file while it is read.
+        source_changes_left: Arc<std::sync::atomic::AtomicUsize>,
     }
+
+    /// An upload that lands and whose answer does not come.
+    struct LostAnswer(Box<dyn vapor_providers::TransferSession>);
+
+    impl vapor_providers::TransferSession for LostAnswer {
+        fn step(
+            &mut self,
+            max_bytes: u64,
+        ) -> Result<vapor_providers::TransferStep, vapor_providers::ProviderError> {
+            match self.0.step(max_bytes)? {
+                vapor_providers::TransferStep::Completed(_) => Err(
+                    vapor_providers::ProviderError::transient("the answer of the commit was lost"),
+                ),
+                step => Ok(step),
+            }
+        }
+        fn step_bytes(&self) -> u64 {
+            self.0.step_bytes()
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            self.0.remaining_bytes()
+        }
+        fn abort(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// The cloud object that another program writes, and its bytes.
+    type InPlaceWrite = (PathBuf, Vec<u8>);
 
     impl Noted {
         fn writes(&self) -> Vec<[String; 4]> {
@@ -9347,6 +10108,10 @@ mod tests {
 
         fn uploads(&self) -> usize {
             self.uploads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn hash_requests(&self) -> usize {
+            self.hash_requests.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -9376,12 +10141,35 @@ mod tests {
             &self,
             path: &RemotePath,
         ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
-            self.inner.stat(path)
+            let mut entry = self.inner.stat(path)?;
+            if self
+                .noted
+                .hashes_in_stat
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(entry) = entry
+                    .as_mut()
+                    .filter(|entry| entry.kind == vapor_providers::RemoteEntryKind::File)
+            {
+                entry.content_hash = Some(self.inner.content_hash(path)?);
+            }
+            Ok(entry)
         }
         fn content_hash(
             &self,
             path: &RemotePath,
         ) -> Result<String, vapor_providers::ProviderError> {
+            self.noted
+                .hash_requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .noted
+                .hash_reads_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the cloud did not answer",
+                ));
+            }
             self.inner.content_hash(path)
         }
         fn begin_upload(
@@ -9392,7 +10180,45 @@ mod tests {
             self.noted
                 .uploads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.begin_upload(request)
+            if self
+                .noted
+                .source_changes_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err(vapor_providers::ProviderError::new(
+                    vapor_shared::ProviderErrorKind::SourceChanged,
+                    "the file changed while it was read",
+                ));
+            }
+            if let Some((object, bytes)) = self
+                .noted
+                .written_before_the_next_upload
+                .lock()
+                .expect("noted")
+                .take()
+            {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&object)
+                    .and_then(|mut file| file.write_all(&bytes))
+                    .expect("the write of the other program");
+            }
+            let session = self.inner.begin_upload(request)?;
+            if self
+                .noted
+                .answer_of_the_next_upload_lost
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Box::new(LostAnswer(session)));
+            }
+            Ok(session)
         }
         fn begin_download(
             &self,
@@ -9406,6 +10232,15 @@ mod tests {
             path: &RemotePath,
             op_id: &str,
         ) -> Result<(), vapor_providers::ProviderError> {
+            if self
+                .noted
+                .deletions_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the cloud did not answer",
+                ));
+            }
             self.inner.delete(path, op_id)
         }
         fn poll_changes(
@@ -9573,10 +10408,12 @@ mod tests {
 
     #[test]
     fn its_own_unrecorded_write_is_told_when_the_local_file_changed_again() {
-        // The user saved the file once more while no daemon ran. The
-        // two sides differ, so both are kept, and the write that
-        // landed still gets its check: what it replaced unseen is on
-        // no device.
+        // The user saved the file once more while no daemon ran, and no
+        // record says that this install sent the write that landed (a
+        // kill before the tick of its dispatch was saved, an upload of
+        // an older build). The two sides differ, so both are kept, and
+        // the write that landed still gets its check: what it replaced
+        // unseen is on no device.
         for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
             let (mut fixture, noted, local) =
                 fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
@@ -9715,6 +10552,1039 @@ mod tests {
         assert_eq!(
             indexed_hash(&fixture, &local),
             hash_hex_of_bytes(b"our edit")
+        );
+    }
+
+    /// Writes the record of an upload of `path` that sent `body` with
+    /// the tag `op_id`, as the tick that dispatched it does.
+    fn record_the_upload(
+        fixture: &mut Fixture,
+        path: &Path,
+        op_id: &str,
+        body: &[u8],
+        at: SystemTime,
+    ) {
+        record_upload(
+            &mut fixture.state_db,
+            path,
+            op_id,
+            &hash_hex_of_bytes(body),
+            at,
+        )
+        .expect("record the upload");
+    }
+
+    /// The state after such a stop: the cloud holds the upload of "our
+    /// edit" with the tag [`lost_op_id`], the record of that upload is
+    /// there, the index still holds "base", and the local file was
+    /// saved again with `local`.
+    fn fixture_after_an_unrecorded_upload(local: &[u8]) -> (Fixture, Noted, PathBuf) {
+        let (mut fixture, noted, path) =
+            fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+        seed_synced_index(&mut fixture, &path, b"base");
+        record_the_upload(
+            &mut fixture,
+            &path,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        std::fs::write(&path, local).expect("the later save");
+        (fixture, noted, path)
+    }
+
+    /// Runs `kind` for `path`, and then each intent that it queued,
+    /// until the queue is empty.
+    fn run_intent_and_what_it_queued(fixture: &mut Fixture, path: &Path, kind: PendingIntentKind) {
+        run_intent(fixture, path, kind);
+        for _ in 0..8 {
+            let Some(next) = fixture
+                .state_db
+                .lease_next_ready(fixture_now())
+                .expect("lease")
+            else {
+                return;
+            };
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, next, timestamp_ms(0)),
+                StartDecision::Started
+            );
+            fixture.run_to_quiescence(16);
+        }
+        panic!("the intents did not come to an end");
+    }
+
+    /// The versions of `doc.txt` on the device: the file and its copies.
+    fn versions_on_the_device(fixture: &Fixture, local: &Path) -> Vec<Vec<u8>> {
+        let mut versions: Vec<Vec<u8>> = fixture
+            .conflict_copies_of("doc")
+            .iter()
+            .filter_map(|copy| std::fs::read(copy).ok())
+            .collect();
+        versions.extend(std::fs::read(local).ok());
+        versions.sort();
+        versions
+    }
+
+    #[test]
+    fn a_save_after_an_unrecorded_upload_of_this_install_goes_over_it_with_no_copy() {
+        // The save came while no daemon ran (the scan of the start
+        // queues an upload), or in the seconds after the start (the
+        // feed reports the write that landed, and a download is
+        // queued). On a provider whose stat has no hash the download
+        // reads one; on one whose stat has it, it reads nothing.
+        for hashes_in_stat in [false, true] {
+            for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+                let (mut fixture, noted, local) =
+                    fixture_after_an_unrecorded_upload(b"a later edit");
+                noted
+                    .hashes_in_stat
+                    .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+
+                run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+                let case = format!("{kind:?}, hashes in the stat: {hashes_in_stat}");
+                assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+                assert_eq!(std::fs::read(&local).expect("the file"), b"a later edit");
+                assert_eq!(
+                    std::fs::read(fixture.cloud_root.join("doc.txt")).expect("the object"),
+                    b"a later edit",
+                    "{case}: the newest save holds the name in the cloud"
+                );
+                assert_eq!(noted.uploads(), 1, "{case}");
+                assert_eq!(
+                    noted.writes(),
+                    the_lost_write(),
+                    "{case}: the write that landed still gets its check"
+                );
+                assert_eq!(
+                    indexed_hash(&fixture, &local),
+                    hash_hex_of_bytes(b"a later edit")
+                );
+                let tag = fixture
+                    .tags
+                    .read_op_id(&fixture.cloud_root.join("doc.txt"))
+                    .expect("a tag");
+                assert_eq!(indexed_op_id(&fixture, &local), tag);
+                assert!(
+                    upload_record(&fixture.state_db, &local).is_none(),
+                    "{case}: the outcome is recorded, and the record of the uploads goes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_goes_over_an_unrecorded_upload_after_more_tries_that_landed_nothing_than_a_record_holds()
+     {
+        // An upload landed and its outcome was lost. The next save is
+        // read while a program still writes it, more times than a record
+        // holds uploads, and each of those tries lands nothing. The
+        // record still proves the upload that landed, and the save goes
+        // over it with no copy.
+        let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"a later edit");
+        let tries = constants::state::UPLOAD_RECORDS_PER_PATH + 1;
+        noted
+            .source_changes_left
+            .store(tries, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        let mut at = fixture_now();
+        for _ in 0..=tries {
+            let Some(due) = upload_rows(&fixture, &local)
+                .first()
+                .map(|row| row.available_at)
+            else {
+                break;
+            };
+            at = at.max(due);
+            run_due_intent_at(&mut fixture, at);
+        }
+
+        assert!(
+            fixture.conflict_copies_of("doc").is_empty(),
+            "{:?}",
+            fixture.conflict_copies_of("doc")
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("the object"),
+            b"a later edit"
+        );
+        assert_eq!(noted.uploads(), tries + 1);
+        assert!(upload_rows(&fixture, &local).is_empty());
+        assert!(
+            upload_record(&fixture.state_db, &local).is_none(),
+            "the outcome is recorded, and the record of the uploads goes"
+        );
+    }
+
+    #[test]
+    fn the_lost_first_upload_of_a_new_file_is_proved_and_the_next_save_goes_over_it() {
+        // A new file: no index row. Its first upload lands and its
+        // answer never comes. The record of the dispatch is the proof,
+        // and the next save goes over the write that landed, with no
+        // copy, whether an upload or a download looks first.
+        for hashes_in_stat in [false, true] {
+            for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+                let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+                noted
+                    .hashes_in_stat
+                    .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+                let object = fixture.cloud_root.join("doc.txt");
+                std::fs::remove_file(&object).expect("a new file");
+                noted
+                    .answer_of_the_next_upload_lost
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0));
+                let report = fixture.run_to_quiescence(16);
+                assert_eq!((report.completed, report.retried), (0, 1));
+                assert_eq!(std::fs::read(&object).expect("landed"), b"our edit");
+                assert!(fixture.state_db.sync_index(&local).expect("read").is_none());
+                let retried = fixture
+                    .state_db
+                    .lease_next_ready(fixture_now() + Duration::from_secs(3_600))
+                    .expect("lease")
+                    .expect("the retried upload");
+                fixture
+                    .state_db
+                    .complete_leased(retried.id)
+                    .expect("a new start");
+
+                std::fs::write(&local, b"a later edit").expect("the later save");
+                run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+                let case = format!("{kind:?}, hashes in the stat: {hashes_in_stat}");
+                assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+                assert_eq!(
+                    std::fs::read(&object).expect("the object"),
+                    b"a later edit",
+                    "{case}"
+                );
+                assert_eq!(noted.uploads(), 2, "{case}");
+                assert!(noted.writes().is_empty(), "{case}: no row, no base");
+                assert_eq!(
+                    indexed_hash(&fixture, &local),
+                    hash_hex_of_bytes(b"a later edit")
+                );
+                assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrecorded_upload_in_a_folder_renamed_before_the_next_start_is_proved_at_its_new_path() {
+        // The upload of photos/doc.txt landed with no recorded outcome.
+        // Before the next start the folder got another name, here and
+        // in the cloud, and its rows moved with it. The record moved
+        // too, so the save of the file at its new path goes over the
+        // write that landed, with no copy.
+        let (mut fixture, noted, root_file) =
+            fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+        std::fs::remove_file(&root_file).expect("local");
+        std::fs::remove_file(fixture.cloud_root.join("doc.txt")).expect("remote");
+        let (old, new) = (
+            fixture.local_root.join("photos/doc.txt"),
+            fixture.local_root.join("Archive/doc.txt"),
+        );
+        seed_synced_index(&mut fixture, &old, b"base");
+        record_the_upload(
+            &mut fixture,
+            &old,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        std::fs::create_dir_all(new.parent().expect("folder")).expect("local folder");
+        std::fs::write(&new, b"a later edit").expect("the later save");
+        let object = fixture.cloud_root.join("Archive/doc.txt");
+        std::fs::create_dir_all(object.parent().expect("folder")).expect("cloud folder");
+        std::fs::write(&object, b"our edit").expect("the write that landed");
+        fixture
+            .tags
+            .write_op_id(&object, &lost_op_id())
+            .expect("its tag");
+        fixture
+            .state_db
+            .rekey_sync_index_under(
+                &fixture.local_root.join("photos"),
+                &fixture.local_root.join("Archive"),
+            )
+            .expect("the rows move");
+
+        run_intent_and_what_it_queued(&mut fixture, &new, PendingIntentKind::Upload);
+
+        assert!(fixture.conflict_copies_of("doc").is_empty());
+        assert_eq!(std::fs::read(&object).expect("the object"), b"a later edit");
+        assert_eq!(noted.uploads(), 1);
+        assert!(upload_record(&fixture.state_db, &new).is_none());
+    }
+
+    #[test]
+    fn the_old_content_put_back_after_an_unrecorded_upload_goes_up_and_nothing_comes_down() {
+        // After the upload of "our edit" landed, the user put the content
+        // of the last sync back. That save is the newest one.
+        for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+            let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"base");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{kind:?}");
+            assert_eq!(
+                std::fs::read(&local).expect("the file"),
+                b"base",
+                "{kind:?}: nothing came down"
+            );
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join("doc.txt")).expect("the object"),
+                b"base",
+                "{kind:?}"
+            );
+            assert_eq!(noted.uploads(), 1, "{kind:?}");
+        }
+    }
+
+    /// How the object that a second writer left came to be.
+    #[derive(Clone, Copy, Debug)]
+    enum SecondWriter {
+        /// Another device wrote after the upload of this one: its tag
+        /// replaced the tag of this device.
+        AnotherDevice,
+        /// A program that keeps the tag wrote other bytes.
+        AProgramThatKeepsTheTag,
+        /// No record says that this install sent the upload: a kill
+        /// before the tick of its dispatch was saved, an older build.
+        NoRecord,
+        /// Neither an index row nor a record: a state database that was
+        /// set aside.
+        NoIndexRow,
+        /// A program moved the object of another file of this install
+        /// here, and its tag came with it.
+        AnotherPath,
+        /// An older object came back with its tag (a restore), after the
+        /// index row recorded a later sync.
+        AnOlderObjectCameBack,
+    }
+
+    #[test]
+    fn a_second_writer_after_an_unrecorded_upload_keeps_both_versions() {
+        let their_tag = format!("{}9-a0-t1", own_op_id_prefix("otherdev", "default"));
+        for writer in [
+            SecondWriter::AnotherDevice,
+            SecondWriter::AProgramThatKeepsTheTag,
+            SecondWriter::NoRecord,
+            SecondWriter::NoIndexRow,
+            SecondWriter::AnotherPath,
+            SecondWriter::AnOlderObjectCameBack,
+        ] {
+            for hashes_in_stat in [false, true] {
+                for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+                    let in_the_cloud: &[u8] = match writer {
+                        SecondWriter::AnotherDevice | SecondWriter::AProgramThatKeepsTheTag => {
+                            b"their edit"
+                        }
+                        _ => b"our edit",
+                    };
+                    let tag = match writer {
+                        SecondWriter::AnotherDevice => their_tag.clone(),
+                        _ => lost_op_id(),
+                    };
+                    let (mut fixture, noted, local) =
+                        fixture_with_the_same_content_on_both_sides(Some(&tag));
+                    noted
+                        .hashes_in_stat
+                        .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+                    let object = fixture.cloud_root.join("doc.txt");
+                    std::fs::write(&object, in_the_cloud).expect("the cloud content");
+                    let row_written_at = match writer {
+                        SecondWriter::AnOlderObjectCameBack => timestamp_ms(10),
+                        _ => timestamp_ms(0),
+                    };
+                    if !matches!(writer, SecondWriter::NoIndexRow) {
+                        fixture
+                            .state_db
+                            .set_sync_index(
+                                &local,
+                                &hash_hex_of_bytes(b"base"),
+                                4,
+                                None,
+                                None,
+                                "op-mine",
+                                row_written_at,
+                            )
+                            .expect("seed index");
+                    }
+                    match writer {
+                        SecondWriter::NoRecord | SecondWriter::NoIndexRow => {}
+                        SecondWriter::AnotherPath => record_the_upload(
+                            &mut fixture,
+                            &local.with_file_name("other.txt"),
+                            &lost_op_id(),
+                            b"our edit",
+                            timestamp_ms(1),
+                        ),
+                        _ => record_the_upload(
+                            &mut fixture,
+                            &local,
+                            &lost_op_id(),
+                            b"our edit",
+                            timestamp_ms(1),
+                        ),
+                    }
+                    std::fs::write(&local, b"a later edit").expect("the later save");
+
+                    run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+                    let case =
+                        format!("{writer:?}, {kind:?}, hashes in the stat: {hashes_in_stat}");
+                    let mut both = vec![b"a later edit".to_vec(), in_the_cloud.to_vec()];
+                    both.sort();
+                    assert_eq!(
+                        versions_on_the_device(&fixture, &local),
+                        both,
+                        "{case}: both versions are kept"
+                    );
+                    assert_eq!(
+                        std::fs::read(&object).expect("the object"),
+                        in_the_cloud,
+                        "{case}: what the cloud holds is not replaced"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_that_landed_without_its_content_proves_nothing() {
+        // A provider wrote the tag of an upload in a step of its own and
+        // stopped before the content: the object carries the recorded
+        // op-id and still holds the content of the last sync. It is no
+        // upload of this install, and no other writer either: the save
+        // goes up over it, guarded by its hash, with no copy.
+        for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+            let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"a later edit");
+            std::fs::write(fixture.cloud_root.join("doc.txt"), b"base").expect("old content");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{kind:?}");
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join("doc.txt")).expect("the object"),
+                b"a later edit",
+                "{kind:?}"
+            );
+            assert!(noted.writes().is_empty(), "{kind:?}: nothing was replaced");
+        }
+    }
+
+    #[test]
+    fn a_deletion_after_an_unrecorded_upload_of_this_install_reaches_the_cloud() {
+        // A save went up, the daemon stopped before it stored the
+        // outcome, and the user deleted the file. The object holds what
+        // the record says that upload sent: the deletion is of this
+        // content, and goes to the cloud as every deletion does. With
+        // no index row, the save was the first one of the file.
+        for with_a_row in [true, false] {
+            let (mut fixture, _noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+            if with_a_row {
+                seed_synced_index(&mut fixture, &local, b"base");
+            }
+            record_the_upload(
+                &mut fixture,
+                &local,
+                &lost_op_id(),
+                b"our edit",
+                timestamp_ms(1),
+            );
+            std::fs::remove_file(&local).expect("the user deletes the file");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Delete);
+
+            let case = format!("an index row: {with_a_row}");
+            assert!(!local.exists(), "{case}: the file stays deleted");
+            assert!(
+                !fixture.cloud_root.join("doc.txt").exists(),
+                "{case}: the deletion reaches the cloud"
+            );
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index(&local)
+                    .expect("index")
+                    .is_none(),
+                "{case}"
+            );
+            assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_hash_that_cannot_be_read_now_keeps_a_deletion_waiting() {
+        // The hash of the object says whether the deletion is of the
+        // content that this device saw. A read that fails for now says
+        // nothing: the deletion tries again, nothing comes down, and
+        // the index row and the record of the upload stay.
+        let (mut fixture, noted, local) =
+            fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+        seed_synced_index(&mut fixture, &local, b"base");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        std::fs::remove_file(&local).expect("the user deletes the file");
+        noted
+            .hash_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        assert_eq!(fixture.run_to_quiescence(32).retried, 1);
+        assert!(fixture.cloud_root.join("doc.txt").exists());
+        assert!(!local.exists(), "nothing comes down");
+        assert!(
+            fixture
+                .state_db
+                .sync_index(&local)
+                .expect("index")
+                .is_some()
+        );
+        assert!(upload_record(&fixture.state_db, &local).is_some());
+    }
+
+    #[test]
+    fn a_deletion_keeps_a_cloud_file_that_is_not_what_an_unrecorded_upload_sent() {
+        let their_tag = format!("{}9-a0-t1", own_op_id_prefix("otherdev", "default"));
+        for writer in [
+            SecondWriter::AnotherDevice,
+            SecondWriter::AProgramThatKeepsTheTag,
+            SecondWriter::NoRecord,
+            SecondWriter::AnotherPath,
+            SecondWriter::AnOlderObjectCameBack,
+        ] {
+            for with_a_row in [true, false] {
+                if matches!(writer, SecondWriter::AnOlderObjectCameBack) && !with_a_row {
+                    continue;
+                }
+                let in_the_cloud: &[u8] = match writer {
+                    SecondWriter::AnotherDevice | SecondWriter::AProgramThatKeepsTheTag => {
+                        b"their edit"
+                    }
+                    _ => b"our edit",
+                };
+                let tag = match writer {
+                    SecondWriter::AnotherDevice => their_tag.clone(),
+                    _ => lost_op_id(),
+                };
+                let (mut fixture, _noted, local) =
+                    fixture_with_the_same_content_on_both_sides(Some(&tag));
+                let object = fixture.cloud_root.join("doc.txt");
+                std::fs::write(&object, in_the_cloud).expect("the cloud content");
+                if with_a_row {
+                    let row_written_at = match writer {
+                        SecondWriter::AnOlderObjectCameBack => timestamp_ms(10),
+                        _ => timestamp_ms(0),
+                    };
+                    fixture
+                        .state_db
+                        .set_sync_index(
+                            &local,
+                            &hash_hex_of_bytes(b"base"),
+                            4,
+                            None,
+                            None,
+                            "op-mine",
+                            row_written_at,
+                        )
+                        .expect("seed index");
+                }
+                match writer {
+                    SecondWriter::NoRecord => {}
+                    SecondWriter::AnotherPath => record_the_upload(
+                        &mut fixture,
+                        &local.with_file_name("other.txt"),
+                        &lost_op_id(),
+                        b"our edit",
+                        timestamp_ms(1),
+                    ),
+                    _ => record_the_upload(
+                        &mut fixture,
+                        &local,
+                        &lost_op_id(),
+                        b"our edit",
+                        timestamp_ms(1),
+                    ),
+                }
+                std::fs::remove_file(&local).expect("the user deletes the file");
+
+                run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Delete);
+
+                let case = format!("{writer:?}, an index row: {with_a_row}");
+                assert_eq!(
+                    std::fs::read(&object).expect("the object"),
+                    in_the_cloud,
+                    "{case}: the cloud file stays"
+                );
+                assert_eq!(
+                    std::fs::read(&local).expect("the file"),
+                    in_the_cloud,
+                    "{case}: and comes back to the device"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uploads_recorded_before_the_row_do_not_come_back_with_a_later_upload() {
+        // A row written after the record (a rename moved it here, a
+        // removal of the record failed) makes the uploads of the record
+        // stale. The next upload of the path keeps only itself, so its
+        // time is no new time for the stale ones.
+        let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                &hash_hex_of_bytes(b"base"),
+                4,
+                None,
+                None,
+                "op-mine",
+                timestamp_ms(5),
+            )
+            .expect("a row written after the record");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            "op-later",
+            b"a later edit",
+            timestamp_ms(6),
+        );
+
+        let uploads = upload_record(&fixture.state_db, &local)
+            .expect("a record")
+            .uploads;
+        assert_eq!(
+            uploads,
+            vec![("op-later".to_string(), hash_hex_of_bytes(b"a later edit"))]
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert!(
+            !holds_an_unrecorded_upload_of_this_install(
+                &fixture.state_db,
+                &local,
+                Some(&row),
+                Some(&lost_op_id()),
+                &hash_hex_of_bytes(b"our edit"),
+            ),
+            "the object of the stale upload proves nothing"
+        );
+    }
+
+    #[test]
+    fn a_profile_that_takes_another_folder_forgets_the_records_of_its_uploads() {
+        let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"lost",
+            timestamp_ms(1),
+        );
+        fixture.state_db.forget_the_sync_index().expect("forget");
+        assert!(upload_record(&fixture.state_db, &local).is_none());
+    }
+
+    #[test]
+    fn a_path_with_a_line_break_gets_no_record() {
+        let (mut fixture, _noted, _local) = fixture_with_the_same_content_on_both_sides(None);
+        let path = fixture.local_root.join("two\nlines.txt");
+        record_the_upload(
+            &mut fixture,
+            &path,
+            &lost_op_id(),
+            b"bytes",
+            timestamp_ms(1),
+        );
+        assert!(upload_record(&fixture.state_db, &path).is_none());
+        assert_eq!(
+            fixture
+                .state_db
+                .count_states_with_prefix(constants::state::UPLOAD_RECORD_KEY_PREFIX)
+                .expect("count"),
+            0,
+            "no entry is written for it"
+        );
+    }
+
+    #[test]
+    fn a_writer_between_the_check_and_the_overwrite_is_not_replaced() {
+        // The planner found the upload of this install in the cloud.
+        // Another program writes the object in place, keeping its tag,
+        // just before the newer save goes over it: the guard catches
+        // it, and both versions are kept.
+        let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"a later edit");
+        let object = fixture.cloud_root.join("doc.txt");
+        *noted.written_before_the_next_upload.lock().expect("noted") =
+            Some((object.clone(), b"their late edit".to_vec()));
+
+        run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(
+            noted.uploads(),
+            2,
+            "the overwrite, and the upload of the copy"
+        );
+        let mut both = vec![b"a later edit".to_vec(), b"their late edit".to_vec()];
+        both.sort();
+        assert_eq!(versions_on_the_device(&fixture, &local), both);
+        assert_eq!(
+            std::fs::read(&object).expect("the object"),
+            b"their late edit"
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_answer_was_lost_is_proved_by_its_record_and_the_next_save_goes_over_it() {
+        // The upload lands and its answer never comes, as when the
+        // daemon stops between the commit and its record. The record
+        // that the dispatch wrote stays, and so does the index row of
+        // the save before. The user saves again, and the upload of that
+        // save sends it over the write that landed, with no copy.
+        let (mut fixture, noted, local) =
+            fixture_with_the_same_content_on_both_sides(Some("op-mine"));
+        seed_synced_index(&mut fixture, &local, b"our edit");
+        std::fs::write(&local, b"a first save").expect("save");
+        noted
+            .answer_of_the_next_upload_lost
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(16);
+        assert_eq!((report.completed, report.retried), (0, 1));
+        let object = fixture.cloud_root.join("doc.txt");
+        assert_eq!(std::fs::read(&object).expect("landed"), b"a first save");
+        let tag = fixture.tags.read_op_id(&object).expect("its tag");
+        let uploads = upload_record(&fixture.state_db, &local)
+            .expect("the record stays")
+            .uploads;
+        assert_eq!(uploads, vec![(tag, hash_hex_of_bytes(b"a first save"))]);
+        assert_eq!(
+            indexed_hash(&fixture, &local),
+            hash_hex_of_bytes(b"our edit")
+        );
+
+        std::fs::write(&local, b"a second save").expect("save again");
+        let retried = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(3_600))
+            .expect("lease")
+            .expect("the retried upload");
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, retried, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        assert_eq!(fixture.run_to_quiescence(16).completed, 1);
+
+        assert!(fixture.conflict_copies_of("doc").is_empty());
+        assert_eq!(std::fs::read(&object).expect("object"), b"a second save");
+        assert_eq!(noted.uploads(), 2);
+        assert!(upload_record(&fixture.state_db, &local).is_none());
+    }
+
+    #[test]
+    fn the_record_of_an_upload_leaves_with_the_next_outcome_of_its_path() {
+        // A record whose upload never had an outcome (a kill) stays
+        // until its path gets one: a transfer, or a deletion.
+        let (mut fixture, _noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        seed_synced_index(&mut fixture, &local, b"base");
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"lost",
+            timestamp_ms(1),
+        );
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert!(
+            upload_record(&fixture.state_db, &local).is_none(),
+            "an upload"
+        );
+
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"lost",
+            timestamp_ms(1),
+        );
+        std::fs::remove_file(&local).expect("remove");
+        run_intent(&mut fixture, &local, PendingIntentKind::Delete);
+        assert!(!fixture.cloud_root.join("doc.txt").exists());
+        assert!(
+            upload_record(&fixture.state_db, &local).is_none(),
+            "a deletion"
+        );
+
+        // An entry keeps a few uploads of its path, newest first.
+        for number in 0..6 {
+            record_the_upload(
+                &mut fixture,
+                &local,
+                &format!("op-{number}"),
+                b"x",
+                timestamp_ms(2),
+            );
+        }
+        let uploads = upload_record(&fixture.state_db, &local)
+            .expect("a record")
+            .uploads;
+        let op_ids: Vec<&str> = uploads.iter().map(|(op_id, _)| op_id.as_str()).collect();
+        assert_eq!(op_ids, ["op-5", "op-4", "op-3", "op-2"]);
+    }
+
+    /// The time that the cloud object at `name` has.
+    fn time_of_the_object(fixture: &Fixture, name: &str) -> SystemTime {
+        std::fs::metadata(fixture.cloud_root.join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("the object")
+    }
+
+    #[test]
+    fn a_mirror_sends_a_file_only_when_the_cloud_object_differs() {
+        for hashes_in_stat in [false, true] {
+            // Another device sent the same file to the cloud folder.
+            let (mut fixture, noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some("otherdev-p00000000-op7-a0-t1"));
+            fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+            noted
+                .hashes_in_stat
+                .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+            let object = fixture.cloud_root.join("doc.txt");
+            let case = format!("hashes in the stat: {hashes_in_stat}");
+
+            // No row, and the cloud holds the same bytes: nothing is
+            // sent, and the row describes the object.
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.uploads(), 0, "{case}");
+            let row = fixture
+                .state_db
+                .sync_index(&local)
+                .expect("read")
+                .expect("a row");
+            assert_eq!(row.content_hash, hash_hex_of_bytes(b"our edit"));
+            assert!(row.matches_remote(8, time_of_the_object(&fixture, "doc.txt")));
+
+            // A save with the same bytes: the row still describes the
+            // object, so nothing is sent.
+            std::fs::write(&local, b"our edit").expect("the same bytes");
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.uploads(), 0, "{case}");
+
+            // An edit of this device goes up.
+            std::fs::write(&local, b"a later edit").expect("edit");
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.uploads(), 1, "{case}");
+            assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
+
+            // Another writer changes the object in place and keeps its
+            // tag: the mirror puts the content of this device back.
+            std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.uploads(), 2, "{case}");
+            assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
+
+            // No row, and the cloud holds other bytes: they are replaced.
+            fixture
+                .state_db
+                .remove_sync_index(&local)
+                .expect("forget the row");
+            std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.uploads(), 3, "{case}");
+            assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
+            assert!(fixture.conflict_copies_of("doc").is_empty());
+            assert!(noted.writes().is_empty(), "{case}: a mirror owes no check");
+
+            // A provider whose stat carries the hash is asked for none.
+            // Without one, the object of a path with no row is read.
+            assert_eq!(
+                noted.hash_requests(),
+                if hashes_in_stat { 0 } else { 2 },
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirror_reads_the_hash_of_an_untagged_object_once() {
+        // The cloud folder held the file before the mirror reached it,
+        // with no tag of any device.
+        let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        let object = fixture.cloud_root.join("doc.txt");
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert_eq!(noted.uploads(), 0);
+        assert_eq!(noted.hash_requests(), 1, "the first look reads the hash");
+
+        // A save of the same bytes: the row describes the object by its
+        // size and its time.
+        std::fs::write(&local, b"our edit").expect("the same bytes");
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert_eq!(noted.uploads(), 0);
+        assert_eq!(noted.hash_requests(), 1, "the second look reads none");
+
+        // Another writer puts other bytes of the same size at another
+        // time: the quick check fails, and the mirror puts the content
+        // of this device back.
+        let later = time_of_the_object(&fixture, "doc.txt") + Duration::from_secs(5);
+        std::fs::write(&object, b"their ed").expect("their edit");
+        std::fs::File::options()
+            .write(true)
+            .open(&object)
+            .and_then(|file| file.set_modified(later))
+            .expect("another time");
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert_eq!(noted.uploads(), 1);
+        assert_eq!(std::fs::read(&object).expect("object"), b"our edit");
+    }
+
+    #[test]
+    fn a_mirror_deletion_reads_no_hash_of_the_object_it_removes() {
+        let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert_eq!(noted.hash_requests(), 1);
+        // Another program writes the object in place, so the row no
+        // longer describes it.
+        let object = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+        std::fs::remove_file(&local).expect("the user deletes the file");
+        run_intent(&mut fixture, &local, PendingIntentKind::Delete);
+        assert!(!object.exists(), "the mirror removes the object");
+        assert_eq!(noted.hash_requests(), 1, "a mirror deletion reads no hash");
+    }
+
+    #[test]
+    fn a_mirror_upload_waits_for_the_removal_of_a_cloud_folder_under_its_name() {
+        // A file here, a folder in the cloud under its name: the walk
+        // queues the removal of the folder and the upload of the file.
+        // The upload waits for the removal. A walk that it asked for
+        // would queue both again, with no pause while the folder stays.
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        let local = fixture.local_root.join("doc.txt");
+        std::fs::write(&local, b"our file").expect("the file");
+        let folder = fixture.cloud_root.join("doc.txt");
+        std::fs::create_dir_all(folder.join("sub")).expect("the cloud folder");
+        std::fs::write(folder.join("sub/inner.txt"), b"theirs").expect("a child");
+
+        let upload = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("the removal of the folder");
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(16);
+        assert_eq!(report.completed, 0, "the upload is not done");
+        assert_eq!(report.retried, 1, "the upload waits");
+        assert!(
+            !fixture
+                .state_db
+                .queued_kinds_at(&fixture.local_root)
+                .expect("queue")
+                .contains(&PendingIntentKind::ReconcileSubtree),
+            "no walk is asked for"
+        );
+
+        // Once the folder is gone, the upload that waited goes up.
+        std::fs::remove_dir_all(&folder).expect("the removal finished");
+        let mut worked = 0u64;
+        while let Some(next) = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(3_600))
+            .expect("lease")
+        {
+            worked += 1;
+            assert!(worked <= 4, "the queue must come to an end");
+            fixture
+                .executor
+                .try_start(&mut fixture.app, next, timestamp_ms(worked));
+            assert_eq!(fixture.run_to_quiescence(16).failed, 0);
+        }
+        assert_eq!(std::fs::read(&folder).expect("a file"), b"our file");
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+    }
+
+    #[test]
+    fn an_upload_that_sends_nothing_records_the_time_of_the_object_it_saw() {
+        // A row with no time of its object, written before the provider
+        // reported one or by an upload that sent nothing. The look that
+        // finds the same bytes on both sides gives it the time.
+        let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                &hash_hex_of_bytes(b"our edit"),
+                8,
+                None,
+                None,
+                "",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(noted.uploads(), 0);
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert!(
+            row.matches_remote(8, time_of_the_object(&fixture, "doc.txt")),
+            "the quick check of the cloud can pass from now on"
         );
     }
 

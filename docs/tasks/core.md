@@ -80,23 +80,6 @@ found and did not build:
       100 000 files and 5 000 folders, are read and handed over in
       45 ms to 50 ms. The provider then builds its maps from the list
       under its lock; that part was not measured.
-- [ ] E-55 Revert content that the cloud changed under a name that a
-      `push-only` profile moves back. When both sides gave a file
-      another name and the cloud also changed its content, the cloud
-      object is moved to the name on this device. In `two-way` the file
-      is compared at once and the new content is fetched. The upload of
-      a mirror compares nothing and always sends, so `push-only` sends
-      only a file that this device changed: content that the cloud
-      changed stays there until the next scan of everything reverts
-      it. A comparison that sends only when the cloud object differs
-      would close it with no transfer for an unchanged file. The same
-      cause costs a transfer for every file that a `push-only` device
-      renames: the planner of a mirror asks the cloud nothing, so the
-      upload gate does not know that the new name is free and makes no
-      move. The file is sent again and the old name is removed (a test
-      on 2026-11-29: one upload and one deletion for one renamed file,
-      where `two-way` makes one move). A folder that is renamed is one
-      move in `push-only` too, since 2026-11-29.
 
 ### Left open by the folder rename as one move (2026-11-29)
 
@@ -133,9 +116,7 @@ this device changed). What that change found and did not build:
       ids, the id of the folder under the new name says that it is
       the folder of the index, and the rows could follow at once;
       they do so already when the feed of the provider reports the
-      move before the scan compares the folder. In `push-only` the
-      files are sent again, because the upload of a mirror compares
-      nothing (E-55).
+      move before the scan compares the folder.
 - [ ] E-66 A deletion waits 9 seconds for the other half of a rename,
       and no longer. Where the files of a renamed folder still go one
       by one (E-63, E-64, a move that the cloud refused), the
@@ -322,25 +303,6 @@ a task costs a user.
       of the trash then removes the files of the disk. Older than the
       mount list: the walk that it replaced had the same gap. Found
       by the review of the pull request, 2026-11-29.
-- [ ] E-77 One writer gets a conflict copy after a kill of the
-      daemon. A daemon that is killed after an upload landed, and
-      before it stored the outcome, finds its own write in the cloud
-      at the next start: the object carries an op-id of this device
-      and this profile that the index row does not hold. When the user
-      saved the file again by then (while no daemon ran, or in the
-      seconds after the start), both sides differ from the index row,
-      and the engine keeps both: the newest save becomes a copy named
-      after this device, and the name gets the save before it. Nothing
-      is lost, and nobody else wrote. A run with the Google Drive test
-      account (one device that saves, 369 saves, 15 kills of the
-      daemon) left 15 such copies, and for 12 of 21 files the name
-      held the save before the last one. The check of the provider for
-      a replaced version made no copy in that run. To close it, the
-      engine has to know that the cloud content is what its own upload
-      sent, and then send the newer save over it as a guarded
-      overwrite. The tag alone does not say it: a program that keeps
-      the tag can have written the object since (P-12). Found by the
-      run with the account, 2026-11-29.
 - [ ] E-69 An answer about the cloud root calls the provider on the
       tick thread. `reattach` and `recreate` for the cloud side run
       `ensure_cloud_root` and `adopt_root` in the tick that applies the
@@ -440,21 +402,6 @@ a task costs a user.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
-- [ ] E-91 The planner of a deletion takes a sync index row with no
-      time for the cloud copy as proof that the cloud copy did not
-      change (`remote_quick_check_passes` in `executor.rs`). For such
-      a row the tag of the object decides alone, with no look at its
-      size or its content. An edit in the cloud that keeps the tag (a
-      write in place on a cloud folder on a disk, an edit of another
-      program in Google Drive) then goes to the cloud trash when this
-      device removes the file, where a row with a time sends the
-      deletion back as a download. The walk reads such a row as
-      "touched" since 2026-11-29; the planner still does not. The
-      planner of an upload reads the row the same way, but its
-      overwrite is guarded by the hash of the object. A row has no
-      remote time only when a transfer came back with none from its
-      provider. Read from the code with the quick check of the walk,
-      2026-11-29; no run showed it.
 - [ ] E-92 The status shows a throttle state with the reason of
       another state. The daemon holds a state for 5 seconds before it
       leaves it, and for that time it reports the held state with the
@@ -497,6 +444,37 @@ a task costs a user.
       Provider method that counts the paths that wait (memory only, on
       the tick thread), the count of the debounce, both in the status
       of the runtime, an IPC field, and its `--json` shape test.
+
+### Left open by one writer with no conflict copy (2026-11-29)
+
+The engine records each upload of a path before it goes out, and a
+save that follows an upload with no recorded outcome goes over it
+(`docs/architecture/data-flow.md` §Conflict handling). A `push-only`
+mirror sends only what the cloud does not hold. What that change found
+and did not build:
+
+- [ ] E-95 Count a mirror revert when the mirror changes the cloud. A
+      scan in `push-only` counts a revert for each upload that it
+      queues, and `vapor status` reports the count. The upload now
+      sends nothing for a file whose bytes the cloud holds, so a first
+      sync onto a folder with the same files counts each file as a
+      revert. The executor knows when an upload replaced other bytes;
+      the count could come from there. The e2e scenario S130 asserts
+      it and fails: `KNOWN-GAP S130: the mirror sent nothing, and
+      status counts 3 reverts`. Found while the mirror comparison was
+      built, 2026-11-29.
+- [ ] E-119 Delete in the cloud only the object that the probe saw. A
+      deletion reads the cloud object, decides on what it read, and
+      the delete job runs later. A writer that replaces the object in
+      that time loses its version to the deletion, and only the trash
+      of the provider keeps it. This holds for every deletion of the
+      engine. To close it: the request that removes an object answers
+      with the object as it went, and an object that is not what the
+      probe showed comes back, as the check after a Google Drive
+      create does for a twin (`take_out` and `put_back` in
+      `core/providers/src/gdrive/twins.rs`). On a cloud folder on a
+      disk, the same check runs after the move into the trash. Found
+      by the review of the pull request, 2026-12-05.
 
 ## Providers
 
@@ -695,7 +673,10 @@ a task costs a user.
         this device, and finds a replaced version only in the 50
         seconds before that content. In both cases a version that the
         lost write replaced unseen is only in the version history of
-        the file in Google Drive.
+        the file in Google Drive. The record of the upload, with the
+        hash that it sent, could tell the content of that program from
+        the write of this device and give the check the version to
+        look for.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the
@@ -786,6 +767,27 @@ a task costs a user.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
+- [ ] P-46 Commit only the bytes that the planner hashed. The engine
+      records the hash that the planner read for each `two-way`
+      upload, and the proof of an upload whose outcome a stop left
+      unrecorded needs the cloud object to hold those bytes. A
+      provider sends the file as it is when the upload reads it. A
+      file that changes after the hash lands other bytes. The
+      `filesystem` provider commits the version that it found when the
+      upload began: its check of the size and the time stops a change
+      made during the read, and does not see one made before the
+      upload began. Google Drive lands the bytes that it read, a mix
+      of two versions when the file changed during the read, and
+      reports the MD5 of that mix. The record then proves nothing: one
+      writer gets a conflict copy after a stop, and a deletion of the
+      file after the stop brings it back. To close it, `UploadRequest`
+      carries the planned hash, and no provider commits other bytes:
+      the upload fails with `SourceChanged`, and the next plan reads
+      the file again. An executor test that writes the file between
+      the hash and the upload, and loses the answer of that upload,
+      fails today (`one writer gets no copy`). Found by the review of
+      the pull request, 2026-11-30.
+
 ## Platform layer
 
 - [ ] C3-11 Remaining throttle inputs. macOS: a disk-pressure source
@@ -1089,3 +1091,29 @@ is not counted as open work (`README.md`).
       --json`. With it, the token refresh scenario of the Drive leg
       (S106) can prove that the refresh comes before the first
       request. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] E-120 Read the hash of a cloud object with no tag one time in
+      `two-way`. When the planner prepares an upload over a cloud
+      object that carries no tag (a file that came from the cloud, or
+      that another program wrote there), it reads the hash of that
+      object, and it does so for each upload of the path until an
+      upload of this device tags the object. On Google Drive the stat
+      carries the hash, so there is no cost. On a cloud folder on a
+      disk, each such upload costs one read of the object. `push-only`
+      has the other half already: a row that recorded no tag stands
+      for an object with no tag, so the quick check of the row
+      decides, and the hash is read one time. Found while the mirror
+      comparison was built, 2026-12-05.
+- [ ] E-121 Give a copied runtime directory a new device id. A
+      restored backup or a migrated Mac copies `~/.vapor`, and then
+      two installs have one device id. What was checked: the echo
+      check of the changes feed compares exact op-ids, and an op-id
+      holds the intent id and the time in milliseconds, so one install
+      does not take a write of the other for its own echo. The record
+      of an upload is in the state database of each install, so no
+      install proves an object by the record of the other. Only the
+      call that tells the Google Drive check of a write with no record
+      trusts the device part of a tag, and no run showed a wrong copy
+      or a lost version from it. The idea: Vapor notices that its
+      runtime directory was copied to another device and gives the
+      copy a new device id. Found by the review of the pull request,
+      2026-11-29.

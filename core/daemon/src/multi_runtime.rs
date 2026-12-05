@@ -4952,7 +4952,14 @@ mod tests {
                 edits: 0,
             };
             assert!(
-                profile.tick_until(|profile| profile.path(cloud).join("first.txt").is_file()),
+                profile.tick_until(|profile| {
+                    profile.path(cloud).join("first.txt").is_file()
+                        && profile
+                            .database()
+                            .sync_index(&profile.indexed(local, "first.txt"))
+                            .expect("index")
+                            .is_some()
+                }),
                 "the first file syncs"
             );
             profile
