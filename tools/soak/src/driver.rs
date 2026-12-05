@@ -755,6 +755,11 @@ impl Driver {
         let index = self.phase_index;
         let started = Instant::now();
         let mut faults_this_phase = Vec::new();
+        let settled = self
+            .phases
+            .last()
+            .is_none_or(|phase| phase.violations.is_empty());
+        self.model.begin_phase(settled);
         self.note(format!("phase {index} {} starting", kind.name()));
 
         // Phase-level faults.
@@ -891,16 +896,31 @@ impl Driver {
             }
         }
 
+        let oracle = TreeOracle::new(&OracleOptions {
+            extra_ignore_rules: Vec::new(),
+            compare_mode: cfg!(unix),
+        })?;
+        let (local_tree, _) = oracle.snapshot(&self.home.local)?;
+        let came_back = self.model.came_back_by_right(&local_tree);
+        for entry in &came_back {
+            self.log_event(serde_json::json!({
+                "came_back": entry.path, "reason": entry.reason,
+                "removed_by": { "side": entry.side.label(), "op": entry.op },
+            }));
+        }
+        if !came_back.is_empty() {
+            self.note(format!(
+                "{} removed path(s) came back by right; the phase report lists them",
+                came_back.len()
+            ));
+        }
+
         // Adopt what the daemon legitimately created (conflict copies,
         // restored files) so later phases can touch them.
         if violations.is_empty() {
-            let oracle = TreeOracle::new(&OracleOptions {
-                extra_ignore_rules: Vec::new(),
-                compare_mode: cfg!(unix),
-            })?;
-            let (local_tree, _) = oracle.snapshot(&self.home.local)?;
             self.model.absorb_conflicts(&local_tree);
             self.model.adopt_known_content(&local_tree);
+            self.model.settle_removals(&local_tree);
         }
 
         let record = PhaseRecord {
@@ -910,6 +930,7 @@ impl Driver {
             seconds: started.elapsed().as_secs_f64(),
             converge_seconds,
             violations: violations.clone(),
+            came_back,
             faults: faults_this_phase,
             unexpected_warnings: unexpected,
         };

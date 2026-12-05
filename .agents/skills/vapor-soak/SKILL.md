@@ -63,7 +63,7 @@ output). Nothing to report on a tick means nothing to say.
 The run stops generating, the daemon stays up, the volume stays
 mounted, and `soak-report.json` names every violation: kind (`loss`,
 `wrong-content`, `divergence`, `invention`, `not-reverted`,
-`no-convergence`, `daemon-error`), path, and detail. Triage in this
+`came-back`, `no-convergence`, `daemon-error`), path, and detail. Triage in this
 order and quote what you find:
 
 1. `grep '<path>' <sandbox>/ops.jsonl`: which side wrote which version
@@ -87,6 +87,10 @@ in `Error` with a reason that starts with `uploads wait` during a
 note says that it waits for those uploads). A daemon that
 re-creates the parked root, or any other open decision, fails the run
 on purpose.
+
+A path under `came_back` in a phase of the report is no finding
+either: it came back for a reason that the soak document allows, and
+the entry names it.
 
 Write the finding up with the seed, the flags, the phase, the op
 sequence, and the daemon log window, so it can be replayed.

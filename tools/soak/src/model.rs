@@ -79,6 +79,49 @@ pub struct Model {
     /// moved copy holds the truth or a write not undone yet, so a path
     /// can have more than one.
     pub to_be_reverted: BTreeMap<String, Vec<Expected>>,
+    /// The paths that left the model in `two-way`, and whether each
+    /// may come back.
+    #[serde(default)]
+    pub removed: BTreeMap<String, Removal>,
+    #[serde(skip)]
+    phase: PhaseTrack,
+}
+
+/// A path that left the model in `two-way`. A deletion propagates on
+/// the evidence of the sync index, so the path must stay gone on both
+/// sides, unless that evidence was not certain at the removal.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Removal {
+    /// The side whose operation removed the path.
+    pub side: Side,
+    /// That operation, as the op log records it.
+    pub op: Op,
+    /// Why the path may come back, or `None` when it may not.
+    pub may_come_back: Option<String>,
+}
+
+/// A removed path that came back by right: listed for triage, never a
+/// violation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CameBack {
+    pub path: String,
+    pub side: Side,
+    pub op: Op,
+    pub reason: String,
+}
+
+/// What the phase in progress did, to tell whether a removal in it
+/// may be undone.
+#[derive(Clone, Debug, Default)]
+struct PhaseTrack {
+    /// The phase before did not end with both trees equal to the
+    /// model, so no path was synced for certain.
+    unsettled: bool,
+    /// The paths that entered the model in this phase. The sync index
+    /// may have no row for them.
+    entered: BTreeSet<String>,
+    /// The sides that acted on each path in this phase.
+    touched: BTreeMap<String, Vec<Side>>,
 }
 
 /// Every folder above the given files, sorted.
@@ -129,10 +172,111 @@ impl Model {
         }
     }
 
+    /// Starts a phase. `settled` says that the phase before ended with
+    /// both trees equal to the model, so every path in it was synced.
+    pub fn begin_phase(&mut self, settled: bool) {
+        self.phase = PhaseTrack {
+            unsettled: !settled,
+            ..PhaseTrack::default()
+        };
+    }
+
     /// Records an operation the generator applied on `side`. `written`
     /// carries the facts of the file the operation produced, when it
     /// produced one.
     pub fn record(&mut self, side: Side, op: &Op, written: Option<Expected>) {
+        if self.mode() != SyncMode::TwoWay {
+            self.apply(side, op, written);
+            return;
+        }
+        let named = self.named_paths(op);
+        let held_before: Vec<bool> = named
+            .iter()
+            .map(|path| self.files.contains_key(path))
+            .collect();
+        self.apply(side, op, written);
+        for (path, held) in named.into_iter().zip(held_before) {
+            let sides = self.phase.touched.entry(path.clone()).or_default();
+            if !sides.contains(&side) {
+                sides.push(side);
+            }
+            match (held, self.files.contains_key(&path)) {
+                (false, true) => {
+                    self.phase.entered.insert(path.clone());
+                    self.removed.remove(&path);
+                }
+                (true, false) => {
+                    let may_come_back = self.may_come_back(&path, side);
+                    self.removed.insert(
+                        path,
+                        Removal {
+                            side,
+                            op: op.clone(),
+                            may_come_back,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The files that `op` acts on, under their names before and
+    /// after it.
+    fn named_paths(&self, op: &Op) -> Vec<String> {
+        match op {
+            Op::Create { path, .. }
+            | Op::Overwrite { path, .. }
+            | Op::SameSizeEdit { path }
+            | Op::Append { path, .. }
+            | Op::Chmod { path, .. }
+            | Op::Delete { path }
+            | Op::Restore { path, .. } => vec![path.clone()],
+            Op::Rename { from, to } | Op::Move { from, to } => vec![from.clone(), to.clone()],
+            Op::DeleteTree { dir } => {
+                let inside = format!("{dir}/");
+                self.files
+                    .keys()
+                    .filter(|path| path.starts_with(&inside))
+                    .cloned()
+                    .collect()
+            }
+            Op::RenameDir { from, to } | Op::MoveDir { from, to } => {
+                let inside = format!("{from}/");
+                self.files
+                    .keys()
+                    .filter(|path| path.starts_with(&inside))
+                    .flat_map(|path| [path.clone(), format!("{to}/{}", &path[inside.len()..])])
+                    .collect()
+            }
+            Op::Mkdir { .. } => Vec::new(),
+        }
+    }
+
+    /// Why a path that `remover` removes now may come back: the sync
+    /// index may have no row for it, or the other copy changed, and
+    /// keeping data wins over a deletion (`AGENTS.md` §4).
+    fn may_come_back(&self, path: &str, remover: Side) -> Option<String> {
+        if self.phase.unsettled {
+            return Some(
+                "the phase before did not converge clean, so no sync of it was certain".to_string(),
+            );
+        }
+        if self.phase.entered.contains(path) {
+            return Some(
+                "it entered the model in this phase, so the sync index may have had no row for it"
+                    .to_string(),
+            );
+        }
+        let other_side_acted = self
+            .phase
+            .touched
+            .get(path)
+            .is_some_and(|sides| sides.iter().any(|side| *side != remover));
+        other_side_acted.then(|| "the other side changed it in this phase".to_string())
+    }
+
+    fn apply(&mut self, side: Side, op: &Op, written: Option<Expected>) {
         let counts = self.writes_count(side);
         match op {
             Op::Create { path, .. }
@@ -491,7 +635,72 @@ impl Model {
                 }
             }
         }
+
+        // 6. A removed path stays removed when the sync index had it
+        //    and the other copy did not change.
+        for (path, removal) in self.came_back(&local, &cloud) {
+            if removal.may_come_back.is_some() {
+                continue;
+            }
+            let sides: Vec<&str> = [("local", &local), ("cloud", &cloud)]
+                .into_iter()
+                .filter(|(_, tree)| tree.contains_key(path))
+                .map(|(side, _)| side)
+                .collect();
+            violations.push(Violation {
+                kind: "came-back".to_string(),
+                path: path.clone(),
+                detail: format!(
+                    "on the {} side after a {} on the {} side removed it; both sides had synced it, and the other side did not change it",
+                    sides.join(" and "),
+                    removal.op.kind(),
+                    removal.side.label()
+                ),
+            });
+        }
         Ok(violations)
+    }
+
+    /// The removed paths that are on one side or both, and that the
+    /// model does not hold again.
+    fn came_back<'a>(
+        &'a self,
+        local: &'a BTreeMap<String, FileFacts>,
+        cloud: &'a BTreeMap<String, FileFacts>,
+    ) -> impl Iterator<Item = (&'a String, &'a Removal)> {
+        self.removed.iter().filter(|(path, _)| {
+            !self.files.contains_key(*path)
+                && !self.contested.contains_key(*path)
+                && (local.contains_key(*path) || cloud.contains_key(*path))
+        })
+    }
+
+    /// The removed paths in `tree` that came back by right.
+    pub fn came_back_by_right(&self, tree: &BTreeMap<String, FileFacts>) -> Vec<CameBack> {
+        self.came_back(tree, tree)
+            .filter_map(|(path, removal)| {
+                removal.may_come_back.as_ref().map(|reason| CameBack {
+                    path: path.clone(),
+                    side: removal.side,
+                    op: removal.op.clone(),
+                    reason: reason.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// After a clean phase, with `tree` equal on both sides: a removed
+    /// path that the model holds again is no removal, and one that is
+    /// in neither tree is gone for good, so a later return of it is a
+    /// violation whatever let it come back before.
+    pub fn settle_removals(&mut self, tree: &BTreeMap<String, FileFacts>) {
+        let files = &self.files;
+        self.removed.retain(|path, _| !files.contains_key(path));
+        for (path, removal) in &mut self.removed {
+            if !tree.contains_key(path) {
+                removal.may_come_back = None;
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Failure> {
@@ -872,5 +1081,201 @@ mod tests {
         );
         write(&local, "doc.txt", &truth);
         assert!(model.check(&local, &cloud).unwrap().is_empty());
+    }
+
+    /// A model whose file `a.txt` both sides hold, at the start of a
+    /// phase after a clean one.
+    fn synced_file(temp: &TempDir) -> (Model, std::path::PathBuf, std::path::PathBuf) {
+        let (local, cloud) = (temp.path().join("l"), temp.path().join("c"));
+        let mut model = Model::new(1, SyncMode::TwoWay);
+        let (bytes, facts) = expected("a.txt", 1, 100, Side::Local);
+        model.record(
+            Side::Local,
+            &Op::Create {
+                path: "a.txt".into(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        write(&local, "a.txt", &bytes);
+        write(&cloud, "a.txt", &bytes);
+        model.begin_phase(true);
+        (model, local, cloud)
+    }
+
+    fn named(violations: &[Violation]) -> Vec<(&str, &str)> {
+        violations
+            .iter()
+            .map(|v| (v.kind.as_str(), v.path.as_str()))
+            .collect()
+    }
+
+    fn tree_of(root: &Path) -> BTreeMap<String, FileFacts> {
+        let oracle = TreeOracle::new(&OracleOptions {
+            extra_ignore_rules: Vec::new(),
+            compare_mode: false,
+        })
+        .unwrap();
+        oracle.snapshot(root).unwrap().0
+    }
+
+    #[test]
+    fn a_synced_file_that_comes_back_after_its_removal_is_a_violation() {
+        let temp = TempDir::new().unwrap();
+
+        // A delete on the local side, and the file back on both sides.
+        let (mut model, local, cloud) = synced_file(&temp);
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "a.txt".into(),
+            },
+            None,
+        );
+        let violations = model.check(&local, &cloud).unwrap();
+        assert_eq!(named(&violations), [("came-back", "a.txt")]);
+        assert!(model.came_back_by_right(&tree_of(&local)).is_empty());
+        fs::remove_file(local.join("a.txt")).unwrap();
+        fs::remove_file(cloud.join("a.txt")).unwrap();
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+
+        // The workload makes the path again: the file is the model's.
+        let (bytes, facts) = expected("a.txt", 2, 100, Side::Cloud);
+        model.record(
+            Side::Cloud,
+            &Op::Create {
+                path: "a.txt".into(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        write(&local, "a.txt", &bytes);
+        write(&cloud, "a.txt", &bytes);
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+
+        // The old name of a renamed file, back on the cloud side only.
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        model.record(
+            Side::Local,
+            &Op::Rename {
+                from: "a.txt".into(),
+                to: "b.txt".into(),
+            },
+            None,
+        );
+        fs::rename(local.join("a.txt"), local.join("b.txt")).unwrap();
+        fs::copy(cloud.join("a.txt"), cloud.join("b.txt")).unwrap();
+        let violations = model.check(&local, &cloud).unwrap();
+        assert!(
+            named(&violations).contains(&("came-back", "a.txt")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn a_removal_that_the_sync_index_could_not_prove_may_be_undone() {
+        // The file entered the model in this phase.
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        let (bytes, facts) = expected("new.txt", 2, 100, Side::Local);
+        model.record(
+            Side::Local,
+            &Op::Create {
+                path: "new.txt".into(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "new.txt".into(),
+            },
+            None,
+        );
+        write(&local, "new.txt", &bytes);
+        write(&cloud, "new.txt", &bytes);
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+        let listed = model.came_back_by_right(&tree_of(&local));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "new.txt");
+        assert!(listed[0].reason.contains("entered the model"));
+
+        // The phase before did not converge clean.
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        model.begin_phase(false);
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "a.txt".into(),
+            },
+            None,
+        );
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+        assert!(
+            model.came_back_by_right(&tree_of(&local))[0]
+                .reason
+                .contains("did not converge")
+        );
+
+        // The other side changed the file before this side removed it.
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        let (bytes, facts) = expected("a.txt", 2, 120, Side::Cloud);
+        model.record(
+            Side::Cloud,
+            &Op::Overwrite {
+                path: "a.txt".into(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "a.txt".into(),
+            },
+            None,
+        );
+        write(&local, "a.txt", &bytes);
+        write(&cloud, "a.txt", &bytes);
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+        assert!(
+            model.came_back_by_right(&tree_of(&local))[0]
+                .reason
+                .contains("other side")
+        );
+    }
+
+    #[test]
+    fn a_removal_that_converged_must_never_come_back() {
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        let (bytes, facts) = expected("new.txt", 2, 100, Side::Local);
+        model.record(
+            Side::Local,
+            &Op::Create {
+                path: "new.txt".into(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "new.txt".into(),
+            },
+            None,
+        );
+
+        // The phase ends with the file gone on both sides.
+        model.settle_removals(&tree_of(&local));
+        model.begin_phase(true);
+        write(&local, "new.txt", &bytes);
+        write(&cloud, "new.txt", &bytes);
+        let violations = model.check(&local, &cloud).unwrap();
+        assert_eq!(named(&violations), [("came-back", "new.txt")]);
     }
 }

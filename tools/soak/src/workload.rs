@@ -465,6 +465,10 @@ fn apply_to_tree(
             Ok(1)
         }
         Op::Rename { from, to } | Op::Move { from, to } => {
+            // A move can pick the folder that holds the file already.
+            if from == to {
+                return Err(Failure::new(format!("{to} is in that folder already")));
+            }
             let destination = full(to);
             // rename(2) replaces a file at the new name, and on a volume
             // that folds case it replaces one of another spelling that
