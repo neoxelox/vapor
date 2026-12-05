@@ -10,6 +10,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vapor_shared::constants;
+
 use crate::host::Need;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string,
@@ -988,8 +990,9 @@ fn save_next_to_a_storm(ctx: &mut Ctx) -> Result<(), Failure> {
     // window of a code file and one copy. A save that waits for the
     // scan a storm put off waits until 30 s after the storm began on
     // an idle device. 10 s is far from both, and the clock is not
-    // scaled with the load of the run: on a slow host the storm is
-    // smaller, and a save next to a small storm is a plain save.
+    // scaled with the load of the run. It holds only when the storm
+    // tripped: on a host too slow for that, the save is a plain save
+    // behind the uploads of the storm, with the time of any other.
     const ARRIVES_WITHIN: Duration = Duration::from_secs(10);
     let home = ctx.primary.clone();
     start_primary(ctx)?;
@@ -1014,20 +1017,28 @@ fn save_next_to_a_storm(ctx: &mut Ctx) -> Result<(), Failure> {
         .join("other-project")
         .join("save.ts");
     let bytes = "a save next to the storm\n";
+    let tripped = ctx
+        .cli()
+        .status()
+        .is_some_and(|status| status.reconcile.state == constants::reconcile_state::WAITING);
     write_file(&save, bytes)?;
     let saved = Instant::now();
     let mut arrived = None;
-    ctx.wait_until(
-        ARRIVES_WITHIN * 2,
-        "the save in the cloud, or the end of its time",
-        || {
-            if arrived.is_none() && fs::read(&cloud_save).is_ok_and(|held| held == bytes.as_bytes())
-            {
-                arrived = Some(saved.elapsed());
-            }
-            arrived.is_some() || saved.elapsed() >= ARRIVES_WITHIN
-        },
-    )?;
+    let mut probe = || {
+        if arrived.is_none() && fs::read(&cloud_save).is_ok_and(|held| held == bytes.as_bytes()) {
+            arrived = Some(saved.elapsed());
+        }
+        arrived.is_some()
+    };
+    if tripped {
+        ctx.wait_until(
+            ARRIVES_WITHIN * 2,
+            "the save in the cloud, or the end of its time",
+            || probe() || saved.elapsed() >= ARRIVES_WITHIN,
+        )?;
+    } else {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the save in the cloud", probe)?;
+    }
     let passes = storm.passes();
     drop(storm);
     let arrived = arrived.ok_or_else(|| {
@@ -1035,9 +1046,13 @@ fn save_next_to_a_storm(ctx: &mut Ctx) -> Result<(), Failure> {
             "the save next to the storm was not in the cloud after {ARRIVES_WITHIN:?}"
         ))
     })?;
-    ctx.note(format!(
-        "the save reached the cloud after {arrived:?}, with {passes} passes of the storm"
-    ));
+    ctx.note(if tripped {
+        format!("the save reached the cloud after {arrived:?}, with {passes} passes of the storm")
+    } else {
+        format!(
+            "the storm did not trip on this host; the save reached the cloud after {arrived:?} as a plain save"
+        )
+    });
 
     let cloud_busy = home.cloud.join("code").join("demo");
     ctx.wait_until(CONVERGE_TIMEOUT, "the busy folder in the cloud", || {

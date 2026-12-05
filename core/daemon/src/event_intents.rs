@@ -1768,6 +1768,91 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_folder_next_to_a_compacted_one_does_not_take_a_new_storm() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let quiet = code.join("b");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 4,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        // Six events on one file of `code/b`, then three new files in
+        // `code/a`: `code` counts four paths, and `code/a` holds three.
+        for _ in 0..6 {
+            maps.record_event(fs_event(quiet.join("f.ts"), FsEventKind::Modified, 1));
+        }
+        for index in 0..3 {
+            maps.record_event(fs_event(
+                code.join("a").join(format!("f{index}.ts")),
+                FsEventKind::Created,
+                1,
+            ));
+        }
+        assert!(maps.compacted_subtree(&code.join("a")).is_some());
+
+        // A new storm, even over two other folders, in the same window.
+        for folder in ["c", "d"] {
+            for _ in 0..5 {
+                maps.record_event(fs_event(
+                    code.join(folder).join("f.ts"),
+                    FsEventKind::Modified,
+                    1,
+                ));
+            }
+        }
+
+        assert!(
+            maps.compacted_subtree(&quiet).is_none(),
+            "the events of `code/b` came before the compaction of `code/a`"
+        );
+        assert!(
+            maps.compacted_subtree(&code).is_some(),
+            "an even storm is compacted in the folder above it"
+        );
+    }
+
+    #[test]
+    fn a_new_storm_next_to_a_compacted_folder_is_compacted_in_its_own_folder() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let earlier = code.join("b").join("f.ts");
+        let busy = code.join("z");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 99,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        for (path, events) in [(earlier.clone(), 4), (code.join("a").join("f.ts"), 6)] {
+            for _ in 0..events {
+                maps.record_event(fs_event(path.clone(), FsEventKind::Modified, 1));
+            }
+        }
+        assert!(maps.compacted_subtree(&code.join("a")).is_some());
+
+        // Two more events in `code/b`, and eight in `code/z`: `code`
+        // counts ten again, eight of them in `code/z`.
+        for _ in 0..2 {
+            maps.record_event(fs_event(earlier.clone(), FsEventKind::Modified, 1));
+        }
+        for _ in 0..8 {
+            maps.record_event(fs_event(busy.join("f.ts"), FsEventKind::Modified, 1));
+        }
+
+        assert!(maps.compacted_subtree(&busy).is_some());
+        assert!(maps.compacted_subtree(&code.join("b")).is_none());
+        assert!(maps.pending_event(&earlier).is_some());
+    }
+
+    #[test]
     fn a_compaction_counts_every_event_of_the_paths_it_takes() {
         let watch_root = PathBuf::from("/tmp/vapor-root");
         let busy = watch_root.join("code").join("demo");
