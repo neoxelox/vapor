@@ -60,7 +60,7 @@ reads the changed files and prints one mode for the job:
 | Any file of the core: `core/`, `tools/`, `scripts/`, `.github/`, the Cargo and toolchain files, and every path that the script does not name | `full` in all nine jobs |
 | The app of one system only. macOS: `apps/macos/`, `assets/macos/`, `tools/vm/driver/` (everything in the targets of the app counts, Markdown too: the build reads its resources). Windows: `apps/windows/`, `assets/windows/`. Linux: `apps/linux/`, `assets/linux/`. | `full` in the three jobs of that system; `docs` in `lint (ubuntu-latest)` when it does not run in full; `skip` in the others |
 | What the apps share: every other file under `assets/`, the locale catalogs among them | `full` in the jobs of each system that has an app under `apps/`, which is macOS today |
-| Documents only: Markdown outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
+| Documents only: Markdown outside `.github/` and outside those targets, `docs/`, `.agents/`, `.claude/`, `LICENSE` (a test of the Rust workspace reads every file under `.github/`) | `docs` in `lint (ubuntu-latest)`; `skip` in the other eight |
 
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, and no tracked
@@ -123,9 +123,11 @@ record matches.
 is green uploads an artifact as its last step:
 `vapor-<job>-passed-<system>-<code>`. A later run of the same pull
 request lists the artifacts of that name (`gh api`, which needs
-`actions: read`). It counts a record only when it has not expired and
-its run is of this repository, not a fork, on the head branch of the
-pull request. The record lives seven days: GitHub renews its runner
+`actions: read`). It counts a record only when it has not expired, and
+its run is a `pull_request` run of the workflow of the job, of this
+repository (not a fork), on the head branch of the pull request. A run
+again (*Re-run jobs*) runs in full: that is how a person asks for the
+tests. The record lives seven days: GitHub renews its runner
 images about once a week, and a pass on an older image says less about
 the runner of today. A pull request that stays open longer runs in
 full again. The Actions cache is no place for a record: the Rust
@@ -138,9 +140,9 @@ summary names the run and the head of the pass, with a link.
 | Job on a push with the same code | Runs | Time |
 |---|---|---|
 | `lint`, each system | every step, as for any change of code: clippy compiles every target of the rebased tree, tests included | 0.5 to 5 min |
-| `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | about 2 min |
-| `test` on Linux and Windows | nothing | seconds |
-| `build`, each system | nothing | seconds |
+| `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | 1.5 min |
+| `test` on Linux and Windows | nothing | 6 to 20 s |
+| `build`, each system | nothing | 6 to 20 s |
 
 The same push today took 13 to 14 minutes for `test (macos-latest)`
 and 7.5 to 9 for `build (macos-latest)`.
@@ -157,8 +159,10 @@ and 7.5 to 9 for `build (macos-latest)`.
   that job, so the job runs in full again after the rebase.
 - Whenever a pass is not known, the job runs in full and says why in
   its log: no pull request, a checkout that is no merge, a change with
-  no file of code, no `gh`, an API that does not answer, no record, an
-  expired record, a record from a fork or from another branch.
+  no file of code, no workflow file for the job, a run again, no `gh`,
+  an API that does not answer, no record, an expired record, a record
+  from a fork, from another branch, or from a run that is not a pull
+  request run of the job.
 - A release, a tag, and a push to `main` never look for a record. A
   release and a tag run every step, and a push to `main` runs what its
   changed files need.

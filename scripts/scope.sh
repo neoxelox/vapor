@@ -27,12 +27,14 @@ set -euo pipefail
 #
 # Each changed file is of one class, and the classes decide:
 #
-#   docs     Markdown, `docs/`, the agent files, `LICENSE`. No test
-#            and no build reads them. The text checks do.
+#   docs     Markdown outside `.github/`, `docs/`, the agent files,
+#            `LICENSE`. No test and no build reads them. The text
+#            checks do.
 #   macos    `apps/macos/`, `assets/macos/`, `tools/vm/driver/`: the
 #            Mac app, what it bundles, and the Swift driver of Tier VM.
-#            Everything in the targets of the app is of this class,
-#            Markdown too: the build reads its resources.
+#            Everything in the targets of the app and in the driver is
+#            of this class, Markdown too: the build reads its
+#            resources.
 #   windows  `apps/windows/`, `assets/windows/`.
 #   linux    `apps/linux/`, `assets/linux/`.
 #   apps     every other asset (`assets/locales/` and the rest): what
@@ -66,7 +68,8 @@ set -euo pipefail
 # the Swift tests, and `main` tests and builds the whole tree at the
 # merge. The answer is `full`, with the reason in the log, whenever a
 # pass is not known: no record, an expired record, a record from a
-# fork or from another branch, an API that does not answer.
+# fork, from another branch, or from a run that is not a pull request
+# run of the job, a run again, an API that does not answer.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAB=$'\t'
@@ -106,13 +109,15 @@ class_of() {
     assets/locales/en.json)
       if [[ "$status" == M ]]; then echo apps; else echo core; fi
       ;;
-    apps/macos/Sources/* | apps/macos/Tests/*) echo macos ;;
+    apps/macos/Sources/* | apps/macos/Tests/* | tools/vm/driver/*) echo macos ;;
     # The layout of these two apps is not known yet, so everything in
     # them is the app, Markdown too.
     apps/windows/*) echo windows ;;
     apps/linux/*) echo linux ;;
+    # A test of the Rust workspace reads every file under `.github/`.
+    .github/*) echo core ;;
     *.md | docs/* | .agents/* | .claude/* | LICENSE) echo docs ;;
-    apps/macos/* | assets/macos/* | tools/vm/driver/*) echo macos ;;
+    apps/macos/* | assets/macos/*) echo macos ;;
     assets/windows/*) echo windows ;;
     assets/linux/*) echo linux ;;
     assets/*) echo apps ;;
@@ -266,17 +271,28 @@ code_of_change() {
     return 1
   fi
   # What the job runs is part of what a pass covers.
-  code+="$(git -C "$ROOT_DIR" ls-tree HEAD -- ".github/workflows/$WORKFLOW.yml")"$'\n'
-  printf '%s' "$code" | git -C "$ROOT_DIR" hash-object --stdin
+  local workflow
+  if ! workflow="$(git -C "$ROOT_DIR" ls-tree HEAD -- ".github/workflows/$WORKFLOW.yml")" ||
+    [[ -z "$workflow" ]]; then
+    echo "[scope] no record: .github/workflows/$WORKFLOW.yml is not in the merge" >&2
+    return 1
+  fi
+  printf '%s%s\n' "$code" "$workflow" | git -C "$ROOT_DIR" hash-object --stdin
 }
 
-# Whether a run of this pull request uploaded the record `$1`, and the
-# record has not expired. Prints the id of that run and its head. Only
-# a run of this repository on the head branch of the pull request
-# counts, so a fork cannot plant a record. Fails, and says why, when
-# no such run is known.
+# Whether a run of this pull request uploaded the record `$1`. Prints
+# the id of that run and its head. A record counts when it has not
+# expired, and its run is a pull request run of the workflow of this
+# job, of this repository (a fork cannot plant one), on the head branch
+# of this pull request. A run again by hand (attempt 2 and later) runs
+# in full: it is how a person asks for the tests. Fails, and says why,
+# when no such run is known.
 passed_before() {
-  local record="$1" gh="${VAPOR_SCOPE_GH:-gh}" runs run repo head_repo branch head
+  local record="$1" gh="${VAPOR_SCOPE_GH:-gh}" lines line expired run repo head_repo branch head source
+  if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+    echo "[scope] this run is attempt ${GITHUB_RUN_ATTEMPT}: a run again runs in full" >&2
+    return 1
+  fi
   if [[ -z "${GITHUB_REPOSITORY:-}" || -z "${VAPOR_SCOPE_HEAD_REF:-}" ]]; then
     echo "[scope] the repository or the head branch is not known" >&2
     return 1
@@ -285,26 +301,37 @@ passed_before() {
     echo "[scope] $gh is not installed: the records cannot be read" >&2
     return 1
   fi
-  if ! runs="$("$gh" api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+  # One line for each record, its fields joined by `:`, which no branch
+  # name holds. A tab would not do: `read` folds two tabs into one, and
+  # an empty field would shift the ones after it.
+  if ! lines="$("$gh" api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
     -f name="$record" -f per_page=100 \
-    --jq '.artifacts[] | select(.expired | not) | .workflow_run
-      | [.id, .repository_id, .head_repository_id, .head_branch, .head_sha] | @tsv')"; then
+    --jq '.artifacts[] | [.expired, .workflow_run.id, .workflow_run.repository_id,
+      .workflow_run.head_repository_id, .workflow_run.head_branch, .workflow_run.head_sha]
+      | map(if . == null then "" else tostring end) | join(":")')"; then
     echo "[scope] the API did not list the records" >&2
     return 1
   fi
-  while IFS="$TAB" read -r run repo head_repo branch head; do
-    [[ -n "$run" ]] || continue
+  while IFS= read -r line; do
     # gh on Windows can end a line with a carriage return.
-    head="${head%$'\r'}"
-    if [[ -z "$repo" || "$repo" != "$head_repo" ]]; then
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || continue
+    IFS=: read -r expired run repo head_repo branch head <<<"$line"
+    if [[ "$expired" != false ]]; then
+      echo "[scope] run $run: its record expired" >&2
+    elif [[ -z "$repo" || "$repo" != "$head_repo" ]]; then
       echo "[scope] run $run comes from a fork: not counted" >&2
     elif [[ "$branch" != "$VAPOR_SCOPE_HEAD_REF" ]]; then
       echo "[scope] run $run comes from the branch $branch: not counted" >&2
+    elif ! source="$("$gh" api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '"\(.event):\(.path)"')"; then
+      echo "[scope] the API did not describe run $run: not counted" >&2
+    elif [[ "${source%$'\r'}" != "pull_request:.github/workflows/$WORKFLOW.yml" ]]; then
+      echo "[scope] run $run is not a pull request run of $WORKFLOW.yml: not counted" >&2
     else
       echo "$run$TAB$head"
       return 0
     fi
-  done <<<"$runs"
+  done <<<"$lines"
   echo "[scope] no run of this pull request passed this job on this code" >&2
   return 1
 }
