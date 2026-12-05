@@ -111,7 +111,10 @@ impl ConfigReloader {
     pub fn new(path: &Path, applied: VaporConfig) -> Self {
         Self {
             path: path.to_path_buf(),
-            last_seen: file_stamp(path),
+            // No stamp yet: the file may have changed since `applied`
+            // was loaded from it. The first poll reads it once and
+            // compares it with what applies.
+            last_seen: None,
             started_device_id: vapor_shared::device_id::persisted(path),
             applied,
             saw_gone: false,
@@ -154,7 +157,7 @@ impl ConfigReloader {
         let loaded = load_from(&self.path);
         if loaded.unreadable {
             logging::warning(
-                "Configuration file changed but does not parse; keeping the applied configuration",
+                "The configuration file does not parse; keeping the applied configuration",
                 &[
                     ("path", self.path.display().to_string()),
                     ("issue", loaded.load_issue.unwrap_or_default()),
@@ -282,6 +285,73 @@ mod tests {
         write_at(&path, "{ not json", epoch + Duration::from_secs(30));
         assert!(reloader.poll(start + Duration::from_secs(8)).is_none());
         assert_eq!(reloader.applied().timeline_limit, 43);
+    }
+
+    #[test]
+    fn a_change_written_between_the_load_and_the_watch_applies_at_the_first_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(&path, "{}\n", epoch);
+        let applied = load_from(&path).config;
+
+        // The daemon loaded the file and has not watched it yet.
+        write_at(
+            &path,
+            "{\"trash\": {\"useSystem\": true}}\n",
+            epoch + Duration::from_secs(10),
+        );
+        let mut reloader = ConfigReloader::new(&path, applied);
+
+        let (change, fresh) = reloader
+            .poll(Instant::now())
+            .expect("the change written before the watch");
+        assert_eq!(change.live, vec![constants::config::KEY_TRASH]);
+        assert!(fresh.trash.use_system);
+    }
+
+    #[test]
+    fn an_unchanged_file_gives_no_change_at_the_first_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(
+            &path,
+            "{\"timelineLimit\": 42, \"trash\": {\"useSystem\": true}}\n",
+            epoch,
+        );
+        let mut reloader = ConfigReloader::new(&path, load_from(&path).config);
+        let start = Instant::now();
+
+        assert!(reloader.poll(start).is_none(), "the file is what applies");
+        assert!(reloader.poll(start + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_at_the_first_poll_keeps_the_applied_configuration() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(&path, "{\"timelineLimit\": 42}\n", epoch);
+        let applied = load_from(&path).config;
+        write_at(&path, "{ not json", epoch + Duration::from_secs(10));
+        let mut reloader = ConfigReloader::new(&path, applied);
+        let start = Instant::now();
+
+        assert!(reloader.poll(start).is_none());
+        assert_eq!(reloader.applied().timeline_limit, 42);
+
+        // As at any later poll, the next good file applies.
+        write_at(
+            &path,
+            "{\"timelineLimit\": 43}\n",
+            epoch + Duration::from_secs(20),
+        );
+        let (change, fresh) = reloader
+            .poll(start + Duration::from_secs(2))
+            .expect("the file parses again");
+        assert_eq!(change.live, vec![constants::config::KEY_TIMELINE_LIMIT]);
+        assert_eq!(fresh.timeline_limit, 43);
     }
 
     #[test]
