@@ -359,9 +359,8 @@ impl ReconcileWalker {
         std::mem::take(&mut self.unreadable_dirs)
     }
 
-    /// The folders this walk left for the reload of the ignore rules.
-    /// The folders this walk left out so far because they are on
-    /// another volume than the local root.
+    /// The folders this walk left out so far because a disk keeps them
+    /// out of sync, each with the side of the disk.
     pub fn take_other_volume_dirs(&mut self) -> Vec<(PathBuf, DiskSide)> {
         std::mem::take(&mut self.other_volume_dirs)
     }

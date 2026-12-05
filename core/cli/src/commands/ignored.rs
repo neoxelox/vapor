@@ -6,9 +6,10 @@
 //! (`node_modules/`, `build/`, `*.log`). A folder of the user's own can
 //! have one of those names, and then nothing under it syncs. This list
 //! is how the user finds out. The walk reads the local roots only, so
-//! it works with or without a running daemon. A disk mounted inside a
-//! cloud folder is seen by the daemon only: the list names those that
-//! the daemon names in its status.
+//! it works with or without a running daemon, and it finds each disk
+//! inside a local root as it is now. A disk mounted inside a cloud
+//! folder is seen by the daemon only: the list names those that the
+//! daemon names in its status.
 
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -113,18 +114,25 @@ where
         .iter()
         .filter(|candidate| profile.is_none_or(|wanted| candidate.id == wanted))
     {
-        let Some(root) = candidate.scope.local_root.as_deref() else {
+        // The spelling of the daemon, which names the folders under
+        // the root with no link on the way.
+        let Some(root) = candidate
+            .scope
+            .local_root
+            .as_deref()
+            .and_then(|root| vapor_shared::paths::canonicalize(root).ok())
+        else {
             continue;
         };
         if !root.is_dir() {
             continue;
         }
-        let filter = EventPathFilter::for_watch_root(root, &options);
+        let filter = EventPathFilter::for_watch_root(&root, &options);
         collect(
             &filter,
-            &outside_of(root),
+            &outside_of(&root),
             &candidate.id,
-            root,
+            &root,
             limit,
             &mut report,
         );
@@ -133,16 +141,14 @@ where
         else {
             continue;
         };
-        for folder in &status.other_volume_folders {
-            let path = PathBuf::from(folder);
-            let listed = report.entries.iter().any(|entry| {
-                entry.profile_id == candidate.id
-                    && entry.cause == CAUSE_OTHER_VOLUME
-                    && entry.path == path
-            });
-            if listed {
-                continue;
-            }
+        // The walk found the folders of this device as they are now,
+        // so the daemon gives the ones of the cloud side only.
+        for path in status
+            .other_volume_folders
+            .iter()
+            .map(PathBuf::from)
+            .filter(|path| !path.starts_with(&root))
+        {
             if report.entries.len() >= limit {
                 report.truncated = true;
                 break;
@@ -226,7 +232,7 @@ fn collect(
 }
 
 /// What the list says when no daemon answers.
-pub const WITH_NO_DAEMON: &str = "Vapor does not run, so this list leaves out the folders on another disk inside a cloud folder.";
+pub const WITH_NO_DAEMON: &str = "Vapor did not answer, so this list leaves out the folders on another disk inside a cloud folder.";
 
 pub fn render(report: &IgnoredReport) -> String {
     let mut lines: Vec<String> = report
@@ -252,11 +258,16 @@ pub fn render(report: &IgnoredReport) -> String {
         lines.push("No file or folder on this device is ignored.".to_string());
     } else {
         lines.push(format!(
-            "{}{} path(s) are not synced. A folder stands for everything under it. Change the rules \
-             in a .vaporignore file or with preIgnoreRules and postIgnoreRules.",
+            "{}{} path(s) are not synced. A folder stands for everything under it.",
             report.entries.len(),
             if report.truncated { " or more" } else { "" }
         ));
+    }
+    if report.entries.iter().any(|entry| entry.cause == CAUSE_RULE) {
+        lines.push(
+            "Change the rules in a .vaporignore file or with preIgnoreRules and postIgnoreRules."
+                .to_string(),
+        );
     }
     if report
         .entries
@@ -353,7 +364,12 @@ mod tests {
             "a file named build syncs, and Vapor's own files are not listed"
         );
         assert!(!report.truncated);
-        assert!(render(&report).contains("2 path(s) are not synced"));
+        let text = render(&report);
+        assert!(text.contains("2 path(s) are not synced"), "{text}");
+        assert!(
+            text.contains("Change the rules in a .vaporignore file"),
+            "{text}"
+        );
 
         let short = list_ignored(&config(&root), None, 1, None).expect("list");
         assert_eq!(short.entries.len(), 1);
@@ -397,14 +413,18 @@ mod tests {
         );
         assert!(text.contains(WITH_NO_DAEMON), "{text}");
 
-        // The daemon names the folder of this device, one on the cloud
-        // side, and counts four in all.
+        // The daemon names the folder of this device, one whose disk
+        // left since, one on the cloud side, and counts four in all.
         let cloud_disk = "/tmp/vapor-test-cloud/archive".to_string();
         let status = StatusResponse {
             profiles: vec![vapor_ipc::ProfileStatus {
                 id: "default".to_string(),
                 other_volume_folder_count: Some(4),
-                other_volume_folders: vec![cloud_disk.clone(), disk.display().to_string()],
+                other_volume_folders: vec![
+                    cloud_disk.clone(),
+                    disk.display().to_string(),
+                    root.join("photos").display().to_string(),
+                ],
                 ..vapor_ipc::ProfileStatus::default()
             }],
             ..StatusResponse::default()
@@ -419,7 +439,10 @@ mod tests {
             (cloud_disk, "folder", CAUSE_OTHER_VOLUME.to_string()),
         ];
         expected.sort();
-        assert_eq!(both, expected, "the folder that both name is listed once");
+        assert_eq!(
+            both, expected,
+            "the folder that both name is listed once, and a disk that left is not listed"
+        );
         assert_eq!(
             report.other_volume_not_listed,
             vec![NotListed {
@@ -435,6 +458,48 @@ mod tests {
                 "[default] Vapor counts 4 folder(s) on another disk and this list names 2"
             ),
             "{text}"
+        );
+    }
+
+    /// A root set through a link is walked in the spelling of the
+    /// daemon, so a folder that both name is listed once.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_set_through_a_link_lists_a_disk_once() {
+        let temp = TempDir::new().expect("temp");
+        let base = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        let root = base.join("real");
+        seed(&root, &["disk/file.txt"]);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&root, &link).expect("link");
+        let disk = root.join("disk");
+        let status = StatusResponse {
+            profiles: vec![vapor_ipc::ProfileStatus {
+                id: "default".to_string(),
+                other_volume_folder_count: Some(1),
+                other_volume_folders: vec![disk.display().to_string()],
+                ..vapor_ipc::ProfileStatus::default()
+            }],
+            ..StatusResponse::default()
+        };
+        let outside_of = |_: &Path| {
+            |path: &Path, _: &Metadata| path.file_name().is_some_and(|name| name == "disk")
+        };
+        let report =
+            list_with(&config(&link), None, LIST_LIMIT, Some(&status), outside_of).expect("list");
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+            vec![disk]
+        );
+        assert!(report.other_volume_not_listed.is_empty());
+        let text = render(&report);
+        assert!(
+            !text.contains(".vaporignore"),
+            "no rule keeps the folder out: {text}"
         );
     }
 

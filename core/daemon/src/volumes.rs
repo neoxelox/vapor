@@ -100,6 +100,27 @@ impl VolumeBoundary {
         self.pretend_outside.clear();
     }
 
+    /// The folders inside the root that a volume is mounted at, spelled
+    /// under the root, by the list of the mounts of the host: no folder
+    /// is read. `None` when the list or the root cannot be read. A
+    /// volume with no mount point of its own is not in it.
+    pub fn mount_points_inside(&self) -> Option<Vec<PathBuf>> {
+        let stored = vapor_shared::paths::canonicalize(&self.root).ok()?;
+        let points = self.mounts.mount_points().ok()?;
+        let names = if crate::name_collision::folds_case_at(&self.root) {
+            NameRule::Folded
+        } else {
+            NameRule::Exact
+        };
+        Some(
+            points
+                .iter()
+                .filter_map(|point| mounts::path_under(point, &stored, names))
+                .map(|below| self.root.join(below))
+                .collect(),
+        )
+    }
+
     /// Reads the volume of the root one time, for the checks of one
     /// folder or one intent. A root that cannot be read has no known
     /// volume, and then no path counts as outside: the root identity
@@ -133,6 +154,12 @@ pub enum DiskSide {
 }
 
 impl VolumeLook<'_> {
+    /// Whether the volume of the root was read. Without it no path
+    /// counts as outside.
+    pub fn knows_the_root(&self) -> bool {
+        self.root_volume.is_some()
+    }
+
     /// Whether the entry at `path`, whose metadata is in hand, is on
     /// another volume than the root. Costs no call to the OS.
     pub fn entry_is_outside(&self, path: &Path, metadata: &Metadata) -> bool {

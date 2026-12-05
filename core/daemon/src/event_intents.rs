@@ -221,16 +221,26 @@ impl BoundedEventIntentMaps {
     }
 
     /// How many files have changed for longer than `longer_than` at
-    /// `now` with no pause as long as their quiet window: their writer
-    /// is still at work, and they wait for it. A removal waits for no
-    /// writer.
-    pub fn files_written_for_longer_than(&self, now: SystemTime, longer_than: Duration) -> usize {
+    /// `now`, the last time within their quiet window: their writer is
+    /// still at work, and they wait for it. A file whose quiet window
+    /// has passed waits for something else, such as the ignore rules,
+    /// and is not counted. A removal waits for no writer.
+    pub fn files_written_for_longer_than(
+        &self,
+        now: SystemTime,
+        longer_than: Duration,
+        quiet_window: impl Fn(&PendingEventRecord) -> Duration,
+    ) -> usize {
         self.event_map
             .values()
             .filter(|record| record.last_event_kind != FsEventKind::Removed)
             .filter(|record| {
                 now.duration_since(record.first_observed_at)
                     .is_ok_and(|waited| waited > longer_than)
+            })
+            .filter(|record| {
+                now.duration_since(record.last_observed_at)
+                    .map_or(true, |quiet| quiet < quiet_window(record))
             })
             .count()
     }
@@ -1801,6 +1811,40 @@ mod tests {
             deferred_reconcile_delay: Duration::from_secs(30),
             absorbed_busy_event_threshold: 1,
         }
+    }
+
+    #[test]
+    fn a_file_counts_as_written_only_while_its_writes_go_on() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let mut maps =
+            BoundedEventIntentMaps::with_limits(watch_root.clone(), EventIntentLimits::new(10, 10));
+        let window = |_: &PendingEventRecord| Duration::from_secs(2);
+        let longer_than = Duration::from_secs(8);
+        // A write each second from 0 to 10, and one save at 0.
+        let growing = watch_root.join("growing.csv");
+        for second in 0..=10 {
+            maps.record_event(fs_event(growing.clone(), FsEventKind::Modified, second));
+        }
+        maps.record_event(fs_event(
+            watch_root.join("saved.txt"),
+            FsEventKind::Modified,
+            0,
+        ));
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(8), longer_than, window),
+            0
+        );
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(11), longer_than, window),
+            1
+        );
+        // The writes stopped at 10. Both files still wait in the map, for
+        // the rules or the next tick, and neither waits for a writer.
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(12), longer_than, window),
+            0
+        );
+        assert_eq!(maps.pending_event_count(), 2);
     }
 
     fn fs_event(path: PathBuf, kind: FsEventKind, seconds: u64) -> FsEventRecord {

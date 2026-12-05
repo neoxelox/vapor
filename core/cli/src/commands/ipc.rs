@@ -215,20 +215,25 @@ pub fn render_status(status: &StatusResponse) -> String {
             writing.local, writing.cloud
         ));
     }
-    let other_disks: u64 = status
+    // Two profiles with one local folder count its disks in each.
+    let mut named: Vec<&String> = status
+        .profiles
+        .iter()
+        .flat_map(|profile| &profile.other_volume_folders)
+        .collect();
+    let all_named = named.len() as u64;
+    named.sort();
+    named.dedup();
+    let other_disks = status
         .profiles
         .iter()
         .filter_map(|profile| profile.other_volume_folder_count)
-        .sum();
+        .sum::<u64>()
+        .saturating_sub(all_named - named.len() as u64);
     if other_disks > 0 {
         rendered.push_str(&format!(
             "\nOn another disk: {other_disks} folder(s) inside a sync folder do not sync"
         ));
-        let named: Vec<&String> = status
-            .profiles
-            .iter()
-            .flat_map(|profile| &profile.other_volume_folders)
-            .collect();
         for folder in &named {
             rendered.push_str(&format!("\n  {folder}"));
         }
@@ -853,6 +858,14 @@ mod tests {
                 vapor_ipc::ProfileStatus {
                     id: "work".to_string(),
                     other_volume_folder_count: Some(0),
+                    ..vapor_ipc::ProfileStatus::default()
+                },
+                // A profile with the same local folder names its disk
+                // again.
+                vapor_ipc::ProfileStatus {
+                    id: "same-folder".to_string(),
+                    other_volume_folder_count: Some(1),
+                    other_volume_folders: vec!["/Users/sam/Vapor/Backup".to_string()],
                     ..vapor_ipc::ProfileStatus::default()
                 },
             ],

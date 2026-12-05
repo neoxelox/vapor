@@ -364,6 +364,7 @@ func daemonStatusDecodesWhatDoesNotSyncAndWhy() throws {
           {"id": "default", "otherVolumeFolderCount": 12, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
            "waitingForWriter": {"local": 1, "cloud": 2}},
           {"id": "work", "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Work/Disk"]},
+          {"id": "same-folder", "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Work/Disk"]},
           {"id": "new"}
         ]
       }

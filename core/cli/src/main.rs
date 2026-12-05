@@ -766,8 +766,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 eprintln!("vapor: warning: {issue}");
             }
             // The daemon sees the disks inside a cloud folder; with no
-            // daemon the list says that it leaves them out.
-            let daemon = vapor_cli::commands::ipc::status().ok();
+            // answer the list says that it leaves them out.
+            let daemon = match ipc_cmd::status() {
+                Ok(status) => Some(status),
+                Err(ipc_cmd::IpcCliError::DaemonNotRunning) => None,
+                Err(error) => {
+                    eprintln!("vapor: warning: {error}");
+                    None
+                }
+            };
             let report = ignored::list_ignored(
                 &loaded.config,
                 profile.as_deref(),

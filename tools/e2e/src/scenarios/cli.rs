@@ -145,7 +145,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S141",
             name: "folders-on-another-disk-are-named",
-            proves: "a disk mounted inside the local folder or inside the cloud folder is counted and named by vapor status, the one in the cloud folder by its path there, and listed by vapor ignored with its cause and no rule, and with no daemon vapor ignored lists the local one and says that the cloud ones need the daemon; when the disks leave the count is zero",
+            proves: "a disk mounted inside the local folder or inside the cloud folder is counted and named by vapor status, the one in the cloud folder by its path there, and listed by vapor ignored with its cause and no rule, and with no daemon vapor ignored lists the local one and says that the cloud ones need the daemon; a disk mounted in the local folder while the daemon runs is counted with no scan asked for, and when the disks leave while the daemon runs the count is zero with no scan asked for",
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: folders_on_another_disk_are_named,
@@ -1537,9 +1537,19 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
     write_file(&home.local.join("synced.txt"), "synced\n")?;
     ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
 
-    // One disk in each sync folder, each with a file of its own.
+    let counted = |folders: &serde_json::Value| {
+        cli.json(&["status", "--json"]).is_ok_and(|status| {
+            let profile = &status["profiles"][0];
+            profile["otherVolumeFolderCount"]
+                == folders.as_array().map_or(0, |folders| folders.len())
+                && profile["otherVolumeFolders"] == *folders
+        })
+    };
+
+    // A disk is mounted inside the local folder while the daemon runs.
+    // No event says so: the check of the disks finds it, with no scan
+    // asked for.
     let local_disk = home.local.join("backup");
-    let cloud_disk = home.cloud.join("archive");
     let mut local_image = DiskImage::create_at(
         &ctx.sandbox.root.join("local-disk.dmg"),
         &local_disk,
@@ -1547,6 +1557,18 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
         16,
         ImageFs::Apfs,
     )?;
+    write_file(&local_disk.join("on-the-disk.txt"), "local disk\n")?;
+    let local_folder = vapor_shared::paths::canonicalize(&local_disk)?
+        .display()
+        .to_string();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count the disk mounted in the local folder, with no scan",
+        || counted(&serde_json::json!([local_folder])),
+    )?;
+
+    // A disk in the cloud folder, found by a scan.
+    let cloud_disk = home.cloud.join("archive");
     let mut cloud_image = DiskImage::create_at(
         &ctx.sandbox.root.join("cloud-disk.dmg"),
         &cloud_disk,
@@ -1554,14 +1576,9 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
         16,
         ImageFs::Apfs,
     )?;
-    write_file(&local_disk.join("on-the-disk.txt"), "local disk\n")?;
     write_file(&cloud_disk.join("on-the-disk.txt"), "cloud disk\n")?;
     cli.ok(&["reconcile"])?;
     ctx.settle(CONVERGE_TIMEOUT)?;
-
-    let local_folder = vapor_shared::paths::canonicalize(&local_disk)?
-        .display()
-        .to_string();
     let cloud_folder = vapor_shared::paths::canonicalize(&cloud_disk)?
         .display()
         .to_string();
@@ -1571,12 +1588,7 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_until(
         CONVERGE_TIMEOUT,
         "vapor status to count and name the two folders on another disk",
-        || {
-            cli.json(&["status", "--json"]).is_ok_and(|status| {
-                let profile = &status["profiles"][0];
-                profile["otherVolumeFolderCount"] == 2 && profile["otherVolumeFolders"] == both
-            })
-        },
+        || counted(&both),
     )?;
     let text = cli.ok(&["status"])?;
     ensure!(
@@ -1624,16 +1636,20 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
         "with no daemon vapor ignored must say that the cloud folders need it: {text}"
     );
 
-    // The disks leave. The next scan counts nothing, and nothing was
-    // deleted on either side.
-    local_image.detach();
-    cloud_image.detach();
+    // The disks leave while the daemon runs. No event says so: the
+    // check of the disks counts nothing, with no scan asked for, and
+    // nothing was deleted on either side.
     ctx.start_daemon()?;
-    cli.ok(&["reconcile"])?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
     ctx.wait_until(
         CONVERGE_TIMEOUT,
-        "vapor status to count no folder on another disk",
+        "the startup scan to count the two folders on another disk",
+        || counted(&both),
+    )?;
+    local_image.detach();
+    cloud_image.detach();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "vapor status to count no folder on another disk, with no scan",
         || {
             cli.json(&["status", "--json"]).is_ok_and(|status| {
                 let profile = &status["profiles"][0];
@@ -1642,6 +1658,7 @@ fn folders_on_another_disk_are_named(ctx: &mut Ctx) -> Result<(), Failure> {
             })
         },
     )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
     ensure!(
         home.cloud.join("synced.txt").is_file(),
         "the synced file left the cloud"

@@ -365,12 +365,18 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let profiles: [ProfileResponse]?
 
     /// The folders on another disk across the profiles, in the order
-    /// of the profiles.
+    /// of the profiles. Two profiles with one local folder name its
+    /// disks in each, and a folder counts once.
     var otherVolumeFolders: OtherVolumeFolders {
       let profiles = profiles ?? []
+      let named = profiles.flatMap { $0.otherVolumeFolders ?? [] }
+      var seen = Set<String>()
+      let once = named.filter { seen.insert($0).inserted }
+      let count = profiles.reduce(UInt64(0)) { $0 + ($1.otherVolumeFolderCount ?? 0) }
+      let repeated = UInt64(named.count - once.count)
       return OtherVolumeFolders(
-        count: profiles.reduce(0) { $0 + ($1.otherVolumeFolderCount ?? 0) },
-        named: profiles.flatMap { $0.otherVolumeFolders ?? [] }
+        count: count > repeated ? count - repeated : 0,
+        named: once
       )
     }
 

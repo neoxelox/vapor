@@ -219,8 +219,13 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   because they are on another volume than their sync folder: a disk
   mounted inside the local folder, or inside a cloud folder that is a
   folder on this device. A folder stands for everything under it. A
-  whole-scope scan counts them again, a scan of one folder adds what
-  it finds, and the count is absent before the first whole-scope scan.
+  whole-scope scan counts them again, and a scan of one folder sets
+  again what is at or under that folder. No event says that a disk
+  came or left, so the daemon also checks at the pace of the root
+  checks (every 15 seconds) that each folder is still on another disk,
+  and finds a disk mounted inside the local folder by the list of the
+  mounts. A folder whose disk left is scanned, so what the disk hid
+  syncs. The count is absent before the first whole-scope scan.
   Two fields keep the status small: the count is the whole number, and
   `otherVolumeFolders` names the first of the folders by path, at most
   `STATUS_OTHER_VOLUME_FOLDERS_MAX` (10). A folder of this device has
@@ -233,11 +238,14 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   holds them, and `cloud` in the cloud folder, where the provider's
   changes feed holds them. A file counts once it has waited longer
   than the longest quiet window, `MAX_DEBOUNCE_WINDOW_MILLIS` (8 s),
-  so a file that is written for a moment never counts. Such a file has
-  no queue row: it is in neither `queued` nor `blocked`, and it syncs
-  once its writes pause. The top-level count is the sum of the
-  profiles. A provider whose feed reports only finished versions
-  counts no `cloud` file.
+  and while its writes go on, so a file that is written for a moment
+  never counts. Such a file has no queue row: it is in neither
+  `queued` nor `blocked`, and it syncs once its writes pause. A cloud
+  file that would not sync (an ignore rule, a disk on this device) is
+  not counted, and `cloud` is 0 while the profile does not read the
+  changes feed (paused, or a root away). The top-level count is the
+  sum of the profiles. A provider whose feed reports only finished
+  versions counts no `cloud` file.
 - The daemon-wide `provider` is the configured provider of the profile
   whose state is reported, and `throttle` comes from a profile that is
   running, never from a suspended one's stand-in.

@@ -499,6 +499,9 @@ fn folder_on_another_disk_steps(ctx: &mut Ctx) -> Result<(), Failure> {
 /// minutes, so a run that ends early leaves no writer behind for long.
 const STILL_WRITTEN_FILE: &str = "growing.csv";
 const STOP_WRITING: &str = "vapor-vm-stop-writing";
+/// How long the daemon shows no scan and an empty queue before the
+/// writes start.
+const SCANS_QUIET: Duration = Duration::from_secs(5);
 
 fn file_still_written(ctx: &mut Ctx) -> Result<(), Failure> {
     let outcome = file_still_written_steps(ctx);
@@ -512,10 +515,18 @@ fn file_still_written(ctx: &mut Ctx) -> Result<(), Failure> {
 fn file_still_written_steps(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_run_state(ctx, "running")?;
     // A scan sends a file as the scan finds it, so the writes start
-    // once the startup scan has ended.
-    wait_until(PROCESS_TIMEOUT, "the startup scan to end", || {
-        ctx.status()
-            .is_some_and(|status| status["reconcile"]["state"] == "idle")
+    // once no scan runs or waits in the queue. A start can queue a
+    // second scan of everything a moment after the first one ends.
+    let mut quiet_since: Option<Instant> = None;
+    wait_until(PROCESS_TIMEOUT, "the scans of the start to end", || {
+        let quiet = ctx.status().is_some_and(|status| {
+            status["reconcile"]["state"] == "idle" && status["queued"].as_u64() == Some(0)
+        });
+        let since = *quiet_since.get_or_insert_with(Instant::now);
+        if !quiet {
+            quiet_since = None;
+        }
+        quiet && since.elapsed() >= SCANS_QUIET
     })?;
     let file = format!("{LOCAL_ROOT}/{STILL_WRITTEN_FILE}");
     // A line twice a second: never a pause as long as the quiet window

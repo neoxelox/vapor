@@ -1160,7 +1160,7 @@ impl Provider for FilesystemProvider {
         listed
     }
 
-    fn files_waiting_for_writer(&self) -> usize {
+    fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
         self.feed.files_waiting_for_writer()
     }
 
@@ -3573,11 +3573,17 @@ mod tests {
             let (changes, next) = changes_at(&provider, &feed, &cursor, poll_time(last));
             cursor = next;
             assert!(!changes.contains(&"growing.csv".to_string()), "{changes:?}");
-            assert_eq!(
-                provider.files_waiting_for_writer(),
-                usize::from(last > longest),
-                "at {last} ms"
-            );
+            let waiting: Vec<String> = provider
+                .files_waiting_for_writer()
+                .iter()
+                .map(|path| path.as_str().to_string())
+                .collect();
+            let expected: &[&str] = if last > longest {
+                &["growing.csv"]
+            } else {
+                &[]
+            };
+            assert_eq!(waiting, expected, "at {last} ms");
         }
 
         // The writes stop. The file is reported when it stays the same,
@@ -3592,7 +3598,7 @@ mod tests {
             reported.contains(&"growing.csv".to_string()),
             "{reported:?}"
         );
-        assert_eq!(provider.files_waiting_for_writer(), 0);
+        assert!(provider.files_waiting_for_writer().is_empty());
     }
 
     #[test]

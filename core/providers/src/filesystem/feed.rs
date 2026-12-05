@@ -27,7 +27,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -97,11 +96,11 @@ pub(crate) struct ChangesFeed {
     ring: Mutex<FeedRing>,
     /// The time of a poll, when a test drives the feed by hand.
     poll_time: Arc<Mutex<Option<SystemTime>>>,
-    /// How many written files waited for their writer at the end of
-    /// the last poll ([`FeedRing::writes_waiting_longer_than`]). Kept
-    /// apart from the ring, whose lock a poll holds while it reads the
-    /// files, so the tick thread reads it with no wait.
-    waiting_for_writer: AtomicUsize,
+    /// The written files that waited for their writer at the end of the
+    /// last poll ([`FeedRing::writes_waiting_longer_than`]). A lock of
+    /// its own, apart from the ring, whose lock a poll holds while it
+    /// reads the files: a poll holds this one only to put the list in.
+    waiting_for_writer: Mutex<Vec<RemotePath>>,
 }
 
 struct FeedRing {
@@ -331,10 +330,14 @@ impl FeedRing {
         }
     }
 
-    /// How many written files have waited longer than `longer_than` at
+    /// The written files that have waited longer than `longer_than` at
     /// `now`: their writer is still at work. A removal waits for no
     /// writer.
-    fn writes_waiting_longer_than(&self, now: SystemTime, longer_than: Duration) -> usize {
+    fn writes_waiting_longer_than(
+        &self,
+        now: SystemTime,
+        longer_than: Duration,
+    ) -> Vec<RemotePath> {
         self.settling
             .values()
             .filter(|waiting| waiting.seen.is_some())
@@ -342,7 +345,8 @@ impl FeedRing {
                 now.duration_since(waiting.first_changed_at)
                     .is_ok_and(|waited| waited > longer_than)
             })
-            .count()
+            .map(|waiting| waiting.remote_path.clone())
+            .collect()
     }
 
     /// A poll with no cursor: the engine scans everything after it, so
@@ -570,15 +574,18 @@ impl ChangesFeed {
                 mount_points: None,
             }),
             poll_time: Arc::new(Mutex::new(None)),
-            waiting_for_writer: AtomicUsize::new(0),
+            waiting_for_writer: Mutex::new(Vec::new()),
         }
     }
 
-    /// How many files of the cloud folder waited for their writer, each
+    /// The files of the cloud folder that waited for their writer, each
     /// for longer than the longest quiet window, at the end of the last
-    /// poll. Reads no lock.
-    pub(crate) fn files_waiting_for_writer(&self) -> usize {
-        self.waiting_for_writer.load(Ordering::Relaxed)
+    /// poll. Waits for no poll.
+    pub(crate) fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        self.waiting_for_writer
+            .lock()
+            .expect("changes feed writer list mutex poisoned")
+            .clone()
     }
 
     pub(crate) fn manual_handle(&self) -> ManualFeedHandle {
@@ -740,13 +747,14 @@ impl ChangesFeed {
         }
         if let Some(now) = now {
             ring.release_settled(root, tags, edge, now);
-            self.waiting_for_writer.store(
-                ring.writes_waiting_longer_than(
-                    now,
-                    Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS),
-                ),
-                Ordering::Relaxed,
+            let waiting = ring.writes_waiting_longer_than(
+                now,
+                Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS),
             );
+            *self
+                .waiting_for_writer
+                .lock()
+                .expect("changes feed writer list mutex poisoned") = waiting;
         }
         ring.note_mount_points(edge, now.unwrap_or_else(SystemTime::now));
     }
@@ -1062,7 +1070,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader = feed.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(reader.files_waiting_for_writer());
+            let _ = sender.send(reader.files_waiting_for_writer().len());
         });
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(5)),
