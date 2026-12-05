@@ -63,9 +63,13 @@ root and the runtime answers with a whole-scope reconcile, so a burst
 too large for the queue is picked up by the walk instead of being
 lost. A Linux host whose `fs.inotify.max_user_watches` is too small
 for the tree fails to start the watcher with a message naming that
-sysctl. Hosts whose native watcher is still a stub (Windows today)
-report `native_watcher_available() == false`, and the stub constructor
-fails with an `Unsupported` backend error. Consumers degrade rather than
+sysctl. inotify refuses a watch on a folder that the user may not read.
+The watcher leaves that folder out, watches the rest of the tree, and
+logs one INFO line with the count. The scans tell the user about the
+folder. When a change of its permissions makes it readable, the
+watcher adds its watch. Hosts whose native watcher is still a stub
+(Windows today) report `native_watcher_available() == false`, and the
+stub constructor fails with an `Unsupported` backend error. Consumers degrade rather than
 fail: the filesystem provider stops advertising its changes feed, and the
 daemon runtime starts without a live watcher and surfaces an `Error` run
 state whose reason says local changes are not detected (the multi-profile
@@ -74,7 +78,10 @@ only source of local changes on those hosts until the native watcher
 ships.
 
 Callback discipline: the OS callback only normalizes the kind and pushes
-onto the channel. No DB / hash / network work in the callback path.
+onto the channel. A change of permissions of a folder that the watcher
+left out goes to the thread that adds its watch; the callback makes no
+watch call and walks no folder. No DB / hash / network work in the
+callback path.
 Per-component symlink resolution runs on the runtime thread, not in the
 callback. See `docs/architecture/data-flow.md` §"Local to remote".
 
