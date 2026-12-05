@@ -599,59 +599,23 @@ a task costs a user.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-42 What the check after a Google Drive create does not reach.
-      In each case two objects of one name stay, the name stands for
-      the one that Drive made first, and a listing asks about the name
-      after 10 minutes, as for any two objects of one name:
-      - A daemon that is killed in the tick of its create has stored
-        no record of it. The engine has no call for a create with no
-        recorded outcome: `note_unrecorded_write` needs an index row,
-        and a new file has none.
-      - The device that made the later object does not run again for
-        longer than those 10 minutes. The other devices get the
-        question, and it stays open until a scan of everything that
-        comes after the removal.
-      - An object that a move makes under a name (`move_object`), and
-        the copy of a replaced version, leave no record.
-      - A person who puts the own object in the trash in the seconds
-        between the read of the check and its removal, or who takes it
-        out of the trash, edits it, and puts it back while a read of
-        the check is owed. The check cannot tell that removal from its
-        own, and takes the object back out of the trash when the other
-        object left the name or the object went with other bytes. The
-        file comes back on every device. Nothing is lost. Found by the
-        review of the pull request.
-      - A scan of a folder in the seconds in which it is merged, or
-        after a start and before the merge goes on. The path names the
-        folder that stays, and the children that have not moved yet
-        read as gone from the cloud: their local copies go to the
-        trash of the device, and come back when the children moved.
-        Found by the review of the pull request.
-      - A daemon that stops in the tick of a removal, before the end
-        of its record is stored, reads the removal again at the next
-        start. When the user removed the file in between, the other
-        object is gone, and the own object comes back out of the
-        trash.
-      - The device of the later object reads the name before Google
-        Drive lists the first one. Drive gives an object its time a
-        moment before the answer of its create, so the first object
-        was made before the later device had its answer. In 10 of 10
-        pairs with the test account, 2 to 132 milliseconds apart, the
-        first read showed it. If one does not, that device sees its
-        own object alone and ends its check, and the device of the
-        first object keeps its own.
-      - A deletion of the first object in the seconds before the
-        device of the later one made its check. The later object then
-        has the name alone, so it stays, and the file comes back on
-        the device that deleted it.
-      - A save of this device into its own new object, when Google
-        Drive shows the first object only after the commit of that
-        save. An upload reads the name before it starts and before it
-        commits, so this takes an object that Drive shows later than
-        a second after its create. The name then stands for the first
-        object, the device takes its content, and the newer save is
-        in the other object, which the listing asks about.
-      Found while the check was built, 2026-11-29.
+- [ ] P-42 A daemon that is killed in the tick of a Google Drive create
+      stores no record of it, so the check after the create never
+      runs. When another device made the same name first, the later
+      object stays next to that one, and the listing asks the user
+      about the name after 10 minutes. The engine has no call that
+      hands the provider a create with no recorded outcome:
+      `note_unrecorded_write` needs an index row, and a new file has
+      none. Proof: `a_create_whose_record_a_kill_lost_leaves_its_pair`
+      in `core/providers/src/gdrive/tests/twins.rs` holds the outcome
+      of today. With the assertion that the next run reads the name,
+      it fails: "no request read the folder of n.txt, where this
+      device made the later object", and the only request is the
+      changes feed. To close it: the engine is to write a record
+      before each upload and to take over the cloud object from it
+      after a kill. At that moment it can tell the provider that the
+      object is its own and was never checked. Found while the check
+      was built, 2026-11-29.
 - [ ] P-17 The check of the cloud root costs Google Drive requests all
       day. Each profile checks its two roots every 15 seconds
       (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check

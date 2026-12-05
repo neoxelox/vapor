@@ -128,7 +128,7 @@ decides the order; this is the order by what a user loses.
   not say when a limit changes nothing), `core.md` E-89 (two provider
   tests fail when Tier 1 runs as root in the Linux container).
 - Left by the Drive check after a create (2026-11-29): `core.md`
-  P-42 (what that check does not reach), CT-15 (no daemon test can
+  P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
   script the Drive provider). P-25 says what the check changed for
   two cloud root folders.
 - A run that repeats the session: `core.md` TR-13. Real providers in a

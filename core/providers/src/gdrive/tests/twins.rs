@@ -1240,6 +1240,23 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
 }
 
 #[test]
+fn a_create_whose_record_a_kill_lost_leaves_its_pair() {
+    // A gap, held here so that its fix changes this test: a daemon that
+    // is killed in the tick of a create stores no record, and the engine
+    // has no call that hands the provider a create with no recorded
+    // outcome. The next run never reads the name, so the later object
+    // stays next to the first one, and the listing asks about the name
+    // after the grace.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = after_a_create(&transport, "x-own");
+    drop(provider);
+    let provider = provider_after_a_stop(&transport, &[]);
+    check_at_the_next_poll(&provider);
+    // The poll reads the feed and nothing else.
+    assert!(poll(&provider, &transport, &[], "", &[]).is_empty());
+}
+
+#[test]
 fn a_check_that_a_stopped_daemon_left_runs_after_the_start() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, stored) = after_a_create(&transport, "x-own");
