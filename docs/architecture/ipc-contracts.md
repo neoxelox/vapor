@@ -231,8 +231,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `STATUS_OTHER_VOLUME_FOLDERS_MAX` (10). A folder of this device has
   its path here, a folder of the cloud side its path under the cloud
   folder. `vapor ignored` lists those of this device with its own walk
-  and adds those that the daemon names; when the daemon counts more
-  than it can name, it says so.
+  and adds those of the cloud side that the daemon names; when the
+  daemon counts more than it can name, it says so.
 - `waitingForWriter` counts the files that change with no pause as long
   as their quiet window: `local` on this device, where the debounce
   holds them, and `cloud` in the cloud folder, where the provider's
@@ -240,10 +240,10 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   than the longest quiet window, `MAX_DEBOUNCE_WINDOW_MILLIS` (8 s),
   and while its writes go on, so a file that is written for a moment
   never counts. Such a file has no queue row: it is in neither
-  `queued` nor `blocked`, and it syncs once its writes pause. A cloud
-  file that would not sync (an ignore rule, a disk on this device) is
-  not counted, and `cloud` is 0 while the profile does not read the
-  changes feed (paused, or a root away). The top-level count is the
+  `queued` nor `blocked`, and it syncs once its writes pause. A file
+  that would not sync (an ignore rule, a disk on this device) is not
+  counted, and `cloud` is 0 while the profile does not read the
+  changes feed (paused, `Suspended`, or a root away). The top-level count is the
   sum of the profiles. A provider whose feed reports only finished
   versions counts no `cloud` file.
 - The daemon-wide `provider` is the configured provider of the profile

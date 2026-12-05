@@ -103,8 +103,11 @@ impl VolumeBoundary {
     /// The folders inside the root that a volume is mounted at, spelled
     /// under the root, by the list of the mounts of the host: no folder
     /// is read. `None` when the list or the root cannot be read. A
-    /// volume with no mount point of its own is not in it.
-    pub fn mount_points_inside(&self) -> Option<Vec<PathBuf>> {
+    /// volume with no mount point of its own is not in it, and neither
+    /// is a mount point at or under a folder of `known`, in any
+    /// spelling that the volume of the root takes for it: the list can
+    /// spell a folder in another case than the walk that found it.
+    pub fn mount_points_inside(&self, known: &[PathBuf]) -> Option<Vec<PathBuf>> {
         let stored = vapor_shared::paths::canonicalize(&self.root).ok()?;
         let points = self.mounts.mount_points().ok()?;
         let names = if crate::name_collision::folds_case_at(&self.root) {
@@ -117,6 +120,7 @@ impl VolumeBoundary {
                 .iter()
                 .filter_map(|point| mounts::path_under(point, &stored, names))
                 .map(|below| self.root.join(below))
+                .filter(|point| !known.iter().any(|folder| names.starts_with(point, folder)))
                 .collect(),
         )
     }
@@ -477,6 +481,24 @@ mod tests {
             // The folder is asked for under a third spelling.
             assert!(look.folder_holds_another_volume(&root.join("SYNC")));
         }
+    }
+
+    #[test]
+    fn a_mount_point_that_a_known_folder_names_in_another_spelling_is_that_folder() {
+        // A walk found the disk at `Disk`, as the folder that holds it
+        // spells it. The list spells the mount point `DISK`.
+        let (_temp, root, _, mounts) = root_with_mounts(&["Sync/Disk", "Sync/Other"]);
+        let sync = root.join("Sync");
+        let boundary = VolumeBoundary::new(&sync).with_mounts(mounts.clone());
+        let folds = crate::name_collision::folds_case_at(&sync);
+        mounts.mount(sync.join("DISK"));
+        mounts.mount(sync.join("Other"));
+        let known = [sync.join("Disk")];
+        let mut expected = vec![sync.join("Other")];
+        if !folds {
+            expected.insert(0, sync.join("DISK"));
+        }
+        assert_eq!(boundary.mount_points_inside(&known), Some(expected));
     }
 
     #[cfg(unix)]

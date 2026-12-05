@@ -220,29 +220,29 @@ impl BoundedEventIntentMaps {
         self.event_map.len()
     }
 
-    /// How many files have changed for longer than `longer_than` at
+    /// The files that have changed for longer than `longer_than` at
     /// `now`, the last time within their quiet window: their writer is
     /// still at work, and they wait for it. A file whose quiet window
     /// has passed waits for something else, such as the ignore rules,
-    /// and is not counted. A removal waits for no writer.
-    pub fn files_written_for_longer_than(
-        &self,
+    /// and is not one of them. A removal waits for no writer.
+    pub fn files_written_for_longer_than<'a>(
+        &'a self,
         now: SystemTime,
         longer_than: Duration,
-        quiet_window: impl Fn(&PendingEventRecord) -> Duration,
-    ) -> usize {
+        quiet_window: impl Fn(&PendingEventRecord) -> Duration + 'a,
+    ) -> impl Iterator<Item = &'a Path> + 'a {
         self.event_map
             .values()
             .filter(|record| record.last_event_kind != FsEventKind::Removed)
-            .filter(|record| {
+            .filter(move |record| {
                 now.duration_since(record.first_observed_at)
                     .is_ok_and(|waited| waited > longer_than)
             })
-            .filter(|record| {
+            .filter(move |record| {
                 now.duration_since(record.last_observed_at)
                     .map_or(true, |quiet| quiet < quiet_window(record))
             })
-            .count()
+            .map(|record| record.path.as_path())
     }
 
     pub fn pending_intent_count(&self) -> usize {
@@ -1831,17 +1831,20 @@ mod tests {
             0,
         ));
         assert_eq!(
-            maps.files_written_for_longer_than(timestamp(8), longer_than, window),
+            maps.files_written_for_longer_than(timestamp(8), longer_than, window)
+                .count(),
             0
         );
         assert_eq!(
-            maps.files_written_for_longer_than(timestamp(11), longer_than, window),
+            maps.files_written_for_longer_than(timestamp(11), longer_than, window)
+                .count(),
             1
         );
         // The writes stopped at 10. Both files still wait in the map, for
         // the rules or the next tick, and neither waits for a writer.
         assert_eq!(
-            maps.files_written_for_longer_than(timestamp(12), longer_than, window),
+            maps.files_written_for_longer_than(timestamp(12), longer_than, window)
+                .count(),
             0
         );
         assert_eq!(maps.pending_event_count(), 2);

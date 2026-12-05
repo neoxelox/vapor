@@ -215,7 +215,9 @@ pub fn render_status(status: &StatusResponse) -> String {
             writing.local, writing.cloud
         ));
     }
-    // Two profiles with one local folder count its disks in each.
+    // Two profiles with one local folder count its disks in each. A
+    // name that repeats counts once; the count is exact while the
+    // names cover every folder.
     let mut named: Vec<&String> = status
         .profiles
         .iter()

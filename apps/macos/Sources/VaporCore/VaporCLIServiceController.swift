@@ -366,7 +366,8 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
 
     /// The folders on another disk across the profiles, in the order
     /// of the profiles. Two profiles with one local folder name its
-    /// disks in each, and a folder counts once.
+    /// disks in each, and a name that repeats counts once: the count
+    /// is exact while the names cover every folder.
     var otherVolumeFolders: OtherVolumeFolders {
       let profiles = profiles ?? []
       let named = profiles.flatMap { $0.otherVolumeFolders ?? [] }

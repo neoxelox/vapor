@@ -142,12 +142,13 @@ where
             continue;
         };
         // The walk found the folders of this device as they are now,
-        // so the daemon gives the ones of the cloud side only.
+        // so the daemon gives the ones of the cloud side only: those
+        // it names by their path in the cloud folder.
         for path in status
             .other_volume_folders
             .iter()
             .map(PathBuf::from)
-            .filter(|path| !path.starts_with(&root))
+            .filter(|path| path.starts_with(&candidate.scope.cloud_root))
         {
             if report.entries.len() >= limit {
                 report.truncated = true;
@@ -414,7 +415,9 @@ mod tests {
         assert!(text.contains(WITH_NO_DAEMON), "{text}");
 
         // The daemon names the folder of this device, one whose disk
-        // left since, one on the cloud side, and counts four in all.
+        // left since, one under a spelling of the local root that the
+        // walk does not use, one on the cloud side, and counts four in
+        // all. The walk answers for every name outside the cloud folder.
         let cloud_disk = "/tmp/vapor-test-cloud/archive".to_string();
         let status = StatusResponse {
             profiles: vec![vapor_ipc::ProfileStatus {
@@ -424,6 +427,7 @@ mod tests {
                     cloud_disk.clone(),
                     disk.display().to_string(),
                     root.join("photos").display().to_string(),
+                    "/tmp/vapor-test-other-spelling/disk".to_string(),
                 ],
                 ..vapor_ipc::ProfileStatus::default()
             }],

@@ -737,8 +737,9 @@ pub struct DaemonRuntime {
     /// `false`, no work is leased and the remote feed is not polled;
     /// ingest keeps capturing intent state durably.
     cloud_root_ready: bool,
-    /// Whether the last tick read the changes feed of the provider:
-    /// what the feed holds back is current only while it is read.
+    /// Whether the last tick could poll the changes feed of the
+    /// provider: what the feed holds back is current only while it is
+    /// read.
     changes_feed_read: bool,
     /// The folder at the local root is not the one the watcher was
     /// started on: the root went away and came back, or the user
@@ -1170,8 +1171,11 @@ impl DaemonRuntime {
         // Requires an ensured cloud root; a paused daemon also skips
         // polling (nothing would be leased anyway) but keeps every
         // already-enqueued intent durable.
-        self.changes_feed_read = self.cloud_root_ready && !paused;
-        if self.changes_feed_read {
+        let feed_open = self.cloud_root_ready && !paused;
+        self.changes_feed_read = feed_open
+            && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
+            && self.app.remote_poll_allowed();
+        if feed_open {
             report.remote_poll = self.remote_poller.poll_if_due(
                 &mut self.app,
                 &mut self.state_db,
@@ -2601,11 +2605,20 @@ impl DaemonRuntime {
     /// Neither has a queue row. Reads memory only.
     pub fn writer_wait(&self, now: SystemTime) -> vapor_ipc::WriterWait {
         let longer_than = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
+        let on_a_disk_of_this_device = |path: &Path| {
+            self.other_volume_folders.as_ref().is_some_and(|folders| {
+                folders.iter().any(|(folder, side)| {
+                    *side == crate::volumes::DiskSide::ThisDevice && path.starts_with(folder)
+                })
+            })
+        };
         let local = self.recorder.as_ref().map_or(0, |recorder| {
             recorder.with_state(|maps| {
                 maps.files_written_for_longer_than(now, longer_than, |record| {
                     self.debounce.windows().window_for(record).1
                 })
+                .filter(|path| !on_a_disk_of_this_device(path))
+                .count()
             })
         });
         let cloud = match self.sync_scope.local_root.as_deref() {
@@ -2621,14 +2634,7 @@ impl DaemonRuntime {
                         .as_ref()
                         .is_some_and(|filter| filter.should_ignore_kind(local, false))
                 })
-                .filter(|local| {
-                    !self.other_volume_folders.as_ref().is_some_and(|folders| {
-                        folders.iter().any(|(folder, side)| {
-                            *side == crate::volumes::DiskSide::ThisDevice
-                                && local.starts_with(folder)
-                        })
-                    })
-                })
+                .filter(|local| !on_a_disk_of_this_device(local))
                 .count(),
             _ => 0,
         };
@@ -4389,16 +4395,34 @@ impl DaemonRuntime {
                             mounted: None,
                         };
                     }
-                    DiskLook {
-                        sides: folders
-                            .into_keys()
-                            .map(|folder| {
-                                let side = look.side_of_the_disk(&folder);
-                                (folder, side)
+                    let known: Vec<PathBuf> = folders.keys().cloned().collect();
+                    // A mount of a folder of the same device (a bind
+                    // mount) syncs, as the walk judges it.
+                    let mounted = volumes.mount_points_inside(&known).map(|points| {
+                        points
+                            .into_iter()
+                            .filter(|point| {
+                                look.side_of_the_disk(point)
+                                    == Some(crate::volumes::DiskSide::ThisDevice)
                             })
-                            .collect(),
-                        mounted: volumes.mount_points_inside(),
-                    }
+                            .collect()
+                    });
+                    let sides = folders
+                        .into_iter()
+                        .map(|(folder, was)| {
+                            // Only an absent folder or one on the volume
+                            // of the root says that the disk left: a
+                            // folder that cannot be read keeps its side.
+                            let side = match std::fs::symlink_metadata(&folder) {
+                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                    Some(was)
+                                }
+                                _ => look.side_of_the_disk(&folder),
+                            };
+                            (folder, side)
+                        })
+                        .collect();
+                    DiskLook { sides, mounted }
                 },
             ));
         }
@@ -4420,6 +4444,16 @@ impl DaemonRuntime {
     /// now. A disk mounted inside the local root joins the set. A walk
     /// that runs sets the set again when it ends.
     fn settle_disk_look(&mut self, look: DiskLook, now: SystemTime) {
+        // A root that is not the adopted folder says nothing about the
+        // disks of the adopted one.
+        if self.first_local_check_pending
+            || self
+                .root_holds
+                .of(crate::root_identity::RootSide::Local)
+                .is_some()
+        {
+            return;
+        }
         let Some(folders) = self.other_volume_folders.as_mut() else {
             return;
         };
@@ -6841,10 +6875,6 @@ fn memory_share_percent(resident: Option<u64>, device: Option<u64>) -> Option<u8
 #[path = "runtime_cloud_rename_tests.rs"]
 mod cloud_rename_tests;
 
-/// The name of a folder on another volume for the user: its path on
-/// this device, or for a disk in the cloud folder its path there. The
-/// walk gives every folder as the path that it has on this device, and
-/// a disk in the cloud folder is not there.
 /// Adds a folder that a disk keeps out of sync to the set, unless a
 /// folder of the set holds it: a folder stands for everything under it.
 fn add_other_volume_folder(
@@ -6887,6 +6917,10 @@ fn report_other_volume_folder(
     );
 }
 
+/// The name of a folder on another volume for the user: its path on
+/// this device, or for a disk in the cloud folder its path there. The
+/// walk gives every folder as the path that it has on this device, and
+/// a disk in the cloud folder is not there.
 fn name_other_volume_folder(
     scope: &SyncScope,
     folder: &Path,
@@ -16776,11 +16810,15 @@ mod tests {
         assert_eq!(fixture.runtime.other_volume_folders(), (Some(0), vec![]));
 
         // A disk is mounted at a folder: only the list of the mounts
-        // says so. Another one arrives as a folder that appeared.
+        // says so. Another one arrives as a folder that appeared. The
+        // cloud folder holds a file at the place of the first one.
         let mounted = fixture.watch_root.join("mounted");
         let appeared = fixture.watch_root.join("appeared");
-        for folder in [&mounted, &appeared] {
-            std::fs::create_dir(folder).expect("the mount point");
+        // A disk under a folder that a rule ignores is the rule's.
+        let under_a_rule = fixture.watch_root.join("node_modules").join("disk");
+        std::fs::create_dir_all(&under_a_rule).expect("an ignored folder");
+        for folder in [&mounted, &appeared, &under_a_rule] {
+            std::fs::create_dir_all(folder).expect("the mount point");
             fixture
                 .runtime
                 .volumes
@@ -16788,11 +16826,20 @@ mod tests {
                 .expect("a boundary for the local root")
                 .pretend_outside(folder);
         }
-        mounts.mount(vapor_shared::paths::canonicalize(&mounted).expect("canonical"));
-        // A disk under a folder that a rule ignores is the rule's.
-        let under_a_rule = fixture.watch_root.join("node_modules").join("disk");
-        std::fs::create_dir_all(&under_a_rule).expect("an ignored folder");
-        mounts.mount(vapor_shared::paths::canonicalize(&under_a_rule).expect("canonical"));
+        // A folder of this device mounted at another place of it (a
+        // bind mount) is on the volume of the root, and syncs.
+        let bound = fixture.watch_root.join("bound");
+        std::fs::create_dir(&bound).expect("the mount point");
+        for folder in [&mounted, &under_a_rule, &bound] {
+            mounts.mount(vapor_shared::paths::canonicalize(folder).expect("canonical"));
+        }
+        std::fs::create_dir_all(fixture.cloud_root.join("mounted")).expect("a cloud folder");
+        std::fs::write(fixture.cloud_root.join("mounted/hidden.txt"), b"cloud")
+            .expect("a cloud file");
+        fixture.feed.emit_created(
+            fixture.cloud_root.join("mounted/hidden.txt"),
+            timestamp_ms(fixture.now_ms),
+        );
         assert_eq!(
             fixture
                 .runtime
@@ -16814,27 +16861,58 @@ mod tests {
         both.sort();
         assert_eq!(fixture.runtime.other_volume_folders(), (Some(2), both));
 
-        // The disks leave while the cloud folder holds a file at the
-        // place of one of them.
-        std::fs::create_dir_all(fixture.cloud_root.join("mounted")).expect("a cloud folder");
-        std::fs::write(fixture.cloud_root.join("mounted/hidden.txt"), b"cloud")
-            .expect("a cloud file");
-        mounts.unmount(&vapor_shared::paths::canonicalize(&mounted).expect("canonical"));
-        fixture
-            .runtime
-            .volumes
-            .as_mut()
-            .expect("a boundary for the local root")
-            .pretend_nothing_outside();
         // A root that cannot be read says nothing of its disks: the set
-        // stays until the root is back.
+        // stays while it is away and after it is back.
         let away = fixture.watch_root.with_file_name("watch-away");
         std::fs::rename(&fixture.watch_root, &away).expect("the root goes away");
         for _ in 0..3 {
             fixture.tick(6_000);
         }
         assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        // Nor does another folder at the path of the root, with no disk
+        // in it.
+        std::fs::create_dir(&fixture.watch_root).expect("another folder");
+        let pretend = |fixture: &mut BidirectionalFixture, folders: &[&PathBuf]| {
+            let boundary = fixture
+                .runtime
+                .volumes
+                .as_mut()
+                .expect("a boundary for the local root");
+            boundary.pretend_nothing_outside();
+            for folder in folders {
+                boundary.pretend_outside(folder);
+            }
+        };
+        pretend(&mut fixture, &[]);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            fixture
+                .runtime
+                .root_holds
+                .of(crate::root_identity::RootSide::Local)
+                .is_some()
+        );
+        assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        std::fs::remove_dir(&fixture.watch_root).expect("the other folder goes");
         std::fs::rename(&away, &fixture.watch_root).expect("the root is back");
+        pretend(&mut fixture, &[&mounted, &appeared, &under_a_rule]);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        assert!(
+            !mounted.join("hidden.txt").exists(),
+            "the disk keeps it out"
+        );
+
+        // The disks leave, and no event says so. The check of the disks
+        // finds it and walks their folders, with no scan of everything.
+        let last_scan = fixture.runtime.last_whole_scope_scan_at;
+        mounts.unmount(&vapor_shared::paths::canonicalize(&mounted).expect("canonical"));
+        pretend(&mut fixture, &[]);
         for _ in 0..3 {
             fixture.tick(6_000);
         }
@@ -16844,6 +16922,40 @@ mod tests {
             mounted.join("hidden.txt").is_file(),
             "the folder of the disk that left was walked"
         );
+        assert_eq!(fixture.runtime.last_whole_scope_scan_at, last_scan);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_a_disk_that_cannot_be_read_keeps_its_place_in_the_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        // The folder that holds the mount point cannot be searched: no
+        // look at the disk says whether it is still there.
+        let locked = fixture.watch_root.join("locked");
+        let disk = locked.join("disk");
+        std::fs::create_dir_all(&disk).expect("the mount point");
+        fixture.runtime.other_volume_folders = Some(std::collections::BTreeMap::from([(
+            disk.clone(),
+            crate::volumes::DiskSide::ThisDevice,
+        )]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::symlink_metadata(&disk).is_ok() {
+            // Running as a user that permissions do not stop.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+            return;
+        }
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        let named = fixture.runtime.other_volume_folders();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        assert_eq!(named, (Some(1), vec![disk.display().to_string()]));
     }
 
     #[test]
@@ -17579,6 +17691,23 @@ mod tests {
     fn a_file_whose_writes_never_pause_counts_as_waiting_for_its_writer() {
         let mut fixture = BidirectionalFixture::new();
         let path = fixture.write_local("growing.csv", b"a");
+        // A file on a disk inside the root syncs in no direction, and
+        // waits for no writer.
+        let disk = fixture.watch_root.join("disk");
+        std::fs::create_dir(&disk).expect("the mount point");
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&disk);
+        fixture.runtime.other_volume_folders = Some(std::collections::BTreeMap::from([(
+            disk.clone(),
+            crate::volumes::DiskSide::ThisDevice,
+        )]));
+        let on_the_disk = disk.join("growing.csv");
+        std::fs::write(&on_the_disk, b"a").expect("a file on the disk");
+        fixture.record_local_event(&on_the_disk, FsEventKind::Created, fixture.now_ms);
         let waits = |fixture: &BidirectionalFixture| {
             fixture
                 .runtime
@@ -17595,8 +17724,10 @@ mod tests {
             assert_eq!(waits(&fixture), 0, "after {waited} ms");
             fixture.tick(500);
             waited += 500;
-            std::fs::write(&path, format!("{waited}")).expect("write on");
-            fixture.record_local_event(&path, FsEventKind::Modified, fixture.now_ms);
+            for written in [&path, &on_the_disk] {
+                std::fs::write(written, format!("{waited}")).expect("write on");
+                fixture.record_local_event(written, FsEventKind::Modified, fixture.now_ms);
+            }
         }
         assert_eq!(waits(&fixture), 1);
         assert!(!fixture.cloud_root.join("growing.csv").exists());
@@ -17623,9 +17754,7 @@ mod tests {
         // default rule hides `*.log`, so that one never syncs.
         let growing = fixture.cloud_root.join("growing.csv");
         let hidden = fixture.cloud_root.join("app.log");
-        let longest = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
-        let mut waited = 0;
-        while waited <= longest + 6_000 {
+        let write_on = |fixture: &BidirectionalFixture| {
             for path in [&growing, &hidden] {
                 let mut writer = std::fs::OpenOptions::new()
                     .create(true)
@@ -17640,11 +17769,48 @@ mod tests {
             fixture
                 .feed
                 .set_poll_time(timestamp_ms(fixture.now_ms + 500));
+        };
+        let longest = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
+        let mut waited = 0;
+        while waited <= longest + 6_000 {
+            write_on(&fixture);
             fixture.tick(500);
             waited += 500;
         }
         assert_eq!(cloud_waits(&fixture), 1);
         assert!(!fixture.watch_root.join("growing.csv").exists());
+
+        // Suspended, the feed is not read either.
+        let critical = ThrottleInputs {
+            thermal_pressure: crate::throttle::ThermalPressure::Critical,
+            ..ThrottleInputs::default()
+        };
+        write_on(&fixture);
+        fixture.clock.advance(Duration::from_millis(500));
+        fixture.now_ms += 500;
+        fixture
+            .runtime
+            .tick_with_inputs(timestamp_ms(fixture.now_ms), critical)
+            .expect("tick");
+        assert_eq!(
+            fixture.runtime.app().snapshot().throttle_state,
+            vapor_shared::ThrottleState::Suspended
+        );
+        assert_eq!(cloud_waits(&fixture), 0);
+        let suspended_for = crate::throttle::ThrottleController::min_dwell_for(
+            vapor_shared::ThrottleState::Suspended,
+        );
+        let mut waited = Duration::ZERO;
+        while waited <= suspended_for {
+            write_on(&fixture);
+            fixture.tick(500);
+            waited += Duration::from_millis(500);
+        }
+        assert_ne!(
+            fixture.runtime.app().snapshot().throttle_state,
+            vapor_shared::ThrottleState::Suspended
+        );
+        assert_eq!(cloud_waits(&fixture), 1);
 
         // Paused, nothing reads the feed, and nothing says that a file
         // still waits.
