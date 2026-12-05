@@ -628,7 +628,9 @@ pub fn with_the_program_found(
         None => (command, ""),
     };
     let as_written = std::path::Path::new(program);
-    let found = if program.is_empty() || as_written.is_absolute() {
+    // A path from the root stays as written: `is_absolute` would also
+    // want a drive on Windows.
+    let found = if program.is_empty() || as_written.has_root() {
         None
     } else if program.contains('/') {
         Some(directory.join(as_written))
