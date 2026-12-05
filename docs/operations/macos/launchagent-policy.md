@@ -49,7 +49,8 @@ surface produced by `core/platform/service::macos`.
   to the bundled `vapor` CLI instead of writing the plist itself, so
   the definition cannot diverge between surfaces.
 - Uninstall semantics: removing the agent (`vapor service uninstall`,
-  the app's autolaunch-off toggle) boots the job out of launchd, and
+  `vapor config set autoLaunch false`, the app's autolaunch-off toggle)
+  boots the job out of launchd, and
   launchd terminates the running daemon as part of bootout. That is how
   launchd works; `--keep-running` therefore only suppresses the
   *explicit* stop signal and is meaningful on service managers that
@@ -202,6 +203,49 @@ the user.
 
 The `--full` e2e run installs both jobs, kills the daemon, and asserts
 the supervisor alone brings it back.
+
+## Start at login and the key
+
+The key `autoLaunch` and the two jobs agree, whatever changes them:
+
+- `vapor config set autoLaunch false`, `vapor service uninstall`, and
+  the switch of the app remove the daemon job and the supervisor job,
+  and stop the daemon. `vapor init --auto-launch off` does the same
+  when a job is registered.
+- `vapor config set autoLaunch true`, `vapor service install`, and the
+  switch register both jobs and start the daemon.
+- The CLI writes the key last. A step that fails leaves the key as it
+  was, and puts back what that call registered or removed.
+- `vapor service bootstrap`, which the app runs at its start, registers
+  the jobs when the key is on and removes nothing when it is off. A
+  hand edit of `vapor.json` changes no job; `vapor service status` and
+  the `auto-launch` row of `vapor doctor` say when the key and the jobs
+  disagree.
+- The login item of the app is an `SMAppService` item, and only the app
+  can remove it. After `false` from a terminal, the app opens one more
+  time at the next login, removes its login item, and starts no daemon.
+  After `true`, the app registers its login item again at its next
+  start.
+
+Every install of the account uses the same two labels, so a command
+first checks whose job it is. The definition names its runtime
+directory in `VAPOR_DIR`; one with no `VAPOR_DIR` serves `~/.vapor`.
+
+- A job of another install is never changed. `install`, `uninstall`,
+  and `config set autoLaunch true` refuse, and name the command that
+  removes it there (`VAPOR_DIR=<dir> vapor service uninstall`). `config
+  set autoLaunch false` writes the key and says that the job stays.
+- With a `HOME` that is not the home of the account, the CLI does not
+  reach launchd: launchd would never read a plist written there.
+  `false` writes the key and says so; `true`, `install`, and
+  `uninstall` refuse.
+- A job that launchd holds with no plist on disk can belong to any
+  install. `true`, `install`, and `uninstall` refuse it, and `false`
+  writes the key and leaves it. Each names the command that removes it
+  by hand (`launchctl bootout gui/<uid>/<label>`).
+
+Scenarios `V31` and `V32` of Tier VM check these rules against the
+launchd of a guest.
 
 ## Validation
 

@@ -26,7 +26,9 @@ func bootstrapDelegatesAndRegistersLoginItemWhenDaemonStarts() throws {
 }
 
 @Test
-func bootstrapNoopSkipsLoginItemWhenAutoLaunchDisabled() throws {
+func bootstrapWithAutoLaunchOffRemovesTheLoginItem() throws {
+  // `vapor config set autoLaunch false` from a terminal removes the
+  // jobs, and leaves the login item of the app to the app.
   let controller = RecordingServiceController()
   controller.bootstrapResult = .unchanged
   let loginItem = RecordingLoginItemController()
@@ -38,7 +40,8 @@ func bootstrapNoopSkipsLoginItemWhenAutoLaunchDisabled() throws {
   let result = try manager.bootstrapIfNeeded()
 
   #expect(result == .unchanged)
-  #expect(loginItem.operations.isEmpty)
+  #expect(loginItem.operations == ["unregister"])
+  #expect(manager.lastLoginItemRegistrationOutcome() == .unavailable)
 }
 
 @Test

@@ -205,6 +205,10 @@ mkdir -p "$macos_dir" "$helpers_dir" "$resources_dir"
 
 cp "$binary_path" "$macos_dir/$EXECUTABLE_NAME"
 chmod +x "$macos_dir/$EXECUTABLE_NAME"
+# The debug map of a SwiftPM release build names each object file by its
+# full path. The symbol table stays; the Rust binaries are stripped by
+# their release profile.
+strip -S "$macos_dir/$EXECUTABLE_NAME"
 
 cp "$daemon_binary_path" "$macos_dir/vapord"
 chmod +x "$macos_dir/vapord"
@@ -215,6 +219,18 @@ chmod +x "$helpers_dir/vapor"
 assert_bundle_executable "$macos_dir/$EXECUTABLE_NAME" "app executable"
 assert_bundle_executable "$macos_dir/vapord" "daemon executable"
 assert_bundle_executable "$helpers_dir/vapor" "CLI executable"
+
+# A release binary holds no path of the checkout that built it: the
+# repository is public, and the path names the machine and its user.
+checkout_physical="$(cd "$ROOT_DIR" && pwd -P)"
+for binary in "$macos_dir/$EXECUTABLE_NAME" "$macos_dir/vapord" "$helpers_dir/vapor"; do
+  for checkout in "$ROOT_DIR" "$checkout_physical"; do
+    if LC_ALL=C grep -a -F -q "$checkout" "$binary"; then
+      echo "[package] $binary holds the path of the checkout ($checkout)"
+      exit 1
+    fi
+  done
+done
 
 ditto "$resource_bundle_path" "$resources_dir/$(basename "$resource_bundle_path")"
 

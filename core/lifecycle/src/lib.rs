@@ -16,6 +16,7 @@ mod auto_launch;
 mod crash_loop;
 mod durable;
 mod manager;
+mod ownership;
 
 pub use auto_launch::{
     AutoLaunchSettingStore, InMemoryAutoLaunchSettingStore, JsonFileAutoLaunchSettingStore,
@@ -31,3 +32,4 @@ pub use manager::{
     CrashLoopStateSnapshot, DaemonHealthCheckOutcome, DaemonLifecycleActionResult,
     DaemonLifecycleError, DaemonLifecycleManager,
 };
+pub use ownership::{JobOwner, OwnedInstaller};

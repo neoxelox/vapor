@@ -49,6 +49,12 @@ Implementation requirements:
 
 - App packaging pipeline is script-first (`apps/macos/scripts/package.sh`)
   and CI-runnable.
+- No release binary holds the path of the checkout that built it: the
+  repository is public, and a path names the machine and its user.
+  `package.sh` strips the debug map of the app executable, which names
+  each object file by its full path, and refuses a binary that still
+  holds the path. A path of the checkout is compiled into debug builds
+  only.
 - Pipeline must produce `dist/Vapor.app` and the installer
   `dist/Vapor-macos-arm64.pkg` without requiring Xcode archive UI
   flows. The installer is the release asset.

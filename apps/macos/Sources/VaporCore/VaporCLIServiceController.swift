@@ -201,7 +201,9 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     switch response.health {
     case VaporConstants.ServiceHealth.running:
       return .running
-    case VaporConstants.ServiceHealth.notInstalled:
+    // A service manager that the CLI does not reach holds no job of
+    // this install.
+    case VaporConstants.ServiceHealth.notInstalled, VaporConstants.ServiceHealth.notReached:
       return .notInstalled
     case VaporConstants.ServiceHealth.stoppedExpected:
       return .stoppedExpected

@@ -49,4 +49,7 @@ impl ServiceInstaller for NativeServiceInstaller {
     fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
         Ok(Vec::new())
     }
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+        Ok(false)
+    }
 }

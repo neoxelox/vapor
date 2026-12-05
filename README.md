@@ -132,7 +132,7 @@ In flight and coming next:
 | `vapor service install` | `--linger <on\|off>` (Linux), `--json` | Starts Vapor at login and starts it now, with the supervisor that restarts a crashed daemon. On a Linux host with no desktop it turns lingering on, so Vapor keeps running after you log out; `--linger off` leaves that alone. |
 | `vapor service uninstall` | `--keep-running`, `--json` | Stops starting Vapor at login, and stops it unless `--keep-running`. |
 | `vapor service start`, `stop`, `restart` | `--json` | Starts, stops, or restarts the daemon. A restart applies the settings that need one. |
-| `vapor service status` | `--json` | Says whether the service is installed and running, whether the daemon answers, or that it is paused after repeated crashes. Changes nothing. |
+| `vapor service status` | `--json` | Says whether the service is installed and running, whether the daemon answers, whether it agrees with `autoLaunch`, or that it is paused after repeated crashes. Changes nothing. |
 | `vapor service bootstrap` | `--json` | Installs and starts the service when `autoLaunch` is on. The app runs it at startup. |
 | `vapor service check` | `--loop`, `--interval <seconds>`, `--json` | Restarts the daemon if it exited unexpectedly, within the crash-loop limits. The supervisor runs it for you. |
 | `vapor service acknowledge` | `--json` | Clears a crash-loop pause so the daemon may start again. |
@@ -148,11 +148,11 @@ In flight and coming next:
 
 Settings live in `vapor.json` inside the runtime directory (`~/.vapor/vapor.json` by default). Change any of them with `vapor config set <key> <value>` or by editing the file; the app's Settings covers start at login, the ignore rules, and the language. A dotted key changes one field of a group (`vapor config set resourceLimits.cpuPercent 10`), and a list takes JSON (`vapor config set postIgnoreRules '["build/", "*.log"]'`). No environment variable overrides a setting.
 
-The Applies column says when a change takes effect: **live** within a few seconds while the daemon runs; **restart** when the daemon restarts (`vapor service restart`; `vapor status` says one is pending); **app** when the Mac app reads it (`autoLaunch` is also acted on by `vapor service`). Edge cases, floors, and how profiles merge: `docs/product/configuration.md`.
+The Applies column says when a change takes effect: **live** within a few seconds while the daemon runs; **restart** when the daemon restarts (`vapor service restart`; `vapor status` says one is pending); **app** when the Mac app reads it; **now** in the same command. Edge cases, floors, and how profiles merge: `docs/product/configuration.md`.
 
 | Key | Default | Applies | What it controls |
 | --- | --- | --- | --- |
-| `autoLaunch` | `true` | app | Start Vapor at login. `vapor service install` and `uninstall` set it. |
+| `autoLaunch` | `true` | now | Start Vapor at login. `vapor config set autoLaunch` registers or removes the service at once, as `vapor service install` and `uninstall` do. A hand edit changes no service. |
 | `provider` | `"filesystem"` | live | The cloud: `filesystem` (a local folder) or `gdrive` (Google Drive). |
 | `syncMode` | `"two-way"` | live | The direction: `two-way`, `pull-only` (a read-only local mirror), or `push-only` (a read-only cloud backup). A one-way mode waits for your confirmation (`vapor decisions`). |
 | `localRoot` | none: you choose it | live | The folder on this device. Nothing syncs until both folders are set. |

@@ -37,23 +37,6 @@ stable and are never reused.
       does not give a plain job.
 - [ ] L2-7 The same round-trip automated on Windows CI (Task Scheduler)
       once `docs/tasks/core.md` C6-2 lands.
-- [ ] L1-17 The supervisor of an install sees a daemon that crashes
-      again soon after a restart only at its next tick, up to 30 s
-      later. In `check_loop` (`core/cli/src/commands/service.rs`):
-      (1) a tick that restarts the daemon gives `RestartedAfterCrash`,
-      not `Running`; (2) for that outcome the loop waits the whole
-      interval, 30 s, and does not look at the socket; (3) a daemon
-      that ends in those 30 s is seen only at the next tick; (4) the
-      perf gate kills the daemon 3 s after its first answer, so it
-      measures 30 s less 3 s. A daemon that crashes again soon after a
-      restart stays down for up to 30 s, not about 2 s. No data is
-      lost. The fix: after `RestartedAfterCrash`, wait `watch * 4`, as
-      the loop already does for a daemon that gives no answer, with one
-      unit test that fails without it. The crash-loop guard still
-      decides each restart and its delay. The perf gate measures it as
-      `supervisor-restart` (27 s in each round of 2026-12-05); after
-      the fix that figure leaves the budgets file and is measured
-      again. Found by the perf gate, 2026-12-05.
 
 ## Distribution
 

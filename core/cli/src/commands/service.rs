@@ -18,6 +18,13 @@
 //! [`ServiceCommandOutcome`]). The Swift shim parses only the JSON
 //! form; treat key names and value enums as a versioned contract.
 //!
+//! `install` and `uninstall` are two of the doors that set
+//! `autoLaunch`; `vapor config set autoLaunch` and `vapor init` are the
+//! others. Every door goes through [`set_auto_launch`], so the key and
+//! the registered jobs agree. A job serves the install whose runtime
+//! directory its definition names, and no command acts on the job of
+//! another install ([`OwnedInstaller`]).
+//!
 //! The `restart` command is a stop-then-start sequence; both halves
 //! tolerate the daemon already being in the target state. With no
 //! service definition registered, `start` and `restart` report
@@ -28,30 +35,24 @@
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::path::PathBuf;
-// `Arc` is only referenced by the `build_native` constructor (macOS and
-// Linux) and by the tests (which build `Arc<InMemory*>` fakes); it is
-// unused on the Windows lib build, which `-D warnings` treats as an error.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use vapor_lifecycle::{
     CrashLoopStateSnapshot, DaemonHealthCheckOutcome, DaemonLifecycleActionResult,
-    DaemonLifecycleError, DaemonLifecycleManager,
+    DaemonLifecycleError, DaemonLifecycleManager, JobOwner, OwnedInstaller,
 };
-// The `AutoLaunchSettingStore` trait is needed by `build_native` and by the
-// tests (its `read` method is called on the in-memory store); the concrete
-// JSON-file stores only exist where a native service manager does.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-use vapor_lifecycle::AutoLaunchSettingStore;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+// The JSON-file stores and the native installer only exist where a
+// native service manager does.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
 use vapor_lifecycle::{
     CrashLoopPolicy, JsonFileAutoLaunchSettingStore, JsonFileLifecycleStateStore, SystemWallClock,
 };
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+use vapor_platform::NativeServiceInstaller;
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+use vapor_platform::ServiceDescriptor;
 use vapor_platform::{ServiceInstallError, ServiceInstaller, ServiceStatus};
-// The native installer type + descriptor are only used by `build_native`.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use vapor_platform::{NativeServiceInstaller, ServiceDescriptor};
 use vapor_shared::constants;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,16 +60,6 @@ pub enum ServiceCommand {
     /// App-startup path: install + start only when autolaunch is
     /// enabled; a disabled autolaunch is a silent no-op.
     Bootstrap,
-    Install,
-    Uninstall {
-        /// Skip the explicit stop signal (the "disable autolaunch"
-        /// toggle path); default is to send one. On macOS the daemon
-        /// exits regardless: launchd tears the job down when its
-        /// service definition is booted out, so this only controls
-        /// whether *we* signal it; it matters on service managers that
-        /// keep a disabled unit running (e.g. systemd).
-        keep_running: bool,
-    },
     Start,
     Stop,
     Restart,
@@ -91,6 +82,10 @@ pub enum ServiceCommandError {
     /// We couldn't locate the bundled daemon binary that the service
     /// definition needs to point at.
     DaemonBinaryMissing(PathBuf),
+    /// Nothing changed, and why: the service manager was not reached,
+    /// the job is another install's, or a crash-loop pause holds the
+    /// daemon.
+    Refused(String),
 }
 
 impl Display for ServiceCommandError {
@@ -101,6 +96,7 @@ impl Display for ServiceCommandError {
             Self::DaemonBinaryMissing(path) => {
                 write!(f, "vapord binary not found (looked for {})", path.display())
             }
+            Self::Refused(reason) => f.write_str(reason),
         }
     }
 }
@@ -110,7 +106,7 @@ impl Error for ServiceCommandError {
         match self {
             Self::Install(error) => Some(error),
             Self::Lifecycle(error) => Some(error),
-            Self::DaemonBinaryMissing(_) => None,
+            Self::DaemonBinaryMissing(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -144,6 +140,16 @@ pub struct ServiceStatusReport {
     /// Where the installed daemon keeps its sign-ins, by the file name
     /// of the program and never its arguments; `None` with no job.
     pub secret_store: Option<String>,
+    /// Whether the service manager was reached. When it was not,
+    /// `status` and `health` say so and `note` says why.
+    pub reached: bool,
+    /// Whether `autoLaunch` and the jobs of this install agree: the key
+    /// true with both jobs registered, or false with neither. `None`
+    /// when the service manager was not reached.
+    pub auto_launch_agrees: Option<bool>,
+    /// What else the user needs to know about the service: why it was
+    /// not reached, or which install the jobs on this device serve.
+    pub note: Option<String>,
 }
 
 /// What a service subcommand produced. Rendered by [`render_text`] /
@@ -151,8 +157,9 @@ pub struct ServiceStatusReport {
 /// parses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceCommandOutcome {
-    /// `bootstrap` / `install` / `uninstall` / `start` / `stop` /
-    /// `restart`: a lifecycle action result.
+    /// `bootstrap` / `start` / `stop` / `restart`, and the doors that
+    /// set `autoLaunch` (`install`, `uninstall`): a lifecycle action
+    /// result.
     Action(DaemonLifecycleActionResult),
     /// `check`: a supervision-tick outcome.
     Health(DaemonHealthCheckOutcome),
@@ -235,12 +242,6 @@ pub fn dispatch(
         ServiceCommand::Bootstrap => Ok(ServiceCommandOutcome::Action(
             manager.bootstrap_if_needed(now)?,
         )),
-        ServiceCommand::Install => Ok(ServiceCommandOutcome::Action(
-            manager.set_auto_launch_enabled(true, false, now)?,
-        )),
-        ServiceCommand::Uninstall { keep_running } => Ok(ServiceCommandOutcome::Action(
-            manager.set_auto_launch_enabled(false, !keep_running, now)?,
-        )),
         ServiceCommand::Start => Ok(ServiceCommandOutcome::Action(
             manager.start_daemon_if_allowed(now)?,
         )),
@@ -294,6 +295,9 @@ pub fn dispatch(
                 secret_store: installed
                     .filter(|_| probed != ServiceStatus::NotInstalled)
                     .map(|environment| secret_store_of_the_job(&environment)),
+                reached: true,
+                auto_launch_agrees: None,
+                note: None,
             }))
         }
         ServiceCommand::Check => Ok(ServiceCommandOutcome::Health(
@@ -353,9 +357,15 @@ pub fn render_json(outcome: &ServiceCommandOutcome) -> serde_json::Value {
         ServiceCommandOutcome::Health(health) => health_json(health),
         ServiceCommandOutcome::Status(report) => {
             let mut status = serde_json::json!({
-                "status": status_wire_name(report.status),
+                "status": if report.reached {
+                    status_wire_name(report.status)
+                } else {
+                    names::STATUS_NOT_REACHED
+                },
                 "label": report.label,
                 "autoLaunch": report.auto_launch,
+                "autoLaunchAgrees": report.auto_launch_agrees,
+                "note": report.note,
                 "crashLoop": {
                     "paused": report.crash_loop.paused,
                     "consecutiveCrashes": report.crash_loop.consecutive_crashes,
@@ -369,8 +379,13 @@ pub fn render_json(outcome: &ServiceCommandOutcome) -> serde_json::Value {
             // `health` and, for a deferred restart, `remainingSeconds`:
             // the keys of a `check` answer, so a surface reads both the
             // same way.
+            let health = if report.reached {
+                health_json(&report.health)
+            } else {
+                serde_json::json!({"health": names::HEALTH_NOT_REACHED})
+            };
             if let (Some(status), serde_json::Value::Object(health)) =
-                (status.as_object_mut(), health_json(&report.health))
+                (status.as_object_mut(), health)
             {
                 status.extend(health);
             }
@@ -453,12 +468,22 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
             }
         },
         ServiceCommandOutcome::Status(report) => {
+            let status = if report.reached {
+                format!("{:?}", report.status)
+            } else {
+                "not reached".to_string()
+            };
             let mut line = format!(
-                "service status: {:?} (label: {}, autolaunch: {})",
-                report.status,
+                "service status: {status} (label: {}, autolaunch: {})",
                 report.label,
                 if report.auto_launch { "on" } else { "off" }
             );
+            if let Some(note) = &report.note {
+                line.push_str(&format!("\n{note}"));
+            }
+            if report.auto_launch_agrees == Some(false) {
+                line.push_str(&format!("\n{}", disagreement(report.auto_launch)));
+            }
             if report.crash_loop.paused {
                 line.push_str(
                     "\ncrash-loop: paused; run `vapor service acknowledge` to allow restarts",
@@ -475,11 +500,15 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
                      `vapor service restart` ends it and starts a new one",
                 );
             }
-            line.push_str(if report.supervisor_installed {
-                "\nsupervisor: installed (it restarts a daemon that exited on its own)"
-            } else {
-                "\nsupervisor: not installed (`vapor service install` registers it)"
-            });
+            // Out of reach, the note says why, and nothing was asked
+            // about the supervisor.
+            if report.reached {
+                line.push_str(if report.supervisor_installed {
+                    "\nsupervisor: installed (it restarts a daemon that exited on its own)"
+                } else {
+                    "\nsupervisor: not installed (`vapor service install` registers it)"
+                });
+            }
             if let Some(store) = &report.secret_store {
                 line.push_str(&format!("\nsecret store: {store}"));
             }
@@ -489,36 +518,166 @@ pub fn render_text(outcome: &ServiceCommandOutcome) -> String {
     }
 }
 
-/// Production-mode constructor for the native service surface: a
-/// LaunchAgent on macOS, a systemd user unit on Linux. Looks for the
-/// bundled daemon binary at `<cli-binary-parent>/vapord`, falling back
-/// to `PATH` lookup. Returns the manager + installer pair so the binary
-/// can call `dispatch` against them.
-///
-/// The service descriptor follows
-/// `docs/operations/macos/launchagent-policy.md`: stdout/stderr are
-/// redirected under `<vapor_dir>/logs/`, and the environment carries
-/// only `VAPOR_DIR` (plus `VAPOR_ENV` and `VAPOR_THROTTLE_INPUTS` when
-/// set in the invoking environment); every other setting reaches the daemon through
-/// `vapor.json`. This keeps the definition identical no matter which
-/// surface (CLI or app shim) drives the install.
-///
-/// The manager is built over the durable lifecycle state at
-/// `<vapor_dir>/state/lifecycle.json`, so crash-loop backoff and pause
-/// survive across invocations and surfaces.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn build_native(
-    config_path: PathBuf,
-    daemon_binary: PathBuf,
-) -> Result<(DaemonLifecycleManager, Arc<NativeServiceInstaller>), ServiceCommandError> {
-    if !daemon_binary.is_file() {
-        return Err(ServiceCommandError::DaemonBinaryMissing(daemon_binary));
-    }
+/// The service of this install: the lifecycle manager over the daemon
+/// job, and the two jobs, or why the service manager was not reached.
+pub struct Service {
+    pub manager: DaemonLifecycleManager,
+    pub jobs: Result<Jobs, String>,
+}
 
+/// The daemon job and the supervisor job of this install. Each one acts
+/// only for the install that it serves.
+pub struct Jobs {
+    pub daemon: Arc<OwnedInstaller>,
+    pub supervisor: Arc<OwnedInstaller>,
+}
+
+impl Service {
+    /// The jobs, or a refusal that says why the service manager was not
+    /// reached.
+    pub fn reached(&self) -> Result<&Jobs, ServiceCommandError> {
+        self.jobs
+            .as_ref()
+            .map_err(|reason| ServiceCommandError::Refused(reason.clone()))
+    }
+}
+
+/// The installer behind the manager when the service manager was not
+/// reached: every call says why.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+struct Unreached(String);
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl Unreached {
+    fn error(&self) -> ServiceInstallError {
+        ServiceInstallError::NotReached(self.0.clone())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl ServiceInstaller for Unreached {
+    fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
+        Err(self.error())
+    }
+    fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
+        Err(self.error())
+    }
+    fn start_daemon(&self) -> Result<(), ServiceInstallError> {
+        Err(self.error())
+    }
+    fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
+        Err(self.error())
+    }
+    fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
+        Err(self.error())
+    }
+    fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
+        Err(self.error())
+    }
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+        Err(self.error())
+    }
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+        Err(self.error())
+    }
+}
+
+/// The service of this install on this device, over the native service
+/// manager: a LaunchAgent on macOS, a systemd user unit on Linux. The
+/// one place in the CLI that reaches the service manager; `clippy.toml`
+/// keeps it so.
+///
+/// The service manager is reached only from the home folder of the
+/// account. A command with another `HOME` (a test sandbox) gets a
+/// [`Service`] whose jobs say why, and its manager reads and writes the
+/// lifecycle state and the key of its own runtime directory only.
+///
+/// The daemon definition follows
+/// `docs/operations/macos/launchagent-policy.md`: stdout and stderr go
+/// under `<vapor_dir>/logs/`, and the environment carries `VAPOR_DIR`
+/// (plus `VAPOR_ENV` and `VAPOR_THROTTLE_INPUTS` when the invoking
+/// environment sets them); every other setting reaches the daemon
+/// through `vapor.json`. The manager is built over the durable
+/// lifecycle state at `<vapor_dir>/state/lifecycle.json`, so crash-loop
+/// backoff and pause survive across invocations and surfaces.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+// The one call site of `for_current_user` in the CLI.
+#[allow(clippy::disallowed_methods)]
+pub fn native_service(daemon_binary: PathBuf) -> Result<Service, ServiceCommandError> {
     let vapor_directory = vapor_shared::runtime_paths::vapor_directory();
     let logs_directory = vapor_shared::runtime_paths::logs_directory();
+    let supervisor = supervisor_descriptor(&vapor_directory, &logs_directory)?;
+    let jobs = (|| -> Result<Jobs, ServiceInstallError> {
+        let mut daemon = daemon_descriptor(daemon_binary, &logs_directory);
+        let current = NativeServiceInstaller::for_current_user(daemon.clone())?;
+        // `for_current_user` holds only where HOME is the home of the
+        // account, so the default directory is the one under it.
+        let default_directory = vapor_shared::runtime_paths::default_vapor_directory()
+            .ok_or_else(|| ServiceInstallError::NotReached("HOME is not set".to_string()))?;
+        let owned = |installer: NativeServiceInstaller| {
+            let label = installer.descriptor().label.clone();
+            let removal = installer.manual_removal();
+            Arc::new(OwnedInstaller::new(
+                Arc::new(installer),
+                label,
+                vapor_directory.clone(),
+                default_directory.clone(),
+                removal,
+            ))
+        };
+        // The job that is installed now says which secret command it
+        // carries, so an install that has none keeps it.
+        let current = owned(current);
+        daemon.environment = daemon_environment(
+            &vapor_directory,
+            std::env::var(constants::env::VAPOR_SECRETS_COMMAND)
+                .ok()
+                .as_deref(),
+            current.as_ref(),
+        );
+        Ok(Jobs {
+            daemon: owned(NativeServiceInstaller::for_current_user(daemon)?),
+            supervisor: owned(NativeServiceInstaller::for_current_user(supervisor)?),
+        })
+    })()
+    .map_err(|error| error.to_string());
+    let installer: Arc<dyn ServiceInstaller> = match &jobs {
+        Ok(jobs) => jobs.daemon.clone(),
+        Err(reason) => Arc::new(Unreached(reason.clone())),
+    };
+    let manager = DaemonLifecycleManager::with_durable_state(
+        installer,
+        Arc::new(JsonFileAutoLaunchSettingStore::new(
+            crate::resolve_configuration_path(),
+        )),
+        CrashLoopPolicy::default(),
+        Arc::new(JsonFileLifecycleStateStore::new(
+            vapor_shared::runtime_paths::lifecycle_state_path(),
+        )),
+        Arc::new(SystemWallClock),
+    )?;
+    Ok(Service { manager, jobs })
+}
 
-    let mut descriptor = ServiceDescriptor {
+/// A unit test never reaches the service manager: it runs with the
+/// `HOME` of the person who runs it, and a job that it registered or
+/// removed would be the real one.
+#[cfg(test)]
+pub fn native_service(_daemon_binary: PathBuf) -> Result<Service, ServiceCommandError> {
+    Err(ServiceCommandError::Install(
+        ServiceInstallError::NotReached(
+            "a unit test never reaches the service manager".to_string(),
+        ),
+    ))
+}
+
+/// The definition of the daemon job, with no environment yet.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+fn daemon_descriptor(
+    daemon_binary: PathBuf,
+    logs_directory: &std::path::Path,
+) -> ServiceDescriptor {
+    ServiceDescriptor {
         label: constants::service::DAEMON_LABEL.to_string(),
         executable_path: daemon_binary,
         arguments: vec![],
@@ -526,31 +685,306 @@ pub fn build_native(
         stdout_path: Some(logs_directory.join(constants::runtime::DAEMON_STDOUT_LOG_FILE_NAME)),
         stderr_path: Some(logs_directory.join(constants::runtime::DAEMON_STDERR_LOG_FILE_NAME)),
         keep_alive: false,
+    }
+}
+
+/// The supervisor's service definition: this very `vapor` binary
+/// running `service check --loop`, kept alive by the service manager,
+/// with the same runtime directory as the daemon.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+fn supervisor_descriptor(
+    vapor_directory: &std::path::Path,
+    logs_directory: &std::path::Path,
+) -> Result<ServiceDescriptor, ServiceCommandError> {
+    let executable = super::daemon_binary::cli_path().ok_or_else(|| {
+        ServiceCommandError::Install(ServiceInstallError::Backend(Box::new(
+            std::io::Error::other("cannot tell where the running vapor binary is"),
+        )))
+    })?;
+    Ok(ServiceDescriptor {
+        label: constants::service::SUPERVISOR_LABEL.to_string(),
+        executable_path: executable,
+        arguments: vec![
+            "service".to_string(),
+            "check".to_string(),
+            "--loop".to_string(),
+        ],
+        environment: service_environment(vapor_directory),
+        stdout_path: Some(logs_directory.join(constants::runtime::SUPERVISOR_LOG_FILE_NAME)),
+        stderr_path: Some(logs_directory.join(constants::runtime::SUPERVISOR_LOG_FILE_NAME)),
+        keep_alive: true,
+    })
+}
+
+/// Which door sets `autoLaunch`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutoLaunchDoor {
+    /// `vapor config set autoLaunch` and `vapor init`: a change of the
+    /// key. Turning it off writes the key even where the jobs on this
+    /// device are not this install's to remove, and says so.
+    Key,
+    /// `vapor service install` and `uninstall`: a change of the
+    /// service. Jobs that are not this install's refuse it whole.
+    Service,
+}
+
+/// What a door that sets `autoLaunch` did.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AutoLaunchOutcome {
+    /// What became of the daemon.
+    pub action: DaemonLifecycleActionResult,
+    /// Lines for the user: what stayed as it was, and why.
+    pub notes: Vec<String>,
+}
+
+/// Sets `autoLaunch`, and registers or removes the login job and the
+/// supervisor job to match, so the key and the service agree. The key
+/// is written last, once the service is as it says. A refusal changes
+/// neither. A failure keeps the key, and puts back what this call
+/// registered or removed.
+///
+/// `true` registers the daemon job, starts the daemon, registers the
+/// supervisor job, and replaces a daemon of another build. A
+/// registration starts the daemon (`RunAtLoad`), so while the
+/// crash-loop guard holds a start it registers nothing, and writes the
+/// key only when the jobs are registered already.
+///
+/// `false` removes the supervisor job and then the daemon job of this
+/// install, and stops the daemon when `stop_now` is set. With no job of
+/// this install it reaches no service manager at all: a daemon started
+/// by hand keeps running.
+pub fn set_auto_launch(
+    wanted: bool,
+    stop_now: bool,
+    door: AutoLaunchDoor,
+    service: &Service,
+    running_build: Option<&str>,
+    now: Instant,
+) -> Result<AutoLaunchOutcome, ServiceCommandError> {
+    let manager = &service.manager;
+    let refused = |reason: String| match door {
+        AutoLaunchDoor::Key => {
+            ServiceCommandError::Refused(format!("autoLaunch keeps its value: {reason}"))
+        }
+        AutoLaunchDoor::Service => ServiceCommandError::Refused(reason),
     };
-    // The job that is installed now says which secret command it
-    // carries, so an install that has none keeps it.
-    let installed = NativeServiceInstaller::for_current_user(descriptor.clone())?;
-    descriptor.environment = daemon_environment(
-        &vapor_directory,
-        std::env::var(constants::env::VAPOR_SECRETS_COMMAND)
-            .ok()
-            .as_deref(),
-        &installed,
-    );
-    let installer = Arc::new(NativeServiceInstaller::for_current_user(descriptor)?);
-    let settings: Arc<dyn AutoLaunchSettingStore> =
-        Arc::new(JsonFileAutoLaunchSettingStore::new(config_path));
-    let state_store = Arc::new(JsonFileLifecycleStateStore::new(
-        vapor_shared::runtime_paths::lifecycle_state_path(),
-    ));
-    let manager = DaemonLifecycleManager::with_durable_state(
-        installer.clone(),
-        settings,
-        CrashLoopPolicy::default(),
-        state_store,
-        Arc::new(SystemWallClock),
-    )?;
-    Ok((manager, installer))
+    let jobs = match &service.jobs {
+        Ok(jobs) => jobs,
+        Err(reason) if !wanted && door == AutoLaunchDoor::Key => {
+            manager.record_auto_launch(false)?;
+            return Ok(AutoLaunchOutcome {
+                action: DaemonLifecycleActionResult::Unchanged,
+                notes: vec![format!("{reason}, so a service that it holds stays")],
+            });
+        }
+        Err(reason) => return Err(refused(reason.clone())),
+    };
+    let daemon = jobs.daemon.owner()?;
+    let supervisor = jobs.supervisor.owner()?;
+    let others: Vec<String> = [&supervisor, &daemon]
+        .into_iter()
+        .filter_map(JobOwner::refusal)
+        .fold(Vec::new(), |mut reasons, reason| {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+            reasons
+        });
+    if (wanted || door == AutoLaunchDoor::Service)
+        && let Some(reason) = others.first()
+    {
+        return Err(refused(reason.clone()));
+    }
+
+    if !wanted {
+        let removed = (|| -> Result<DaemonLifecycleActionResult, ServiceCommandError> {
+            if supervisor == JobOwner::ThisInstall {
+                jobs.supervisor.disable_and_uninstall()?;
+            }
+            let action = if matches!(daemon, JobOwner::ThisInstall | JobOwner::Nobody) {
+                manager
+                    .unregister_for_auto_launch(stop_now && daemon == JobOwner::ThisInstall, now)?
+            } else {
+                DaemonLifecycleActionResult::Unchanged
+            };
+            manager.record_auto_launch(false)?;
+            Ok(action)
+        })();
+        let action = match removed {
+            Ok(action) => action,
+            Err(error) => {
+                // Register again what this call removed, so the key,
+                // which stays, agrees with the service.
+                let gone = |job: &OwnedInstaller| job.owner().is_ok_and(|o| o == JobOwner::Nobody);
+                let mut restore: Result<(), String> = Ok(());
+                if daemon == JobOwner::ThisInstall && gone(&jobs.daemon) {
+                    restore = manager
+                        .register_for_auto_launch(now)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                }
+                if supervisor == JobOwner::ThisInstall && gone(&jobs.supervisor) {
+                    restore = restore.and(
+                        ensure_supervisor(jobs.daemon.as_ref(), jobs.supervisor.as_ref())
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    );
+                }
+                return Err(match restore {
+                    Ok(()) => error,
+                    Err(left) => ServiceCommandError::Refused(format!(
+                        "{error}; and registering again what this command removed failed: {left}"
+                    )),
+                });
+            }
+        };
+        let mut notes: Vec<String> = [&supervisor, &daemon]
+            .into_iter()
+            .filter_map(JobOwner::left_in_place)
+            .fold(Vec::new(), |mut notes, note| {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                notes
+            });
+        if daemon == JobOwner::Nobody && supervisor == JobOwner::Nobody {
+            notes.push("no service of this install was registered".to_string());
+        }
+        return Ok(AutoLaunchOutcome { action, notes });
+    }
+
+    let daemon_before = daemon == JobOwner::ThisInstall;
+    let supervisor_before = supervisor == JobOwner::ThisInstall;
+    // Remove what this call registered, so the key, which stays, agrees
+    // with the service.
+    let undo = |error: ServiceCommandError| {
+        let mut removal: Result<(), String> = Ok(());
+        if !supervisor_before {
+            removal = removal.and(
+                jobs.supervisor
+                    .disable_and_uninstall()
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        if !daemon_before {
+            removal = removal.and(
+                manager
+                    .unregister_for_auto_launch(false, now)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        match removal {
+            Ok(()) => error,
+            Err(left) => ServiceCommandError::Refused(format!(
+                "{error}; and removing what this command registered failed: {left}"
+            )),
+        }
+    };
+    let delay = manager.relaunch_delay(now);
+    if delay > Duration::ZERO {
+        let held = if delay == Duration::MAX {
+            "a crash-loop pause holds the daemon; `vapor service acknowledge` lets it start"
+                .to_string()
+        } else {
+            format!(
+                "the daemon crashed moments ago, and the crash-loop guard holds its start for \
+                 {:.0} s more",
+                delay.as_secs_f64().ceil()
+            )
+        };
+        if !daemon_before {
+            // A registration would start the daemon at once.
+            return Err(refused(format!("{held}; run this command again then")));
+        }
+        // The supervisor starts the daemon when the guard lets it.
+        ensure_supervisor(jobs.daemon.as_ref(), jobs.supervisor.as_ref())
+            .and_then(|_| Ok(manager.record_auto_launch(true)?))
+            .map_err(undo)?;
+        return Ok(AutoLaunchOutcome {
+            action: DaemonLifecycleActionResult::RelaunchDeferred(delay),
+            notes: vec![format!("the login job is registered already; {held}")],
+        });
+    }
+
+    let action = manager
+        .register_for_auto_launch(now)
+        .map_err(ServiceCommandError::from)
+        .and_then(|action| {
+            ensure_supervisor(jobs.daemon.as_ref(), jobs.supervisor.as_ref())?;
+            manager.record_auto_launch(true)?;
+            Ok(action)
+        })
+        .map_err(undo)?;
+    // The jobs are in place: a replacement that reports an error (a
+    // daemon slow to exit) is the supervisor's to finish.
+    replace_daemon_of_another_build(manager, jobs.daemon.as_ref(), running_build, now)?;
+    Ok(AutoLaunchOutcome {
+        action,
+        notes: Vec::new(),
+    })
+}
+
+/// The line for a key that does not agree with the jobs of this
+/// install.
+pub fn disagreement(auto_launch: bool) -> &'static str {
+    if auto_launch {
+        "autoLaunch is true, and the jobs of this install are not both registered: \
+         `vapor service install` registers them"
+    } else {
+        "autoLaunch is false, and a job of this install is registered: \
+         `vapor config set autoLaunch false` removes it"
+    }
+}
+
+/// Whether `autoLaunch` and the jobs agree: the key true with both jobs
+/// of this install registered, or false with neither.
+pub fn auto_launch_agrees(auto_launch: bool, daemon: &JobOwner, supervisor: &JobOwner) -> bool {
+    let registered = [daemon, supervisor].map(|owner| *owner == JobOwner::ThisInstall);
+    if auto_launch {
+        registered.iter().all(|&job| job)
+    } else {
+        !registered.iter().any(|&job| job)
+    }
+}
+
+/// Fills what a status report knows from the two jobs: the supervisor,
+/// whether the key agrees with the jobs, and which install the jobs on
+/// this device serve when it is not this one.
+pub fn complete_status(
+    report: &mut ServiceStatusReport,
+    jobs: &Jobs,
+) -> Result<(), ServiceCommandError> {
+    let daemon = jobs.daemon.owner()?;
+    let supervisor = jobs.supervisor.owner()?;
+    report.supervisor_installed = supervisor == JobOwner::ThisInstall;
+    report.auto_launch_agrees = Some(auto_launch_agrees(report.auto_launch, &daemon, &supervisor));
+    report.note = [&daemon, &supervisor]
+        .into_iter()
+        .find_map(JobOwner::refusal);
+    Ok(())
+}
+
+/// The status report of a service manager that was not reached: the key
+/// and the lifecycle state of this runtime directory, and why.
+pub fn not_reached_status(
+    manager: &DaemonLifecycleManager,
+    reason: &str,
+    now: Instant,
+) -> Result<ServiceStatusReport, ServiceCommandError> {
+    Ok(ServiceStatusReport {
+        status: ServiceStatus::NotInstalled,
+        label: constants::service::DAEMON_LABEL.to_string(),
+        auto_launch: manager.auto_launch_enabled()?,
+        crash_loop: manager.crash_loop_state(now),
+        health: DaemonHealthCheckOutcome::NotInstalled,
+        supervisor_installed: false,
+        answers: None,
+        secret_store: None,
+        reached: false,
+        auto_launch_agrees: None,
+        note: Some(reason.to_string()),
+    })
 }
 
 /// The environment a service definition carries: the runtime directory
@@ -718,36 +1152,6 @@ pub fn uninstalled_secret_command_note(job: &[(String, String)]) -> Option<Strin
     })
 }
 
-/// Whether the daemon job with `environment` serves the runtime
-/// directory `directory`. Each directory has a scope of its own in a
-/// store, so the store of a job of another directory says nothing of
-/// this one.
-pub fn job_serves(environment: &[(String, String)], directory: &std::path::Path) -> bool {
-    environment.iter().any(|(name, value)| {
-        name == constants::env::VAPOR_DIR && std::path::Path::new(value) == directory
-    })
-}
-
-/// The environment of the installed daemon job, or `None` with no job.
-/// Read from the file of the definition alone, which always holds
-/// `VAPOR_DIR`: the service manager is not asked.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn installed_daemon_environment() -> Option<Vec<(String, String)>> {
-    NativeServiceInstaller::for_current_user(ServiceDescriptor {
-        label: constants::service::DAEMON_LABEL.to_string(),
-        executable_path: PathBuf::new(),
-        arguments: vec![],
-        environment: Vec::new(),
-        stdout_path: None,
-        stderr_path: None,
-        keep_alive: false,
-    })
-    .ok()?
-    .installed_environment()
-    .ok()
-    .filter(|environment| !environment.is_empty())
-}
-
 /// Registers and starts the supervisor job next to a daemon job that is
 /// registered, and reports whether it did. With no daemon job there is
 /// nothing to supervise, and a supervisor would only start and exit.
@@ -765,19 +1169,19 @@ pub fn ensure_supervisor(
     Ok(true)
 }
 
-/// `bootstrap` or `install`, whole: the daemon job, a daemon of this
-/// build, and the supervisor job. Every surface that puts Vapor in the
-/// background goes through here, so no install is left without the one
-/// process that restarts a crashed daemon.
-pub fn install_with_supervisor(
-    command: ServiceCommand,
+/// `bootstrap`, whole: the daemon job when auto-launch is on, a daemon
+/// of this build, and the supervisor job next to a registered daemon
+/// job, so no install is left without the one process that restarts a
+/// crashed daemon. It removes nothing: a key set to false by hand
+/// leaves the jobs, and `service status` reports that they disagree.
+pub fn bootstrap_with_supervisor(
     manager: &DaemonLifecycleManager,
     installer: &dyn ServiceInstaller,
     supervisor: &dyn ServiceInstaller,
     running_build: Option<&str>,
     now: Instant,
 ) -> Result<ServiceCommandOutcome, ServiceCommandError> {
-    let outcome = dispatch(command, manager, installer, now)?;
+    let outcome = dispatch(ServiceCommand::Bootstrap, manager, installer, now)?;
     // The supervisor first: if the replacement below reports an error
     // (a daemon slow to exit), the supervisor is there to finish it.
     ensure_supervisor(installer, supervisor)?;
@@ -831,35 +1235,6 @@ pub fn apply_linger(choice: Option<bool>) -> LingerOutcome {
         Ok(()) => LingerOutcome::On,
         Err(error) => LingerOutcome::Refused(error.to_string()),
     }
-}
-
-/// The supervisor's service definition: this very `vapor` binary
-/// running `service check --loop`, kept alive by the service manager,
-/// with the same runtime directory as the daemon.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn supervisor_installer() -> Result<NativeServiceInstaller, ServiceCommandError> {
-    let executable = super::daemon_binary::cli_path().ok_or_else(|| {
-        ServiceCommandError::Install(ServiceInstallError::Backend(Box::new(
-            std::io::Error::other("cannot tell where the running vapor binary is"),
-        )))
-    })?;
-    let vapor_directory = vapor_shared::runtime_paths::vapor_directory();
-    let logs_directory = vapor_shared::runtime_paths::logs_directory();
-    let environment = service_environment(&vapor_directory);
-    let descriptor = ServiceDescriptor {
-        label: constants::service::SUPERVISOR_LABEL.to_string(),
-        executable_path: executable,
-        arguments: vec![
-            "service".to_string(),
-            "check".to_string(),
-            "--loop".to_string(),
-        ],
-        environment,
-        stdout_path: Some(logs_directory.join(constants::runtime::SUPERVISOR_LOG_FILE_NAME)),
-        stderr_path: Some(logs_directory.join(constants::runtime::SUPERVISOR_LOG_FILE_NAME)),
-        keep_alive: true,
-    };
-    Ok(NativeServiceInstaller::for_current_user(descriptor)?)
 }
 
 /// What tells one build of a file from the next: an update replaces
@@ -1006,16 +1381,7 @@ pub fn check_loop(
                 continue;
             }
         }
-        // The next tick: at the interval, at the end of a restart
-        // backoff when that is sooner, and soon while a daemon that
-        // should answer does not.
-        let wait = match &outcome {
-            DaemonHealthCheckOutcome::RestartDeferred(remaining) => {
-                interval.min(*remaining + watch)
-            }
-            _ if silent_since.is_some() => interval.min(watch * 4),
-            _ => interval,
-        };
+        let wait = next_wait(&outcome, silent_since.is_some(), interval, watch);
         let deadline = Instant::now() + wait;
         let mut next_look = Instant::now() + watch;
         while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
@@ -1036,11 +1402,31 @@ pub fn check_loop(
     Ok(last)
 }
 
+/// The time to the next supervision tick: the interval, the end of a
+/// restart backoff when that is sooner, and soon after a restart or
+/// while a daemon that should answer does not. A daemon that crashes
+/// again moments after its restart is counted then, not one interval
+/// later: it stays down for less time, and the crash-loop guard sees
+/// every crash all the same.
+fn next_wait(
+    outcome: &DaemonHealthCheckOutcome,
+    silent: bool,
+    interval: Duration,
+    watch: Duration,
+) -> Duration {
+    match outcome {
+        DaemonHealthCheckOutcome::RestartDeferred(remaining) => interval.min(*remaining + watch),
+        DaemonHealthCheckOutcome::RestartedAfterCrash => interval.min(watch * 4),
+        _ if silent => interval.min(watch * 4),
+        _ => interval,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vapor_lifecycle::{
-        CrashLoopPolicy, FixedWallClock, InMemoryAutoLaunchSettingStore,
+        AutoLaunchSettingStore, CrashLoopPolicy, FixedWallClock, InMemoryAutoLaunchSettingStore,
         InMemoryLifecycleStateStore,
     };
     use vapor_platform::{InMemoryServiceInstaller, ServiceDescriptor};
@@ -1077,76 +1463,535 @@ mod tests {
         .expect("durable manager")
     }
 
-    #[test]
-    fn install_sets_auto_launch_and_records_install_then_start() {
-        let installer = fake_installer();
-        let settings = Arc::new(InMemoryAutoLaunchSettingStore::new());
-        let manager = DaemonLifecycleManager::new(installer.clone(), settings.clone());
+    /// The runtime directory of the install that the fake jobs serve:
+    /// their definitions name none, so they serve the default one.
+    const INSTALL: &str = "/home/ada/.vapor";
 
-        let outcome = dispatch(
-            ServiceCommand::Install,
-            &manager,
-            installer.as_ref(),
-            Instant::now(),
-        )
-        .expect("install");
-
-        assert_eq!(
-            outcome,
-            ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Started)
-        );
-        assert_eq!(installer.operations(), vec!["install", "start"]);
-        assert_eq!(settings.read().expect("read"), Some(true));
+    /// Two fake jobs and the service of the install at `directory` over
+    /// them, with `autoLaunch` at `key`.
+    struct Doors {
+        daemon: Arc<InMemoryServiceInstaller>,
+        supervisor: Arc<InMemoryServiceInstaller>,
+        settings: Arc<dyn AutoLaunchSettingStore>,
+        service: Service,
     }
 
-    #[test]
-    fn uninstall_disables_auto_launch_and_stops_daemon() {
-        let installer = fake_installer();
-        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
-        let manager = DaemonLifecycleManager::new(installer.clone(), settings.clone());
+    fn owned(job: Arc<dyn ServiceInstaller>, directory: &str) -> Arc<OwnedInstaller> {
+        Arc::new(OwnedInstaller::new(
+            job,
+            "sh.arn.vapor.test",
+            PathBuf::from(directory),
+            PathBuf::from(INSTALL),
+            "launchctl bootout gui/501/sh.arn.vapor.test",
+        ))
+    }
 
-        let outcome = dispatch(
-            ServiceCommand::Uninstall {
-                keep_running: false,
+    fn doors_with(
+        key: Option<bool>,
+        directory: &str,
+        supervisor_job: Option<Arc<dyn ServiceInstaller>>,
+    ) -> Doors {
+        doors_over(
+            Arc::new(InMemoryAutoLaunchSettingStore::seeded(key)),
+            directory,
+            supervisor_job,
+        )
+    }
+
+    fn doors_over(
+        settings: Arc<dyn AutoLaunchSettingStore>,
+        directory: &str,
+        supervisor_job: Option<Arc<dyn ServiceInstaller>>,
+    ) -> Doors {
+        let daemon = fake_installer();
+        let supervisor = fake_installer();
+        let jobs = Jobs {
+            daemon: owned(daemon.clone(), directory),
+            supervisor: owned(
+                supervisor_job.unwrap_or_else(|| supervisor.clone()),
+                directory,
+            ),
+        };
+        let manager = DaemonLifecycleManager::with_crash_loop_policy(
+            jobs.daemon.clone(),
+            settings.clone(),
+            CrashLoopPolicy::new(
+                Duration::from_secs(600),
+                Duration::from_secs(2),
+                Duration::from_secs(120),
+                1,
+                3,
+            ),
+        );
+        Doors {
+            daemon,
+            supervisor,
+            settings,
+            service: Service {
+                manager,
+                jobs: Ok(jobs),
             },
-            &manager,
-            installer.as_ref(),
-            Instant::now(),
-        )
-        .expect("uninstall");
+        }
+    }
 
-        assert_eq!(
-            outcome,
-            ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Stopped)
-        );
-        assert_eq!(installer.operations(), vec!["uninstall", "stop"]);
-        assert_eq!(settings.read().expect("read"), Some(false));
+    fn doors(key: Option<bool>) -> Doors {
+        doors_with(key, INSTALL, None)
+    }
+
+    /// A service manager that a command with another `HOME` does not
+    /// reach.
+    fn unreached(key: Option<bool>) -> (Arc<InMemoryAutoLaunchSettingStore>, Service) {
+        let reason = "the service manager was not reached: HOME is /tmp/sandbox, and launchd \
+                      reads login jobs only under /home/ada";
+        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(key));
+        let manager =
+            DaemonLifecycleManager::new(Arc::new(Unreached(reason.to_string())), settings.clone());
+        (
+            settings,
+            Service {
+                manager,
+                jobs: Err(reason.to_string()),
+            },
+        )
+    }
+
+    fn refusal(result: Result<AutoLaunchOutcome, ServiceCommandError>) -> String {
+        match result {
+            Err(ServiceCommandError::Refused(reason)) => reason,
+            other => panic!("not refused: {other:?}"),
+        }
     }
 
     #[test]
-    fn uninstall_keep_running_skips_the_explicit_stop_signal() {
-        // `--keep-running` suppresses the explicit stop; on macOS the
-        // real installer's bootout still terminates the job (launchd
-        // semantics), so the name promises signal behavior, not
-        // process survival.
-        let installer = fake_installer();
-        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
-        let manager = DaemonLifecycleManager::new(installer.clone(), settings.clone());
-
-        let outcome = dispatch(
-            ServiceCommand::Uninstall { keep_running: true },
-            &manager,
-            installer.as_ref(),
+    fn true_registers_both_jobs_and_then_writes_the_key() {
+        let doors = doors(Some(false));
+        let outcome = set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
             Instant::now(),
         )
-        .expect("uninstall");
+        .expect("true");
+        assert_eq!(outcome.action, DaemonLifecycleActionResult::Started);
+        assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+        assert_eq!(doors.daemon.operations(), vec!["install", "start"]);
+        assert_eq!(doors.supervisor.operations(), vec!["install", "start"]);
+        assert_eq!(doors.settings.read().expect("read"), Some(true));
+    }
+
+    #[test]
+    fn false_removes_the_supervisor_then_the_daemon_job_and_then_writes_the_key() {
+        // The removal ends the process of the job (launchd boots it out,
+        // systemd stops the unit), so the stop that follows finds no job
+        // and reaches no service manager. `--keep-running` asks for no
+        // stop at all.
+        for (stop_now, action) in [
+            (true, DaemonLifecycleActionResult::Stopped),
+            (false, DaemonLifecycleActionResult::Unchanged),
+        ] {
+            let doors = doors(Some(true));
+            let now = Instant::now();
+            set_auto_launch(
+                true,
+                false,
+                AutoLaunchDoor::Service,
+                &doors.service,
+                None,
+                now,
+            )
+            .expect("true");
+            let outcome = set_auto_launch(
+                false,
+                stop_now,
+                AutoLaunchDoor::Service,
+                &doors.service,
+                None,
+                now,
+            )
+            .expect("false");
+            assert_eq!(outcome.action, action);
+            assert_eq!(
+                doors.daemon.operations(),
+                vec!["install", "start", "uninstall"]
+            );
+            assert_eq!(
+                doors.supervisor.operations(),
+                vec!["install", "start", "uninstall"]
+            );
+            assert_eq!(doors.settings.read().expect("read"), Some(false));
+        }
+    }
+
+    /// No job of this install, and a daemon that a person started by
+    /// hand: `false` reaches no service manager, and the daemon runs on.
+    #[test]
+    fn false_with_no_job_writes_the_key_and_reaches_no_service_manager() {
+        let doors = doors(Some(true));
+        let outcome = set_auto_launch(
+            false,
+            true,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
+            Instant::now(),
+        )
+        .expect("false");
+        assert_eq!(outcome.action, DaemonLifecycleActionResult::Unchanged);
+        assert_eq!(
+            outcome.notes,
+            vec!["no service of this install was registered".to_string()]
+        );
+        assert!(doors.daemon.operations().is_empty());
+        assert!(doors.supervisor.operations().is_empty());
+        assert_eq!(doors.settings.read().expect("read"), Some(false));
+    }
+
+    /// A sandbox (another runtime directory, the same account) never
+    /// changes the jobs of the real install.
+    #[test]
+    fn the_jobs_of_another_install_stay_whatever_the_door() {
+        let real = doors(Some(true));
+        let now = Instant::now();
+        set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Service,
+            &real.service,
+            None,
+            now,
+        )
+        .expect("the real install");
+        let operations = (real.daemon.operations(), real.supervisor.operations());
+
+        // The sandbox runs over the same two jobs.
+        let sandbox = |key| {
+            let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(key));
+            let jobs = Jobs {
+                daemon: owned(real.daemon.clone(), "/tmp/sandbox/.vapor"),
+                supervisor: owned(real.supervisor.clone(), "/tmp/sandbox/.vapor"),
+            };
+            let manager = DaemonLifecycleManager::new(jobs.daemon.clone(), settings.clone());
+            (
+                settings,
+                Service {
+                    manager,
+                    jobs: Ok(jobs),
+                },
+            )
+        };
+
+        // `config set autoLaunch false`: the key of the sandbox, and a
+        // line that names the install the jobs serve.
+        let (settings, service) = sandbox(Some(true));
+        let outcome =
+            set_auto_launch(false, true, AutoLaunchDoor::Key, &service, None, now).expect("false");
+        assert_eq!(
+            outcome.notes,
+            vec![
+                "the service on this device belongs to the install at /home/ada/.vapor; it stays"
+                    .to_string()
+            ]
+        );
+        assert_eq!(settings.read().expect("read"), Some(false));
+
+        // `service uninstall`, and `true` at every door: refused whole.
+        for (wanted, door) in [
+            (false, AutoLaunchDoor::Service),
+            (true, AutoLaunchDoor::Service),
+            (true, AutoLaunchDoor::Key),
+        ] {
+            let (settings, service) = sandbox(Some(false));
+            let reason = refusal(set_auto_launch(wanted, true, door, &service, None, now));
+            assert!(
+                reason.contains("belongs to the install at /home/ada/.vapor"),
+                "{reason}"
+            );
+            assert_eq!(settings.read().expect("read"), Some(false));
+        }
 
         assert_eq!(
-            outcome,
-            ServiceCommandOutcome::Action(DaemonLifecycleActionResult::Unchanged)
+            (real.daemon.operations(), real.supervisor.operations()),
+            operations
         );
-        assert_eq!(installer.operations(), vec!["uninstall"]);
+        assert_eq!(
+            real.daemon.status().expect("status"),
+            ServiceStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_service_manager_that_is_not_reached_takes_only_a_false_key() {
+        let now = Instant::now();
+        let (settings, service) = unreached(Some(true));
+        let outcome =
+            set_auto_launch(false, true, AutoLaunchDoor::Key, &service, None, now).expect("false");
+        assert_eq!(outcome.action, DaemonLifecycleActionResult::Unchanged);
+        assert!(
+            outcome.notes[0].contains("was not reached")
+                && outcome.notes[0].ends_with("a service that it holds stays"),
+            "{:?}",
+            outcome.notes
+        );
         assert_eq!(settings.read().expect("read"), Some(false));
+
+        for (wanted, door) in [
+            (false, AutoLaunchDoor::Service),
+            (true, AutoLaunchDoor::Service),
+            (true, AutoLaunchDoor::Key),
+        ] {
+            let (settings, service) = unreached(Some(false));
+            let reason = refusal(set_auto_launch(wanted, true, door, &service, None, now));
+            assert!(reason.contains("was not reached"), "{reason}");
+            assert_eq!(settings.read().expect("read"), Some(false));
+        }
+    }
+
+    /// A registration starts the daemon, so while the crash-loop guard
+    /// holds a start, `true` registers nothing. Jobs that are registered
+    /// already are what the key then says.
+    #[test]
+    fn true_under_a_crash_loop_delay_registers_nothing() {
+        let t0 = Instant::now();
+        let doors = doors(Some(false));
+        for _ in 0..2 {
+            doors
+                .service
+                .manager
+                .register_unexpected_daemon_exit(t0)
+                .expect("crash");
+        }
+        let reason = refusal(set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
+            t0,
+        ));
+        assert!(
+            reason.starts_with("autoLaunch keeps its value: the daemon crashed moments ago")
+                && reason.contains("2 s more"),
+            "{reason}"
+        );
+        assert!(doors.daemon.operations().is_empty());
+        assert!(doors.supervisor.operations().is_empty());
+        assert_eq!(doors.settings.read().expect("read"), Some(false));
+
+        // The jobs are registered (the key was set to false by hand),
+        // and a pause holds the daemon: the key follows the jobs.
+        doors.daemon.install_and_enable().expect("install");
+        for _ in 0..2 {
+            doors
+                .service
+                .manager
+                .register_unexpected_daemon_exit(t0)
+                .expect("crash");
+        }
+        let outcome = set_auto_launch(true, false, AutoLaunchDoor::Key, &doors.service, None, t0)
+            .expect("registered already");
+        assert_eq!(
+            outcome.action,
+            DaemonLifecycleActionResult::RelaunchDeferred(Duration::MAX)
+        );
+        assert!(
+            outcome.notes[0].contains("`vapor service acknowledge`"),
+            "{:?}",
+            outcome.notes
+        );
+        assert_eq!(doors.daemon.operations(), vec!["install"]);
+        assert_eq!(doors.supervisor.operations(), vec!["install", "start"]);
+        assert_eq!(doors.settings.read().expect("read"), Some(true));
+    }
+
+    /// A supervisor job that the service manager refuses.
+    struct RefusesInstall;
+
+    impl ServiceInstaller for RefusesInstall {
+        fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
+            Err(ServiceInstallError::Backend(Box::new(
+                std::io::Error::other("launchctl bootstrap failed"),
+            )))
+        }
+        fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
+            Ok(())
+        }
+        fn start_daemon(&self) -> Result<(), ServiceInstallError> {
+            Ok(())
+        }
+        fn stop_daemon(&self) -> Result<(), ServiceInstallError> {
+            Ok(())
+        }
+        fn kill_daemon(&self) -> Result<(), ServiceInstallError> {
+            Ok(())
+        }
+        fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
+            Ok(ServiceStatus::NotInstalled)
+        }
+        fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+            Ok(Vec::new())
+        }
+        fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn a_failed_true_removes_what_it_registered_and_keeps_the_key() {
+        let doors = doors_with(Some(false), INSTALL, Some(Arc::new(RefusesInstall)));
+        let error = set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
+            Instant::now(),
+        )
+        .expect_err("the supervisor job is refused");
+        assert!(
+            error.to_string().contains("launchctl bootstrap failed"),
+            "{error}"
+        );
+        assert_eq!(
+            doors.daemon.operations(),
+            vec!["install", "start", "uninstall"]
+        );
+        assert_eq!(
+            doors.daemon.status().expect("status"),
+            ServiceStatus::NotInstalled
+        );
+        assert_eq!(doors.settings.read().expect("read"), Some(false));
+    }
+
+    /// A `vapor.json` that cannot be written: the key keeps `value`.
+    struct RefusesWrites(Option<bool>);
+
+    impl AutoLaunchSettingStore for RefusesWrites {
+        fn read(&self) -> Result<Option<bool>, vapor_lifecycle::JsonFileError> {
+            Ok(self.0)
+        }
+        fn write(&self, _value: bool) -> Result<(), vapor_lifecycle::JsonFileError> {
+            Err(vapor_lifecycle::JsonFileError::Parse(
+                "expected value at line 1 column 2".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_true_whose_key_cannot_be_written_removes_what_it_registered() {
+        let doors = doors_over(Arc::new(RefusesWrites(Some(false))), INSTALL, None);
+        let error = set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
+            Instant::now(),
+        )
+        .expect_err("the key is not written");
+        assert!(error.to_string().contains("line 1 column 2"), "{error}");
+        for job in [&doors.daemon, &doors.supervisor] {
+            assert_eq!(job.status().expect("status"), ServiceStatus::NotInstalled);
+        }
+        assert_eq!(doors.settings.read().expect("read"), Some(false));
+    }
+
+    /// Under a crash-loop delay `true` registers only the supervisor
+    /// next to a registered daemon job, and removes it again when the
+    /// key cannot follow.
+    #[test]
+    fn a_true_under_a_crash_loop_delay_whose_key_cannot_be_written_removes_the_supervisor() {
+        let t0 = Instant::now();
+        let doors = doors_over(Arc::new(RefusesWrites(Some(false))), INSTALL, None);
+        doors.daemon.install_and_enable().expect("install");
+        for _ in 0..2 {
+            doors
+                .service
+                .manager
+                .register_unexpected_daemon_exit(t0)
+                .expect("crash");
+        }
+        set_auto_launch(true, false, AutoLaunchDoor::Key, &doors.service, None, t0)
+            .expect_err("the key is not written");
+        assert_eq!(
+            doors.supervisor.operations(),
+            vec!["install", "start", "uninstall"]
+        );
+        assert_eq!(
+            doors.supervisor.status().expect("status"),
+            ServiceStatus::NotInstalled
+        );
+        assert_ne!(
+            doors.daemon.status().expect("status"),
+            ServiceStatus::NotInstalled
+        );
+    }
+
+    #[test]
+    fn a_false_whose_key_cannot_be_written_registers_again_what_it_removed() {
+        let doors = doors_over(Arc::new(RefusesWrites(Some(true))), INSTALL, None);
+        for job in [&doors.daemon, &doors.supervisor] {
+            job.install_and_enable().expect("install");
+            job.start_daemon().expect("start");
+        }
+        let error = set_auto_launch(
+            false,
+            true,
+            AutoLaunchDoor::Key,
+            &doors.service,
+            None,
+            Instant::now(),
+        )
+        .expect_err("the key is not written");
+        assert!(error.to_string().contains("line 1 column 2"), "{error}");
+        for job in [&doors.daemon, &doors.supervisor] {
+            assert_eq!(job.status().expect("status"), ServiceStatus::Running);
+        }
+        assert_eq!(
+            doors.daemon.operations(),
+            vec!["install", "start", "uninstall", "install", "start"]
+        );
+        assert_eq!(doors.settings.read().expect("read"), Some(true));
+    }
+
+    #[test]
+    fn the_key_agrees_with_both_jobs_or_with_neither() {
+        let (this, nobody) = (JobOwner::ThisInstall, JobOwner::Nobody);
+        let other = JobOwner::OtherInstall(PathBuf::from(INSTALL));
+        assert!(auto_launch_agrees(true, &this, &this));
+        assert!(!auto_launch_agrees(true, &this, &nobody));
+        assert!(!auto_launch_agrees(true, &other, &other));
+        assert!(auto_launch_agrees(false, &nobody, &nobody));
+        assert!(auto_launch_agrees(false, &other, &other));
+        assert!(!auto_launch_agrees(false, &nobody, &this));
+
+        // A status of a sandbox over the jobs of the real install.
+        let doors = doors_with(Some(true), "/tmp/sandbox/.vapor", None);
+        doors.daemon.install_and_enable().expect("install");
+        let Ok(jobs) = &doors.service.jobs else {
+            unreachable!()
+        };
+        let ServiceCommandOutcome::Status(mut report) = dispatch(
+            ServiceCommand::Status,
+            &doors.service.manager,
+            jobs.daemon.as_ref(),
+            Instant::now(),
+        )
+        .expect("status") else {
+            panic!("a status");
+        };
+        complete_status(&mut report, jobs).expect("complete");
+        assert_eq!(report.status, ServiceStatus::NotInstalled);
+        assert_eq!(report.auto_launch_agrees, Some(false));
+        assert!(
+            report
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("the install at /home/ada/.vapor")),
+            "{:?}",
+            report.note
+        );
     }
 
     #[test]
@@ -1549,24 +2394,21 @@ mod tests {
 
     #[test]
     fn an_install_registers_the_supervisor_and_replaces_a_daemon_of_another_build() {
-        let installer = fake_installer();
-        let supervisor = fake_installer();
-        let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(None));
-        let manager = DaemonLifecycleManager::new(installer.clone(), settings);
-        install_with_supervisor(
-            ServiceCommand::Install,
-            &manager,
-            installer.as_ref(),
-            supervisor.as_ref(),
+        let doors = doors(None);
+        set_auto_launch(
+            true,
+            false,
+            AutoLaunchDoor::Service,
+            &doors.service,
             Some("vapord/0.0.0-older"),
             Instant::now(),
         )
         .expect("install");
         assert_eq!(
-            installer.operations(),
+            doors.daemon.operations(),
             vec!["install", "start", "stop", "start"]
         );
-        assert_eq!(supervisor.operations(), vec!["install", "start"]);
+        assert_eq!(doors.supervisor.operations(), vec!["install", "start"]);
     }
 
     /// Auto-launch off with the daemon job still registered: the user
@@ -1580,8 +2422,7 @@ mod tests {
         let supervisor = fake_installer();
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(false)));
         let manager = DaemonLifecycleManager::new(installer.clone(), settings);
-        let outcome = install_with_supervisor(
-            ServiceCommand::Bootstrap,
+        let outcome = bootstrap_with_supervisor(
             &manager,
             installer.as_ref(),
             supervisor.as_ref(),
@@ -1626,13 +2467,9 @@ mod tests {
         let installer = fake_installer();
         let settings = Arc::new(InMemoryAutoLaunchSettingStore::seeded(Some(true)));
         let manager = DaemonLifecycleManager::new(installer.clone(), settings);
-        dispatch(
-            ServiceCommand::Install,
-            &manager,
-            installer.as_ref(),
-            Instant::now(),
-        )
-        .expect("install");
+        manager
+            .register_for_auto_launch(Instant::now())
+            .expect("install");
         // The daemon exits on its own. A status read reports the exit
         // and leaves the restart to the supervisor.
         installer.set_status_for_testing(ServiceStatus::Stopped);
@@ -1991,15 +2828,42 @@ mod tests {
             // The job does not run: there is no daemon to ask.
             answers: None,
             secret_store: None,
+            reached: true,
+            auto_launch_agrees: Some(true),
+            note: None,
         };
         assert_eq!(
-            json_string(&ServiceCommandOutcome::Status(report)),
+            json_string(&ServiceCommandOutcome::Status(report.clone())),
             concat!(
-                r#"{"answers":null,"autoLaunch":true,"crashLoop":{"awaitingRestart":true,"#,
+                r#"{"answers":null,"autoLaunch":true,"autoLaunchAgrees":true,"#,
+                r#""crashLoop":{"awaitingRestart":true,"#,
                 r#""consecutiveCrashes":5,"lastCrashAtMs":1750000000000,"paused":true},"#,
-                r#""health":"crash-loop-paused","label":"sh.arn.vapor.daemon","#,
+                r#""health":"crash-loop-paused","label":"sh.arn.vapor.daemon","note":null,"#,
                 r#""secretStore":null,"status":"crash-loop-paused","supervisorInstalled":true}"#
             )
+        );
+        // A service manager that was not reached: no agreement to tell,
+        // and the note says why.
+        let not_reached = ServiceStatusReport {
+            reached: false,
+            auto_launch_agrees: None,
+            note: Some("the service manager was not reached: HOME is not set".to_string()),
+            supervisor_installed: false,
+            ..report
+        };
+        // The text has no supervisor line: nothing asked about it.
+        let text = render_text(&ServiceCommandOutcome::Status(not_reached.clone()));
+        assert!(text.starts_with("service status: not reached"), "{text}");
+        assert!(!text.contains("supervisor:"), "{text}");
+        let json: serde_json::Value =
+            serde_json::from_str(&json_string(&ServiceCommandOutcome::Status(not_reached)))
+                .expect("json");
+        assert_eq!(json["status"], "not-reached");
+        assert_eq!(json["health"], "not-reached");
+        assert_eq!(json["autoLaunchAgrees"], serde_json::Value::Null);
+        assert_eq!(
+            json["note"],
+            "the service manager was not reached: HOME is not set"
         );
     }
 
@@ -2121,17 +2985,6 @@ mod tests {
     }
 
     #[test]
-    fn a_job_serves_the_runtime_directory_that_it_names() {
-        let job = vec![("VAPOR_DIR".to_string(), "/Users/sam/.vapor".to_string())];
-        assert!(job_serves(&job, std::path::Path::new("/Users/sam/.vapor")));
-        assert!(!job_serves(
-            &job,
-            std::path::Path::new("/Users/sam/code/vapor/.vapor")
-        ));
-        assert!(!job_serves(&[], std::path::Path::new("/Users/sam/.vapor")));
-    }
-
-    #[test]
     fn an_install_that_keeps_the_secret_command_says_so_by_the_program_name() {
         let job = vec![(
             "VAPOR_SECRETS_COMMAND".to_string(),
@@ -2171,6 +3024,9 @@ mod tests {
             supervisor_installed: true,
             answers: Some(false),
             secret_store: None,
+            reached: true,
+            auto_launch_agrees: Some(true),
+            note: None,
         };
         let outcome = ServiceCommandOutcome::Status(report);
         let json: serde_json::Value = serde_json::from_str(&json_string(&outcome)).expect("json");
@@ -2181,6 +3037,39 @@ mod tests {
             text.contains("gives no answer on its socket")
                 && text.contains("vapor service restart"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_next_tick_comes_soon_after_a_restart() {
+        let interval = Duration::from_secs(30);
+        let watch = Duration::from_millis(500);
+        let next = |outcome, silent| next_wait(&outcome, silent, interval, watch);
+        assert_eq!(
+            next(DaemonHealthCheckOutcome::RestartedAfterCrash, false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next(
+                DaemonHealthCheckOutcome::RestartDeferred(Duration::from_secs(4)),
+                false
+            ),
+            Duration::from_millis(4_500)
+        );
+        assert_eq!(
+            next(DaemonHealthCheckOutcome::Running, true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(next(DaemonHealthCheckOutcome::Running, false), interval);
+        // A short interval is never stretched.
+        assert_eq!(
+            next_wait(
+                &DaemonHealthCheckOutcome::RestartedAfterCrash,
+                false,
+                Duration::from_secs(1),
+                watch
+            ),
+            Duration::from_secs(1)
         );
     }
 }

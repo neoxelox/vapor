@@ -123,6 +123,10 @@ func healthIsReadFromStatusAndNeverThroughCheck() throws {
   runner.standardOutput = #"{"status":"not-installed","health":"not-installed"}"#
   #expect(try controller.checkDaemonHealth() == .notInstalled)
 
+  // A service manager out of reach has no job of this install.
+  runner.standardOutput = #"{"status":"not-reached","health":"not-reached"}"#
+  #expect(try controller.checkDaemonHealth() == .notInstalled)
+
   runner.standardOutput = #"{"status":"stopped","health":"stopped-expected"}"#
   #expect(try controller.checkDaemonHealth() == .stoppedExpected)
 

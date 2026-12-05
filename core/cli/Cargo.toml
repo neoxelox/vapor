@@ -28,3 +28,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "vapor"
 path = "src/main.rs"
+# The binary has no unit tests: one would link the service manager of
+# whoever runs it. `tests/binary.rs` runs the binary with a home of its
+# own.
+test = false

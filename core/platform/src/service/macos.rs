@@ -31,14 +31,17 @@ pub struct NativeServiceInstaller {
 
 impl NativeServiceInstaller {
     /// Construct an installer using the per-user LaunchAgent path
-    /// `~/Library/LaunchAgents/<label>.plist`.
+    /// `~/Library/LaunchAgents/<label>.plist`. Refuses with
+    /// [`ServiceInstallError::NotReached`] when `HOME` is not the home of
+    /// the account: launchd loads login jobs only from there, and acts
+    /// on the label of the real job whatever plist a command wrote.
     pub fn for_current_user(descriptor: ServiceDescriptor) -> Result<Self, ServiceInstallError> {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
-            ServiceInstallError::Backend(Box::new(std::io::Error::other(
-                "HOME is not set; cannot resolve LaunchAgent plist path",
-            )))
-        })?;
-        let plist_path = PathBuf::from(home)
+        let home = super::account_home::reached_home(
+            std::env::var_os("HOME").as_deref(),
+            super::account_home::account_home(),
+            "launchd reads login jobs only under",
+        )?;
+        let plist_path = home
             .join("Library/LaunchAgents")
             .join(format!("{}.plist", descriptor.label));
         let user_id = current_uid();
@@ -59,6 +62,12 @@ impl NativeServiceInstaller {
 
     pub fn descriptor(&self) -> &ServiceDescriptor {
         &self.descriptor
+    }
+
+    /// The command that removes the job by hand, for a job that launchd
+    /// holds with no definition on disk.
+    pub fn manual_removal(&self) -> String {
+        format!("launchctl bootout {}", self.service_target())
     }
 
     pub fn plist_path(&self) -> &Path {
@@ -229,6 +238,10 @@ impl ServiceInstaller for NativeServiceInstaller {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(ServiceInstallError::Backend(Box::new(error))),
         }
+    }
+
+    fn held_without_definition(&self) -> Result<bool, ServiceInstallError> {
+        Ok(!self.plist_path.exists() && self.is_loaded())
     }
 
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {

@@ -246,6 +246,8 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     )?;
     // `--auto-launch off` in every call: a sandbox never registers a
     // service with the host, and the daemon here is the harness's own.
+    // Its HOME is not the home of the account, so the off reaches no
+    // service manager, and the service step says so.
 
     // No terminal and no folders: nobody chose them, so nothing is
     // written.
@@ -300,6 +302,20 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
         first["initialized"] == true && states(&first) == settled,
         "one init run sets the install up: {first}"
     );
+    let not_reached = |report: &serde_json::Value| {
+        report["steps"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| {
+                step["step"] == "service"
+                    && step["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("was not reached"))
+            })
+        })
+    };
+    ensure!(
+        not_reached(&first),
+        "an off from a sandbox reaches no service manager, and says so: {first}"
+    );
     ensure!(
         first["profiles"][0]["id"] == "default",
         "the first profile is the default one: {first}"
@@ -329,7 +345,7 @@ fn init_sets_an_install_up(ctx: &mut Ctx) -> Result<(), Failure> {
     let before = fs::read_to_string(home.config_path())?;
     let second = cli.json(&["init", "--json"])?;
     ensure!(
-        second["initialized"] == true && states(&second) == settled,
+        second["initialized"] == true && states(&second) == settled && not_reached(&second),
         "a second init run finds every step settled: {second}"
     );
     ensure!(

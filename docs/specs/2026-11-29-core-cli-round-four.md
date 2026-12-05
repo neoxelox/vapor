@@ -146,7 +146,7 @@ a default, not a ban.
 |---|---|
 | D20 | A deletion can also rest on the record that this device wrote before an upload whose outcome it never recorded. The record counts only when the cloud copy is exactly what it says. The deletion then goes to the cloud as every other deletion does, into the trash of the provider. With no such record, or with a cloud copy that differs from it, the rule of the sync index holds and keeping data wins (owner, 2026-12-05). The case: a save, a daemon that is killed before it records the upload, and then a deletion of the file. Before D20 the file came back. |
 | D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
-
+| D22 | The key `autoLaunch` and the registered service always agree, at every door. `vapor config set autoLaunch false` removes the login job and the supervisor job, as `vapor service uninstall` does. `vapor config set autoLaunch true` registers them, as `vapor service install` does. `vapor init --auto-launch off` does the same when a job is registered. Before D22 the CLI wrote the key only, and the daemon still started at the next login (owner, 2026-12-05). |
 | D23 | `vapor service install` copies `VAPOR_SECRETS_COMMAND` from the environment of the command into the service definition (the launchd job, the systemd unit), as it does for `VAPOR_DIR`. The daemon that the service starts then uses the same secret store as `vapor auth login`. The command line is readable in that file, so the documents say that it must hold no secret. Vapor has no `vapor.json` key for the program: a hand edit of that file must not be able to start a program (owner, 2026-12-05). |
 
 ## Design
@@ -164,6 +164,37 @@ service of the same runtime directory use different stores. Both show
 the program by its file name only. The `ServiceInstaller` trait reads
 the environment of an installed job back from its file
 (`installed_environment`).
+
+D22 is built as the coordinator approved it on 2026-12-05.
+
+- One function serves every door: `vapor config set autoLaunch`,
+  `vapor service install` and `uninstall`, and `vapor init`. It writes
+  the key last. A step that fails leaves the key as it was and puts
+  back what that call registered or removed.
+- `vapor service bootstrap` removes nothing (coordinator, 2026-12-05).
+  A key that is off at the start of the app leaves the jobs as they
+  are. `vapor service status` (`autoLaunchAgrees`) and the
+  `auto-launch` row of `vapor doctor` show a key and a service that
+  disagree, as a hand edit leaves them.
+- Every install of an account uses the same labels, so two guards come
+  before any write. The native installer needs `HOME` to be the home
+  of the account. A job whose definition names another runtime
+  directory, or that has no definition on disk, refuses every write. A
+  definition with no `VAPOR_DIR` serves the default directory: every
+  released definition carries the variable, and only builds that were
+  never released wrote none.
+- With `false`, the door of the key writes the key over the job of
+  another install or a service manager out of reach, and says that the
+  job stays. `true`, and the `service` commands, refuse.
+- A refused toggle in the app shows the key, not the value that was
+  asked for (coordinator, 2026-12-05). At its start with the key off,
+  the app removes its own login item, which only the app can do
+  (coordinator, 2026-12-05). After `false` from a terminal the app
+  opens one more time at the next login.
+- A debug build never falls back to `~/.vapor`, and
+  `.cargo/config.toml` sets the two variables for a cargo run in the
+  checkout (coordinator, 2026-12-05). No release binary holds the path
+  of the checkout.
 
 - D1: the answer to the root question clears the index rows and the
   queued intents of the profile in one write, before the scan that

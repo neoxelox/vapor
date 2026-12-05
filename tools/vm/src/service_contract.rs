@@ -247,6 +247,9 @@ impl ServiceHost for NativeHost {
         {
             jobs.push(job.clone());
         }
+        // A guest only: `main` refuses to run on a machine that is not a
+        // virtual machine, before any job is made.
+        #[allow(clippy::disallowed_methods)]
         NativeServiceInstaller::for_current_user(ServiceDescriptor {
             label: job.label.clone(),
             executable_path: executable,
@@ -279,6 +282,23 @@ impl ServiceHost for NativeHost {
             kill(report.pid);
         }
         Ok(())
+    }
+
+    fn remove_definition(&self, _job: &Job, installer: &Self::Installer) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let definition = installer.plist_path();
+        #[cfg(target_os = "linux")]
+        let definition = installer.unit_path();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            fs::remove_file(definition)
+                .map_err(|error| format!("cannot remove {}: {error}", definition.display()))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = installer;
+            Err("this system has no service manager for the contract".to_string())
+        }
     }
 
     fn patience(&self) -> Duration {

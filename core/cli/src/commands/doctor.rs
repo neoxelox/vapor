@@ -21,6 +21,9 @@
 //!   and written, its cloud root can be listed (filesystem provider),
 //!   and it is signed in (a provider with an account). A refused macOS
 //!   privacy permission is named with where to allow it.
+//! - `auto-launch` (macOS, Linux): `autoLaunch` and the jobs of this
+//!   install agree, and no job that is not this install's holds the
+//!   labels.
 //! - `launch-agent` (macOS): the LaunchAgent plist is present at the
 //!   documented path.
 //! - `systemd-unit` (Linux): the user unit of the daemon is present.
@@ -32,7 +35,7 @@
 //! `{"checks": [...], "worstStatus": "..."}`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use vapor_shared::constants;
@@ -119,6 +122,19 @@ impl DoctorReport {
 }
 
 pub fn run() -> DoctorReport {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let service = super::service::native_service(
+        daemon_binary::locate()
+            .map(|daemon| daemon.path)
+            .unwrap_or_default(),
+    )
+    .map_err(|error| error.to_string());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let reached = match service.as_ref().map(|service| &service.jobs) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(reason)) | Err(reason) => Err(reason.clone()),
+    };
+    let config = vapor_shared::config::load_default();
     let mut checks = vec![
         check_vapor_directory(&vapor_shared::runtime_paths::vapor_directory()),
         check_ipc_socket_path(&vapor_shared::runtime_paths::ipc_socket_location()),
@@ -137,23 +153,34 @@ pub fn run() -> DoctorReport {
                     )
                 })
                 .as_deref(),
-            installed_daemon_environment().as_deref(),
+            {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    installed_daemon_environment(&service)
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                {
+                    None::<Vec<(String, String)>>
+                }
+            }
+            .as_deref(),
         ),
         check_gdrive_oauth_client(vapor_providers::gdrive::oauth::client_credentials()),
         check_throttle_inputs(std::env::var(constants::env::VAPOR_THROTTLE_INPUTS).ok()),
     ];
-    let config = vapor_shared::config::load_default();
     checks.extend(check_profiles(
         &config,
         vapor_platform::open_store(vapor_platform::SecretAccess::Interactive)
             .ok()
             .as_deref(),
     ));
-    if cfg!(target_os = "macos") {
-        checks.push(check_macos_launch_agent_plist());
-    }
-    if cfg!(target_os = "linux") {
-        let unit = check_linux_systemd_unit();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    checks.push(check_auto_launch(config.config.auto_launch, &service));
+    #[cfg(target_os = "macos")]
+    checks.push(check_macos_launch_agent_plist(&reached));
+    #[cfg(target_os = "linux")]
+    {
+        let unit = check_linux_systemd_unit(&reached);
         let installed = unit.status == DoctorCheckStatus::Ok;
         checks.push(unit);
         checks.extend(check_linger(
@@ -485,16 +512,82 @@ fn check_secret_store(
 /// process: each directory has a scope of its own in a store, so the
 /// job of another one (a real install, seen from a dev checkout) says
 /// nothing of this one.
-fn installed_daemon_environment() -> Option<Vec<(String, String)>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        super::service::installed_daemon_environment().filter(|job| {
-            super::service::job_serves(job, &vapor_shared::runtime_paths::vapor_directory())
-        })
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn installed_daemon_environment(
+    service: &Result<super::service::Service, String>,
+) -> Option<Vec<(String, String)>> {
+    use vapor_platform::ServiceInstaller;
+    let jobs = service.as_ref().ok()?.jobs.as_ref().ok()?;
+    // The job of another install reads as no job.
+    jobs.daemon
+        .installed_environment()
+        .ok()
+        .filter(|environment| !environment.is_empty())
+}
+
+/// Whether `autoLaunch` and the jobs of this install agree, from the
+/// service of this install.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_auto_launch(
+    auto_launch: bool,
+    service: &Result<super::service::Service, String>,
+) -> DoctorCheck {
+    let jobs = match service.as_ref().map(|service| &service.jobs) {
+        Ok(Ok(jobs)) => jobs,
+        Ok(Err(reason)) | Err(reason) => {
+            return DoctorCheck {
+                name: constants::doctor::CHECK_AUTO_LAUNCH.to_string(),
+                status: DoctorCheckStatus::Warning,
+                detail: reason.clone(),
+            };
+        }
+    };
+    match (jobs.daemon.owner(), jobs.supervisor.owner()) {
+        (Ok(daemon), Ok(supervisor)) => auto_launch_row(auto_launch, &daemon, &supervisor),
+        (Err(error), _) | (_, Err(error)) => DoctorCheck {
+            name: constants::doctor::CHECK_AUTO_LAUNCH.to_string(),
+            status: DoctorCheckStatus::Warning,
+            detail: format!("the service manager gave no answer: {error}"),
+        },
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+}
+
+/// The `auto-launch` row for the key and the owners of the two jobs.
+/// Jobs of another install on this device are worth a look whatever
+/// the key says.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn auto_launch_row(
+    auto_launch: bool,
+    daemon: &vapor_lifecycle::JobOwner,
+    supervisor: &vapor_lifecycle::JobOwner,
+) -> DoctorCheck {
+    let name = constants::doctor::CHECK_AUTO_LAUNCH.to_string();
+    if let Some(reason) = [daemon, supervisor]
+        .into_iter()
+        .find_map(vapor_lifecycle::JobOwner::refusal)
     {
-        None
+        return DoctorCheck {
+            name,
+            status: DoctorCheckStatus::Warning,
+            detail: reason,
+        };
+    }
+    if !super::service::auto_launch_agrees(auto_launch, daemon, supervisor) {
+        return DoctorCheck {
+            name,
+            status: DoctorCheckStatus::Warning,
+            detail: super::service::disagreement(auto_launch).to_string(),
+        };
+    }
+    DoctorCheck {
+        name,
+        status: DoctorCheckStatus::Ok,
+        detail: if auto_launch {
+            "on: the login job and the supervisor job are registered"
+        } else {
+            "off: no job of this install is registered"
+        }
+        .to_string(),
     }
 }
 
@@ -617,8 +710,17 @@ fn check_throttle_inputs(override_value: Option<String>) -> DoctorCheck {
     }
 }
 
-fn check_macos_launch_agent_plist() -> DoctorCheck {
+#[cfg(target_os = "macos")]
+fn check_macos_launch_agent_plist(reached: &Result<(), String>) -> DoctorCheck {
+    use std::path::PathBuf;
     let name = constants::doctor::CHECK_LAUNCH_AGENT.to_string();
+    if let Err(reason) = reached {
+        return DoctorCheck {
+            name,
+            status: DoctorCheckStatus::Warning,
+            detail: reason.clone(),
+        };
+    }
     let Some(home) = std::env::var_os("HOME") else {
         return DoctorCheck {
             name,
@@ -648,8 +750,17 @@ fn check_macos_launch_agent_plist() -> DoctorCheck {
 }
 
 /// The systemd user unit `vapor service install` writes on Linux.
-fn check_linux_systemd_unit() -> DoctorCheck {
+#[cfg(target_os = "linux")]
+fn check_linux_systemd_unit(reached: &Result<(), String>) -> DoctorCheck {
+    use std::path::PathBuf;
     let name = constants::doctor::CHECK_SYSTEMD_UNIT.to_string();
+    if let Err(reason) = reached {
+        return DoctorCheck {
+            name,
+            status: DoctorCheckStatus::Warning,
+            detail: reason.clone(),
+        };
+    }
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -687,7 +798,9 @@ fn check_linux_systemd_unit() -> DoctorCheck {
 /// ends the services of a user who has no session left, unless
 /// lingering is on for that user. A desktop keeps a session open, and
 /// with no unit installed there is no service to keep, so both get no
-/// row. `enabled` is asked only where the row shows.
+/// row. `enabled` is asked only where the row shows. Only systemd has
+/// lingering: no other platform has the row.
+#[cfg(any(target_os = "linux", test))]
 fn check_linger(
     service_installed: bool,
     no_desktop: bool,
@@ -730,17 +843,6 @@ fn lingering_of_this_user() -> Option<bool> {
     vapor_platform::linger_enabled()
 }
 
-/// Only systemd has lingering: no other platform has the row.
-#[cfg(not(target_os = "linux"))]
-fn host_has_no_desktop() -> bool {
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-fn lingering_of_this_user() -> Option<bool> {
-    None
-}
-
 fn is_writable(path: &Path) -> bool {
     let probe = path.join(".vapor-doctor-probe");
     match fs::write(&probe, b"vapor doctor write probe") {
@@ -755,6 +857,7 @@ fn is_writable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     fn load(contents: serde_json::Value) -> (TempDir, vapor_shared::config::VaporConfigLoadResult) {
@@ -1279,5 +1382,35 @@ mod tests {
             }],
         };
         assert_eq!(report.worst_status(), DoctorCheckStatus::Ok);
+    }
+
+    #[test]
+    fn the_auto_launch_row_says_whether_the_key_and_the_jobs_agree() {
+        use vapor_lifecycle::JobOwner;
+        let (this, nobody) = (JobOwner::ThisInstall, JobOwner::Nobody);
+        let row = |key, daemon: &JobOwner, supervisor: &JobOwner| {
+            let row = auto_launch_row(key, daemon, supervisor);
+            assert_eq!(row.name, "auto-launch");
+            (row.status, row.detail)
+        };
+        assert_eq!(row(true, &this, &this).0, DoctorCheckStatus::Ok);
+        assert_eq!(row(false, &nobody, &nobody).0, DoctorCheckStatus::Ok);
+        let (status, detail) = row(true, &this, &nobody);
+        assert_eq!(status, DoctorCheckStatus::Warning);
+        assert!(detail.contains("`vapor service install`"), "{detail}");
+        let (status, detail) = row(false, &this, &this);
+        assert_eq!(status, DoctorCheckStatus::Warning);
+        assert!(
+            detail.contains("`vapor config set autoLaunch false`"),
+            "{detail}"
+        );
+        // The jobs of another install, whatever the key.
+        let other = JobOwner::OtherInstall(PathBuf::from("/home/ada/.vapor"));
+        let (status, detail) = row(false, &other, &other);
+        assert_eq!(status, DoctorCheckStatus::Warning);
+        assert!(
+            detail.contains("the install at /home/ada/.vapor"),
+            "{detail}"
+        );
     }
 }

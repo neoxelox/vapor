@@ -112,6 +112,22 @@ uninstall and a stop of a job that is not installed succeed, because
 the engine stops the daemon after the uninstall that turns auto-launch
 off.
 
+A job has one label for every install of the account, so two guards
+keep a command from reaching a job that is not its own. The native
+installer of macOS and Linux is made only when `HOME` is the home of
+the account (`getpwuid_r`). Otherwise `for_current_user` answers
+`NotReached`, and nothing asks the service manager: a test or a
+sandbox that pins `HOME` never reaches the jobs of the real install.
+`held_without_definition` says when the service manager holds the job
+while its definition is not on disk; such a job can belong to any
+install. `core/lifecycle::OwnedInstaller` wraps an installer with the
+runtime directory of its install. A job whose definition names another
+`VAPOR_DIR`, or one that the definition cannot prove, refuses every
+write with `NotThisInstall` before any command of the service manager
+runs. A definition with no `VAPOR_DIR` serves the default directory.
+The fake models both cases, and the contract has a point for the job
+with no definition. The Windows stub answers `false`.
+
 `stop_daemon` asks the daemon to end and waits: a daemon that is still
 there after 10 seconds is ended with `kill_daemon` (`SIGKILL`), which
 the supervisor also calls for a daemon that hangs. `status` reads
