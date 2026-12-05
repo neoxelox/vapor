@@ -5,7 +5,7 @@ asks Drive what the ids are, and makes the cases that only an id can
 tell apart, with an installed Vapor.
 
   <command that prints the sign-in> | drive_versions.py ids <folder> [rounds]
-  <command that prints the sign-in> | drive_versions.py run <cloud folder> [--rounds N] [--only CASE]
+  <command that prints the sign-in> | drive_versions.py run <cloud folder> [--rounds N] [--only CASE] [--timeout SECONDS]
 
 `ids` asks the Drive API, with the requests that the provider sends,
 in a folder of its own inside `<folder>`, which it puts in the trash
@@ -22,7 +22,7 @@ each fact:
 - `base_again`: the content of a file written again over another
   content is another version.
 
-`run` makes three cases, `--rounds` times each. The device is the
+`run` makes four cases, `--rounds` times each. The device is the
 folder of profile `default` (~/VaporDrive), and the folder of profile
 `second` (~/VaporDrive2) on the same Drive folder only reads. In each
 round the device saves a file over a version that is in Drive. The
@@ -31,7 +31,10 @@ the id of the version that the upload wrote, and stops the daemon at
 that moment (SIGSTOP). It compares the two ids of the record with the
 list of the versions. Then it writes to the file as other writers do,
 kills the stopped daemon (SIGKILL), and the supervisor starts a new
-one, which runs the check from the record.
+one, which runs the check from the record. The supervisor kills a
+daemon that does not answer for 30 seconds, and one case takes longer,
+so the script stops the supervisor too and lets it go on after the
+kill.
 
 A write that must count as a write of the moment of the upload gets
 its time from the script, 200 or 300 ms from the time of the version
@@ -45,6 +48,11 @@ of Drive.
 - `back`: a program that keeps the tag of the file wrote the content
   that the upload replaced again, right after the upload. That version
   holds the name. The version of the upload must be kept as a copy.
+- `tagged`: the same write as in `back`, with the tag of an upload of
+  another device. An upload of Vapor never writes the content that it
+  found, so that upload did not start from the content that this
+  upload replaced, and its check keeps nothing of this moment. The
+  version of the upload must be kept as a copy.
 - `late`: another device wrote right after the upload, and wrote the
   same content again later, with the tag of an upload. The later
   version holds the name. The version of the upload must be kept as a
@@ -52,8 +60,9 @@ of Drive.
 
 Each round ends when the copy is in the cloud folder with the content
 of the version, both local folders hold it, and the name holds what
-Drive holds. A round whose check ended before the daemon stopped
-tested nothing and is not counted; a case with no counted round fails.
+Drive holds, or after `--timeout` seconds with no such copy. A round
+whose check ended before the daemon stopped tested nothing and is not
+counted; a case with no counted round fails.
 
 `<cloud folder>` and `<folder>` start at the top of the Drive. The
 sign-in is the JSON document that `sign_in.py probe` prints. Only for
@@ -63,6 +72,7 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -236,8 +246,10 @@ def ids(path, rounds):
 
 
 # ---------------------------------------------------------------------
-# run: the three cases with an installed Vapor
+# run: the cases with an installed Vapor
 # ---------------------------------------------------------------------
+
+CASES = ("return", "back", "tagged", "late")
 
 def the_check_of(file_id):
     """The record of the check that the device owes for an overwrite
@@ -274,6 +286,24 @@ def stop_with_the_check_stored(file_id, pid, timeout=180):
     return None, without_the_id
 
 
+def supervisor_pid():
+    """The process that restarts the daemon, or None."""
+    try:
+        found = subprocess.run(["pgrep", "-f", "service check --loop"], capture_output=True, text=True).stdout.split()
+        return int(found[0]) if found else None
+    except (ValueError, OSError):
+        return None
+
+
+def signal_to(pid, what):
+    """Whether the process was there to take the signal."""
+    try:
+        os.kill(pid, what)
+        return True
+    except OSError:
+        return False
+
+
 def wait_until(ms):
     """Until the clock of this guest is past `ms`."""
     while time.time() * 1000 < ms:
@@ -301,8 +331,8 @@ def other_writes(case, file_id, own_ms, took_ms, base, ours, theirs):
         wait_until(between_ms + 2 * took_ms + SLACK_BEFORE_MS + 8000)
         write(file_id, ours, tag=other_tag)
         return first["headRevisionId"], [first["headRevisionId"]], ours
-    if case == "back":
-        back = write(file_id, base, at_ms=own_ms + 300)
+    if case in ("back", "tagged"):
+        back = write(file_id, base, tag=other_tag if case == "tagged" else None, at_ms=own_ms + 300)
         return None, [back["headRevisionId"]], base
     if case == "late":
         first = write(file_id, theirs, tag=other_tag, at_ms=own_ms + 200)
@@ -312,7 +342,7 @@ def other_writes(case, file_id, own_ms, took_ms, base, ours, theirs):
     raise ValueError(case)
 
 
-def one_round(case, n, sub, folder_id):
+def one_round(case, n, sub, folder_id, timeout):
     name = f"{case}_{n:02d}.txt"
     base = f"{sub}/{name}: the base\n".encode()
     ours = f"{sub}/{name}: the edit of this device\n".encode()
@@ -345,6 +375,11 @@ def one_round(case, n, sub, folder_id):
         if without_the_id:
             return done(counted=True, passed=False, why="the record of the check never held the id of the version of the upload")
         return done(counted=False, why="the check ended before the daemon stopped, or no record came")
+    # A stopped daemon does not answer, and the supervisor would kill
+    # it in the middle of the case.
+    keeper = supervisor_pid()
+    if keeper is not None:
+        signal_to(keeper, signal.SIGSTOP)
     fault, times_are_right = None, False
     try:
         versions = listed_with(file_id, [check.get("baseRevisionId"), check["ownRevisionId"]])
@@ -369,8 +404,12 @@ def one_round(case, n, sub, folder_id):
         fault = f"a request of the script failed: {str(error)[:200]}"
     finally:
         # A stopped process takes no other signal.
-        os.kill(pid, signal.SIGKILL)
+        was_there = signal_to(pid, signal.SIGKILL)
+        if keeper is not None:
+            signal_to(keeper, signal.SIGCONT)
     came_back = wait_for_a_daemon()
+    if not was_there:
+        return done(counted=False, why="the stopped daemon was gone before the kill, so another daemon ran the check too soon")
     if fault:
         return done(counted=True, passed=False, why=fault)
     if not times_are_right:
@@ -383,7 +422,7 @@ def one_round(case, n, sub, folder_id):
     stem, ext = os.path.splitext(name)
     copy = f"{stem}~conflict-replaced-{probe.stamp_ms(kept)}{ext}"
     report["copy"] = copy
-    began, deadline, in_the_cloud = time.time(), time.time() + 600, False
+    began, deadline, in_the_cloud = time.time(), time.time() + timeout, False
     while time.time() < deadline:
         objects = named(folder_id, copy)
         in_the_cloud = bool(objects) and objects[0].get("md5Checksum") == probe.md5(kept_content)
@@ -402,7 +441,7 @@ def one_round(case, n, sub, folder_id):
                 other_copies=others, the_check_is_still_owed=still_owed, seconds=round(time.time() - began))
 
 
-def run(path, rounds, only):
+def run(path, rounds, only, timeout):
     if vt.daemon_pid() is None:
         sys.exit("drive_versions: no vapord runs")
     if not os.path.exists(DB_DEFAULT):
@@ -418,11 +457,11 @@ def run(path, rounds, only):
 
     verdict = {"folder": sub}
     failed = False
-    for case in [c for c in ("return", "back", "late") if only in (None, c)]:
+    for case in [c for c in CASES if only in (None, c)]:
         counted, passed, tries = 0, 0, 0
         # A round that tested nothing is made again, a few times.
         while counted < rounds and tries < rounds + 3:
-            report = one_round(case, tries, sub, folder_id)
+            report = one_round(case, tries, sub, folder_id, timeout)
             tries += 1
             counted += bool(report.get("counted"))
             passed += bool(report.get("passed"))
@@ -440,13 +479,14 @@ def main():
     ap.add_argument("path")
     ap.add_argument("count", type=int, nargs="?", default=None)
     ap.add_argument("--rounds", type=int, default=2)
-    ap.add_argument("--only", choices=["return", "back", "late"], default=None)
+    ap.add_argument("--only", choices=CASES, default=None)
+    ap.add_argument("--timeout", type=int, default=600, help="seconds that a round waits for its copy")
     a = ap.parse_args()
     probe.refresh(json.loads(sys.stdin.read()))
     if a.action == "ids":
         ids(a.path, a.count or 12)
     else:
-        run(a.path, a.rounds, a.only)
+        run(a.path, a.rounds, a.only, a.timeout)
 
 
 if __name__ == "__main__":

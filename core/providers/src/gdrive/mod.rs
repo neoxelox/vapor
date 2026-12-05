@@ -1169,6 +1169,13 @@ impl SameMoment {
     /// does not check what it replaces, or nothing says who wrote it,
     /// and nobody else is known to keep this version.
     ///
+    /// A version of that moment with the content of the base can hold
+    /// the name too. No upload of a device that runs Vapor writes the
+    /// content that it found, so the upload that wrote that version did
+    /// not start from the base: its check looks at another moment and
+    /// keeps nothing of this one. The upload's own version is kept,
+    /// whatever tag the file has.
+    ///
     /// The name can also hold a version that is not of this moment: the
     /// check ran late, and a later write is there. Nothing says which
     /// write of the moment that one replaced, so each of them is kept,
@@ -1192,17 +1199,17 @@ impl SameMoment {
             head_md5.is_some_and(|head| revision.md5_checksum.as_deref() == Some(head))
         };
         let another_writer_wrote_then = !self.has_one_writer();
-        let another_write_holds_the_name = self
-            .others
-            .iter()
-            .chain(&self.base_again)
-            .any(holds_the_name);
+        let another_write_holds_the_name = self.others.iter().any(holds_the_name);
+        let the_base_put_back_holds_the_name = self.base_again.iter().any(holds_the_name);
         let own_holds_the_name = self.own.as_ref().is_some_and(holds_the_name);
         let the_read_named_a_version = head_md5.is_some() || head_revision_id.is_some();
-        let a_later_write_holds_the_name =
-            the_read_named_a_version && !another_write_holds_the_name && !own_holds_the_name;
+        let a_later_write_holds_the_name = the_read_named_a_version
+            && !another_write_holds_the_name
+            && !the_base_put_back_holds_the_name
+            && !own_holds_the_name;
         let nobody_else_keeps_the_own_version = (another_write_holds_the_name
             && no_other_upload_tagged_the_head)
+            || the_base_put_back_holds_the_name
             || a_later_write_holds_the_name;
         let mut keep: Vec<GdRevision> = Vec::new();
         for revision in self.others {

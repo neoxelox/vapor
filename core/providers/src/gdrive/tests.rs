@@ -7456,6 +7456,35 @@ fn the_base_put_back_is_found_when_the_base_was_an_upload_of_this_device() {
 }
 
 #[test]
+fn the_base_put_back_by_another_upload_holds_the_name_and_the_upload_is_kept() {
+    // A slow upload. A program wrote over it in its moment, another
+    // device took that write, put the content of the base back, and
+    // sent it: that version holds the name with the tag of that
+    // device. Its upload started from the write of the program, and
+    // not from the base, so its check does not look at the version of
+    // this upload: nobody else keeps it.
+    let base = revision("b1", "base", "2026-11-23T09:00:00.000Z");
+    let ours = revision("x1", "ours", "2026-11-23T10:01:30.000Z");
+    let theirs = revision("w1", "theirs", "2026-11-23T10:01:31.500Z");
+    let back = revision("b2", "base", "2026-11-23T10:02:20.000Z");
+    let listed = [base, ours.clone(), theirs.clone(), back];
+    let named = |md5, id| WrittenVersion { md5, id: Some(id) };
+    let moment = versions_of_the_same_moment(
+        &listed,
+        named("base", "b1"),
+        named("ours", "x1"),
+        CommitSpan::Took(Duration::from_secs(91)),
+        &[],
+    );
+    assert_eq!(moment.others, vec![theirs.clone()]);
+    assert_eq!(moment.base_again.len(), 1);
+    assert_eq!(
+        moment.into_kept(Some("base"), Some("b2"), false),
+        vec![theirs, ours]
+    );
+}
+
+#[test]
 fn of_two_versions_with_one_content_the_id_says_which_one_holds_the_name() {
     // Another device wrote one content two times in the moment of the
     // upload, and its first write holds the name: nothing of that

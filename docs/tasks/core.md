@@ -715,7 +715,9 @@ provider, and `two-way`, on an idle device.
         the version history of the file in Google Drive. The record of
         the upload, with the hash that it sent, names the lost write:
         the engine would have to tell the provider from that record,
-        whatever tag the object carries.
+        whatever tag the object carries. The same holds when a program
+        that keeps the tag put the content of the last sync back: the
+        object reads as unchanged, and the engine makes no call.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the

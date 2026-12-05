@@ -222,6 +222,7 @@ list can and cannot say was measured with the dedicated test account on
 | And when the body is sent slowly? | As long as the body, plus 0.8 to 1.0 seconds from the last byte to the answer: 32 and 92 seconds for 30 and 90 seconds of body. | 4 commits |
 | Which time does a version carry? | The time at which its last byte was in, for one request and for the last chunk of a resumable session. The answer of the commit comes within a second of it. | 103 commits |
 | Where is a write listed that lands while a slow body is on its way? | Before the slow write, by half the time of the body: 15 and 45 seconds. The slow write holds the name. | 2 commits |
+| Does an answer name a version by its id (`headRevisionId`)? | Yes. A read of a file names the version under the name, and the answer of a commit names the version that it wrote, for one request and for the last chunk of a session. Of two writers at one moment, each answer named the version of its own writer, with its content. A content that is written again is another version with another id. Measured on 2026-12-05 with `tools/vm/workloads/drive_versions.py ids`. | 24 reads, 13 commits, 24 answers of two writers |
 | Does a move make a version? | No. It adds 1 or 2 to `files.version`, and a second property that it writes stays through a later upload. | 2 files |
 | What does a read say of a file in a folder that is in the trash? | `trashed: false` for the file, and `true` for the folder. Drive creates a new file in such a folder with status 200. A folder that is deleted for good answers 404. | 1 file |
 
