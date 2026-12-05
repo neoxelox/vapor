@@ -755,11 +755,17 @@ pub trait Provider: Send + Sync {
     }
 
     /// Tells the provider about a write of this device whose outcome
-    /// the engine never recorded. The object at `path` holds
-    /// `content_hash` and carries the tag `op_id`, which this device
-    /// gave out for this profile. The sync index still records
-    /// `base_hash` and another tag: the upload landed in a daemon that
-    /// stopped before it stored the outcome.
+    /// the engine never recorded. The object at `path` carries the tag
+    /// `op_id`, which this device gave out for this profile, and the
+    /// upload with that tag sent `content_hash`. The sync index still
+    /// records `base_hash` and another tag: the upload landed in a
+    /// daemon that stopped before it stored the outcome.
+    ///
+    /// `content_hash` is the hash that the engine wrote down for that
+    /// upload before it went out. The object can hold other content by
+    /// now, when a program that keeps the tag wrote it again, and the
+    /// work is owed for the write of this device. With no record of
+    /// the upload, `content_hash` is what the object holds.
     ///
     /// The follow-up of that write was never stored
     /// ([`Self::take_follow_up_changes`]). A backend that owes work
