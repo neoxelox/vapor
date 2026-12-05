@@ -332,7 +332,14 @@ fn manual_sandbox(
     let sandbox = Sandbox::create(&root)?;
     let host = Host::detect(&root, false, Provider::Filesystem);
     let ctx = Ctx::new(host, paths.clone(), sandbox)?;
-    let home = ctx.primary.clone();
+    // The daemon outlives this process and the store of the harness,
+    // so it gets a store that holds no secret: a Google Drive profile
+    // cannot sign in here.
+    let mut home = ctx.primary.clone();
+    home.extra_env.insert(
+        vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+        vapor_e2e::secret_agent::NO_STORE.to_string(),
+    );
     ctx.configure_scope(&home)?;
     let daemon = Daemon::spawn(kind, &paths.cli_bin, &paths.vapord_bin, &home, &root)?;
     let pid = daemon.pid();
@@ -345,6 +352,7 @@ fn manual_sandbox(
         "[e2e] sandbox ready: daemon running (pid {pid})
 
   export VAPOR_DIR=\"{home_dir}\"
+  export VAPOR_SECRETS_COMMAND={no_store}   no secret store, as the daemon
   vapor={cli}
 
   watched local root:   {local}
@@ -363,6 +371,7 @@ fn manual_sandbox(
   stop daemon + remove sandbox:  {e2e} sandbox-stop \"{root}\"
   (or ./scripts/clean.sh for all of .vapor)",
         home_dir = home.dir.display(),
+        no_store = vapor_e2e::secret_agent::NO_STORE,
         cli = paths.cli_bin.display(),
         local = home.local.display(),
         cloud = home.cloud.display(),

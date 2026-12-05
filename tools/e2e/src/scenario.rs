@@ -681,6 +681,9 @@ impl Ctx {
             }
         }
 
+        #[cfg(unix)]
+        findings.extend(self.stores_of_the_daemons());
+
         let started_labels: Vec<String> = self
             .daemons
             .iter()
@@ -740,26 +743,6 @@ impl Ctx {
 
         for (label, home) in self.homes.clone() {
             let log_path = home.daemon_log();
-            // Each start of a daemon names its store. A daemon with a
-            // home of the sandbox keeps its sign-ins in the store of the
-            // harness and nowhere else.
-            #[cfg(unix)]
-            if home.user_home.is_some() {
-                let harness = crate::secret_agent::harness_store();
-                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-                for line in log.lines().filter(|line| {
-                    crate::secret_agent::DAEMON_STORE_LINES
-                        .iter()
-                        .any(|said| line.contains(said))
-                }) {
-                    if !line.contains(&harness) {
-                        findings.push(Failure::new(format!(
-                            "home '{label}': a daemon kept its sign-ins in a store that is not \
-                             the store of the harness: {line}"
-                        )));
-                    }
-                }
-            }
             if log_path.exists() {
                 let report = logs::scan(&log_path, &self.allowed_warnings, &self.allowed_errors);
                 for line in &report.errors {
@@ -785,6 +768,56 @@ impl Ctx {
                         ))),
                     }
                 }
+            }
+        }
+        findings
+    }
+
+    /// Each start of a daemon names its store. A daemon with a home of
+    /// the sandbox keeps its sign-ins in the store of the harness and
+    /// nowhere else, and one that started and named no store hides
+    /// which one it used. The log of every home and of every daemon
+    /// that ran is read, with the parts that rotated out of it.
+    #[cfg(unix)]
+    fn stores_of_the_daemons(&self) -> Vec<Failure> {
+        use crate::secret_agent::{DAEMON_STARTED_LINE, DAEMON_STORE_LINES, harness_store};
+        let harness = harness_store();
+        let mut findings = Vec::new();
+        let mut read = std::collections::BTreeSet::new();
+        let homes = self
+            .daemons
+            .iter()
+            .map(|daemon| &daemon.home)
+            .chain(self.homes.values());
+        for home in homes {
+            let log_path = home.daemon_log();
+            if home.user_home.is_none() || !read.insert(log_path.clone()) {
+                continue;
+            }
+            let mut log = String::new();
+            for generation in (1..=9).rev() {
+                let rotated = PathBuf::from(format!("{}.{generation}", log_path.display()));
+                log.push_str(&std::fs::read_to_string(rotated).unwrap_or_default());
+            }
+            log.push_str(&std::fs::read_to_string(&log_path).unwrap_or_default());
+            let named: Vec<&str> = log
+                .lines()
+                .filter(|line| DAEMON_STORE_LINES.iter().any(|said| line.contains(said)))
+                .collect();
+            for line in &named {
+                if !line.contains(&harness) {
+                    findings.push(Failure::new(format!(
+                        "home '{}': a daemon kept its sign-ins in a store that is not the \
+                         store of the harness: {line}",
+                        home.label
+                    )));
+                }
+            }
+            if named.is_empty() && log.lines().any(|line| line.contains(DAEMON_STARTED_LINE)) {
+                findings.push(Failure::new(format!(
+                    "home '{}': a daemon started and named no secret store",
+                    home.label
+                )));
             }
         }
         findings

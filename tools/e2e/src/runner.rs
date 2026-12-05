@@ -151,6 +151,10 @@ pub fn refuse_built_in_oauth_client(cli_bin: &Path, scratch: &Path) -> Result<()
         command.env_remove(name);
     }
     command.env_remove(crate::drive::SIGN_IN_VARIABLE);
+    command.env(
+        vapor_shared::constants::env::VAPOR_SECRETS_COMMAND,
+        crate::secret_agent::NO_STORE,
+    );
     let output = command
         .output()
         .map_err(|error| Failure::new(format!("cannot run vapor doctor: {error}")))?;

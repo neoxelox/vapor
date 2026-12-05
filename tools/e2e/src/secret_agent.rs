@@ -66,6 +66,10 @@ type Values = Arc<Mutex<BTreeMap<String, String>>>;
 pub struct SandboxSecrets {
     folder: PathBuf,
     socket: PathBuf,
+    /// A link to the harness binary next to the socket: the product
+    /// calls it, and a path of the checkout with a space in it stays
+    /// out of the command.
+    carrier: PathBuf,
     values: Values,
     stop: Arc<AtomicBool>,
     server: Option<JoinHandle<()>>,
@@ -95,6 +99,10 @@ impl SandboxSecrets {
         // Only this user may reach the socket.
         std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
         let socket = folder.join("s");
+        let harness = std::env::current_exe()
+            .map_err(|error| Failure::new(format!("cannot find the harness binary: {error}")))?;
+        let carrier = folder.join(harness.file_name().unwrap_or_default());
+        std::os::unix::fs::symlink(&harness, &carrier)?;
         let listener = UnixListener::bind(&socket).map_err(|error| {
             Failure::new(format!(
                 "cannot make the socket of the sandbox secret store at {}: {error}",
@@ -128,6 +136,7 @@ impl SandboxSecrets {
         Ok(Self {
             folder,
             socket,
+            carrier,
             values,
             stop,
             server: Some(server),
@@ -142,20 +151,19 @@ impl SandboxSecrets {
     }
 
     /// The value of `VAPOR_SECRETS_COMMAND` that sends the product to
-    /// this store: the harness binary and the socket. The product
-    /// splits the value at spaces, so neither path may hold one.
+    /// this store: the link to the harness binary and the socket, both
+    /// in the temporary directory of the user. The product splits the
+    /// value at spaces, so that directory may hold none.
     pub fn command(&self) -> Result<String, Failure> {
-        let program = std::env::current_exe()
-            .map_err(|error| Failure::new(format!("cannot find the harness binary: {error}")))?;
         let command = format!(
             "{} {SECRETS_SUBCOMMAND} {}",
-            program.display(),
+            self.carrier.display(),
             self.socket.display()
         );
         if command.split_whitespace().count() != 3 {
             return Err(Failure::new(format!(
-                "a path of the sandbox secret store holds a space, and the product splits the \
-                 command at spaces: {command}"
+                "the temporary directory holds a space, and the product splits the command of \
+                 the sandbox secret store at spaces: {command}"
             )));
         }
         Ok(command)
@@ -197,6 +205,7 @@ impl Drop for SandboxSecrets {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.carrier);
         let _ = std::fs::remove_dir(&self.folder);
     }
 }
@@ -270,6 +279,17 @@ pub const DAEMON_STORE_LINES: [&str; 2] = [
     "Sign-ins are kept in this store",
     "This host has no store for a sign-in",
 ];
+
+/// The line of a daemon that started, after the one that names its
+/// store.
+pub const DAEMON_STARTED_LINE: &str = "vapord started";
+
+/// The value of `VAPOR_SECRETS_COMMAND` for a process that needs no
+/// secret and outlives no store of the harness (a soak run, a manual
+/// sandbox, the check of the binaries): `false` answers "not there" to
+/// every read and refuses every write. Such a process reaches no
+/// keychain and no secret program of the person.
+pub const NO_STORE: &str = "false";
 
 /// The subcommand of the harness binary that carries one request.
 pub const SECRETS_SUBCOMMAND: &str = "secrets";
@@ -414,13 +434,23 @@ mod tests {
             EXIT_NOT_FOUND
         );
 
-        // Nothing of it is on disk: the folder holds the socket alone.
-        let entries: Vec<_> = std::fs::read_dir(&store.folder)
+        // Nothing of it is on disk: the folder holds the socket and the
+        // link to the harness binary.
+        let mut entries: Vec<_> = std::fs::read_dir(&store.folder)
             .expect("the folder")
             .flatten()
-            .map(|entry| entry.file_name())
+            .map(|entry| entry.path())
             .collect();
-        assert_eq!(entries, vec![std::ffi::OsString::from("s")]);
+        entries.sort();
+        let mut expected = vec![store.carrier.clone(), store.socket.clone()];
+        expected.sort();
+        assert_eq!(entries, expected);
+        assert!(
+            std::fs::symlink_metadata(&store.carrier)
+                .expect("the link")
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

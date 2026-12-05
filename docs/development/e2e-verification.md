@@ -108,7 +108,13 @@ machine or CI:
   for that home). A sandbox never reads or writes the login keychain,
   and the variable of the person who runs the suite never reaches it.
   A daemon logs its store at each start, and the end of a scenario
-  fails when a daemon of a sandbox names another store.
+  fails when a daemon of a sandbox names another store, or started and
+  named none. A process that needs no secret and outlives the store of
+  the harness (a manual sandbox, a soak run, the check of the binaries
+  before a run) gets `VAPOR_SECRETS_COMMAND=false`, a store that holds
+  nothing. The `--full` launchd scenario is the one exception, as for
+  `HOME`: launchd starts its daemon with the real home, on a disposable
+  runner only.
 - A failed scenario preserves its sandbox and prints diagnostics for
   every daemon it started; a green run deletes its sandboxes (keep them
   with `--keep`). Any non-zero exit preserves.
