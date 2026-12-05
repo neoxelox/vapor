@@ -79,6 +79,19 @@ pub struct Model {
     pub to_be_reverted: BTreeMap<String, Expected>,
 }
 
+/// Every folder above the given files, sorted.
+pub fn directories_of<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut dirs = BTreeSet::new();
+    for path in paths {
+        let mut current = path.as_str();
+        while let Some(index) = current.rfind('/') {
+            current = &current[..index];
+            dirs.insert(current.to_string());
+        }
+    }
+    dirs.into_iter().collect()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Violation {
     pub kind: String,
@@ -167,9 +180,51 @@ impl Model {
                         .retain(|path, _| !path.starts_with(&prefix));
                 }
             }
+            Op::RenameDir { from, to } | Op::MoveDir { from, to } => {
+                self.record_folder_move(side, from, to, counts);
+            }
             // The file is back with the bytes it had, on either side
             // of any mode, so nothing the model expects has changed.
             Op::Restore { .. } | Op::Mkdir { .. } => {}
+        }
+    }
+
+    /// A folder got another name or place: every file under `from`
+    /// is under `to` now, at the same place inside it. On the side of
+    /// the truth the model moves with it. On the other side of a
+    /// one-way mode the truth stays under `from` and every moved copy
+    /// must disappear again, as for a file rename.
+    fn record_folder_move(&mut self, side: Side, from: &str, to: &str, counts: bool) {
+        let inside = format!("{from}/");
+        let moved_to = |path: &str| format!("{to}/{}", &path[inside.len()..]);
+        let under = |map: &BTreeMap<String, Expected>| -> Vec<String> {
+            map.keys()
+                .filter(|path| path.starts_with(&inside))
+                .cloned()
+                .collect()
+        };
+        if counts {
+            for path in under(&self.files) {
+                if let Some(mut expected) = self.files.remove(&path) {
+                    expected.writer = side;
+                    self.files.insert(moved_to(&path), expected);
+                }
+            }
+            return;
+        }
+        let mut paths = under(&self.files);
+        paths.extend(under(&self.to_be_reverted));
+        paths.sort();
+        paths.dedup();
+        for path in paths {
+            if let Some(expected) = self
+                .files
+                .get(&path)
+                .cloned()
+                .or_else(|| self.to_be_reverted.remove(&path))
+            {
+                self.to_be_reverted.insert(moved_to(&path), expected);
+            }
         }
     }
 
@@ -204,15 +259,7 @@ impl Model {
     }
 
     pub fn directories(&self) -> Vec<String> {
-        let mut dirs = BTreeSet::new();
-        for path in self.files.keys() {
-            let mut current = path.as_str();
-            while let Some(index) = current.rfind('/') {
-                current = &current[..index];
-                dirs.insert(current.to_string());
-            }
-        }
-        dirs.into_iter().collect()
+        directories_of(self.files.keys())
     }
 
     pub fn live_files(&self) -> usize {
@@ -585,6 +632,145 @@ mod tests {
         fs::remove_file(cloud.join("doc~conflict-dev-1.txt")).unwrap();
         let violations = model.check(&local, &cloud).unwrap();
         assert!(violations.iter().any(|v| v.kind == "loss"));
+    }
+
+    fn create(model: &mut Model, side: Side, path: &str, version: u64) -> Vec<u8> {
+        let (bytes, facts) = expected(path, version, 100, side);
+        model.record(
+            side,
+            &Op::Create {
+                path: path.to_string(),
+                size: SizeClass::Small,
+            },
+            Some(facts),
+        );
+        bytes
+    }
+
+    #[test]
+    fn a_folder_rename_takes_every_file_under_it_and_nothing_else() {
+        let mut model = Model::new(1, SyncMode::TwoWay);
+        for (index, path) in ["a/x.txt", "a/sub/y.txt", "ab/z.txt", "b.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            create(&mut model, Side::Local, path, index as u64 + 1);
+        }
+        let before = model.files.clone();
+        model.record(
+            Side::Cloud,
+            &Op::RenameDir {
+                from: "a".into(),
+                to: "c".into(),
+            },
+            None,
+        );
+        let paths: Vec<&str> = model.files.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["ab/z.txt", "b.txt", "c/sub/y.txt", "c/x.txt"]);
+        // Each file keeps its content, and the side that moved it is
+        // its writer now.
+        assert_eq!(
+            model.files["c/sub/y.txt"].sha256,
+            before["a/sub/y.txt"].sha256
+        );
+        assert_eq!(model.files["c/x.txt"].writer, Side::Cloud);
+        assert_eq!(model.files["ab/z.txt"].writer, Side::Local);
+
+        // A move into another folder, then a change of case only.
+        model.record(
+            Side::Local,
+            &Op::MoveDir {
+                from: "c/sub".into(),
+                to: "ab/sub".into(),
+            },
+            None,
+        );
+        model.record(
+            Side::Local,
+            &Op::RenameDir {
+                from: "ab".into(),
+                to: "Ab".into(),
+            },
+            None,
+        );
+        let paths: Vec<&str> = model.files.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["Ab/sub/y.txt", "Ab/z.txt", "b.txt", "c/x.txt"]);
+    }
+
+    #[test]
+    fn the_oracle_expects_the_files_of_a_renamed_folder_under_the_new_name() {
+        let temp = TempDir::new().unwrap();
+        let (local, cloud) = (temp.path().join("l"), temp.path().join("c"));
+        let mut model = Model::new(1, SyncMode::TwoWay);
+        let bytes = create(&mut model, Side::Local, "a/x.txt", 1);
+        model.record(
+            Side::Local,
+            &Op::RenameDir {
+                from: "a".into(),
+                to: "c".into(),
+            },
+            None,
+        );
+        for root in [&local, &cloud] {
+            write(root, "c/x.txt", &bytes);
+        }
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+
+        // The cloud kept the old name: the file is lost there under the
+        // new one, and the trees differ.
+        fs::remove_dir_all(cloud.join("c")).unwrap();
+        write(&cloud, "a/x.txt", &bytes);
+        let violations = model.check(&local, &cloud).unwrap();
+        let kinds: Vec<(&str, &str)> = violations
+            .iter()
+            .map(|v| (v.kind.as_str(), v.path.as_str()))
+            .collect();
+        assert!(kinds.contains(&("loss", "c/x.txt")), "{kinds:?}");
+        assert!(kinds.contains(&("divergence", "a/x.txt")), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_folder_that_the_side_without_the_truth_moves_must_come_back() {
+        let temp = TempDir::new().unwrap();
+        let (local, cloud) = (temp.path().join("l"), temp.path().join("c"));
+        let mut model = Model::new(1, SyncMode::PullOnly);
+        let truth = create(&mut model, Side::Cloud, "a/x.txt", 1);
+        // A local file that the mirror has to remove, in the same
+        // folder.
+        let extra = create(&mut model, Side::Local, "a/extra.txt", 2);
+        model.record(
+            Side::Local,
+            &Op::MoveDir {
+                from: "a".into(),
+                to: "d/a".into(),
+            },
+            None,
+        );
+        let paths: Vec<&str> = model.files.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["a/x.txt"], "the truth stays where it was");
+        let reverted: Vec<&str> = model.to_be_reverted.keys().map(String::as_str).collect();
+        assert_eq!(reverted, ["d/a/extra.txt", "d/a/x.txt"]);
+
+        // The daemon left the move on this device.
+        write(&cloud, "a/x.txt", &truth);
+        write(&local, "d/a/x.txt", &truth);
+        write(&local, "d/a/extra.txt", &extra);
+        let violations = model.check(&local, &cloud).unwrap();
+        let kinds: Vec<(&str, &str)> = violations
+            .iter()
+            .map(|v| (v.kind.as_str(), v.path.as_str()))
+            .collect();
+        assert!(kinds.contains(&("not-reverted", "d/a/x.txt")), "{kinds:?}");
+        assert!(
+            kinds.contains(&("not-reverted", "d/a/extra.txt")),
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&("loss", "a/x.txt")), "{kinds:?}");
+
+        // The daemon put the folder back.
+        fs::remove_dir_all(local.join("d")).unwrap();
+        write(&local, "a/x.txt", &truth);
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
     }
 
     #[test]

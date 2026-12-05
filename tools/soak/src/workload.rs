@@ -102,6 +102,17 @@ pub enum Op {
         path: String,
         executable: bool,
     },
+    /// Give a folder with files another name in the same place, or
+    /// change only the case of its name.
+    RenameDir {
+        from: String,
+        to: String,
+    },
+    /// Move a folder with files into another (possibly new) folder.
+    MoveDir {
+        from: String,
+        to: String,
+    },
 }
 
 impl Op {
@@ -111,6 +122,7 @@ impl Op {
             Op::Overwrite { .. } => "overwrite",
             Op::SameSizeEdit { .. } => "same-size-edit",
             Op::Append { .. } => "append",
+            Op::Rename { from, to } if case_only(from, to) => "case-rename",
             Op::Rename { .. } => "rename",
             Op::Move { .. } => "move",
             Op::Delete { .. } => "delete",
@@ -118,6 +130,9 @@ impl Op {
             Op::Restore { .. } => "restore",
             Op::Mkdir { .. } => "mkdir",
             Op::Chmod { .. } => "chmod",
+            Op::RenameDir { from, to } if case_only(from, to) => "case-rename-dir",
+            Op::RenameDir { .. } => "rename-dir",
+            Op::MoveDir { .. } => "move-dir",
         }
     }
 }
@@ -140,6 +155,12 @@ pub struct LoadShape {
     pub restore: u32,
     pub mkdir: u32,
     pub chmod: u32,
+    /// A folder with files gets another name in the same place.
+    pub rename_dir: u32,
+    /// A folder gets a name that differs in case only.
+    pub case_rename_dir: u32,
+    /// A folder with files moves into another folder.
+    pub move_dir: u32,
     pub small: u32,
     pub medium: u32,
     pub large: u32,
@@ -151,11 +172,18 @@ pub struct LoadShape {
     pub max_depth: usize,
     /// Pause between operations, milliseconds (0 = burst).
     pub op_interval_ms: u64,
+    /// Files of the folder that one storm of each churn phase rewrites
+    /// (0 = no storm). Above the daemon's storm threshold, so the
+    /// daemon takes the folder in as one scan.
+    pub storm_files: usize,
 }
 
 impl LoadShape {
     pub fn named(name: &str) -> Option<Self> {
-        let base = Self {
+        // The load of the perf gate's soak cell. Its budgets were
+        // measured with exactly this stream of operations, so it keeps
+        // no storm and no folder operation.
+        let steady = Self {
             name: name.to_string(),
             create: 30,
             overwrite: 20,
@@ -169,6 +197,9 @@ impl LoadShape {
             restore: 3,
             mkdir: 4,
             chmod: 4,
+            rename_dir: 0,
+            case_rename_dir: 0,
+            move_dir: 0,
             small: 70,
             medium: 28,
             large: 2,
@@ -176,13 +207,27 @@ impl LoadShape {
             max_files: 400,
             max_depth: 4,
             op_interval_ms: 400,
+            storm_files: 0,
+        };
+        // A storm folder counts against `max_files`; the cap grows by
+        // its size so the rest of the tree keeps its size.
+        let storm_files = 240;
+        let mixed = Self {
+            rename_dir: 2,
+            case_rename_dir: 1,
+            move_dir: 2,
+            max_files: steady.max_files + storm_files,
+            storm_files,
+            ..steady.clone()
         };
         Some(match name {
-            "mixed" => base,
+            "steady" => steady,
+            "mixed" => mixed,
             "trickle" => Self {
                 op_interval_ms: 3_000,
                 max_files: 120,
-                ..base
+                storm_files: 0,
+                ..mixed
             },
             "coding" => Self {
                 create: 15,
@@ -197,12 +242,15 @@ impl LoadShape {
                 restore: 2,
                 mkdir: 2,
                 chmod: 0,
+                rename_dir: 1,
+                case_rename_dir: 1,
+                move_dir: 1,
                 small: 95,
                 medium: 5,
                 large: 0,
-                max_files: 300,
+                max_files: 300 + storm_files,
                 op_interval_ms: 150,
-                ..base
+                ..mixed
             },
             "bulk" => Self {
                 create: 80,
@@ -217,13 +265,16 @@ impl LoadShape {
                 restore: 1,
                 mkdir: 4,
                 chmod: 0,
+                rename_dir: 1,
+                case_rename_dir: 1,
+                move_dir: 1,
                 small: 100,
                 medium: 0,
                 large: 0,
                 max_files: 5_000,
                 max_depth: 5,
                 op_interval_ms: 20,
-                ..base
+                ..mixed
             },
             "large" => Self {
                 create: 50,
@@ -238,20 +289,29 @@ impl LoadShape {
                 restore: 5,
                 mkdir: 0,
                 chmod: 0,
+                rename_dir: 2,
+                case_rename_dir: 1,
+                move_dir: 1,
                 small: 0,
                 medium: 20,
                 large: 80,
                 large_bytes: 96 * 1024 * 1024,
                 max_files: 12,
                 op_interval_ms: 2_000,
-                ..base
+                storm_files: 0,
+                ..mixed
             },
             _ => return None,
         })
     }
 
     pub fn known_names() -> &'static [&'static str] {
-        &["mixed", "trickle", "coding", "bulk", "large"]
+        &["mixed", "steady", "trickle", "coding", "bulk", "large"]
+    }
+
+    /// Whether the shape gives folders another name or place.
+    pub fn moves_folders(&self) -> bool {
+        self.rename_dir + self.case_rename_dir + self.move_dir > 0
     }
 
     /// The same shape restricted to creates and directories, for the
@@ -271,6 +331,9 @@ impl LoadShape {
             restore: 0,
             mkdir: 10,
             chmod: 0,
+            rename_dir: 0,
+            case_rename_dir: 0,
+            move_dir: 0,
             op_interval_ms: self.op_interval_ms.min(100),
             ..self.clone()
         }
@@ -443,7 +506,55 @@ fn apply_to_tree(
             set_executable(&full(path), *executable)?;
             Ok(1)
         }
+        Op::RenameDir { from, to } | Op::MoveDir { from, to } => {
+            let source = full(from);
+            let destination = full(to);
+            if !source.is_dir() {
+                return Err(Failure::new(format!("{from} is not a folder")));
+            }
+            // rename(2) replaces an empty folder at the new name. A user
+            // who moves a folder onto a name that is taken is asked
+            // first, so the workload never does.
+            if !case_only(from, to) && fs::symlink_metadata(&destination).is_ok() {
+                return Err(Failure::new(format!("{to} exists already")));
+            }
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(&source, &destination)?;
+            Ok(count_files(&destination))
+        }
     }
+}
+
+/// Writes one file of a storm: a new file of `size` bytes, or, with no
+/// size, the file at `path` again with the byte count it has now.
+/// Returns the bytes it wrote. The caller reads nothing back: on the
+/// side that is not the truth of a one-way mode the daemon can move
+/// the file away the moment it lands.
+pub fn storm_write(
+    root: &Path,
+    path: &str,
+    seed: u64,
+    version: u64,
+    size: Option<u64>,
+) -> Result<Vec<u8>, Failure> {
+    let mut target = root.to_path_buf();
+    for segment in path.split('/') {
+        target.push(segment);
+    }
+    let size = match size {
+        Some(size) => {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            size
+        }
+        None => fs::metadata(&target)?.len(),
+    };
+    let bytes = content_for(seed, path, version, size);
+    write_atomically(&target, &bytes)?;
+    Ok(bytes)
 }
 
 /// Writes through a temp file and a rename, like a careful editor, so
@@ -511,7 +622,8 @@ pub fn set_executable(path: &Path, executable: bool) -> Result<(), Failure> {
 
 /// Picks the next operation for a side given the files it currently
 /// owns. `owned` are the relative paths of files the generator may
-/// touch on this side; `dirs` the directories it may move into.
+/// touch on this side; `dirs` the directories it may move into, and
+/// the folders it may rename, move, or remove.
 pub fn next_op(
     rng: &mut Rng,
     shape: &LoadShape,
@@ -530,7 +642,10 @@ pub fn next_op(
         + shape.delete_tree
         + shape.restore
         + shape.mkdir
-        + shape.chmod;
+        + shape.chmod
+        + shape.rename_dir
+        + shape.case_rename_dir
+        + shape.move_dir;
     let mut roll = rng.below(u64::from(total.max(1))) as u32;
     let weights = [
         ("create", shape.create),
@@ -545,6 +660,11 @@ pub fn next_op(
         ("restore", shape.restore),
         ("mkdir", shape.mkdir),
         ("chmod", shape.chmod),
+        // Last, so a shape that gives them no weight draws the stream
+        // it drew before they existed.
+        ("rename-dir", shape.rename_dir),
+        ("case-rename-dir", shape.case_rename_dir),
+        ("move-dir", shape.move_dir),
     ];
     let mut chosen = "create";
     for (name, weight) in weights {
@@ -632,10 +752,135 @@ pub fn next_op(
                 dir: join(&parent, &rng.name("dir")),
             }
         }
+        "rename-dir" | "case-rename-dir" | "move-dir" => folder_op(rng, chosen, owned, dirs),
         _ => Op::Chmod {
             path: rng.pick(owned).clone(),
             executable: rng.chance(50),
         },
+    }
+}
+
+/// A rename or a move of a folder that holds files. `dirs` are the
+/// folders of the files the side owns. With no folder, a file moves
+/// into a new folder, which gives the next folder operation one.
+fn folder_op(rng: &mut Rng, chosen: &str, owned: &[String], dirs: &[String]) -> Op {
+    let candidates: Vec<&String> = dirs.iter().filter(|dir| !dir.is_empty()).collect();
+    if candidates.is_empty() {
+        let from = rng.pick(owned).clone();
+        let name = from.rsplit('/').next().unwrap_or(&from).to_string();
+        return Op::Move {
+            from,
+            to: join(&rng.name("moved-dir"), &name),
+        };
+    }
+    let from = (*rng.pick(&candidates)).clone();
+    match chosen {
+        "rename-dir" => {
+            let to = join(&parent_of(&from), &rng.name("renamed-dir"));
+            Op::RenameDir { from, to }
+        }
+        "case-rename-dir" => {
+            let to = case_toggled(&from);
+            Op::RenameDir { from, to }
+        }
+        _ => {
+            // Never into itself, into a folder under it, or into the
+            // folder that holds it already.
+            let parent = parent_of(&from);
+            let inside = format!("{from}/");
+            let targets: Vec<&String> = candidates
+                .iter()
+                .copied()
+                .filter(|dir| **dir != from && !dir.starts_with(&inside) && **dir != parent)
+                .collect();
+            let target = if targets.is_empty() || rng.chance(30) {
+                rng.name("moved-dir")
+            } else {
+                (*rng.pick(&targets)).clone()
+            };
+            let name = from.rsplit('/').next().unwrap_or(&from).to_string();
+            Op::MoveDir {
+                to: join(&target, &name),
+                from,
+            }
+        }
+    }
+}
+
+/// Whether two paths differ in the case of their letters only.
+pub fn case_only(from: &str, to: &str) -> bool {
+    from != to && from.to_lowercase() == to.to_lowercase()
+}
+
+/// One storm: a folder of files that the side writes again and again,
+/// in passes, so that the daemon takes the folder in as one scan while
+/// the transfers of its files run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Storm {
+    pub dir: String,
+    /// The files of the folder, in the order each pass writes them.
+    pub files: Vec<String>,
+    /// The sizes of the files that pass 0 creates. Empty when the
+    /// folder exists and pass 0 rewrites its files.
+    pub sizes: Vec<u64>,
+    /// The passes after pass 0. Each rewrites every file and keeps its
+    /// byte count.
+    pub passes: u32,
+    /// The pause between two of those passes, milliseconds.
+    pub gap_ms: u64,
+}
+
+impl Storm {
+    pub fn fresh(&self) -> bool {
+        !self.sizes.is_empty()
+    }
+}
+
+/// Plans the storm of a phase. A folder of the side that holds enough
+/// files for the daemon's storm threshold takes the storm again;
+/// otherwise the storm makes a new folder of `storm_files` small files.
+/// Every draw happens here, before the storm writes anything, so the
+/// moment the daemon sets for a pass changes no draw.
+pub fn plan_storm(rng: &mut Rng, shape: &LoadShape, owned: &[String]) -> Storm {
+    let threshold = vapor_shared::constants::engine::STORM_DIRECTORY_UNIQUE_PATHS_THRESHOLD;
+    let mut by_folder: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for path in owned {
+        let parent = parent_of(path);
+        // The daemon compacts folders below the root only.
+        if !parent.is_empty() {
+            by_folder.entry(parent).or_default().push(path.clone());
+        }
+    }
+    let mut reuse: Option<(String, Vec<String>)> = None;
+    for (dir, files) in by_folder {
+        let larger = reuse
+            .as_ref()
+            .is_none_or(|(_, best)| files.len() > best.len());
+        if files.len() >= threshold && larger {
+            reuse = Some((dir, files));
+        }
+    }
+    let (dir, files, sizes) = match reuse {
+        Some((dir, files)) => (dir, files, Vec::new()),
+        None => {
+            let dir = rng.name("storm");
+            let files: Vec<String> = (0..shape.storm_files)
+                .map(|index| format!("{dir}/gen-{index:03}.txt"))
+                .collect();
+            let sizes = files
+                .iter()
+                .map(|_| size_for(SizeClass::Small, shape, rng))
+                .collect();
+            (dir, files, sizes)
+        }
+    };
+    Storm {
+        dir,
+        files,
+        sizes,
+        passes: 3 + rng.below(4) as u32,
+        gap_ms: 100 + rng.below(300),
     }
 }
 
@@ -735,10 +980,283 @@ mod tests {
                 | Op::Restore { path, .. }
                 | Op::Chmod { path, .. } => assert!(owned.contains(path), "{op:?}"),
                 Op::Rename { from, .. } | Op::Move { from, .. } => assert!(owned.contains(from)),
-                Op::DeleteTree { dir } => assert_eq!(dir, "d"),
+                Op::DeleteTree { dir } | Op::RenameDir { from: dir, .. } => assert_eq!(dir, "d"),
+                Op::MoveDir { from, to } => {
+                    assert_eq!(from, "d");
+                    assert!(to.starts_with("moved-dir-"), "{op:?}");
+                }
                 Op::Create { .. } | Op::Mkdir { .. } => {}
             }
         }
+    }
+
+    /// A digest of the stream of operations and sizes that a shape
+    /// draws for a side that owns every file it made.
+    fn stream_digest(shape: &LoadShape, seed: u64, steps: usize) -> String {
+        let mut rng = Rng::new(seed);
+        let mut paths = std::collections::BTreeSet::new();
+        let mut hasher = Sha256::new();
+        for _ in 0..steps {
+            let owned: Vec<String> = paths.iter().cloned().collect();
+            let dirs = crate::model::directories_of(&owned);
+            let op = next_op(&mut rng, shape, &owned, &dirs, paths.len());
+            let size = match &op {
+                Op::Create { size, .. } | Op::Overwrite { size, .. } => {
+                    size_for(*size, shape, &mut rng)
+                }
+                _ => 0,
+            };
+            hasher.update(serde_json::to_string(&op).expect("json").as_bytes());
+            hasher.update(size.to_le_bytes());
+            match &op {
+                Op::Create { path, .. } => {
+                    paths.insert(path.clone());
+                }
+                Op::Rename { from, to } | Op::Move { from, to } => {
+                    paths.remove(from);
+                    paths.insert(to.clone());
+                }
+                Op::Delete { path } => {
+                    paths.remove(path);
+                }
+                Op::DeleteTree { dir: from }
+                | Op::RenameDir { from, .. }
+                | Op::MoveDir { from, .. } => {
+                    let inside = format!("{from}/");
+                    let under: Vec<String> = paths
+                        .iter()
+                        .filter(|path| path.starts_with(&inside))
+                        .cloned()
+                        .collect();
+                    for path in under {
+                        paths.remove(&path);
+                        match &op {
+                            Op::RenameDir { to, .. } | Op::MoveDir { to, .. } => {
+                                paths.insert(format!("{to}/{}", &path[inside.len()..]));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn the_steady_load_draws_the_stream_the_mixed_load_drew_before_storms() {
+        // The digests of the `mixed` load and of its seed phase, taken
+        // before the folder operations and the storm existed. The perf
+        // gate's soak cell runs `steady`, and its budgets were measured
+        // with this stream.
+        let steady = LoadShape::named("steady").expect("shape");
+        assert_eq!(
+            stream_digest(&steady, 7, 3_000),
+            "29326c7dfe2bad34934b9f65d0c2b637b9e4ad7f30dfbcb92d70bc523769cfd8"
+        );
+        let seed_phase = "a8f7f9e9a728213a7c9255d341610cc2ea1e3018b935410d3b643714d45fbac5";
+        assert_eq!(stream_digest(&steady.seeding(), 7, 3_000), seed_phase);
+        // The seed phase of `mixed` (120 operations, under either cap
+        // on files) makes the same tree as before.
+        let mixed = LoadShape::named("mixed").expect("shape");
+        assert_eq!(
+            stream_digest(&mixed.seeding(), 7, 120),
+            stream_digest(&steady.seeding(), 7, 120)
+        );
+        assert!(!steady.moves_folders() && steady.storm_files == 0);
+        assert!(mixed.moves_folders() && mixed.storm_files > 0);
+    }
+
+    #[test]
+    fn a_folder_operation_takes_a_folder_and_never_moves_it_into_itself() {
+        let owned = vec![
+            "a/one.txt".to_string(),
+            "a/b/two.txt".to_string(),
+            "a/b/c/three.txt".to_string(),
+            "d/four.txt".to_string(),
+        ];
+        let dirs = crate::model::directories_of(&owned);
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in ["rename-dir", "case-rename-dir", "move-dir"] {
+            let shape = LoadShape {
+                rename_dir: u32::from(kind == "rename-dir"),
+                case_rename_dir: u32::from(kind == "case-rename-dir"),
+                move_dir: u32::from(kind == "move-dir"),
+                ..LoadShape::named("steady").expect("shape")
+            };
+            let shape = LoadShape {
+                create: 0,
+                overwrite: 0,
+                same_size_edit: 0,
+                append: 0,
+                rename: 0,
+                case_rename: 0,
+                mv: 0,
+                delete: 0,
+                delete_tree: 0,
+                restore: 0,
+                mkdir: 0,
+                chmod: 0,
+                ..shape
+            };
+            let mut rng = Rng::new(3);
+            for _ in 0..300 {
+                let op = next_op(&mut rng, &shape, &owned, &dirs, owned.len());
+                let (from, to) = match &op {
+                    Op::RenameDir { from, to } | Op::MoveDir { from, to } => (from, to),
+                    other => panic!("{kind} drew {other:?}"),
+                };
+                assert!(dirs.contains(from), "{op:?}");
+                assert_ne!(from, to);
+                assert!(!to.starts_with(&format!("{from}/")), "{op:?}");
+                match kind {
+                    "rename-dir" => assert_eq!(parent_of(from), parent_of(to), "{op:?}"),
+                    "case-rename-dir" => assert!(case_only(from, to), "{op:?}"),
+                    _ => assert_ne!(parent_of(from), parent_of(to), "{op:?}"),
+                }
+                assert_eq!(op.kind(), kind, "{op:?}");
+                seen.insert(kind);
+            }
+        }
+        assert_eq!(seen.len(), 3, "{seen:?}");
+
+        // With no folder to take, a file moves into a new one.
+        let shape = LoadShape {
+            create: 0,
+            move_dir: 1_000_000,
+            ..LoadShape::named("mixed").expect("shape")
+        };
+        let mut rng = Rng::new(9);
+        let op = next_op(&mut rng, &shape, &["top.txt".to_string()], &[], 1);
+        assert!(
+            matches!(&op, Op::Move { from, to } if from == "top.txt" && to.starts_with("moved-dir-")),
+            "{op:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_rename_or_move_takes_every_file_and_refuses_a_taken_name() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        for (path, version) in [("a/one.txt", 1), ("a/b/two.txt", 2), ("c/three.txt", 3)] {
+            let create = Op::Create {
+                path: path.to_string(),
+                size: SizeClass::Small,
+            };
+            apply(dir.path(), &create, 7, version, 100).expect("create");
+        }
+        let rename = Op::RenameDir {
+            from: "a".to_string(),
+            to: "renamed".to_string(),
+        };
+        assert_eq!(apply(dir.path(), &rename, 7, 4, 0).expect("rename"), 2);
+        assert_eq!(
+            fs::read(dir.path().join("renamed/b/two.txt")).expect("read"),
+            content_for(7, "a/b/two.txt", 2, 100)
+        );
+        assert!(!dir.path().join("a").exists());
+
+        let move_into = Op::MoveDir {
+            from: "renamed/b".to_string(),
+            to: "c/b".to_string(),
+        };
+        assert_eq!(apply(dir.path(), &move_into, 7, 5, 0).expect("move"), 1);
+        assert!(dir.path().join("c/b/two.txt").is_file());
+
+        // An empty folder at the new name stays: the move is refused.
+        fs::create_dir_all(dir.path().join("empty")).expect("mkdir");
+        let onto = Op::RenameDir {
+            from: "c".to_string(),
+            to: "empty".to_string(),
+        };
+        let refused = apply(dir.path(), &onto, 7, 6, 0).expect_err("taken");
+        assert!(!refused.removed_its_file);
+        assert!(dir.path().join("c/three.txt").is_file());
+
+        // A change of case only is a rename on every volume.
+        let case = Op::RenameDir {
+            from: "c".to_string(),
+            to: "C".to_string(),
+        };
+        apply(dir.path(), &case, 7, 7, 0).expect("case");
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(names.contains(&"C".to_string()), "{names:?}");
+        assert!(!names.contains(&"c".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn a_storm_takes_a_folder_above_the_threshold_or_makes_one() {
+        let shape = LoadShape::named("mixed").expect("shape");
+        let threshold = vapor_shared::constants::engine::STORM_DIRECTORY_UNIQUE_PATHS_THRESHOLD;
+        let folder = |dir: &str, count: usize| -> Vec<String> {
+            (0..count)
+                .map(|index| format!("{dir}/f{index:04}.txt"))
+                .collect()
+        };
+
+        // Below the threshold: a new folder of new files, every size
+        // drawn from the seed.
+        let mut owned = folder("small", threshold - 1);
+        owned.push("top.txt".to_string());
+        let storm = plan_storm(&mut Rng::new(4), &shape, &owned);
+        assert!(storm.fresh());
+        assert!(storm.dir.starts_with("storm-"), "{}", storm.dir);
+        assert_eq!(storm.files.len(), shape.storm_files);
+        assert_eq!(storm.sizes.len(), shape.storm_files);
+        assert!(
+            storm
+                .files
+                .iter()
+                .all(|path| path.starts_with(&format!("{}/", storm.dir)))
+        );
+        assert!((3..=6).contains(&storm.passes));
+        assert_eq!(
+            storm,
+            plan_storm(&mut Rng::new(4), &shape, &owned),
+            "replayable"
+        );
+
+        // The largest folder at the threshold or above takes it again,
+        // with its own files and no new one. The root never does.
+        let mut owned = folder("a", threshold);
+        owned.extend(folder("b", threshold + 5));
+        owned.extend(folder("b/deeper", 3));
+        let storm = plan_storm(&mut Rng::new(4), &shape, &owned);
+        assert!(!storm.fresh());
+        assert_eq!(storm.dir, "b");
+        assert_eq!(storm.files, folder("b", threshold + 5));
+        let root_only: Vec<String> = (0..threshold + 1)
+            .map(|index| format!("f{index}.txt"))
+            .collect();
+        assert!(plan_storm(&mut Rng::new(4), &shape, &root_only).fresh());
+    }
+
+    #[test]
+    fn a_storm_write_keeps_the_byte_count_of_the_file_it_rewrites() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let first = storm_write(dir.path(), "s/gen-000.txt", 7, 1, Some(333)).expect("create");
+        assert_eq!(first, content_for(7, "s/gen-000.txt", 1, 333));
+        let again = storm_write(dir.path(), "s/gen-000.txt", 7, 2, None).expect("rewrite");
+        assert_eq!(again.len(), 333);
+        assert_ne!(again, first);
+        assert_eq!(
+            fs::read(dir.path().join("s/gen-000.txt")).expect("read"),
+            again
+        );
+        assert!(storm_write(dir.path(), "s/missing.txt", 7, 3, None).is_err());
     }
 
     #[test]

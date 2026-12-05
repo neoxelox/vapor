@@ -13,9 +13,10 @@
 #   ./scripts/soak.sh --verify <sandbox>     re-run the oracle on a preserved sandbox
 #
 # Run options: --duration 2h  --seed 7  --mode two-way|pull-only|push-only
-# --load mixed|trickle|coding|bulk|large  --faults none|crash|all|<list>
+# --load mixed|steady|trickle|coding|bulk|large  --faults none|crash|all|<list>
 # --throttle static|walk  --daemon vapor-run|vapord  --cloud-image-mb 256
-# --cloud-image-fs apfs|apfs-case-sensitive|exfat  --release  --keep
+# --cloud-image-fs apfs|apfs-case-sensitive|exfat  --local-image-mb 1024
+# --local-image-fs apfs|apfs-case-sensitive|exfat  --release  --keep
 # --continue-on-violation  --converge-deadline 20m  --skip-build
 #
 # Process doc: docs/development/soak-testing.md

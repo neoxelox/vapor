@@ -43,6 +43,64 @@ pub struct PhaseRecord {
     pub unexpected_warnings: Vec<String>,
 }
 
+/// One storm: a folder of files rewritten pass after pass, so that the
+/// daemon takes the folder in as one scan while its transfers run.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StormRecord {
+    pub phase: usize,
+    pub side: String,
+    pub dir: String,
+    /// The storm made the folder; otherwise it took a folder of the
+    /// tree.
+    pub fresh: bool,
+    pub files: usize,
+    /// The passes after the first one, each a rewrite of every file
+    /// with its byte count.
+    pub passes: u32,
+    /// Of those passes, the ones that began or ended while the daemon
+    /// had a transfer under the folder in work. A storm with none
+    /// missed its window: it proves nothing about a rewrite during a
+    /// transfer.
+    pub passes_during_transfers: u32,
+    /// The fault that stopped every transfer while the storm ran, so
+    /// the driver waited for none.
+    pub transfers_stopped_by: Option<String>,
+    /// The fault that fired between two passes.
+    pub fault: Option<String>,
+}
+
+/// The storms of a run, counted.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct StormSummary {
+    pub storms: usize,
+    /// Storms with a rewrite pass while a transfer under the folder ran.
+    pub hit: usize,
+    /// Storms where no rewrite pass met a transfer.
+    pub missed: usize,
+    /// Of the missed ones, those a fault stopped every transfer for.
+    pub missed_with_transfers_stopped: usize,
+}
+
+impl StormSummary {
+    pub fn of(storms: &[StormRecord]) -> Self {
+        let hit = storms
+            .iter()
+            .filter(|storm| storm.passes_during_transfers > 0)
+            .count();
+        Self {
+            storms: storms.len(),
+            hit,
+            missed: storms.len() - hit,
+            missed_with_transfers_stopped: storms
+                .iter()
+                .filter(|storm| {
+                    storm.passes_during_transfers == 0 && storm.transfers_stopped_by.is_some()
+                })
+                .count(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Status {
     pub schema_version: u32,
@@ -64,11 +122,16 @@ pub struct Status {
     pub phase_index: usize,
     pub phase_name: String,
     pub phases_done: usize,
+    /// Every cycle of churn phases that ran to its end.
+    #[serde(default)]
+    pub cycles_done: usize,
     pub ops_done: u64,
     pub files_live: usize,
     pub crashes: u32,
     pub faults_injected: usize,
     pub violations_total: usize,
+    #[serde(default)]
+    pub storms: StormSummary,
     pub last_verdict: Option<String>,
     pub health_latest: Option<HealthSample>,
     pub health: HealthSummary,
@@ -100,6 +163,14 @@ pub struct Report {
     pub quiet_health: HealthSummary,
     pub slo: SloChecks,
     pub daemon_errors: Vec<String>,
+    /// The operations that applied, by side and kind, such as
+    /// `cloud rename-dir`. A storm counts one time as `storm`, and each
+    /// of its writes counts as its own kind.
+    #[serde(default)]
+    pub op_counts: std::collections::BTreeMap<String, u64>,
+    /// Every storm of the run; the summary is in the status.
+    #[serde(default)]
+    pub storms: Vec<StormRecord>,
 }
 
 pub fn unix_now() -> u64 {

@@ -171,6 +171,29 @@ this device changed). What that change found and did not build:
       new one. No file is lost. Found by the review of the folder
       move, 2026-11-29, in the pairing of a rename in the cloud. Read
       from the code; no run showed it.
+- [ ] E-130 A folder whose name changes only in its capitals while a
+      file in it uploads gets conflict copies, with one writer. On a
+      local volume that folds case, the user puts a file into a synced
+      folder and, while the upload runs, gives the folder a name that
+      differs only in capitals. Vapor moves the cloud folder to the new
+      name, and the upload lands under it. Vapor then does not take
+      that file for its own upload: it queues a download of it and
+      keeps both versions, so the file gets a conflict copy of the same
+      bytes. With more files and a later move of the folder, two more
+      things follow. A file can lose its plain name on both sides: the
+      deletion check reads the name that the conflict copy freed as a
+      file deleted on this device, and the cloud file goes to the
+      trash. And the download that the keep-both queued can land after
+      the user moved the folder, so the old folder comes back on both
+      sides with the file in it. No byte is lost: each version stays
+      in a conflict copy. A plain new name for the folder, at the same
+      moment, gave no conflict copy. Seen with the cloud folder on a
+      volume that folds case too; not checked with Google Drive.
+      Found by the soak, 2026-12-05:
+      `./scripts/soak.sh --duration 8m --seed 11 --mode two-way --load
+      mixed` stops after its first local churn phase. Shorter: a
+      synced folder of five small files, a new 24 MiB file in it, and
+      the folder renamed from `docs` to `Docs` 2 to 4 seconds later.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -986,19 +1009,6 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] TR-22 A soak load that rewrites a file with the same byte count
-      while its upload runs, during a storm. Such an edit stayed out of
-      the cloud for good until 2026-11-29 (the scan read a sync index
-      row with no local time as "not touched"), and the perf gate found
-      it, not the soak, which has the edit and the storm but never both
-      at once: 300 files of one folder rewritten twice a second, and 81
-      kept an older version in the cloud folder across a restart.
-- [ ] TR-23 Renames and moves of folders with files in the soak
-      workload, on both sides, with the oracle as it is. A folder that
-      this device renames is one move of the cloud folder since
-      2026-11-29, and the soak never runs it: the workload renames and
-      moves files and removes whole folders, and never gives a folder
-      another name or place.
 - [ ] PT-8 Eleven figures of the perf gate have no budget: `new-file-down`,
       `edit-down`, `file-5mb-down`, `rename-down`, `delete-down`,
       `in-use-new-file-down`, `catch-up-pause`, `remote-apply-8k`,

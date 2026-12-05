@@ -26,16 +26,89 @@ the planned duration elapses:
 | Phase | What happens |
 |---|---|
 | `seed` | the local side creates a tree of files |
-| `local-churn` | the local side creates, overwrites, edits in place, appends, renames, renames so that only the case of a name changes, moves, deletes, removes a file and puts it back with the same bytes and time after 0.5 to 4 seconds, removes subtrees, makes directories, flips modes |
+| `local-churn` | the local side creates, overwrites, edits in place, appends, renames, renames so that only the case of a name changes, moves, deletes, removes a file and puts it back with the same bytes and time after 0.5 to 4 seconds, removes subtrees, makes directories, flips modes, gives a folder with files another name or place or changes only the case of its name, and runs one storm |
 | `cloud-churn` | the same, on the cloud root (another device, the web UI) |
-| `both-churn` | both sides at once, on disjoint halves of the files, interleaved |
+| `both-churn` | both sides at once, on disjoint halves of the files, interleaved (see "Two writers in one phase") |
 | `conflicts` | the same paths edited on both sides at once (two-way only) |
 | `quiet` | nothing, so idle health can be sampled |
 
 The cycle repeats. Every operation is seeded: the same `--seed` replays
 the same operations in the same order, and every file's content is
 derived from `(seed, path, version)` and begins with a header line that
-names all three, so a preserved sandbox is readable by hand.
+names all three, so a preserved sandbox is readable by hand. An
+operation that does not apply (the daemon moved its file) changes the
+tree the next draws see, so a replay is exact up to the first such
+skip.
+
+A seed replays on the driver that ran it. A change to a load shape
+draws another stream: the storms and the folder operations changed
+every shape but `steady`, so a seed of a run from before them gives
+other operations now. `steady` draws the stream that `mixed` drew
+before them, and a Tier 1 test keeps it so, because the perf gate
+measured its budgets with that stream.
+
+## Storms
+
+A storm is the load of a tool that writes many files of one folder at
+once: a build, a checkout, an export. Each churn phase of a shape with
+storms runs one, at an operation that the seed picks, on the side of
+the phase. A storm on the local side rewrites files while their
+uploads run, and a storm on the cloud side rewrites them while their
+downloads run. In a one-way mode, a storm on the side that is not the
+truth is a burst of writes that the daemon must undo; a pass whose
+files the daemon removed already skips them.
+
+1. Pass 0 writes every file of the storm folder: a folder of the side
+   with 200 files or more (the daemon's storm threshold for one
+   folder), or else a new folder `storm-<hex>` of 240 small files. The
+   daemon takes the folder in as one scan.
+2. The driver waits, 45 seconds at most, until the daemon has a
+   transfer under the folder in work (a leased intent in the state
+   database).
+3. Three to six more passes, 100 to 400 ms apart, rewrite every file,
+   each with the byte count it has.
+
+A rewrite that lands while the transfer of its file runs leaves a sync
+index row that vouches for no time of the file, and the scan after the
+storm must still carry the rewrite over: such a row once kept an older
+version in the cloud for good. The seed draws the whole storm (the
+folder, the sizes, the passes, the gaps) before pass 0, so the moment
+of pass 1, which waits on the daemon, changes no draw. `ops.jsonl` has
+a line for the storm, one for each write (version, hash, folder,
+pass), the wait, and one for each pass with the transfers in work
+under the folder when it began and when it ended.
+
+A storm whose rewrite passes met no transfer missed its window. That
+is no violation, and no proof either: `soak-report.json` lists each
+storm with the passes that met a transfer, and the status counts the
+storms that hit and those that missed. While a fault stops every
+transfer (the cloud root parked or unreadable, the disk full, the
+throttle walk at `overloaded`), the storm does not wait, and its
+record names the fault. `steady`, `trickle`, and `large` have no
+storm.
+
+## Folder operations
+
+A folder with files gets another name in its place, a name that
+differs in case only, or another place: a folder of the side that is
+not under it and does not hold it already, or a new folder. The move
+is one rename(2). A rename onto a name that is taken is refused and
+skipped, as a user's file manager asks first. `steady` has no folder
+operation.
+
+## Two writers in one phase
+
+In `both-churn` the two sides write at once, so each owns half of the
+files, and a path has one writer all the same. The seed picks one of
+two splits for each phase:
+
+- Every other file to each side, so both sides write in the same
+  folders. A folder operation or a subtree removal would take files of
+  the other side with it, so neither happens in such a phase, and
+  neither does a storm.
+- Every other top-level folder, with all files under it, to each side.
+  A side's creates, moves, folder operations, subtree removals, and
+  storm stay in its own folders or make a new top-level one.
 
 After every phase the driver waits for the daemon to go quiet (queue
 empty and no new intent for ten seconds, a requested reconcile, the
@@ -45,7 +118,12 @@ same again) and then runs the oracle.
 
 The model holds the last write per path. Inside a phase a path has one
 writer, and phases are separated by quiescence, so once the daemon has
-converged both trees must hold exactly the model. The checks, in
+converged both trees must hold exactly the model. A folder that gets
+another name or place takes every file under it, so the model moves
+each path under the old name to the new one. In a one-way mode a
+folder operation of the side that is not the truth leaves the model as
+it was, and each moved path joins the writes that the daemon must
+undo, as for a file rename. The checks, in
 order:
 
 1. **Convergence.** The local root and the cloud root hold the same
@@ -100,7 +178,10 @@ that stopped part of the way.
 `none`, `crash`, `all`, or a comma-separated list. A fault that fires
 between operations has a chance of 2% after each operation. A load
 with few operations in a phase (`large`) gets a higher chance, so that
-about one such fault fires in a churn phase. Extra operations a
+about one such fault fires in a churn phase. A storm counts as one
+operation: the seed draws at most one such fault for it, which fires
+between two of its passes, so a crash can come while the transfers of
+the folder run. Extra operations a
 fault performs stay on the phase's side and path subset, so the
 one-writer rule holds through a fault. After a crash the driver
 restarts the daemon itself (the driver starts its own daemon, with no service and so no supervisor). While the driver has
@@ -163,22 +244,32 @@ user sees.
 ./scripts/soak.sh --duration 1h --faults all --throttle walk --cloud-image-mb 512
 ./scripts/soak.sh --duration 30m --mode pull-only --load bulk
 ./scripts/soak.sh --duration 20m --load large --faults crash --release
+./scripts/soak.sh --duration 30m --local-image-mb 1024 --local-image-fs apfs-case-sensitive \
+  --cloud-image-mb 1024 --cloud-image-fs apfs-case-sensitive        # no volume folds case
 ./scripts/soak.sh --seed 42 --duration 10m --continue-on-violation   # collect, do not freeze
 ./scripts/soak.sh --status .vapor/e2e/soak-<id>/soak-status.json     # one line
 ./scripts/soak.sh --verify .vapor/e2e/soak-<id>                      # oracle on a preserved sandbox
 ```
 
-Load shapes: `mixed` (default), `trickle` (an operation every few
-seconds), `coding` (many small edits of code and text), `bulk`
-(thousands of small files), `large` (files of tens of megabytes).
+`--cloud-image-mb` and `--local-image-mb` put a root on a throwaway
+disk image of its own (macOS), with the file system that
+`--cloud-image-fs` and `--local-image-fs` name. With
+`apfs-case-sensitive` on both, a change of capitals is a plain rename
+on both sides, as on Linux. The default volume of a Mac folds case.
+
+Load shapes: `mixed` (default), `steady` (`mixed` with no storm and no
+folder operation: the load of the perf gate's soak cell), `trickle`
+(an operation every few seconds), `coding` (many small edits of code
+and text), `bulk` (thousands of small files), `large` (files of tens
+of megabytes).
 
 The console prints one line per phase and one per fault. The files
 that matter live in the sandbox:
 
 | File | Rewritten | Holds |
 |---|---|---|
-| `soak-status.json` | every five seconds | run state (`running`, `frozen`, `finished`, `failed`), phase, counts, latest and summary health, the last verdict, the daemon pid |
-| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, the SLO checks, the health of the quiet phases, the daemon's error lines |
+| `soak-status.json` | every five seconds | run state (`running`, `frozen`, `finished`, `failed`), phase, counts (cycles, operations, storms that hit and missed), latest and summary health, the last verdict, the daemon pid |
+| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, every storm, the operations by side and kind, the SLO checks, the health of the quiet phases, the daemon's error lines |
 | `ops.jsonl` | continuously | one line per operation, fault, and note, with the version and hash written |
 | `model.json` | after every phase | the model, for `--verify` |
 | `home/logs/vapord.log` | by the daemon | the daemon log |
@@ -217,8 +308,9 @@ pointer.
 
 The same rules as Tier E2E: everything under `.vapor/e2e/`, never
 `~/.vapor`, no service install, no app launch, no network with the
-filesystem provider. A disk image is created and mounted under the
-sandbox with `hdiutil` and detached by the driver or by `clean.sh`.
+filesystem provider. A disk image, for the cloud root, the local
+root, or both, is created and mounted under the sandbox with `hdiutil`
+and detached by the driver or by `clean.sh`.
 
 ## Where the long runs happen
 
@@ -228,7 +320,11 @@ things are long. The `soak.yml` workflow runs the five cells on
 cell needs the `hdiutil` image; a `tmpfs`-backed image for Linux is
 open work), 45 minutes each, as a gate of the release pipeline:
 `release.yml` calls it next to `lint`, `test`, and `perf`, and a tag
-ships only after every cell passed on every runner. It also runs by
+ships only after every cell passed on every runner. The seed is the
+run number. A macOS cell has its local root on the runner's default
+volume, which folds case, and an Ubuntu cell on one that does not, so
+a change of capitals in a name is another operation on each runner.
+The workflow also runs by
 hand through `workflow_dispatch`, with a duration and a seed; it never
 runs on a schedule. `scripts/perf.sh` runs one bounded cell in the
 same pipeline, asserts the SLO checks on its report, and then runs
@@ -241,7 +337,7 @@ the matrix when the daemon's native watcher ships there.
 A host that cannot run a cell does not fail it. Before provisioning,
 the driver checks the needs the cell cannot do without (the daemon's
 native watcher, Unix signals for the crash and freeze faults, a disk
-image for the disk-full fault) and exits with code 3 naming each
+image for the disk-full fault or a root on one) and exits with code 3 naming each
 unmet one; `./scripts/soak.sh` reports the skip and exits clean, the
 way the e2e harness skips a scenario by name. Exit 1 is a run that
 found something, exit 2 a bad invocation or a provisioning failure.
