@@ -1554,18 +1554,17 @@ impl StagedExecutor {
                                 &plan,
                                 remote_entry.map(|entry| entry.op_id.as_deref()),
                             );
-                            // The row takes the size of the object, which
-                            // holds the bytes of the hash. The local file
-                            // can be another size by now: a save since
-                            // the hash was read.
+                            // The row takes the size of the bytes that
+                            // were hashed, which the object holds too. The
+                            // local file can be another size by now (a
+                            // save since the hash), and the stat can be
+                            // older than the hash or carry no size.
                             record_upload_index(
                                 state_db,
                                 &plan,
                                 &remote_hash,
-                                remote_entry.map_or_else(
-                                    || local_size(&plan.local_path),
-                                    |entry| entry.size_bytes,
-                                ),
+                                plan.hashed_local_state
+                                    .map_or_else(|| local_size(&plan.local_path), |(size, _)| size),
                                 remote_entry.map(|entry| entry.modified_at),
                                 &op_id,
                                 now,
