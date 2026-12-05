@@ -64,6 +64,7 @@ in its pull request and in the documents under `docs/`.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
+- A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
 - A disk mounted inside a sync folder is left out, so unplugging it deletes nothing. `vapor profiles set` changes the folders, the cloud, or the direction of one profile with no restart. Two Drive profiles on one folder with nested cloud folders are refused. A scan you ask for holds no other work.
 - A disk mounted inside a cloud folder that is a folder on a disk is left out: its files do not come down, and the files that it hides stay on your devices and sync again when it leaves. A file saved again while it uploads no longer stays in the cloud as the older version.
 - A folder that had a burst of changes keeps syncing on battery and while you type.

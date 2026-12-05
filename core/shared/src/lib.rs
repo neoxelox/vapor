@@ -227,6 +227,11 @@ pub enum ProviderErrorKind {
     /// user is told to free space. Downloads and deletions go on, and a
     /// deletion is what frees the room.
     StorageFull,
+    /// The file of a transfer changed while it was read, or a program
+    /// still writes it. Nothing is wrong with the transfer: it waits,
+    /// with no try spent, and the event of the file when it stays the
+    /// same starts it again.
+    SourceChanged,
     /// Anything that will keep failing no matter how often we retry.
     Permanent,
 }
@@ -241,6 +246,7 @@ impl ProviderErrorKind {
             Self::NotFound => "not_found",
             Self::CloudRootUnavailable => "cloud_root_unavailable",
             Self::StorageFull => "storage_full",
+            Self::SourceChanged => "source_changed",
             Self::Permanent => "permanent",
         }
     }
@@ -263,6 +269,7 @@ impl ProviderErrorKind {
             // The executor waits on this kind itself, with no attempt
             // spent; a caller that only has the retry class retries.
             Self::StorageFull => RetryFailureKind::Transient,
+            Self::SourceChanged => RetryFailureKind::Transient,
             Self::NotFound | Self::Permanent => RetryFailureKind::Permanent,
         }
     }

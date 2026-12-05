@@ -480,6 +480,24 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
+### Found with a slow writer into a cloud folder (2026-11-30)
+
+- [ ] E-108 `vapor status` says nothing about a file that waits for
+      its writer, on either side. A file that a program writes in a
+      cloud folder on a disk waits in the changes feed of the
+      `filesystem` provider until its size and its time stay the same;
+      a file on this device whose writes never pause waits in the
+      debounce. Neither has a queue row, so a file that changes more
+      often than its transfer takes never lands, and the status gives
+      no reason. What exists: the log gets one INFO line when a file
+      of the cloud folder has waited 60 seconds for its writer, and one
+      when the feed reports it; a download that a scan asked for and
+      that the provider refused shows in `vapor diagnostics` with its
+      reason. The device side has no line. The status line needs a
+      Provider method that counts the paths that wait (memory only, on
+      the tick thread), the count of the debounce, both in the status
+      of the runtime, an IPC field, and its `--json` shape test.
+
 ## Providers
 
 - [ ] P-26 An upload that is in flight when a disk is mounted over
@@ -1016,18 +1034,6 @@ runners. What remains before Linux ships a surface:
       `scripts/perf.sh` release-gate suite; Tier-1 guard-rails (storm
       bounds, burst admission) already cover the regression-catching
       role on every PR.
-- [ ] E-89 Two tests of the `filesystem` provider fail when Tier 1
-      runs as root, which is how the Linux container of
-      `docs/development/runbook.md` runs it:
-      `a_move_whose_source_cannot_be_read_is_not_a_source_that_is_gone`
-      and
-      `a_file_that_cannot_leave_its_folder_gets_no_folder_of_its_own_in_the_trash`.
-      Each takes a permission away from a folder and expects a
-      refusal, and root is refused nothing. The Linux job of CI does
-      not run as root, so it is green. The tests need the check that
-      the doctor test of an unreadable root has (skip when the folder
-      still reads), or the container needs a user that is not root.
-      Found with the Linux check of the limit flags, 2026-11-29.
 
 ## Backlog
 

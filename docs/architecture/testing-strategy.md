@@ -56,12 +56,17 @@ Target modules with heavy coverage expected in `core/daemon`:
   local file holds; content of another writer and a path with no base
   give no call; the move of a folder that this device renamed waits
   for a deletion that is in work under its old name, and is given up
-  for an upload that is in work under its new one.
+  for an upload that is in work under its new one; an upload whose file
+  changed while it was read waits with no try spent, is due with the
+  next event of its file, and is read one time for each step of its
+  wait while the file goes on changing.
 - `local_hash.rs`: which local files a worker reads (the quick check
   and the size decide); a hash is not used for a file that changed
   after it was read.
 - `provider_jobs.rs`: pool modes (inline vs worker threads); probe
-  shapes; transfer hold/resume; generation-based cancellation.
+  shapes; transfer hold/resume; generation-based cancellation; a
+  session that moves more than it said was left, or nothing step
+  after step, fails instead of running on.
 - `follow_ups.rs`: a record of work that a provider owes is stored
   until the provider reports its end; the stored records go back to
   the provider at a start, and the ones it does not take are
@@ -152,6 +157,10 @@ Priority scenarios:
   shared workgate caps, blast-radius containment on a panicking
   profile).
 - The reconcile boost re-polls the remote feed.
+- A download that the scan of a start asks for while a program still
+  writes its file in a cloud folder on a disk waits, and starts with
+  the report of the changes feed, not at the end of its retry delay
+  (`core/daemon/tests/slow_writer.rs`, through the public runtime).
 - The events of the daemon's own writes. The runtime fixture has a
   stand-in watcher (`watching_the_local_tree()`) that reports what a
   real watcher reports after a download, a rename, or a move to the

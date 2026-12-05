@@ -120,10 +120,12 @@ Full checklist with acceptance criteria:
   mtime when the backend has one.
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,
-  `NotFound`, `CloudRootUnavailable`, `StorageFull`, `Permanent`). The
-  retry policy never parses messages. Authentication errors name the
-  command the user must run. `StorageFull` is "the cloud has no room":
-  uploads wait and downloads go on.
+  `NotFound`, `CloudRootUnavailable`, `StorageFull`, `SourceChanged`,
+  `Permanent`). The retry policy never parses messages. Authentication
+  errors name the command the user must run. `StorageFull` is "the
+  cloud has no room": uploads wait and downloads go on. `SourceChanged`
+  is "the file changed while it was read": the transfer waits with no
+  attempt spent until the file stays the same.
 - **Secrets.** Tokens only through `vapor_platform::SecretStore`, opened
   with `open_store` so the runtime directory's scope applies, keyed
   `auth.<profile>.<provider>.token`; never in `vapor.json`, the state DB,
