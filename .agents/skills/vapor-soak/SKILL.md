@@ -72,6 +72,8 @@ order and quote what you find:
    daemon decided. Then `export VAPOR_DIR=<sandbox>/home` and
    `target/debug/vapor diagnostics --json` against the frozen daemon.
 3. The file's first line names its seed, path, version, and size.
+   A path under a storm folder has one write for each pass: the
+   storm's lines in `ops.jsonl` say which pass met a transfer.
 4. Decide: product bug, or a rule the model does not encode yet (with
    the doc pointer that proves it). Hand off to the `vapor-debug`
    skill for the product side.
@@ -91,8 +93,11 @@ sequence, and the daemon log window, so it can be replayed.
 
 ## After a clean run
 
-Quote the report's summary: phases, operations, faults, health
-maximums, and the SLO checks. `.vapor/e2e/soak-last-report.json`
+Quote the report's summary: phases, cycles, operations, faults,
+storms, health maximums, and the SLO checks. Count the storms that hit
+(a rewrite pass while a transfer of the folder ran) apart from those
+that missed: a run whose storms all missed proves nothing about a
+rewrite during a transfer. `.vapor/e2e/soak-last-report.json`
 holds it when the sandbox was removed. A clean run is evidence for the
 cells it ran, not for the ones it did not: say which mode, load,
 faults, and throttle it covered.

@@ -114,6 +114,7 @@ in its pull request and in the documents under `docs/`.
 - Tier VM: checkouts that share a Mac get its two guest places in the order they asked, and a run keeps its place between scenarios. `--clean` leaves the prepared guests that another checkout needs, `--wait` sets the wait behind a manual guest, and the syncing scenario shows the idle pace.
 - Tier VM: `V28` runs the contract of the service installer against the real launchd of a guest. `./scripts/vm.sh --help` prints the usage, and an option that the harness does not know builds nothing.
 - The release gate measures what you wait for: a new file, an edit, a rename, a deletion, a burst, a large file, the catch-up after a pause, a restart. A build that is slower than the budget its runner measured does not ship.
+- The soak of the release gate renames and moves folders with files on both sides, and rewrites a folder of 200 files or more pass after pass while their transfers run, in every sync mode. Its report counts the storms that met a transfer.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

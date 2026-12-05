@@ -116,7 +116,7 @@ if [[ -z "$only" ]]; then
     -p vapor-daemon --test properties --release
 
   for ((round = 1; round <= rounds; round++)); do
-    echo "[perf] soak cell $round of $rounds: two-way, mixed load, crash faults, release profile, $DURATION, seed $SEED"
+    echo "[perf] soak cell $round of $rounds: two-way, steady load, crash faults, release profile, $DURATION, seed $SEED"
     # A stale report from an earlier run must never stand in for this one.
     rm -f "$report"
     # The daemon under test lives in the driver's own sandbox, so this
@@ -125,7 +125,7 @@ if [[ -z "$only" ]]; then
     # report behind; the gate then reports the skip and exits clean, so a
     # platform whose daemon has not shipped yet does not block a release.
     "$ROOT_DIR/scripts/soak.sh" --duration "$DURATION" --seed "$SEED" --release \
-      --mode two-way --load mixed --faults crash --throttle walk
+      --mode two-way --load steady --faults crash --throttle walk
 
     if [[ ! -f "$report" ]]; then
       echo "[perf] skipped: this host cannot run the soak cell, so there is no report to check"
