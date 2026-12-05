@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
+use vapor_platform::fs_ops;
 use vapor_providers::tags::OpIdTagStore;
 use vapor_providers::{
     DownloadRequest, ProviderError, RemotePath, RemotePrecondition, TransferSession, UploadRequest,
@@ -1246,6 +1247,7 @@ impl StagedExecutor {
                 Ok(None)
             }
             PlanOutcome::Defer { delay, reason } => {
+                note_wait_for_a_disk(&intent, reason);
                 let delay = stretched_wait(delay, intent.wait_count);
                 crate::logging::debug(
                     "Intent deferred during planning",
@@ -1887,6 +1889,21 @@ impl StagedExecutor {
                     Ok(None)
                 }
                 ProviderJobOutcome::LocalWork(Err(message)) => {
+                    // A disk mounted in the folder since the planner
+                    // looked: the removal waits for it, as the planner
+                    // makes it wait.
+                    if env.volumes.is_some_and(|volumes| {
+                        volumes.look().folder_holds_another_volume(&intent.path)
+                    }) {
+                        note_wait_for_a_disk(&intent, WAITS_FOR_A_DISK);
+                        let delay = stretched_wait(
+                            Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
+                            intent.wait_count,
+                        );
+                        state_db.defer_leased(intent.id, now + delay, WAITS_FOR_A_DISK)?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
                     self.resolve_failure(
                         app,
                         state_db,
@@ -2294,6 +2311,7 @@ impl StagedExecutor {
             // The folder holds a disk: the removal waits for it to
             // leave.
             PlanOutcome::Defer { delay, reason } => {
+                note_wait_for_a_disk(intent, reason);
                 let delay = stretched_wait(delay, intent.wait_count);
                 state_db.defer_leased(intent.id, now + delay, reason)?;
                 report.retried += 1;
@@ -2814,7 +2832,14 @@ impl StagedExecutor {
                         path.display()
                     )),
                 },
-                None => Err("no trash is configured for the copy of a discard".to_string()),
+                // No trash: the removal itself, which never enters a
+                // disk mounted in the folder.
+                None => match fs_ops::remove_on_one_volume(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        Err(format!("cannot remove {}: {error}", path.display()))
+                    }
+                    _ => Ok(()),
+                },
             })),
         );
         Some(ActiveExecution {
@@ -6339,6 +6364,29 @@ impl StagedExecutor {
     }
 }
 
+/// Why a removal waits: a disk is mounted inside the folder it
+/// removes. `vapor status` shows it with the intent.
+const WAITS_FOR_A_DISK: &str =
+    "the folder holds a disk that is mounted inside it; it is removed when the disk is away";
+
+fn waits_for_a_disk() -> PlanOutcome {
+    PlanOutcome::Defer {
+        delay: Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
+        reason: WAITS_FOR_A_DISK,
+    }
+}
+
+/// Says that a removal waits for a disk, one time: at the first wait
+/// of the intent. A wait is no failure and spends no attempt.
+fn note_wait_for_a_disk(intent: &DurableIntentRecord, reason: &str) {
+    if reason == WAITS_FOR_A_DISK && intent.wait_count == 0 {
+        crate::logging::info(
+            "A folder that Vapor removes holds a disk mounted inside it; the removal waits for the disk to leave",
+            &[("path", intent.path.display().to_string())],
+        );
+    }
+}
+
 /// ApplyRemoteDelete happens inline in the planner: local deletion is a
 /// metadata operation, and splitting it into more stages would only add
 /// latency to the remote→local pipeline.
@@ -6378,31 +6426,13 @@ fn apply_remote_delete_locally(
                     .volumes
                     .is_some_and(|volumes| volumes.look().folder_holds_another_volume(path))
                 {
-                    return PlanOutcome::Defer {
-                        delay: Duration::from_secs(constants::engine::FOLDER_DELETE_WAIT_SECONDS),
-                        reason: "the folder holds a disk that is mounted inside it; it is removed when the disk is away",
-                    };
+                    return waits_for_a_disk();
                 }
-                return match discard_local(env, path, now) {
-                    Ok(()) => {
-                        let _ = env.tags.remove(path);
-                        env.local_echoes.record_delete(path_key(path), now);
-                        PlanOutcome::AppliedLocally
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        PlanOutcome::Noop("local file already gone")
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                        PlanOutcome::DiscardOnWorker {
-                            cloud_folder_waits: false,
-                        }
-                    }
-                    Err(error) => PlanOutcome::Fail {
-                        failure: RetryFailureKind::Transient,
-                        message: format!(
-                            "cannot delete local directory for remote-delete apply: {error}"
-                        ),
-                    },
+                // The move of a folder runs on a worker: it walks the
+                // folder, and it reads the mounts again after the move,
+                // for a disk mounted in the folder since this look.
+                return PlanOutcome::DiscardOnWorker {
+                    cloud_folder_waits: false,
                 };
             }
             match discard_local(env, path, now) {
@@ -6414,6 +6444,8 @@ fn apply_remote_delete_locally(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     PlanOutcome::Noop("local file already gone")
                 }
+                // A file of a disk mounted since the look at the path.
+                Err(error) if fs_ops::is_on_another_volume(&error) => waits_for_a_disk(),
                 Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                     PlanOutcome::DiscardOnWorker {
                         cloud_folder_waits: false,
@@ -6434,12 +6466,9 @@ fn apply_remote_delete_locally(
 /// two reasons, and the trash entry records which.
 fn discard_local(env: &ExecutionEnv<'_>, path: &Path, now: SystemTime) -> std::io::Result<()> {
     let Some(trash) = env.trash else {
-        let metadata = fs::symlink_metadata(path)?;
-        return if metadata.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        };
+        // A file, unlinked through its folder. A folder never comes
+        // here: its removal walks it, on a worker.
+        return fs_ops::remove_on_one_volume(path);
     };
     let reason = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
         constants::trash::REASON_CLOUD_DELETE
@@ -6572,6 +6601,9 @@ fn remove_dir_preserving_unsynced(
                         forget_deleted_path(state_db, &child);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    // A file of a disk mounted here since the look at
+                    // the entry: it is no content of the folder.
+                    Err(error) if fs_ops::is_on_another_volume(&error) => all_removed = false,
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                         // This file needs a copy to reach the trash. It
                         // gets a removal of its own, which a worker

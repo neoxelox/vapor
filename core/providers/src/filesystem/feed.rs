@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -119,6 +119,9 @@ struct FeedRing {
     /// while it was read. The report of such a path is what starts its
     /// download again, also for a change from before a baseline.
     refusals: BTreeSet<String>,
+    /// The mount points inside the root at the last poll whose list of
+    /// the mounts could be read.
+    mount_points: Option<Vec<PathBuf>>,
 }
 
 /// A path of the cloud folder that changed and is not reported yet: a
@@ -288,6 +291,39 @@ impl FeedRing {
 
     /// A poll with no cursor: the engine scans everything after it, so
     /// what waits now is a change from before.
+    /// Reports each disk that left since the last poll. What the disk
+    /// hid is in sight again, and no event says so: the watcher reports
+    /// the mount point, which is a folder before and after. The change
+    /// asks the engine to walk the folder that holds the mount point,
+    /// which compares what the disk hid with this device.
+    fn note_mount_points(&mut self, root: &Path, edge: &VolumeEdge, now: SystemTime) {
+        let Some(read) = edge.mount_points_read() else {
+            return;
+        };
+        let Some(before) = self.mount_points.replace(read.to_vec()) else {
+            return;
+        };
+        for left in before.iter().filter(|point| !read.contains(point)) {
+            let Some(path) = RemotePath::from_local(root, left) else {
+                continue;
+            };
+            logging::info(
+                "A disk mounted inside the cloud folder left; the folder that held it is walked again",
+                &[("path", path.as_str().to_string())],
+            );
+            self.push(RemoteChange {
+                path,
+                kind: RemoteChangeKind::FolderMoved,
+                observed_at: now,
+                op_id: None,
+                content_hash: None,
+                size_bytes: None,
+                modified_at: None,
+                id: None,
+            });
+        }
+    }
+
     fn mark_baseline(&mut self) {
         for waiting in self.settling.values_mut() {
             waiting.before_baseline = true;
@@ -508,6 +544,7 @@ impl ChangesFeed {
                 settling: BTreeMap::new(),
                 next_settling_order: 0,
                 refusals: BTreeSet::new(),
+                mount_points: None,
             }),
             poll_time: Arc::new(Mutex::new(None)),
         }
@@ -673,6 +710,7 @@ impl ChangesFeed {
         if let Some(now) = now {
             ring.release_settled(root, tags, edge, now);
         }
+        ring.note_mount_points(root, edge, now.unwrap_or_else(SystemTime::now));
     }
 }
 
@@ -1467,14 +1505,78 @@ mod tests {
         assert_eq!(paths, ["beside.txt"]);
 
         // The disk leaves, and the watcher says that the mount point
-        // was removed. The folder is there: nothing was removed.
+        // was removed. The folder is there: nothing was removed. What
+        // the disk hid is in sight again, and the folder that holds it
+        // is walked.
         let no_mount = VolumeEdge::with_no_mount(root);
         handle.emit_removed(root.join("docs"), ts(7));
         let page = expect_page(
             feed.poll_within(root, &tags, &no_mount, Some(&page.next_cursor), 100)
                 .expect("poll"),
         );
-        assert_eq!(page.changes, vec![]);
+        let changes: Vec<_> = page
+            .changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.kind.clone()))
+            .collect();
+        assert_eq!(changes, [("docs", RemoteChangeKind::FolderMoved)]);
+    }
+
+    #[test]
+    fn a_disk_that_left_asks_for_a_walk_of_the_folder_that_held_it() {
+        let (dir, feed, _handle, tags) = feed_fixture();
+        let root = dir.path();
+        let docs = root.join("docs");
+        let deep = root.join("project/sub/disk");
+        let mut cursor = expect_page(
+            feed.poll_within(
+                root,
+                &tags,
+                &VolumeEdge::with_mounts_at(root, &[docs.clone(), deep.clone()]),
+                None,
+                100,
+            )
+            .expect("baseline"),
+        )
+        .next_cursor;
+        let mut poll = |edge: VolumeEdge| {
+            let page = expect_page(
+                feed.poll_within(root, &tags, &edge, Some(&cursor), 100)
+                    .expect("poll"),
+            );
+            cursor = page.next_cursor;
+            page.changes
+                .into_iter()
+                .map(|change| (change.path.as_str().to_string(), change.kind))
+                .collect::<Vec<_>>()
+        };
+
+        // A list of the mounts that cannot be read names no disk, which
+        // says nothing about a disk that left.
+        assert_eq!(poll(VolumeEdge::with_mounts_unread(root)), []);
+        // The disks that stay say nothing either.
+        assert_eq!(
+            poll(VolumeEdge::with_mounts_at(root, &[docs.clone(), deep])),
+            []
+        );
+        assert_eq!(
+            poll(VolumeEdge::with_mounts_at(
+                root,
+                std::slice::from_ref(&docs)
+            )),
+            [(
+                "project/sub/disk".to_string(),
+                RemoteChangeKind::FolderMoved
+            )]
+        );
+        assert_eq!(
+            poll(VolumeEdge::with_mounts_at(
+                root,
+                std::slice::from_ref(&docs)
+            )),
+            [],
+            "one change for each time a disk leaves"
+        );
     }
 
     #[test]

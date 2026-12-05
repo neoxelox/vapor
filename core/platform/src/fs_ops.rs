@@ -613,6 +613,165 @@ mod tests {
     }
 }
 
+#[cfg(unix)]
+mod one_volume;
+
+/// What an operation answers when it stopped at an entry on another
+/// volume than the one it works on: a disk mounted inside the folder.
+#[derive(Debug)]
+pub struct OnAnotherVolume {
+    pub path: PathBuf,
+}
+
+impl std::fmt::Display for OnAnotherVolume {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} is on another volume: a disk is mounted there",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for OnAnotherVolume {}
+
+/// The error of [`OnAnotherVolume`] at `path`.
+pub fn on_another_volume(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        OnAnotherVolume {
+            path: path.to_path_buf(),
+        },
+    )
+}
+
+/// Whether `error` says that an operation stopped at another volume.
+pub fn is_on_another_volume(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<OnAnotherVolume>())
+}
+
+/// Removes `path`, a file or a folder with everything in it, and
+/// nothing that is on another volume than the folder that holds
+/// `path`. A disk mounted at a folder of the tree, also one mounted
+/// while the removal runs, is never entered: the removal stops there
+/// with [`OnAnotherVolume`], and the disk, the folders on the way to
+/// it, and the entries not reached yet stay. A link is removed as a
+/// link. A walk of the tree: run it on a worker.
+pub fn remove_on_one_volume(path: &Path) -> io::Result<()> {
+    remove_on_one_volume_impl(path)
+}
+
+#[cfg(unix)]
+fn remove_on_one_volume_impl(path: &Path) -> io::Result<()> {
+    one_volume::remove(path)
+}
+
+/// Windows reports no mount yet (`mounts::NativeMountTable`), and its
+/// removal of a tree takes a folder that is a link to another volume
+/// away as a link.
+#[cfg(windows)]
+fn remove_on_one_volume_impl(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// A folder under a root, made where it is missing and then held open.
+/// Each folder on the way is on the volume of the root: a folder on
+/// another volume stops the call with [`OnAnotherVolume`], and the
+/// folders that the call made go again. What is done in the folder
+/// later is done in that folder, also when a disk was mounted on the
+/// way to it since: a file made or removed here is never on a disk. A
+/// walk of the path: run it on a worker.
+pub struct FolderOnOneVolume(FolderImpl);
+
+#[cfg(windows)]
+use by_path::Folder as FolderImpl;
+#[cfg(unix)]
+use one_volume::Folder as FolderImpl;
+
+impl FolderOnOneVolume {
+    /// Opens `root/relative`, and makes each folder that is missing.
+    pub fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
+        FolderImpl::open_or_make(root, relative).map(Self)
+    }
+
+    /// Creates the file `name` in the folder, or empties the one there.
+    pub fn create_file(&self, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+        self.0.create_file(name)
+    }
+
+    /// Removes the file `name` of the folder.
+    pub fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        self.0.remove_file(name)
+    }
+
+    /// Removes the folders that [`Self::open_or_make`] made, the deepest
+    /// first, while each is empty. Stops at the first one that stays.
+    pub fn remove_made_folders(&mut self) -> io::Result<()> {
+        self.0.remove_made()
+    }
+}
+
+/// Windows reports no mount yet (`mounts::NativeMountTable`): the
+/// folders are reached by their paths.
+#[cfg(windows)]
+mod by_path {
+    use std::io;
+    use std::path::{Component, Path, PathBuf};
+
+    pub(super) struct Folder {
+        path: PathBuf,
+        made: Vec<PathBuf>,
+    }
+
+    impl Folder {
+        pub(super) fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
+            let mut folder = Self {
+                path: root.to_path_buf(),
+                made: Vec::new(),
+            };
+            for component in relative.components() {
+                let Component::Normal(name) = component else {
+                    continue;
+                };
+                folder.path.push(name);
+                match std::fs::create_dir(&folder.path) {
+                    Ok(()) => folder.made.push(folder.path.clone()),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::AlreadyExists && folder.path.is_dir() => {
+                    }
+                    Err(error) => {
+                        let _ = folder.remove_made();
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(folder)
+        }
+
+        pub(super) fn create_file(&self, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
+            std::fs::File::create(self.path.join(name))
+        }
+
+        pub(super) fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+            std::fs::remove_file(self.path.join(name))
+        }
+
+        pub(super) fn remove_made(&mut self) -> io::Result<()> {
+            while let Some(made) = self.made.last() {
+                std::fs::remove_dir(made)?;
+                self.made.pop();
+            }
+            Ok(())
+        }
+    }
+}
+
 /// The volume `path` lives on, as an identity two paths can be compared
 /// by: the device number on Unix, the drive or share prefix on Windows.
 /// A path that does not exist yet is judged by its nearest existing
@@ -722,6 +881,253 @@ mod volume_tests {
         let root = volume_root_of(&file).expect("root");
         assert!(temp.path().starts_with(&root), "{root:?}");
         assert_eq!(volume_root_of(&root).expect("idempotent"), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_on_one_volume_takes_the_tree_and_a_link_as_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("a/b/c")).expect("folders");
+        std::fs::write(tree.join("top.txt"), b"top").expect("file");
+        std::fs::write(tree.join("a/b/c/deep.txt"), b"deep").expect("file");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside");
+        std::fs::write(outside.join("kept.txt"), b"kept").expect("file");
+        std::os::unix::fs::symlink(&outside, tree.join("a/link")).expect("link");
+
+        remove_on_one_volume(&tree).expect("removed");
+        assert!(!tree.exists());
+        assert!(outside.join("kept.txt").is_file(), "a link is not entered");
+
+        let file = temp.path().join("alone.txt");
+        std::fs::write(&file, b"alone").expect("file");
+        remove_on_one_volume(&file).expect("a file is removed");
+        assert!(!file.exists());
+        assert_eq!(
+            remove_on_one_volume(&file)
+                .expect_err("nothing to remove")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// The device of `/dev` stands for the volume of the tree, so the
+    /// tree itself is on "another" volume.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_on_one_volume_enters_nothing_on_another_device() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("folders");
+        std::fs::write(tree.join("sub/kept.txt"), b"kept").expect("file");
+        let other = one_volume::device_of_path(Path::new("/dev")).expect("/dev");
+        assert_ne!(
+            other,
+            one_volume::device_of_path(temp.path()).expect("temp"),
+            "the test needs /dev on a device of its own"
+        );
+
+        let error = one_volume::remove_on_device(&tree, other).expect_err("another device");
+        assert!(is_on_another_volume(&error), "{error}");
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        assert!(tree.join("sub/kept.txt").is_file(), "nothing is removed");
+    }
+
+    #[test]
+    fn a_folder_on_one_volume_takes_back_the_folders_it_made_and_no_other() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        std::fs::create_dir(root.join("there")).expect("folder");
+
+        let mut folder = FolderOnOneVolume::open_or_make(root, Path::new("there/new/deeper"))
+            .expect("the folders are made");
+        assert!(root.join("there/new/deeper").is_dir());
+        let name = std::ffi::OsStr::new("staged");
+        std::io::Write::write_all(&mut folder.create_file(name).expect("file"), b"bytes")
+            .expect("write");
+        assert_eq!(
+            std::fs::read(root.join("there/new/deeper/staged")).expect("the file"),
+            b"bytes"
+        );
+        folder.remove_file(name).expect("the file goes");
+        folder.remove_made_folders().expect("the folders go");
+        assert!(!root.join("there/new").exists());
+        assert!(
+            root.join("there").is_dir(),
+            "a folder it did not make stays"
+        );
+
+        // A folder that holds what another writer put there stays, and
+        // so does every folder above it.
+        let mut folder = FolderOnOneVolume::open_or_make(root, Path::new("there/new/deeper"))
+            .expect("the folders are made");
+        std::fs::write(root.join("there/new/other.txt"), b"other").expect("another file");
+        folder
+            .remove_made_folders()
+            .expect_err("the folder is not empty");
+        assert!(!root.join("there/new/deeper").exists());
+        assert!(root.join("there/new/other.txt").is_file());
+
+        // Nothing to make: nothing to take back.
+        let mut folder =
+            FolderOnOneVolume::open_or_make(root, Path::new("there/new")).expect("opened");
+        folder.remove_made_folders().expect("nothing made");
+        assert!(root.join("there/new/other.txt").is_file());
+    }
+
+    /// `/dev` is on a device of its own: a link to it is a folder on
+    /// another volume, as a mounted disk is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_one_volume_stops_at_another_device_and_makes_nothing_there() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        std::os::unix::fs::symlink("/dev", root.join("devices")).expect("link");
+        let error = FolderOnOneVolume::open_or_make(root, Path::new("devices/vapor-test"))
+            .err()
+            .expect("another device");
+        assert!(is_on_another_volume(&error), "{error}");
+        assert!(!Path::new("/dev/vapor-test").exists());
+
+        // The device of `/dev` stands for the volume of the root: the
+        // first folder made is on "another" volume, and goes again.
+        let other = one_volume::device_of_path(Path::new("/dev")).expect("/dev");
+        let error = one_volume::open_or_make_on_device(root, Path::new("new/deeper"), other)
+            .err()
+            .expect("another device");
+        assert!(is_on_another_volume(&error), "{error}");
+        assert!(!root.join("new").exists(), "the folder made goes again");
+    }
+
+    /// Tests with real disk images. They make, attach, and detach
+    /// images, which a contributor's Mac must not do: they run in a Tier
+    /// VM guest (`tools/vm/workloads/disks.sh`), and refuse to run where
+    /// the read-only share of a guest is missing.
+    #[cfg(target_os = "macos")]
+    mod in_a_guest {
+        use super::*;
+        use std::process::Command;
+
+        /// A disk image of 16 MB attached over a folder, with a file on
+        /// it, detached and removed on drop.
+        struct RealDisk {
+            image: PathBuf,
+            device: Option<String>,
+        }
+
+        impl RealDisk {
+            fn attached_at(image: &Path, at: &Path) -> Self {
+                assert!(
+                    Path::new("/Volumes/My Shared Files/stage").is_dir(),
+                    "attaches disk images: runs in a Tier VM guest only"
+                );
+                let made = Command::new("hdiutil")
+                    .args(["create", "-quiet", "-size", "16m", "-fs", "APFS"])
+                    .args(["-volname", "vapor-test"])
+                    .arg(image)
+                    .status()
+                    .expect("hdiutil");
+                assert!(made.success(), "hdiutil create");
+                let attached = Command::new("hdiutil")
+                    .args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"])
+                    .arg(at)
+                    .arg(image)
+                    .output()
+                    .expect("hdiutil");
+                assert!(attached.status.success(), "hdiutil attach");
+                std::fs::write(at.join("of-the-disk.txt"), b"disk").expect("a file of the disk");
+                Self {
+                    image: image.to_path_buf(),
+                    device: String::from_utf8_lossy(&attached.stdout)
+                        .lines()
+                        .filter_map(|line| line.split_whitespace().next())
+                        .find(|word| word.starts_with("/dev/disk"))
+                        .map(str::to_owned),
+                }
+            }
+
+            fn detach(&mut self) {
+                let Some(device) = self.device.take() else {
+                    return;
+                };
+                let detached = Command::new("hdiutil")
+                    .args(["detach", "-quiet"])
+                    .arg(&device)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if !detached {
+                    let _ = Command::new("hdiutil")
+                        .args(["detach", "-quiet", "-force"])
+                        .arg(&device)
+                        .status();
+                }
+            }
+        }
+
+        impl Drop for RealDisk {
+            fn drop(&mut self) {
+                self.detach();
+                let _ = std::fs::remove_file(&self.image);
+            }
+        }
+
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_removal_on_one_volume_stops_at_a_mounted_disk() {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let tree = temp.path().join("tree");
+            std::fs::create_dir_all(tree.join("disk")).expect("folders");
+            std::fs::write(tree.join("disk/hidden.txt"), b"hidden").expect("file");
+            let mut disk = RealDisk::attached_at(&temp.path().join("disk.dmg"), &tree.join("disk"));
+
+            let error = remove_on_one_volume(&tree).expect_err("a disk is in the tree");
+            assert!(is_on_another_volume(&error), "{error}");
+            assert!(tree.join("disk/of-the-disk.txt").is_file());
+
+            disk.detach();
+            assert!(
+                tree.join("disk/hidden.txt").is_file(),
+                "nothing under the disk is touched"
+            );
+            remove_on_one_volume(&tree).expect("the disk left");
+            assert!(!tree.exists());
+        }
+
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_folder_on_one_volume_makes_nothing_on_a_disk_and_stays_under_one() {
+            let temp = tempfile::TempDir::new().expect("temp");
+            let root = temp.path().join("root");
+            std::fs::create_dir_all(root.join("docs")).expect("folders");
+
+            // A disk over a folder on the way: nothing is made on it.
+            let mut disk = RealDisk::attached_at(&temp.path().join("disk.dmg"), &root.join("docs"));
+            let error = FolderOnOneVolume::open_or_make(&root, Path::new("docs/new/deeper"))
+                .err()
+                .expect("a disk on the way");
+            assert!(is_on_another_volume(&error), "{error}");
+            assert!(!root.join("docs/new").exists(), "no folder on the disk");
+            disk.detach();
+
+            // A disk that comes over the folder after it was opened: the
+            // file is made and removed under the disk, and never on it.
+            let mut folder = FolderOnOneVolume::open_or_make(&root, Path::new("docs/new"))
+                .expect("the folders are made");
+            let mut disk =
+                RealDisk::attached_at(&temp.path().join("later.dmg"), &root.join("docs"));
+            let name = std::ffi::OsStr::new("staged");
+            drop(folder.create_file(name).expect("the file"));
+            assert!(!root.join("docs/new").exists(), "nothing on the disk");
+            folder.remove_file(name).expect("the file goes");
+            folder.remove_made_folders().expect("the folder goes");
+            disk.detach();
+            assert_eq!(
+                std::fs::read_dir(root.join("docs")).expect("docs").count(),
+                0,
+                "under the disk, nothing is left"
+            );
+        }
     }
 
     #[cfg(unix)]

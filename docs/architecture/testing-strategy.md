@@ -421,6 +421,16 @@ runs the launchd round trip of Tier E2E in a guest, which a
 contributor's Mac must never run. Full process and scenario catalog:
 `docs/development/vm-verification.md`; policy summary: `AGENTS.md §9.9`.
 
+A few unit tests need a real disk that is mounted in a folder at one
+exact moment: as the trash moves a folder, before a copy to a trash on
+another volume, in an item that the purge removes, and over the folder
+of an upload. A hook of the test attaches a disk image there. Those
+tests are named `in_a_guest`, are ignored, and refuse to run where the
+share of a guest is missing: a contributor's Mac attaches no image by
+hand. `tools/vm/workloads/disks.sh` builds them and runs them in a
+manual guest. The same cases run in Tier 1 against the fake list of
+mounts.
+
 ### Soak tests (Tier S; release gate and on demand)
 
 `./scripts/soak.sh` runs the real binaries under hours of seeded file

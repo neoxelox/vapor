@@ -254,24 +254,6 @@ a task costs a user.
       its listing fails for good and goes on with the others, as it
       does for a folder of this device that it cannot read
       (`unreadable_dirs`).
-- [ ] E-74 Nothing asks for a scan when a disk that was mounted inside
-      a sync folder leaves. The files that the disk hid are in sight
-      again, and no event says so: on this device the watcher reports
-      one event for the mount point, which is still a folder, and the
-      feed of a cloud folder on a disk drops the same event. So the
-      files under that folder sync again at the next scan of
-      everything (at a start, one time a day, or `vapor reconcile`).
-      A change made on this device while a disk covered the cloud copy
-      ended with no action, and goes to the cloud only then. For a
-      disk on this device, the index rows of the files that it hid
-      keep the mark of a row that is no evidence for a deletion until
-      that scan, so a file that the user removes after the disk left
-      comes back. To close it: an event for a path that was a mount
-      point at the last look, and is none now, asks for the walk of
-      the folder above it, on both sides. The mount and the unmount
-      both give such an event on macOS (seen in the runs of
-      2026-11-29); what inotify gives on Linux is not checked. Found
-      with the cloud side of the volume boundary, 2026-11-29.
 - [ ] E-75 On Linux the look for a disk inside a folder that a
       `pull-only` mirror removes still walks the folders under it on
       the tick thread. A btrfs subvolume that is not mounted on its
@@ -294,15 +276,18 @@ a task costs a user.
       to find a subvolume with no walk (`STATX_MNT_ID` does not find
       one either, PL-11), or the look on a worker. Not checked on a
       real btrfs volume.
-- [ ] E-76 A disk that is mounted inside a folder between the look
-      for a disk and the removal of the folder by a `pull-only`
-      mirror goes to the trash with the folder. The look and the
-      rename into the trash are one step of the planner, microseconds
-      apart. When the trash is on another volume, the copy runs on a
-      worker later and looks at the mounts no second time. The purge
-      of the trash then removes the files of the disk. Older than the
-      mount list: the walk that it replaced had the same gap. Found
-      by the review of the pull request, 2026-11-29.
+- [ ] E-74 On Linux, nothing may ask for a walk when a disk that was
+      mounted inside a folder of this device leaves. On macOS the
+      watcher reports the mount point at the unmount, and the daemon
+      reads it as a folder that appeared: it reports each file in it,
+      which takes the mark off its index row, and the files sync again
+      at once (e2e S135). inotify probably gives no event in the
+      parent folder at an unmount, so the files that the disk hid
+      would wait for the next scan of everything, and a file that the
+      user removes meanwhile would come back. Not checked on Linux. To
+      close it: a run of S135 on Linux, and, when it is red, a walk of
+      the folder above a mount point that the list of the mounts no
+      longer names.
 - [ ] E-70 A cloud folder path that is another spelling of the adopted
       one reads as another place. The engine compares the path as
       text, because only the provider knows what a path means. On a
@@ -492,27 +477,6 @@ provider, and `two-way`, on an idle device.
 
 ## Providers
 
-- [ ] P-26 An upload that is in flight when a disk is mounted over
-      its folder in a cloud folder on a disk leaves its staged file
-      behind. The upload fails as transient before its last step, and
-      writes nothing under the mount (2026-11-29). The staged file is
-      under the mount point, out of sight, and nothing removes it when
-      the disk leaves: no listing shows it, and only the removal of
-      its folder takes it away. Read from the code by the review of
-      the pull request, 2026-11-29; no run showed it.
-- [ ] P-27 Two small gaps of the `filesystem` provider next to a disk
-      in the cloud folder, found by the review of the pull request,
-      2026-11-29. Read from the code; no run showed either.
-      (1) When the list of the mounts of the host cannot be read, the
-      provider says that every folder holds a disk
-      (`leaves_out_under`). That keeps a mirror from a removal, as
-      meant. In `two-way` it also turns a file that this device put
-      in the place of a synced folder into a question to the user,
-      for one failed read. The answer has no way to say "not known".
-      (2) An upload makes the folders on the way to its target before
-      its temp file. A disk that is mounted in that instant gets
-      those empty folders. The look at the scope that follows removes
-      the temp file and not the folders.
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
       follow a proxy that an auto-configuration script names. The
       transport now trusts the system's root certificates next to the

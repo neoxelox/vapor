@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use vapor_platform::fs_ops::{self, VolumeId};
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
-use vapor_providers::{Provider, RemotePath};
+use vapor_providers::{LeftOutUnder, Provider, RemotePath};
 
 /// Tells which paths under a local root are on another volume than the
 /// root, and which have their place in the cloud on a disk that the
@@ -175,16 +175,18 @@ impl VolumeLook<'_> {
             .is_some_and(|remote| provider.leaves_out(&remote))
     }
 
-    /// Whether the provider leaves out something at or under the place
-    /// of `directory` in the cloud: a disk mounted inside that folder
-    /// of the cloud folder. Such a folder cannot leave the cloud: what
-    /// is left out stays in it.
-    pub fn cloud_folder_holds_what_is_left_out(&self, directory: &Path) -> bool {
+    /// What the provider leaves out at or under the place of
+    /// `directory` in the cloud: a disk mounted inside that folder of
+    /// the cloud folder. Such a folder cannot leave the cloud: what is
+    /// left out stays in it.
+    pub fn cloud_folder_holds_what_is_left_out(&self, directory: &Path) -> LeftOutUnder {
         let Some(provider) = &self.boundary.provider else {
-            return false;
+            return LeftOutUnder::Nothing;
         };
         RemotePath::from_local(&self.boundary.root, directory)
-            .is_some_and(|remote| provider.leaves_out_under(&remote))
+            .map_or(LeftOutUnder::Nothing, |remote| {
+                provider.leaves_out_under(&remote)
+            })
     }
 
     /// Whether a volume is mounted at `directory` or at a folder inside
@@ -198,7 +200,7 @@ impl VolumeLook<'_> {
     /// keeps out of sync.
     pub fn folder_holds_another_volume(&self, directory: &Path) -> bool {
         if self.pretends_a_disk_inside(directory)
-            || self.cloud_folder_holds_what_is_left_out(directory)
+            || self.cloud_folder_holds_what_is_left_out(directory) != LeftOutUnder::Nothing
         {
             return true;
         }

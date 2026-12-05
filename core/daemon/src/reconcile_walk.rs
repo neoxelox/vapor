@@ -36,7 +36,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use vapor_providers::{Provider, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath};
+use vapor_providers::{
+    LeftOutUnder, Provider, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath,
+};
 use vapor_shared::{ProviderErrorKind, SyncMode};
 
 use crate::event_intents::PendingIntentKind;
@@ -824,10 +826,10 @@ impl ReconcileWalker {
         Ok(())
     }
 
-    /// Whether the cloud folder of `local_path` cannot leave the
-    /// cloud: the provider leaves something at or under it out of sync
-    /// (a disk is mounted there).
-    fn cloud_folder_cannot_leave(&self, local_path: &Path) -> bool {
+    /// What the provider leaves out at or under the cloud folder of
+    /// `local_path`. A folder that holds what is left out (a disk is
+    /// mounted there) cannot leave the cloud.
+    fn left_out_under_cloud_folder(&self, local_path: &Path) -> LeftOutUnder {
         self.volumes
             .look()
             .cloud_folder_holds_what_is_left_out(local_path)
@@ -1432,24 +1434,40 @@ impl ReconcileWalker {
                                 }
                             }
                         }
-                        SyncMode::PushOnly
-                            if !local_is_dir && self.cloud_folder_cannot_leave(&local_path) =>
-                        {
-                            // The file cannot get the name while the
-                            // cloud folder holds a disk. The mirror
-                            // waits for the disk to leave.
-                            crate::logging::info(
-                                "A file here has the name of a cloud folder that holds a mounted disk; the mirror waits for the disk to leave",
-                                &[("path", local_path.display().to_string())],
-                            );
-                        }
                         SyncMode::PushOnly => {
-                            batch.push((local_path.clone(), PendingIntentKind::Delete, now));
-                            self.stats.mirror_deletes += 1;
-                            if local_is_dir {
-                                self.pending_dirs.push_back(local_path);
+                            let left_out = if local_is_dir {
+                                LeftOutUnder::Nothing
                             } else {
-                                batch.push((directory.join(&name), PendingIntentKind::Upload, now));
+                                self.left_out_under_cloud_folder(&local_path)
+                            };
+                            match left_out {
+                                // The file cannot get the name while
+                                // the cloud folder holds a disk. The
+                                // mirror waits for the disk to leave.
+                                LeftOutUnder::Something => crate::logging::info(
+                                    "A file here has the name of a cloud folder that holds a mounted disk; the mirror waits for the disk to leave",
+                                    &[("path", local_path.display().to_string())],
+                                ),
+                                LeftOutUnder::NotKnown => {
+                                    judge_later(directory, &local_path, &mut batch, now);
+                                }
+                                LeftOutUnder::Nothing => {
+                                    batch.push((
+                                        local_path.clone(),
+                                        PendingIntentKind::Delete,
+                                        now,
+                                    ));
+                                    self.stats.mirror_deletes += 1;
+                                    if local_is_dir {
+                                        self.pending_dirs.push_back(local_path);
+                                    } else {
+                                        batch.push((
+                                            directory.join(&name),
+                                            PendingIntentKind::Upload,
+                                            now,
+                                        ));
+                                    }
+                                }
                             }
                         }
                         SyncMode::TwoWay => {
@@ -1461,12 +1479,18 @@ impl ReconcileWalker {
                             // A cloud folder that holds a mounted disk
                             // stays whatever is removed from it, so
                             // the file cannot take its name. That is a
-                            // question, not a removal to try again.
+                            // question, not a removal to try again. A
+                            // look that cannot tell asks nothing.
                             let swap = match swap {
-                                Some(OneSidedSwap::FileHereOverSyncedFolder)
-                                    if self.cloud_folder_cannot_leave(&local_path) =>
-                                {
-                                    None
+                                Some(OneSidedSwap::FileHereOverSyncedFolder) => {
+                                    match self.left_out_under_cloud_folder(&local_path) {
+                                        LeftOutUnder::Nothing => swap,
+                                        LeftOutUnder::Something => None,
+                                        LeftOutUnder::NotKnown => {
+                                            judge_later(directory, &local_path, &mut batch, now);
+                                            continue;
+                                        }
+                                    }
                                 }
                                 other => other,
                             };
@@ -1601,18 +1625,28 @@ impl ReconcileWalker {
                         && !self.merge_without_deletions
                         && remote.kind == RemoteEntryKind::Directory
                         && state_db.sync_index_has_unhidden_rows_under(&local_path)?
-                        && !self.cloud_folder_cannot_leave(&local_path)
                     {
-                        // A folder this device synced and no longer has:
-                        // it was removed here. One deletion of the
-                        // folder covers the tree: the executor lists
-                        // the cloud folder, deletes each file that is
-                        // still what was synced, keeps and brings back
-                        // what is not, and removes each folder that is
-                        // left empty. A walk into the folder would
-                        // delete the files and leave every folder.
-                        batch.push((local_path, PendingIntentKind::Delete, now));
-                        continue;
+                        match self.left_out_under_cloud_folder(&local_path) {
+                            LeftOutUnder::Nothing => {
+                                // A folder this device synced and no
+                                // longer has: it was removed here. One
+                                // deletion of the folder covers the
+                                // tree: the executor lists the cloud
+                                // folder, deletes each file that is
+                                // still what was synced, keeps and
+                                // brings back what is not, and removes
+                                // each folder that is left empty. A
+                                // walk into the folder would delete the
+                                // files and leave every folder.
+                                batch.push((local_path, PendingIntentKind::Delete, now));
+                                continue;
+                            }
+                            LeftOutUnder::NotKnown => {
+                                judge_later(directory, &local_path, &mut batch, now);
+                                continue;
+                            }
+                            LeftOutUnder::Something => {}
+                        }
                     }
                     match sync_mode {
                         SyncMode::TwoWay | SyncMode::PullOnly => match remote.kind {
@@ -1637,19 +1671,27 @@ impl ReconcileWalker {
                                 }
                             }
                         },
-                        SyncMode::PushOnly
-                            if remote.kind == RemoteEntryKind::Directory
-                                && self.cloud_folder_cannot_leave(&local_path) =>
-                        {
-                            self.pending_dirs.push_back(local_path);
-                        }
                         SyncMode::PushOnly => {
-                            // Strict mirror: cloud-only content does not
-                            // exist at the local source of truth: remove it.
-                            // A directory expands into per-entry deletes in
-                            // the executor; no provider deletes a tree.
-                            batch.push((local_path, PendingIntentKind::Delete, now));
-                            self.stats.mirror_deletes += 1;
+                            let left_out = if remote.kind == RemoteEntryKind::Directory {
+                                self.left_out_under_cloud_folder(&local_path)
+                            } else {
+                                LeftOutUnder::Nothing
+                            };
+                            match left_out {
+                                LeftOutUnder::Something => self.pending_dirs.push_back(local_path),
+                                LeftOutUnder::NotKnown => {
+                                    judge_later(directory, &local_path, &mut batch, now);
+                                }
+                                // Strict mirror: cloud-only content does
+                                // not exist at the local source of truth:
+                                // remove it. A directory expands into
+                                // per-entry deletes in the executor; no
+                                // provider deletes a tree.
+                                LeftOutUnder::Nothing => {
+                                    batch.push((local_path, PendingIntentKind::Delete, now));
+                                    self.stats.mirror_deletes += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -1673,6 +1715,30 @@ impl ReconcileWalker {
         }
         Ok(())
     }
+}
+
+/// Sets aside a name that the walk cannot judge now: the provider
+/// cannot tell whether the cloud folder of the name holds what it
+/// leaves out. A removal would be wrong if it does, and a question to
+/// the user would be wrong if it does not. The folder that holds the
+/// name is walked again later.
+fn judge_later(
+    directory: &Path,
+    local_path: &Path,
+    batch: &mut Vec<(PathBuf, PendingIntentKind, SystemTime)>,
+    now: SystemTime,
+) {
+    crate::logging::info(
+        "Could not tell whether a cloud folder holds a mounted disk; the folder is walked again later",
+        &[("path", local_path.display().to_string())],
+    );
+    batch.push((
+        directory.to_path_buf(),
+        PendingIntentKind::ReconcileSubtree,
+        now + std::time::Duration::from_secs(
+            vapor_shared::constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS,
+        ),
+    ));
 }
 
 /// The path under which the sync index holds the entry at `local_path`
@@ -3728,6 +3794,84 @@ mod tests {
             } else {
                 assert_eq!(asked, Vec::<PathBuf>::new(), "the mirror waits");
             }
+        }
+    }
+
+    #[test]
+    fn a_name_whose_cloud_folder_cannot_be_looked_at_waits_for_a_later_walk() {
+        // The list of the mounts of the host cannot be read for one
+        // walk. Whether the cloud folder holds a disk is not known: a
+        // removal would be wrong if it does, and a question to the user
+        // would be wrong if it does not.
+        let later = ts(0)
+            + std::time::Duration::from_secs(
+                vapor_shared::constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS,
+            );
+        type Case = (&'static str, SyncMode, fn(&mut Fixture));
+        let cases: [Case; 4] = [
+            (
+                "a file here over a synced folder",
+                SyncMode::TwoWay,
+                |fixture| {
+                    seed_synced_on_both_sides(fixture, "parent/old.txt", b"old");
+                    let name = fixture.local_root.join("parent");
+                    std::fs::remove_dir_all(&name).expect("the folder goes");
+                    std::fs::write(&name, b"a file now").expect("the file");
+                },
+            ),
+            (
+                "a synced folder removed here",
+                SyncMode::TwoWay,
+                |fixture| {
+                    seed_synced_on_both_sides(fixture, "parent/old.txt", b"old");
+                    std::fs::remove_dir_all(fixture.local_root.join("parent")).expect("removed");
+                },
+            ),
+            (
+                "a file here over a cloud folder",
+                SyncMode::PushOnly,
+                |fixture| {
+                    seed_synced_on_both_sides(fixture, "parent/old.txt", b"old");
+                    let name = fixture.local_root.join("parent");
+                    std::fs::remove_dir_all(&name).expect("the folder goes");
+                    std::fs::write(&name, b"a file now").expect("the file");
+                },
+            ),
+            (
+                "a folder only in the cloud",
+                SyncMode::PushOnly,
+                |fixture| {
+                    std::fs::create_dir_all(fixture.cloud_root.join("parent")).expect("folder");
+                    std::fs::write(fixture.cloud_root.join("parent/only.txt"), b"cloud")
+                        .expect("file");
+                },
+            ),
+        ];
+        for (case, mode, set_up) in cases {
+            let mut fixture = Fixture::new();
+            set_up(&mut fixture);
+            fixture.cloud_mounts.set_unreadable(true);
+
+            let mut walker = walk_and_keep(&mut fixture, mode, None);
+            assert_eq!(fixture.queued_kinds(), vec![], "{case}: nothing now");
+            assert_eq!(
+                walker.take_type_mismatches(),
+                Vec::<PathBuf>::new(),
+                "{case}: no question"
+            );
+            let walked_later = fixture
+                .state_db
+                .lease_next_ready(later)
+                .expect("lease")
+                .map(|intent| (intent.path, intent.kind));
+            assert_eq!(
+                walked_later,
+                Some((
+                    fixture.local_root.clone(),
+                    PendingIntentKind::ReconcileSubtree
+                )),
+                "{case}: the folder is walked again"
+            );
         }
     }
 

@@ -48,9 +48,9 @@ use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
 use crate::{
-    ChangesPoll, DownloadRequest, HashAlgorithm, LeftOut, Provider, ProviderCapabilities,
-    ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, TransferOutcome,
-    TransferSession, TransferStep, UploadRequest,
+    ChangesPoll, DownloadRequest, HashAlgorithm, LeftOut, LeftOutUnder, Provider,
+    ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath,
+    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
 };
 
 /// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
@@ -201,6 +201,9 @@ struct MountsSeen {
     /// How the volume of the root compares two spellings of a name.
     names: NameRule,
     inside: Arc<[PathBuf]>,
+    /// The list of the mounts was read. A list that cannot be read
+    /// names no mount, which says nothing about a disk that left.
+    read: bool,
 }
 
 /// One look at where the volume of the cloud root ends: the device of
@@ -245,9 +248,18 @@ impl VolumeEdge {
                 root: root.to_path_buf(),
                 names: NameRule::Exact,
                 inside: seen.to_vec().into(),
+                read: true,
             },
             table: Arc::new(vapor_platform::InMemoryMountTable::new(now.to_vec())),
         }
+    }
+
+    /// The edge of a root whose list of the mounts could not be read.
+    #[cfg(test)]
+    pub(crate) fn with_mounts_unread(root: &Path) -> Self {
+        let mut edge = Self::with_no_mount(root);
+        edge.mounts.read = false;
+        edge
     }
 
     /// The edge of a root with no disk mounted inside it, whose mounts
@@ -323,9 +335,12 @@ impl VolumeEdge {
     /// many paths that were found gone at once. A list that cannot be
     /// read keeps the reading before.
     pub(crate) fn read_again(&self) -> VolumeEdge {
-        let inside = match self.table.mount_points() {
-            Ok(points) => mounts::mounts_inside(&points, &self.root, self.mounts.names).into(),
-            Err(_) => self.mounts.inside.clone(),
+        let (inside, read) = match self.table.mount_points() {
+            Ok(points) => (
+                mounts::mounts_inside(&points, &self.root, self.mounts.names).into(),
+                true,
+            ),
+            Err(_) => (self.mounts.inside.clone(), self.mounts.read),
         };
         VolumeEdge {
             root: self.root.clone(),
@@ -335,9 +350,16 @@ impl VolumeEdge {
                 root: self.root.clone(),
                 names: self.mounts.names,
                 inside,
+                read,
             },
             table: self.table.clone(),
         }
+    }
+
+    /// The mount points inside the cloud root by the reading of this
+    /// edge; `None` when the list of the mounts could not be read.
+    pub(crate) fn mount_points_read(&self) -> Option<&[PathBuf]> {
+        self.mounts.read.then_some(&self.mounts.inside)
     }
 
     /// Whether the volume of the cloud root takes two spellings of a
@@ -515,14 +537,14 @@ impl FilesystemProvider {
             .root_names
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let inside = match self.mounts.mount_points() {
-            Ok(points) => mounts::mounts_inside(&points, root, names),
+        let (inside, read) = match self.mounts.mount_points() {
+            Ok(points) => (mounts::mounts_inside(&points, root, names), true),
             Err(error) => {
                 crate::logging::debug(
                     "The mounts of the host could not be read; the device of each path still says where a disk is",
                     &[("error", error.to_string())],
                 );
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let reading = MountsSeen {
@@ -530,6 +552,7 @@ impl FilesystemProvider {
             root: root.to_path_buf(),
             names,
             inside: inside.into(),
+            read,
         };
         *seen = Some(reading.clone());
         reading
@@ -1134,21 +1157,23 @@ impl Provider for FilesystemProvider {
             .is_some_and(|root| self.mount_over(&root, &path.resolve_under(&root)).is_some())
     }
 
-    fn leaves_out_under(&self, folder: &RemotePath) -> bool {
+    fn leaves_out_under(&self, folder: &RemotePath) -> LeftOutUnder {
         let Some(root) = self.ensured_root() else {
-            return false;
+            return LeftOutUnder::Nothing;
         };
         // Asked before a folder is removed as a whole: the mounts of
-        // this moment, never an older reading. A list that cannot be
-        // read says yes: a wrong "no" removes the folder with what a
-        // disk keeps out of sync in it.
+        // this moment, never an older reading. A wrong "nothing"
+        // removes the folder with what a disk keeps out of sync in it.
         let names = *self
             .root_names
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match self.mounts.mount_points() {
-            Ok(points) => mounts::holds_a_mount(&points, &folder.resolve_under(&root), names),
-            Err(_) => true,
+            Ok(points) if mounts::holds_a_mount(&points, &folder.resolve_under(&root), names) => {
+                LeftOutUnder::Something
+            }
+            Ok(_) => LeftOutUnder::Nothing,
+            Err(_) => LeftOutUnder::NotKnown,
         }
     }
 
@@ -1215,35 +1240,19 @@ impl Provider for FilesystemProvider {
             }
         })?;
 
-        let parent = target.parent().ok_or_else(|| {
-            ProviderError::permanent(format!(
-                "upload target {} has no parent directory",
-                request.remote_path
-            ))
-        })?;
-        // A full volume can refuse the folder or the temp file, before
-        // the first byte is written. That is the cloud being full too.
-        fs::create_dir_all(parent).map_err(|error| {
-            if error.kind() == io::ErrorKind::StorageFull {
-                return upload_write_error(&request.remote_path, "create", &error);
-            }
-            ProviderError::transient(format!(
-                "cannot create remote parent directory for {}: {error}",
-                request.remote_path
-            ))
-        })?;
-        let temp_path = parent.join(temp_file_name(&request.op_id));
-        let temp = fs::File::create(&temp_path)
-            .map_err(|error| upload_write_error(&request.remote_path, "create", &error))?;
-        // A disk that was mounted over the folder since the look above
-        // has the temp file on it, and would get the upload. The file
-        // goes, and the upload waits for the disk to leave.
-        if let Err(refusal) = self.still_in_scope(&request.remote_path) {
-            drop(temp);
-            let _ = fs::remove_file(&temp_path);
-            return Err(refusal);
-        }
-        let edge = self.volume_edge(&self.canonical_root()?);
+        let root = self.canonical_root()?;
+        // The folder of the target, and the same folder under the root.
+        let (folder, parent) = target
+            .parent()
+            .and_then(|folder| Some((folder, folder.strip_prefix(&root).ok()?)))
+            .map(|(folder, parent)| (folder.to_path_buf(), parent.to_path_buf()))
+            .ok_or_else(|| {
+                ProviderError::permanent(format!(
+                    "upload target {} has no parent directory",
+                    request.remote_path
+                ))
+            })?;
+        let edge = self.volume_edge(&root);
 
         // Resolve the precondition into a phase. `HashEquals` opens the
         // target now (cheap) and defers the actual read to budgeted
@@ -1306,10 +1315,57 @@ impl Provider for FilesystemProvider {
                 request.local_source.display()
             ))
         })?;
+
+        // The folders and the temp file come last: a call that fails
+        // before them leaves nothing. They are made through the open
+        // folders, each on the volume of the root, so a disk that is
+        // mounted on the way never gets them. A full volume can refuse
+        // them before the first byte is written: that is the cloud
+        // being full too.
+        let mut staging =
+            fs_ops::FolderOnOneVolume::open_or_make(&root, &parent).map_err(|error| {
+                if fs_ops::is_on_another_volume(&error) {
+                    return self
+                        .still_in_scope(&request.remote_path)
+                        .err()
+                        .unwrap_or_else(|| {
+                            ProviderError::transient(format!(
+                                "a folder on the way to {} is on another volume; the upload waits",
+                                request.remote_path
+                            ))
+                        });
+                }
+                if error.kind() == io::ErrorKind::StorageFull {
+                    return upload_write_error(&request.remote_path, "create", &error);
+                }
+                ProviderError::transient(format!(
+                    "cannot create remote parent directory for {}: {error}",
+                    request.remote_path
+                ))
+            })?;
+        let temp_name = temp_file_name(&request.op_id);
+        let temp = match staging.create_file(temp_name.as_ref()) {
+            Ok(temp) => temp,
+            Err(error) => {
+                let _ = staging.remove_made_folders();
+                return Err(upload_write_error(&request.remote_path, "create", &error));
+            }
+        };
+        // A disk that was mounted over the folder since the look above
+        // would get the upload at the commit. The temp file and the
+        // folders made for it go, under the disk, and the upload waits
+        // for the disk to leave.
+        if let Err(refusal) = self.still_in_scope(&request.remote_path) {
+            drop(temp);
+            let _ = staging.remove_file(temp_name.as_ref());
+            let _ = staging.remove_made_folders();
+            return Err(refusal);
+        }
         Ok(Box::new(FilesystemUploadSession {
             source,
             temp: Some(temp),
-            temp_path,
+            temp_path: folder.join(&temp_name),
+            staging,
             target,
             remote_path: request.remote_path,
             op_id: request.op_id,
@@ -1910,6 +1966,9 @@ struct FilesystemUploadSession {
     source: fs::File,
     temp: Option<fs::File>,
     temp_path: PathBuf,
+    /// The folder of the temp file, held open since the file was made,
+    /// with the folders that were made for it.
+    staging: fs_ops::FolderOnOneVolume,
     target: PathBuf,
     remote_path: RemotePath,
     op_id: String,
@@ -1982,6 +2041,23 @@ fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error)
 }
 
 impl FilesystemUploadSession {
+    /// Removes the temp file and ends the session. A second call, and a
+    /// call after `finished` is set, removes nothing: after the commit
+    /// the temp name can hold the file of another writer. The file goes
+    /// through the folder that was opened when it was made, so a disk
+    /// that was mounted on the way to it since neither hides the file
+    /// nor loses one of its own, which a removal by path does.
+    fn remove_staged_file(&mut self) {
+        self.temp.take();
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(name) = self.temp_path.file_name() {
+            let _ = self.staging.remove_file(name);
+        }
+    }
+
     fn finalize(&mut self) -> Result<TransferOutcome, ProviderError> {
         let temp = self.temp.take().expect("finalize called with live temp");
         vapor_platform::fs_ops::make_durable(&temp)
@@ -1991,11 +2067,13 @@ impl FilesystemUploadSession {
         // A disk that was mounted over the folder while the bytes were
         // sent hides the target and the temp file. The target then
         // looks gone, which is no conflict, and a commit would write
-        // to the disk. Nothing under the mount is touched: the upload
-        // fails as one that can be tried again, and the next plan
-        // finds its path out of sync.
+        // to the disk. Nothing on the disk is touched: the temp file
+        // and the folders made for it go through the open folders,
+        // under the disk, and the upload fails as one that can be
+        // tried again. The next plan finds its path out of sync.
         if self.edge.path_is_beyond_now(&self.target) {
-            self.finished = true;
+            self.remove_staged_file();
+            let _ = self.staging.remove_made_folders();
             return Err(ProviderError::transient(format!(
                 "a disk was mounted over the folder of {} while it was sent; \
                  it does not sync while the disk is there",
@@ -2483,20 +2561,13 @@ impl TransferSession for FilesystemUploadSession {
     }
 
     fn abort(&mut self) {
-        self.temp.take();
-        if !self.finished {
-            let _ = fs::remove_file(&self.temp_path);
-            self.finished = true;
-        }
+        self.remove_staged_file();
     }
 }
 
 impl Drop for FilesystemUploadSession {
     fn drop(&mut self) {
-        if !self.finished {
-            self.temp.take();
-            let _ = fs::remove_file(&self.temp_path);
-        }
+        self.remove_staged_file();
     }
 }
 
@@ -4761,11 +4832,20 @@ mod tests {
         // The question comes before a folder is removed as a whole. A
         // wrong "no" removes it with what a disk keeps out of sync.
         let (_dir, _cloud, provider, mounts) = provider_with_mounts();
-        assert!(!provider.leaves_out_under(&remote("docs")));
+        assert_eq!(
+            provider.leaves_out_under(&remote("docs")),
+            LeftOutUnder::Nothing
+        );
         mounts.set_unreadable(true);
-        assert!(provider.leaves_out_under(&remote("docs")));
+        assert_eq!(
+            provider.leaves_out_under(&remote("docs")),
+            LeftOutUnder::NotKnown
+        );
         mounts.set_unreadable(false);
-        assert!(!provider.leaves_out_under(&remote("docs")));
+        assert_eq!(
+            provider.leaves_out_under(&remote("docs")),
+            LeftOutUnder::Nothing
+        );
     }
 
     #[test]
@@ -4843,14 +4923,96 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_that_begins_as_a_disk_comes_leaves_no_folder_it_made() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("cloud/docs")).expect("folders");
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        let source = dir.path().join("new.txt");
+        fs::write(&source, b"new").expect("source");
+        // The disk comes at `docs` after the look at the scope of the
+        // path, while the folders on the way to the file are made.
+        let provider = provider_at(&cloud).with_mounts(
+            Arc::new(DiskThatComes {
+                folder: cloud.join("docs"),
+                reads_before: 1,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Duration::ZERO,
+        );
+        let refusal = provider
+            .begin_upload(UploadRequest {
+                local_source: source,
+                remote_path: remote("docs/new/deeper/new.txt"),
+                op_id: "op-upload".to_string(),
+                precondition: RemotePrecondition::None,
+            })
+            .err()
+            .expect("the upload waits for the disk to leave");
+        assert_eq!(refusal.kind, vapor_shared::ProviderErrorKind::Transient);
+        // When the disk leaves, the folder holds what it held: no
+        // temp file, and no empty folder that no device has.
+        assert_eq!(
+            fs::read_dir(cloud.join("docs"))
+                .expect("the folder")
+                .count(),
+            0,
+            "the folders made for the upload are gone"
+        );
+    }
+
+    #[test]
+    fn an_upload_that_a_disk_stops_leaves_no_temp_file_for_when_the_disk_leaves() {
+        let (dir, cloud, provider, mounts) = provider_with_mounts();
+        let source = dir.path().join("new.txt");
+        fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                local_source: source,
+                remote_path: remote("docs/new/deeper/new.txt"),
+                op_id: "op-upload".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("the upload begins");
+        let staged = cloud.join(format!("docs/new/deeper/{}", temp_file_name("op-upload")));
+        assert!(staged.is_file(), "the upload stages its file");
+
+        // The disk comes at `docs` while the bytes are sent. The temp
+        // file and the folders made for it are under the disk; a
+        // removal by path would look for them on the disk.
+        mounts.mount(cloud.join("docs"));
+        let error = loop {
+            match session.step(8 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => continue,
+                Ok(TransferStep::Completed(_)) => panic!("the upload landed under the disk"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::Transient,
+            "{error}"
+        );
+        drop(session);
+
+        // The disk leaves: the folder holds what it held before.
+        mounts.unmount(&cloud.join("docs"));
+        let left: Vec<_> = fs::read_dir(cloud.join("docs"))
+            .expect("the folder")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("kept.txt")]);
+    }
+
+    #[test]
     fn the_provider_says_when_a_folder_holds_what_it_leaves_out() {
         let (_dir, cloud, provider, mounts) = provider_with_mounts();
         fs::create_dir_all(cloud.join("parent/between/disk/inner")).expect("folders");
         fs::create_dir_all(cloud.join("parent/plain")).expect("folders");
-        assert!(!provider.leaves_out_under(&remote("parent")));
+        let under = |folder: &str| provider.leaves_out_under(&remote(folder));
+        assert_eq!(under("parent"), LeftOutUnder::Nothing);
         mounts.mount(cloud.join("parent/between/disk"));
         for holds in ["parent", "parent/between", "parent/between/disk"] {
-            assert!(provider.leaves_out_under(&remote(holds)), "{holds}");
+            assert_eq!(under(holds), LeftOutUnder::Something, "{holds}");
         }
         for holds_none in [
             "parent/plain",
@@ -4858,14 +5020,14 @@ mod tests {
             "parent/betw",
             "docs",
         ] {
-            assert!(
-                !provider.leaves_out_under(&remote(holds_none)),
-                "{holds_none}"
-            );
+            assert_eq!(under(holds_none), LeftOutUnder::Nothing, "{holds_none}");
         }
         mounts.unmount(&cloud.join("parent/between/disk"));
-        assert!(!provider.leaves_out_under(&remote("parent")));
-        assert!(!FilesystemProvider::new().leaves_out_under(&remote("parent")));
+        assert_eq!(under("parent"), LeftOutUnder::Nothing);
+        assert_eq!(
+            FilesystemProvider::new().leaves_out_under(&remote("parent")),
+            LeftOutUnder::Nothing
+        );
     }
 
     #[cfg(unix)]
