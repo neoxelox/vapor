@@ -1402,6 +1402,7 @@ impl DaemonRuntime {
                         let unreadable_dirs = walker.take_unreadable_dirs();
                         let unlisted_dirs = walker.take_unlisted_dirs();
                         let waiting_for_rules = walker.take_dirs_waiting_for_rules();
+                        let left_out = walker.take_entries_left_out();
                         if whole_scope {
                             self.dirs_not_compared_by_walk.extend(
                                 unreadable_dirs
@@ -1409,6 +1410,7 @@ impl DaemonRuntime {
                                     .map(|(directory, _)| directory)
                                     .chain(unlisted_dirs.iter().map(|(directory, _)| directory))
                                     .chain(&waiting_for_rules)
+                                    .chain(&left_out)
                                     .cloned(),
                             );
                         }
@@ -16197,6 +16199,58 @@ mod tests {
         let Some(_lock) = LockedFolder::lock(&folder) else {
             return;
         };
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.last_whole_scope_scan_at
+                != scanned_before),
+            "the scan ends"
+        );
+        assert!(
+            asked(&fixture),
+            "the scan did not look in the folder, so the name is not gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_keeps_the_questions_about_names_in_a_folder_that_waits_for_its_move() {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        let folder = fixture.watch_root.join("Pics");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let odd = folder.join("a\\b.txt");
+        std::fs::write(&odd, b"odd").expect("seed");
+        let asked = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .expect("decision")
+                .is_some()
+        };
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| asked(fixture)),
+            "the name is asked about"
+        );
+        fixture.converge(32);
+
+        // The folder is owed a move in the cloud, so a scan compares
+        // nothing in it until the move is made.
+        fixture
+            .runtime
+            .state_db
+            .record_name_carry(
+                &crate::state_db::NameCarry {
+                    new: folder.clone(),
+                    rows_at: fixture.watch_root.join("Photos"),
+                    cloud_at: fixture.watch_root.join("Pictures"),
+                },
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("carry");
         let scanned_before = fixture.runtime.last_whole_scope_scan_at;
         control.request_reconcile();
         assert!(
