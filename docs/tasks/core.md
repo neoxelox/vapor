@@ -665,18 +665,6 @@ provider, and `two-way`, on an idle device.
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
-- [ ] P-35 On macOS, `vapor auth login` waits for ever when the home
-      directory of the process has no keychain. The write goes to
-      `vapord secret set`, which may ask the user, and macOS answers a
-      write with no default keychain with a dialog, not with an error.
-      A real user has a login keychain, so this needs a home directory
-      that is not the real one: a test, a tool, a service account. The
-      fix is a keychain store that never shows a dialog: a write that
-      would need one fails with a reason, as a read of the daemon does.
-      Build it and test it in a Mac guest only, never on a host: the
-      failure it removes is a dialog on the screen. Found on
-      2026-11-29, when a test with a home directory of its own reached
-      that write.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -946,7 +934,10 @@ runners. What remains before Linux ships a surface:
       proves the store's side of it in Tier 1. Nobody ran it against a
       real locked keyring. The same run settles whether `secret-tool
       search` prints the attributes on stdout or on stderr: the listing
-      of the store reads stdout only.
+      of the store reads stdout only. It also tells whether the store
+      can answer `ready_for_write`, which a sign-in asks before it opens
+      the browser: it answers yes today, so on a locked keyring the
+      consent comes first and then the write refuses it.
 - [ ] PL-11 Know a mount by more than its device number on Linux. The
       volume boundary of a sync root compares `st_dev`
       (`core/daemon/src/volumes.rs`). A bind mount of a folder of the

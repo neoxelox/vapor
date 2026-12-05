@@ -122,6 +122,18 @@ decision waits; the sign-in notice has a Sign In button.
       "off" means for the daemon that runs now: keep it running until
       the next logout, or say on the toggle that sync stops, and
       remove the second control.
+- [ ] M3-23 Show why an action failed. When Sign In fails, the app
+      writes the error of `vapor auth login --browser` to its log, and
+      the sign-in notice stays with no reason. The CLI gives one: the
+      login keychain is locked, the home directory has no login
+      keychain, or the consent was refused or never came. Since
+      2026-12-05 `vapor auth login` asks the secret store before it
+      opens the browser, so a click on Sign In while the keychain is
+      locked does nothing that the user can see: no browser opens, and
+      the notice stays. A start-at-login toggle that the install
+      refuses has the same gap: the toggle goes back with no reason.
+      Show the reason that the CLI gives at the place where the user
+      started the action.
 
 Exit gate:
 

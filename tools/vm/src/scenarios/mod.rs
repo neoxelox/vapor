@@ -7,6 +7,7 @@ use crate::scenario::Scenario;
 pub mod app;
 pub mod finder;
 pub mod install;
+pub mod keychain;
 pub mod states;
 
 pub fn all() -> Vec<Scenario> {
@@ -15,6 +16,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(app::scenarios());
     list.extend(states::scenarios());
     list.extend(finder::scenarios());
+    list.extend(keychain::scenarios());
     list.sort_by_key(|scenario| scenario.id);
     list
 }

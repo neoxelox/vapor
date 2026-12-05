@@ -134,24 +134,73 @@ is not visible in another: sign in again there.
   that creates the item. An item that `vapor` creates is closed to
   `vapord` on a build with no Developer ID, whatever its access list
   says. So the binary that reads the token writes it. The access list
-  still names both binaries. `vapor run` is that binary too: it
+  still names both binaries: the daemon, and the CLI, which reads the
+  sign-in of an earlier run in the folder step of `vapor init` on a
+  build signed with a team. It names no other program; the app binary
+  reads no secret. `vapor run` is that binary too: it
   becomes the `vapord` next to it, so a daemon that is started by hand
   reads the sign-in as the daemon of the service does.
+- The helper ends with exit status 0 when it wrote or removed the
+  item, 3 when the store could not be asked (no login keychain, a
+  locked one), and 1 for any other failure. Its standard error holds
+  the reason, which `vapor auth` prints.
 - A store over an item that exists removes the item and adds it again,
   because only the creation writes the two lists: a sign-in after an
   update gives the item the lists of the binaries that run now.
-- The daemon never opens a keychain dialog. It reads with the
-  interaction turned off for its whole process, so a read that would
-  need the user's consent fails, and the profile holds for a sign-in
-  (below). A dialog from a background process would sit unseen and
-  block the read.
+- No Vapor process opens a keychain dialog: not the daemon, not a
+  sign-in. Each turns the keychain interaction off for its whole
+  process before its first call, so a call that would need the user's
+  consent fails at once, and its error says what to do. A dialog from
+  the daemon would sit unseen and block the read. The interaction flag
+  does not cover every case: a change of the attributes of an item by
+  a binary that did not create it asks for the keychain password all
+  the same. So the store never changes attributes; it removes and adds.
 - Development builds and prerelease builds are not signed with a
   Developer ID, and macOS identifies such a binary by its content
-  hash. A rebuilt `vapord`, or an updated prerelease app, is a new
-  identity that the item does not name. The daemon's read then fails,
-  the profile asks for a sign-in, and one `vapor auth login` stores the
-  item again for the new binary. A release signed with a Developer ID
-  is identified by its team and keeps its access across updates.
+  hash. After an update of such a build the daemon cannot read the
+  stored sign-in, the profile asks for one sign-in, and that sign-in
+  replaces the item with no dialog: macOS lets the binary at the path
+  of the one that wrote the item remove it. This was measured in a Mac
+  guest, both ways between two builds. An update of a build signed with
+  a Developer ID was not measured.
+- An item that an older build made keeps its old access list until
+  the next sign-in.
+- A copy of Vapor at another path (a second app bundle, a build
+  directory) removes the item at its sign-in, with no dialog, and adds
+  its own, which opens to that copy only. The daemon of the first copy
+  then asks for one sign-in, and that sign-in replaces the item again.
+  Any program of the same user can remove the stored sign-in this way,
+  with no dialog, and the cost is one sign-in. It cannot read the
+  sign-in: only the programs on the access list read it with no
+  dialog, and Vapor's own daemon at another path gets a refusal.
+- An item with the name of a sign-in that another program made, with
+  an owner of its own: macOS lets only that owner remove it. The
+  sign-in then fails, keeps the item, and says "macOS does not let
+  Vapor replace the keychain item '<label>'; remove the item in
+  Keychain Access, then sign in again". A sign-out fails the same way
+  and says "macOS does not let Vapor remove the keychain item
+  '<label>'; remove the item in Keychain Access".
+- A home directory with no login keychain (a test or a tool with a
+  home of its own, a service account): macOS answers a write there
+  with a dialog that offers to reset the keychains, so the store looks
+  at the default keychain first. `vapor auth login` and the sign-in
+  step of `vapor init` fail at once, before they read a token or open
+  the browser, with exit status 1 and the reason: run Vapor as a user
+  who has logged in to this Mac, or set `VAPOR_SECRETS_COMMAND`. A
+  read needs no dialog there: `vapor auth status` says signed-out, and
+  the daemon asks for a sign-in, which then gives that reason.
+- A locked login keychain: a read and a write fail, and a removal does
+  not. A sign-in is therefore refused before it opens the browser or
+  removes anything, with "the sign-in of profile '<id>' cannot be
+  stored now: the login keychain is locked; unlock it in Keychain
+  Access (File > Unlock Keychain "login"), then sign in again". Each
+  write looks at the keychain again before its removal. A keychain
+  that locks between that look and the add, or an add that fails after
+  the removal, still leaves the profile with no sign-in, and the user
+  signs in again. For the daemon a locked keychain is a store that
+  cannot be asked (below): it waits, asks for no new sign-in, and its
+  run reason gives the same way to unlock. A refreshed token that the
+  daemon cannot store leaves the stored sign-in as it is.
 - Without a GUI session (SSH, CI) the keychain refuses any operation
   that would need a prompt with `errSecInteractionNotAllowed`; the
   error surfaces verbatim in `vapor auth` output and in the daemon's
@@ -331,8 +380,9 @@ file, so it holds the profile instead of failing work
   answer. The provider keeps the tokens it holds in memory, also when
   the cloud refuses the access token and a new one is needed. A daemon
   that starts while the store is locked has no tokens: its profile
-  waits with the cloud folder shown as not reachable and the reason
-  from the store, and it reads the sign-in when the store opens. A
+  waits, its run reason says that the cloud folder cannot be checked
+  and gives the reason from the store, and it reads the sign-in at the
+  first check of the cloud folder after the store opens. A
   store that answers and refuses (an item that names another build) is
   different: there a new sign-in is the way out. A token refresh never
   writes into a

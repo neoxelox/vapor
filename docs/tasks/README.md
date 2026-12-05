@@ -222,6 +222,8 @@ Status: pending and unblocked.
   display, notifications, the ignored-paths view, the state before
   the first read of the daemon, late answers to an action, and the
   two controls for auto-launch.
+- `macos.md` M3-23: the reason of a failed action (Sign In, the
+  start-at-login toggle), shown where the user started it.
 - `macos.md` M4-1 … M4-5: profiles UX: create, rename, select, enable,
   disable, and delete flows; profile-scoped settings (including the
   per-profile `syncMode` selector and its one-way question); safe

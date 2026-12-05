@@ -675,6 +675,11 @@ pub struct DaemonRuntime {
     /// Only then does a `recreate` answer record that the profile makes
     /// the folder.
     cloud_root_seen_missing: bool,
+    /// Why the last probe of the cloud root got no answer: a cloud with
+    /// no route to it, or a sign-in that the secret store cannot give
+    /// now. The run reason names it, so a store that cannot be asked is
+    /// never shown as a cloud that is away.
+    cloud_root_error: Option<String>,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -2344,6 +2349,7 @@ impl DaemonRuntime {
             cloud_answer_taken: None,
             cloud_root_taken: cloud_root_ready,
             cloud_root_seen_missing: cloud_missing,
+            cloud_root_error: None,
             local_root_call: None,
             local_answer_taken: None,
             local_look_asked_for: None,
@@ -3185,6 +3191,10 @@ impl DaemonRuntime {
         let first_probe = std::mem::take(&mut self.first_cloud_probe_pending);
         let provider_name = self.app.provider().name();
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
+        self.cloud_root_error = match &outcome {
+            CloudRootOutcome::Unreachable(message) => Some(message.clone()),
+            _ => None,
+        };
         // A probe that read the root got through with the sign-in.
         if matches!(
             outcome,
@@ -3573,13 +3583,17 @@ impl DaemonRuntime {
             return;
         }
         if !self.cloud_root_ready {
-            self.app.set_run_state(
-                RunState::Error,
-                format!(
+            let reason = match &self.cloud_root_error {
+                Some(error) => format!(
+                    "cloud root {} cannot be checked: {error}",
+                    self.sync_scope.cloud_root
+                ),
+                None => format!(
                     "cloud root {} is unavailable; sync work is blocked until it comes back",
                     self.sync_scope.cloud_root
                 ),
-            );
+            };
+            self.app.set_run_state(RunState::Error, reason);
             return;
         }
         if self.app.snapshot().run_state == RunState::Paused {
@@ -7590,6 +7604,10 @@ mod tests {
         /// How many adoptions of a root fail next, the way a request
         /// with no answer does.
         adopt_fails: std::sync::atomic::AtomicUsize,
+        /// While set, each call about the root fails with this message,
+        /// the way a provider does whose secret store cannot be asked
+        /// (a locked keychain).
+        store_away: Mutex<Option<String>>,
     }
 
     impl RootCalls {
@@ -7629,6 +7647,13 @@ mod tests {
 
         fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
             counter.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn store_answers(&self) -> Result<(), vapor_providers::ProviderError> {
+            match self.store_away.lock().expect("store").clone() {
+                Some(message) => Err(vapor_providers::ProviderError::transient(message)),
+                None => Ok(()),
+            }
         }
     }
 
@@ -7680,6 +7705,7 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.gate()?;
+            self.root_calls.store_answers()?;
             self.root_calls.enter();
             self.root_calls
                 .ensures
@@ -7691,6 +7717,7 @@ mod tests {
             dir: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.gate()?;
+            self.root_calls.store_answers()?;
             self.root_calls.enter();
             let identity = self.inner.root_identity(dir);
             let mut removal = self.root_calls.remove_after_a_read.lock().expect("removal");
@@ -7709,6 +7736,7 @@ mod tests {
             device_id: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.gate()?;
+            self.root_calls.store_answers()?;
             self.root_calls.enter();
             if self
                 .root_calls
@@ -8383,7 +8411,10 @@ mod tests {
         let snapshot = fixture.runtime.app().snapshot();
         assert_eq!(snapshot.run_state, RunState::Error);
         assert!(
-            snapshot.reason.contains("is unavailable") && !snapshot.reason.contains("sign in"),
+            snapshot
+                .reason
+                .contains("cannot be checked: the cloud is unreachable")
+                && !snapshot.reason.contains("sign in"),
             "the reason is the cloud now: {}",
             snapshot.reason
         );
@@ -8430,6 +8461,55 @@ mod tests {
         fixture.converge(24);
         assert!(!fixture.runtime.sign_in_required());
         assert!(fixture.cloud_root.join("draft.txt").is_file());
+    }
+
+    /// A daemon that starts while its secret store cannot be asked (a
+    /// locked keychain) asks for no sign-in: it waits with the reason
+    /// of the store, and runs at the first check of the root after the
+    /// store answers again.
+    #[test]
+    fn a_store_that_cannot_be_asked_is_the_reason_until_it_answers() {
+        const UNREADABLE: &str = "the sign-in of profile 'default' cannot be read now: \
+             the login keychain is locked";
+        let root_calls = Arc::new(RootCalls::default());
+        *root_calls.store_away.lock().expect("store") = Some(UNREADABLE.to_string());
+        let calls = root_calls.clone();
+        let mut fixture = BidirectionalFixture::new().restarted_in_the_daemon(move |provider| {
+            Box::new(SwitchedProvider {
+                inner: provider,
+                signed_out: Arc::default(),
+                downloads_fail: Arc::default(),
+                cloud_full: Arc::default(),
+                offline: Arc::default(),
+                listings_held: Arc::default(),
+                root_calls: calls,
+            })
+        });
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains(UNREADABLE)),
+            "the reason names the store: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert!(
+            !fixture.runtime.sign_in_required(),
+            "a store that cannot be asked is no sign-out"
+        );
+
+        // The user unlocks the keychain.
+        *root_calls.store_away.lock().expect("store") = None;
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                == RunState::Running),
+            "the next check of the root runs the profile: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        assert!(!fixture.runtime.sign_in_required());
     }
 
     #[test]
