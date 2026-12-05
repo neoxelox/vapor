@@ -133,6 +133,14 @@ fn a_download_that_waited_for_a_writer_starts_when_the_file_stays_the_same() {
         );
     };
     assert_eq!(row.attempt_count, 0, "a refusal spends no try: {row:?}");
+    assert_eq!(
+        run.runtime
+            .state_db()
+            .blocked_depth()
+            .expect("blocked rows"),
+        0,
+        "a file that a program writes is not a file that cannot sync"
+    );
     let retry_due = row.available_at;
     let written = run.clock.now_system();
     assert!(

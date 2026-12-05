@@ -3038,7 +3038,7 @@ impl StagedExecutor {
                 Some(&format!(
                     "{}{}",
                     constants::engine::CLOUD_FULL_WAIT_PREFIX,
-                    error.message
+                    vapor_shared::logging::sanitize_diagnostic_text(&error.message)
                 )),
             )?;
             report.retried += 1;
@@ -3052,24 +3052,22 @@ impl StagedExecutor {
             // no event it is tried again one quiet window later at the
             // earliest, and each wait doubles: one read of the file at
             // each step while the writer goes on.
+            let step = next_source_changed_step(intent.last_error.as_deref());
             let doubling = crate::retry::RetryPolicy::default()
-                .decide(
-                    intent.id,
-                    intent.wait_count.saturating_add(1),
-                    RetryFailureKind::Transient,
-                    now,
-                )
+                .decide(intent.id, step, RetryFailureKind::Transient, now)
                 .available_at
                 .unwrap_or(now);
             let quiet =
                 now + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS);
+            // The message holds the path, and a redaction of the whole
+            // reason would take the prefix that marks the wait with it.
             state_db.defer_leased(
                 intent.id,
                 doubling.max(quiet),
                 &format!(
-                    "{}{}",
+                    "{}({step}) {}",
                     constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
-                    error.message
+                    vapor_shared::logging::sanitize_diagnostic_text(&error.message)
                 ),
             )?;
             report.retried += 1;
@@ -6430,6 +6428,19 @@ fn wait_for_a_root(intent: &DurableIntentRecord) -> Duration {
         Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
         intent.wait_count,
     )
+}
+
+/// The step of the wait of a transfer whose file changed: one more than
+/// the step that the stored reason of its last wait names, or the first.
+/// The waits of the planner count in the same `wait_count`, so the step
+/// is kept apart, in the reason that marks the wait.
+fn next_source_changed_step(last_error: Option<&str>) -> u32 {
+    last_error
+        .and_then(|text| text.strip_prefix(constants::engine::SOURCE_CHANGED_WAIT_PREFIX))
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.split_once(')'))
+        .and_then(|(step, _)| step.parse::<u32>().ok())
+        .map_or(1, |step| step.saturating_add(1))
 }
 
 fn stretched_wait(delay: Duration, waits: u32) -> Duration {
@@ -10338,13 +10349,9 @@ mod tests {
             self.begins.fetch_add(1, Ordering::SeqCst);
             let source = request.local_source.clone();
             let session = self.inner.begin_upload(request)?;
-            if self
-                .writes_left
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok()
-            {
+            // One thread runs the test, so the look and the count agree.
+            if self.writes_left.load(Ordering::SeqCst) > 0 {
+                self.writes_left.fetch_sub(1, Ordering::SeqCst);
                 std::fs::OpenOptions::new()
                     .append(true)
                     .open(&source)
@@ -10497,14 +10504,18 @@ mod tests {
             .expect("the event of the file");
         fixture.run_to_quiescence_at(at, 16);
 
-        let due = upload_rows(&fixture, &local)
+        // The event made a row of its own, as the first one was not
+        // pending, and that row is due with the event: the failed try
+        // does not hold it back.
+        let rows = upload_rows(&fixture, &local);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let from_the_event = rows
             .iter()
-            .map(|row| row.available_at)
-            .min()
-            .expect("an upload of the file waits");
+            .find(|row| row.wait_count == 0)
+            .expect("the row of the event");
         assert!(
-            due <= at + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS),
-            "an upload of the file is due one quiet window after the failure at the most"
+            from_the_event.available_at <= at + Duration::from_secs(1),
+            "{rows:?}"
         );
     }
 
@@ -10533,5 +10544,89 @@ mod tests {
         // jitter of the retry policy.
         let tries = begins.load(std::sync::atomic::Ordering::SeqCst);
         assert!(tries <= 7, "{tries} uploads began in two minutes");
+        assert_eq!(
+            fixture.state_db.blocked_depth().expect("blocked rows"),
+            0,
+            "a file that a program writes is not a file that cannot sync"
+        );
+    }
+
+    #[test]
+    fn the_first_wait_for_a_changed_file_is_one_quiet_window_after_waits_of_the_planner() {
+        let (mut fixture, _) = fixture_with_a_writer(1);
+        let local = fixture.local_root.join("notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        // The planner put the upload off eight times for something else.
+        let at = fixture_now();
+        for _ in 0..8 {
+            let leased = fixture
+                .state_db
+                .lease_next_ready(at)
+                .expect("lease")
+                .expect("due");
+            fixture
+                .state_db
+                .defer_leased(leased.id, at, "waits for the planner")
+                .expect("defer");
+        }
+        run_due_intent_at(&mut fixture, at);
+        let row = upload_rows(&fixture, &local).remove(0);
+        assert!(
+            row.available_at
+                <= at + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS),
+            "the waits of the planner do not stretch the wait for the file: {row:?}"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_asks_for_a_file_that_waits_makes_its_transfer_due() {
+        let (mut fixture, _) = fixture_with_a_writer(5);
+        let local = fixture.local_root.join("notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        let mut at = fixture_now();
+        for _ in 0..5 {
+            at = at.max(upload_rows(&fixture, &local)[0].available_at);
+            run_due_intent_at(&mut fixture, at);
+        }
+        // A daemon that starts again gets no event for a file that stays
+        // the same: its scan asks for the file.
+        let scan = at + Duration::from_secs(2);
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(local.clone(), PendingIntentKind::Upload, scan)],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("the scan");
+        let rows = upload_rows(&fixture, &local);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].available_at <= scan, "{rows:?}");
+    }
+
+    #[test]
+    fn the_wait_for_a_changed_file_keeps_its_mark_when_the_path_looks_like_a_secret() {
+        let (mut fixture, _) = fixture_with_a_writer(1);
+        let local = fixture.local_root.join("bearer notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        run_due_intent_at(&mut fixture, fixture_now());
+        let row = upload_rows(&fixture, &local).remove(0);
+        let reason = row.last_error.clone().unwrap_or_default();
+        assert!(
+            reason.starts_with(constants::engine::SOURCE_CHANGED_WAIT_PREFIX),
+            "the mark of the wait survives the redaction of the path: {reason:?}"
+        );
+        assert!(!reason.contains("bearer"), "{reason:?}");
     }
 }

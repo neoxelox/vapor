@@ -1396,10 +1396,12 @@ impl DurableStateDb {
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
                 .optional()?;
+            // A scan that asks for the path finds the file as it is now:
+            // a transfer that waits for its file is worth one more try.
+            wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
             if let Some((existing_id, existing_rank)) = existing_pending {
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;
-                    wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
                 }
                 let new_rank = i64::from(crate::safeguards::durable_intent_priority_rank(
                     path, *kind, source,
@@ -1414,7 +1416,6 @@ impl DurableStateDb {
             }
             if source == crate::safeguards::IntentSource::Fresh {
                 wake_retries_of(&transaction, &path_text, *observed_at)?;
-                wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
             }
             let id = insert_intent(
                 &transaction,
@@ -2519,12 +2520,17 @@ impl DurableStateDb {
 /// `BLOCKED_AFTER_ATTEMPTS` times, with a reason, and not an upload
 /// that waits for room in the cloud (the status says that on its own).
 fn blocked_predicate() -> String {
+    // A transfer that waits for its file to stay the same is not
+    // blocked: nothing stops it but the program that writes the file.
     format!(
         "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
+         AND substr(last_error, 1, {}) <> '{}'
          AND substr(last_error, 1, {}) <> '{}'",
         constants::state::BLOCKED_AFTER_ATTEMPTS,
         constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
-        constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''")
+        constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''"),
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.len(),
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.replace('\'', "''")
     )
 }
 
@@ -2564,12 +2570,13 @@ fn wake_retries_of(
     )?)
 }
 
-/// A new event for `path_text`: a transfer that waits because its file
-/// changed while it was read is due now. The event comes when the file
-/// stays the same, so it is no trace of the try, and the grace of
-/// [`wake_retries_of`] does not apply: a file whose writer stopped a
-/// moment after the try would otherwise wait out a delay that grew while
-/// the writer wrote.
+/// A new event for `path_text`, or a scan that asks for it: a transfer
+/// that waits because its file changed while it was read is due now. An
+/// event comes when the file stays the same, so it is no trace of the
+/// try, and the grace of [`wake_retries_of`] does not apply: a file
+/// whose writer stopped a moment after the try would otherwise wait out
+/// a delay that grew while the writer wrote. A scan is rare, so a try
+/// that it starts on a file that still changes costs one read.
 fn wake_waits_for_a_quiet_file(
     connection: &Connection,
     path_text: &str,
