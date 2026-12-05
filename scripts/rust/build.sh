@@ -36,7 +36,9 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
     echo "[rust-build] vapor-providers is not in the build that ships: the check of its features found nothing." >&2
     exit 1
   fi
-  if grep -q 'scripted-transport' <<<"$shipped_providers"; then
+  # Only the list of features is read: the line holds the path of the
+  # checkout too, and a path can hold any text.
+  if sed -E 's/^.*\[([^]]*)\][^][]*$/\1/' <<<"$shipped_providers" | grep -q 'scripted-transport'; then
     echo "[rust-build] The build that ships compiles the scripted transport, a test double:" >&2
     echo "$shipped_providers" >&2
     echo "[rust-build] Turn the scripted-transport feature on under [dev-dependencies] only." >&2

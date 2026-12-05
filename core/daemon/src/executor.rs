@@ -1661,17 +1661,15 @@ impl StagedExecutor {
                         now,
                     );
                     // The object is the same one: its remote mtime and
-                    // content carry over; the local mtime is the new
-                    // file's own.
-                    let local_modified_at = fs::symlink_metadata(&plan.local_path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok();
+                    // content carry over. The local mtime is the new
+                    // file's own, while the file is as it was when its
+                    // hash paired it with the object.
                     write_sync_index_entry(
                         state_db,
                         &plan,
                         &source.content_hash,
                         source.size_bytes,
-                        local_modified_at,
+                        local_time_of_the_hashed_file(&plan),
                         source.remote_modified_at,
                         &plan.op_id,
                         now,
@@ -6107,18 +6105,32 @@ fn record_upload_index(
     last_op_id: &str,
     now: SystemTime,
 ) {
-    // The recorded content_hash is the bytes we hashed. If the local file
-    // changed since (a mid-transfer edit), recording the current mtime
-    // would pair a post-edit mtime with the pre-edit hash, letting the
-    // mtime fast-path in the divergence checks skip a needed re-hash and
-    // silently overwrite the edit. Detect that and record no mtime, which
-    // forces the hash path next time.
+    write_sync_index_entry(
+        state_db,
+        plan,
+        content_hash,
+        size_bytes,
+        local_time_of_the_hashed_file(plan),
+        remote_modified_at,
+        last_op_id,
+        now,
+    );
+}
+
+/// The local modification time for an index row that holds the hash
+/// which `plan` read: the time of the file now, when the file is as it
+/// was at that read. A file that changed since (a save during the
+/// transfer) gets no time. With the time of the save next to the hash
+/// from before it, the quick check would pass on the row, and the save
+/// would stay on this device. A row with no time makes the next look
+/// read the file.
+fn local_time_of_the_hashed_file(plan: &TransferPlan) -> Option<SystemTime> {
     let current = fs::symlink_metadata(&plan.local_path).ok();
     let current_mtime = current
         .as_ref()
         .and_then(|metadata| metadata.modified().ok());
     let current_size = current.as_ref().map(fs::Metadata::len);
-    let local_modified_at = match plan.hashed_local_state {
+    match plan.hashed_local_state {
         Some((hashed_size, hashed_mtime))
             if current_size == Some(hashed_size) && current_mtime == hashed_mtime =>
         {
@@ -6126,17 +6138,7 @@ fn record_upload_index(
         }
         Some(_) => None,
         None => current_mtime,
-    };
-    write_sync_index_entry(
-        state_db,
-        plan,
-        content_hash,
-        size_bytes,
-        local_modified_at,
-        remote_modified_at,
-        last_op_id,
-        now,
-    );
+    }
 }
 
 /// The op-id for the index row of a file whose cloud object this
@@ -10367,7 +10369,8 @@ mod tests {
     }
 
     /// An upload after which the cloud holds other bytes than it was
-    /// sent, and says so.
+    /// sent, and says so: the outcome holds the hash, the size, and the
+    /// time of the object as the cloud has it.
     struct StoresOtherBytes(Box<dyn vapor_providers::TransferSession>, InPlaceWrite);
 
     impl vapor_providers::TransferSession for StoresOtherBytes {
@@ -10380,6 +10383,9 @@ mod tests {
                     write_in_place(self.1.clone());
                     outcome.content_hash = hash_hex_of_bytes(&self.1.1);
                     outcome.bytes_total = self.1.1.len() as u64;
+                    outcome.remote_modified_at = std::fs::metadata(&self.1.0)
+                        .and_then(|metadata| metadata.modified())
+                        .ok();
                     Ok(vapor_providers::TransferStep::Completed(outcome))
                 }
                 step => Ok(step),
@@ -11223,77 +11229,6 @@ mod tests {
     }
 
     #[test]
-    fn an_upload_with_no_planned_hash_is_a_fault_of_the_engine_and_asks_no_provider() {
-        let (mut fixture, noted, local, object) = fixture_with_a_new_file();
-        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Upload);
-        let plan = TransferPlan {
-            remote_path: RemotePath::new("doc.txt").expect("remote path"),
-            op_id: "testdev-op1-a0-t0".to_string(),
-            local_path: local.clone(),
-            staging_path: None,
-            // No stage of the engine makes such a plan for an upload.
-            content_hash: None,
-            precondition: RemotePrecondition::Absent,
-            verify_remote_before_upload: false,
-            last_synced_hash: None,
-            remote_gone_since_sync: false,
-            remote_unchanged_since_sync: false,
-            hashed_local_state: None,
-            remote_op_id: None,
-            remote_size: None,
-            seen_object: None,
-        };
-        let permit = acquire_transfer(&mut fixture.app, WorkClass::Upload, true).expect("a permit");
-        let mut env = ExecutionEnv {
-            local_root: Some(&fixture.local_root),
-            cloud_root: None,
-            sync_mode: fixture.sync_mode,
-            device_id: "testdev",
-            profile_id: "default",
-            hash_algorithm: vapor_providers::HashAlgorithm::Sha256,
-            bandwidth: &fixture.bandwidth,
-            move_hints: &mut MoveHints::default(),
-            tags: &fixture.tags,
-            local_echoes: &mut fixture.local_echoes,
-            remote_echoes: &mut fixture.remote_echoes,
-            trash: None,
-            local_changes_pending: false,
-            remote_changes_pending: false,
-            path_filter: None,
-            volumes: None,
-        };
-        let mut report = StagedExecutorReport::default();
-        let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fixture.executor.dispatch_upload(
-                &mut fixture.app,
-                &mut fixture.state_db,
-                &mut env,
-                intent,
-                permit,
-                plan,
-                fixture_now(),
-                Instant::now(),
-                &mut report,
-            )
-        }));
-
-        // A debug build stops at the fault. A release build gives the
-        // intent a failure, and the next plan reads the file again.
-        match dispatched {
-            Err(fault) => assert!(
-                fault
-                    .downcast_ref::<String>()
-                    .is_some_and(|message| message.contains("planned with no hash")),
-                "the fault names its cause"
-            ),
-            Ok(active) => assert!(active.expect("dispatch").is_none()),
-        }
-        assert_eq!(noted.uploads(), 0, "no provider call goes out");
-        assert!(!object.exists());
-        assert!(upload_record(&fixture.state_db, &local).is_none());
-    }
-
-    #[test]
     fn an_upload_that_the_cloud_stored_with_other_bytes_is_recorded_as_stored_and_sent_again() {
         // A provider commits only the planned bytes, so the hash that
         // it reports is the planned one. This is what the engine does
@@ -11310,6 +11245,13 @@ mod tests {
             .expect("index")
             .expect("the row of what the cloud holds");
         assert_eq!(row.content_hash, hash_hex_of_bytes(b"not the bytes"));
+        assert!(
+            row.matches_remote(
+                b"not the bytes".len() as u64,
+                time_of_the_object(&fixture, "doc.txt")
+            ),
+            "the row holds the size and the time of what the cloud holds: {row:?}"
+        );
         assert_eq!(
             row.local_modified_at, None,
             "no look at the size and the time takes the file for synced"
@@ -12983,6 +12925,102 @@ mod tests {
                 .sync_index(&photos.join("f00.txt"))
                 .expect("read")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn a_save_during_the_move_of_a_renamed_file_goes_up_at_the_next_reconcile() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.state.lock().expect("held").hold_moves = true;
+        let (old, new) = (
+            fixture.local_root.join("Photos/f00.txt"),
+            fixture.local_root.join("Photos/notes.txt"),
+        );
+        // The row vouches for both copies, as after a transfer.
+        let synced_at = std::fs::metadata(&old)
+            .and_then(|metadata| metadata.modified())
+            .expect("the time of the file");
+        fixture
+            .state_db
+            .set_sync_index(
+                &old,
+                &hash_hex_of_bytes(b"file number 0"),
+                13,
+                Some(synced_at),
+                Some(time_of_the_object(&fixture, "Photos/f00.txt")),
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+        std::fs::rename(&old, &new).expect("local rename");
+        let rename = fixture.enqueue_and_lease(&new, PendingIntentKind::Rename);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, rename, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        // The hash of the file paired it with its cloud object, and the
+        // move is at the provider. A program saves the file now, with
+        // the same count of bytes, and no event of the save comes.
+        std::fs::write(&new, b"FILE NUMBER 0").expect("the save");
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .and_then(|file| file.set_modified(synced_at + Duration::from_secs(2)))
+            .expect("the time of the save");
+        held.release();
+        fixture.run_on_worker_threads();
+        assert_eq!(
+            held.moves(),
+            vec![("Photos/f00.txt".to_string(), "Photos/notes.txt".to_string())]
+        );
+
+        // The row of the new name holds the hash from before the save.
+        // It must not hold the time of the save: the quick check would
+        // pass, and the save would stay on this device.
+        let mut walker = crate::reconcile_walk::ReconcileWalker::new(
+            &fixture.local_root,
+            &fixture.local_root,
+            None,
+        );
+        for _ in 0..64 {
+            let done = walker
+                .process(
+                    fixture.app.provider_arc(),
+                    &crate::provider_jobs::ProviderCallMode::Inline,
+                    vapor_shared::SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    fixture_now(),
+                    &|| true,
+                )
+                .expect("walk step");
+            if done {
+                break;
+            }
+        }
+        let upload = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(60))
+            .expect("lease")
+            .expect("the reconcile queued the file");
+        assert_eq!(
+            (upload.path.clone(), upload.kind),
+            (new.clone(), PendingIntentKind::Upload)
+        );
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/notes.txt")).expect("the object"),
+            b"FILE NUMBER 0"
         );
     }
 

@@ -31,7 +31,8 @@ While no daemon runs, the script makes an object with the same content
 and the tag of an upload under the same name, dated one second
 earlier, as a second device would. The supervisor starts a new daemon.
 At the end, for each file, the name must hold the object of the script
-alone, and both local folders must hold the content. A run with no
+alone, the object of the device must be in the trash of Drive with its
+content, and both local folders must hold the content. A run with no
 kill that came in time tested nothing, and fails.
 
 `<cloud folder>` starts at the top of the Drive. The sign-in is the
@@ -121,8 +122,20 @@ def kill_before_a_tick_saves(folder_id, sub, name, timeout=300):
             os.kill(pid, signal.SIGKILL)
         return own
     finally:
-        hold.execute("ROLLBACK")
+        # No transaction is open when the lock was never taken.
+        if hold.in_transaction:
+            hold.execute("ROLLBACK")
         hold.close()
+
+
+def in_the_trash_whole(file_id, content):
+    """Whether the object is in the trash of Drive with the content
+    that the device sent: taken out, and not deleted for good."""
+    status, _, raw = probe.call("GET", f"{probe.API}/files/{file_id}?fields=id,trashed,md5Checksum")
+    if status >= 300:
+        return False
+    read = json.loads(raw)
+    return read.get("trashed") is True and read.get("md5Checksum") == probe.md5(content)
 
 
 def main():
@@ -170,7 +183,8 @@ def main():
     while left and time.time() < deadline:
         for name, pair in list(left.items()):
             on_devices = all(r(os.path.join(root_dir, sub, name)) == pair["content"] for root_dir in (A, B))
-            if on_devices and [f["id"] for f in named(folder_id, name)] == [pair["other"]]:
+            alone = [f["id"] for f in named(folder_id, name)] == [pair["other"]]
+            if on_devices and alone and in_the_trash_whole(pair["own"], pair["content"]):
                 del left[name]
         if left:
             time.sleep(5)
@@ -179,6 +193,7 @@ def main():
     for name, pair in left.items():
         ids = [f["id"] for f in named(folder_id, name)]
         not_settled.append({"file": name, "objects": len(ids), "own_still_there": pair["own"] in ids,
+                            "own_in_the_trash_whole": in_the_trash_whole(pair["own"], pair["content"]),
                             "the_kill_came_before_a_tick_saved_the_upload": pair["in_time"]})
     copies = [f"{side}: {entry}" for root_dir, side in ((A, "device"), (B, "cloud"))
               for entry in sorted(os.listdir(os.path.join(root_dir, sub))) if "~conflict-" in entry]

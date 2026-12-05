@@ -1305,10 +1305,11 @@ fn a_create_whose_record_a_kill_lost_is_checked_when_the_daemon_tells_of_it() {
 }
 
 #[test]
-fn an_upload_that_made_no_object_ends_its_check_at_the_read_of_the_name() {
+fn an_upload_that_made_no_object_ends_its_check_at_the_reads_of_the_name_and_of_its_trash() {
     // The daemon tells of every upload in its record, also of one that
     // failed before its commit. The name then holds the object of
-    // another device, or nothing.
+    // another device, or nothing, and the trash under the name holds
+    // no object of that upload.
     for named in [listed(&[theirs("a-theirs", &FIRST)]), nothing_listed()] {
         let transport = Arc::new(ScriptedHttpTransport::new());
         let provider = provider_after_a_stop(&transport, &[]);
@@ -1317,14 +1318,93 @@ fn an_upload_that_made_no_object_ends_its_check_at_the_read_of_the_name() {
         let stored = stored_after(&provider, Vec::new());
         assert_eq!(stored.len(), 1);
         // `poll` fails on a request that has no answer here: the read
-        // of the name is the only one.
-        assert!(poll(&provider, &transport, &[ok(named)], "", &[]).is_empty());
+        // of the name and the read of the trash under it are the only
+        // ones.
+        let before = transport.recorded_requests().len();
+        let answers = [ok(named), ok(nothing_listed())];
+        assert!(poll(&provider, &transport, &answers, "", &[]).is_empty());
+        let sent = requests_from(&transport, before);
+        assert!(
+            sent[0].url.contains("false") && sent[1].url.contains("true"),
+            "the name is read first, and the trash under it second: {} then {}",
+            sent[0].url,
+            sent[1].url
+        );
         assert!(stored_after(&provider, stored).is_empty());
     }
 }
 
 #[test]
-fn a_record_of_four_uploads_costs_one_read_of_the_name_one_time() {
+fn a_removal_that_a_stop_cut_is_finished_for_a_create_that_the_daemon_told_of() {
+    // The check of a told create put the own object in the trash, and
+    // the daemon stopped before a tick stored the id of that object or
+    // the end of the record. The record that comes back names no
+    // object, and the name no longer shows the own one.
+    let told_and_stopped = || {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_after_a_stop(&transport, &[]);
+        told_of_the_create(&provider, "dev-x-op1");
+        let stored = stored_after(&provider, Vec::new());
+        assert_eq!(stored.len(), 1);
+        drop(provider);
+        let provider = provider_after_a_stop(&transport, &stored);
+        check_at_the_next_poll(&provider);
+        (transport, provider, stored)
+    };
+
+    // The other object still has the name: the own one stays in the
+    // trash, and nothing is written.
+    let (transport, provider, stored) = told_and_stopped();
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(listed(&[theirs("a-theirs", &FIRST)])),
+            ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+            ok(theirs("a-theirs", &FIRST)),
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert!(
+        requests_from(&transport, before)
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+
+    // The other object left the name in that moment: the own object
+    // comes back out of the trash, so the name stands for a file.
+    let (transport, provider, stored) = told_and_stopped();
+    let before = transport.recorded_requests().len();
+    let other_in_the_trash =
+        theirs("a-theirs", &FIRST).replace(r#""parents""#, r#""trashed":true,"parents""#);
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(nothing_listed()),
+            ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
+            ok(other_in_the_trash),
+            ok(r#"{"id":"x-own","trashed":false}"#.to_string()),
+        ],
+        "",
+        &[],
+    );
+    assert!(changes.is_empty());
+    let sent = requests_from(&transport, before);
+    assert_eq!(sent[3].method, "PATCH");
+    assert_eq!(body_of(&sent[3])["trashed"], false);
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
+#[test]
+fn a_record_of_four_uploads_costs_one_read_of_the_name_and_one_of_its_trash() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_after_a_stop(&transport, &[]);
     check_at_the_next_poll(&provider);
@@ -1335,7 +1415,7 @@ fn a_record_of_four_uploads_costs_one_read_of_the_name_one_time() {
     let stored = stored_after(&provider, Vec::new());
     assert_eq!(stored.len(), 4, "one check for each upload: {stored:?}");
     // The first upload made the later object of two. The other three
-    // made none.
+    // made none: the trash under the name holds no object of theirs.
     let before = transport.recorded_requests().len();
     let changes = poll(
         &provider,
@@ -1343,6 +1423,7 @@ fn a_record_of_four_uploads_costs_one_read_of_the_name_one_time() {
         &[
             ok(listed(&[own("x-own", &LATER), theirs("a-theirs", &FIRST)])),
             ok(own_in_the_trash("x-own", "a-theirs")),
+            ok(listed(&[own_in_the_trash("x-own", "a-theirs")])),
             ok(listed(&[theirs("a-theirs", &FIRST)])),
         ],
         "",
@@ -1357,8 +1438,9 @@ fn a_record_of_four_uploads_costs_one_read_of_the_name_one_time() {
         sent.iter()
             .filter(|request| request.method == "GET")
             .count(),
-        3,
-        "one read of the name for four uploads, the read after the removal, and the feed"
+        4,
+        "one read of the name and one of its trash for four uploads, the read after the \
+         removal, and the feed"
     );
     assert!(stored_after(&provider, stored).is_empty());
 

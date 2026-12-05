@@ -1687,6 +1687,9 @@ impl GoogleDriveProvider {
             // trash: the read is out of date for the records after it,
             // and they are checked at a later poll.
             let mut came_back = false;
+            // The trash under the name, read one time for every create
+            // of the name that the daemon told of.
+            let mut in_the_trash: Option<Result<Option<Vec<GdFile>>, ProviderError>> = None;
             for (key, record) in records {
                 if came_back {
                     break;
@@ -1700,23 +1703,47 @@ impl GoogleDriveProvider {
                 }
                 match verdict {
                     Verdict::KeepsTheName | Verdict::Differs => self.twin_state().end(&key),
-                    // The daemon told of this create from its own
-                    // record, and the upload of that record can have
-                    // made no object. No removal of this device ran
-                    // from this record, so nothing is to finish.
-                    Verdict::Gone if record.told_at().is_some() && record.id().is_none() => {
-                        self.twin_state().end(&key);
-                    }
                     Verdict::Gone => {
                         // Not under the name. A removal that did not
                         // come to its end can have put it in the
                         // trash: the answer of the request did not
                         // come, the read after it failed, or the
                         // daemon stopped.
-                        if !budget.spend() {
-                            continue;
-                        }
-                        match self.finish_a_removal(&record, None) {
+                        let finished = if record.told_at().is_some() && record.id().is_none() {
+                            // The daemon told of this create from its
+                            // own record. The upload of that record
+                            // can have made no object, and one upload
+                            // record can hold many such tries: one
+                            // read of the trash under the name answers
+                            // for all of them. A stop between a removal
+                            // and the tick that stores the id of its
+                            // object leaves this record too, with the
+                            // object in the trash.
+                            if in_the_trash.is_none() {
+                                if !budget.spend() {
+                                    continue;
+                                }
+                                in_the_trash = Some(self.list_name_in_the_trash(parent_id, &name));
+                            }
+                            match in_the_trash.as_ref() {
+                                Some(Ok(found)) => Self::left_in_the_trash(
+                                    &record,
+                                    found.as_deref(),
+                                )
+                                .and_then(|gone| match gone {
+                                    Some(gone) => self.finish_the_removal_of(&record, gone, None),
+                                    None => Ok(Finish::Done),
+                                }),
+                                Some(Err(error)) => Err(error.clone()),
+                                None => continue,
+                            }
+                        } else {
+                            if !budget.spend() {
+                                continue;
+                            }
+                            self.finish_a_removal(&record, None)
+                        };
+                        match finished {
                             Ok(finish) => {
                                 came_back = matches!(finish, Finish::PutBack);
                                 self.twin_state().end(&key);
@@ -1779,23 +1806,49 @@ impl GoogleDriveProvider {
         record: &TwinRecord,
         into: Option<&str>,
     ) -> Result<Finish, ProviderError> {
-        let place = record.place();
         let gone = match record.id() {
             Some(id) => self.read_object(id)?,
-            None => match self.list_name_in_the_trash(&place.0, &place.1)? {
-                Some(found) => found.into_iter().find(|object| {
-                    record.made(object) && property(object, TWIN_PROPERTY).is_some()
-                }),
-                None => {
-                    return Err(ProviderError::permanent(
-                        "more objects of that name are in the trash than one page holds",
-                    ));
-                }
-            },
+            None => {
+                let place = record.place();
+                let found = self.list_name_in_the_trash(&place.0, &place.1)?;
+                Self::left_in_the_trash(record, found.as_deref())?
+            }
         };
-        let Some(gone) = gone else {
-            return Ok(Finish::Done);
+        match gone {
+            Some(gone) => self.finish_the_removal_of(record, gone, into),
+            None => Ok(Finish::Done),
+        }
+    }
+
+    /// The object of the create of `record` in `found`, a read of the
+    /// trash under its name: the one that this device put there as the
+    /// later one of two. A record with no id finds its object by the
+    /// tag of the create. `found` is `None` when the trash holds more
+    /// objects of the name than one page.
+    fn left_in_the_trash(
+        record: &TwinRecord,
+        found: Option<&[GdFile]>,
+    ) -> Result<Option<GdFile>, ProviderError> {
+        let Some(found) = found else {
+            return Err(ProviderError::permanent(
+                "more objects of that name are in the trash than one page holds",
+            ));
         };
+        Ok(found
+            .iter()
+            .find(|object| record.made(object) && property(object, TWIN_PROPERTY).is_some())
+            .cloned())
+    }
+
+    /// The second half of [`Self::finish_a_removal`], for `gone`, the
+    /// object of the create of `record` as Drive has it now.
+    fn finish_the_removal_of(
+        &self,
+        record: &TwinRecord,
+        gone: GdFile,
+        into: Option<&str>,
+    ) -> Result<Finish, ProviderError> {
+        let place = record.place();
         if !gone.trashed {
             return Ok(Finish::Live(Box::new(gone)));
         }

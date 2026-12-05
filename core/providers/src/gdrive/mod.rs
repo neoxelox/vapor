@@ -4635,7 +4635,15 @@ impl GdriveUploadSession {
     /// memory, or new bytes of the file. A byte of the file is read one
     /// time and hashed as it is read.
     fn next_chunk(&mut self, max_bytes: u64) -> Result<Arc<Vec<u8>>, ProviderError> {
+        let most = self.chunk_size(max_bytes);
         let (mut chunk, wanted) = match self.unacknowledged.take() {
+            // More than this step may move: the first part goes, which
+            // is a multiple of the chunk granularity, and the rest
+            // stays in memory.
+            Some(mut held) if held.len() as u64 > most => {
+                self.unacknowledged = Some(held.split_off(most as usize));
+                (held, 0)
+            }
             // Every chunk but the last is a multiple of the chunk
             // granularity, so an end that is not one takes new bytes of
             // the file up to the next multiple.
@@ -4644,7 +4652,7 @@ impl GdriveUploadSession {
                 let wanted = (CHUNK_GRANULARITY - over) % CHUNK_GRANULARITY;
                 (held, wanted)
             }
-            None => (Vec::new(), self.chunk_size(max_bytes)),
+            None => (Vec::new(), most),
         };
         let new_len = wanted.min(self.total_bytes - self.read_bytes) as usize;
         if new_len > 0 {
@@ -4701,6 +4709,7 @@ impl GdriveUploadSession {
         body.extend_from_slice(format!("\r\n--{boundary}--").as_bytes());
         // The body holds the bytes now; the file's own copy is not kept
         // for the length of the request.
+        let sent_bytes = content.len() as u64;
         drop(content);
 
         let (method, url): (&'static str, String) = match &self.file_id {
@@ -4751,6 +4760,9 @@ impl GdriveUploadSession {
         };
         self.state = UploadState::Done;
         let remote_id = self.written_file_id(&file);
+        // The file can have another size by now than when the upload
+        // began: what counts is what the object holds.
+        let stored_bytes = stored_size(&file).unwrap_or(sent_bytes);
         let content_hash = file
             .md5_checksum
             .filter(|md5| !md5.is_empty())
@@ -4758,7 +4770,7 @@ impl GdriveUploadSession {
         self.check_for_a_replaced_version(&content_hash);
         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
         Ok(TransferOutcome {
-            bytes_total: self.total_bytes,
+            bytes_total: stored_bytes,
             remote_modified_at: file.modified_time.as_deref().and_then(parse_rfc3339_millis),
             content_hash,
             remote_id,
@@ -4943,9 +4955,29 @@ impl TransferSession for GdriveUploadSession {
                                  before; the upload starts again",
                             ));
                         }
+                        if commits && acknowledged == chunk_end {
+                            // Drive made no object, and its answer
+                            // names no byte that it lacks: it has no
+                            // range, or one that ends with the last
+                            // byte. Nothing is left to send, and Drive
+                            // refuses a chunk of no bytes for good.
+                            self.give_the_session_back();
+                            self.state = UploadState::Done;
+                            return Err(ProviderError::transient(
+                                "Google Drive took the last chunk of the upload and made no file; \
+                                 the upload starts again",
+                            ));
+                        }
                         let taken = acknowledged - self.sent_bytes;
                         if taken < chunk_len {
-                            self.unacknowledged = Some(chunk[taken as usize..].to_vec());
+                            // The part that Drive did not take goes
+                            // again, before a rest that this step left
+                            // in memory.
+                            let mut again = chunk[taken as usize..].to_vec();
+                            if let Some(rest) = self.unacknowledged.take() {
+                                again.extend_from_slice(&rest);
+                            }
+                            self.unacknowledged = Some(again);
                         }
                         self.sent_bytes = acknowledged;
                         self.grow_chunk_hint();
@@ -4955,10 +4987,23 @@ impl TransferSession for GdriveUploadSession {
                     }
                     200 | 201 => {
                         self.sent_bytes = chunk_end;
+                        let file: GdFile = match serde_json::from_slice(&response.body) {
+                            Ok(file) => file,
+                            Err(error) => {
+                                // Drive made the object, and nothing
+                                // says what it holds: the same as an
+                                // answer that did not come.
+                                self.check_after_a_lost_answer();
+                                self.the_new_file_landed(None, "");
+                                self.end_the_check_before_the_commit();
+                                return Err(ProviderError::transient(format!(
+                                    "unparsable upload response: {error}"
+                                )));
+                            }
+                        };
                         self.state = UploadState::Done;
-                        let file: GdFile =
-                            serde_json::from_slice(&response.body).unwrap_or_default();
                         let remote_id = self.written_file_id(&file);
+                        let stored_bytes = stored_size(&file).unwrap_or(self.total_bytes);
                         // The hash that Drive reports for the object is
                         // what the transfer reports, also when it is not
                         // the hash of the bytes that were sent: the
@@ -4973,7 +5018,7 @@ impl TransferSession for GdriveUploadSession {
                         self.check_for_a_replaced_version(&content_hash);
                         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
                         Ok(TransferStep::Completed(TransferOutcome {
-                            bytes_total: self.total_bytes,
+                            bytes_total: stored_bytes,
                             content_hash,
                             remote_modified_at: file
                                 .modified_time
@@ -5293,6 +5338,12 @@ fn hex_encode(digest: &[u8]) -> String {
 
 pub fn md5_hex_of_bytes(bytes: &[u8]) -> String {
     hex_encode(&Md5::digest(bytes))
+}
+
+/// The size that Drive reports for the bytes of `file`, when the answer
+/// holds one.
+fn stored_size(file: &GdFile) -> Option<u64> {
+    file.size.as_deref().and_then(|size| size.parse().ok())
 }
 
 /// Minimal RFC 3339 UTC parser (`YYYY-MM-DDTHH:MM:SS(.mmm)Z`): Drive

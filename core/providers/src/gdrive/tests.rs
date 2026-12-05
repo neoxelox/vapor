@@ -900,6 +900,155 @@ fn an_upload_that_gives_its_session_up_ends_the_session_at_drive() {
     }
 }
 
+/// Sends every chunk of `a_file_of_many_chunks` but the last, each one
+/// acknowledged whole.
+fn send_all_but_the_last_chunk(
+    session: &mut Box<dyn TransferSession>,
+    transport: &ScriptedHttpTransport,
+) {
+    while session.remaining_bytes().expect("left") > GATE_CHUNK {
+        transport.push_response(308, "");
+        assert_eq!(
+            moved(session.step(GATE_CHUNK).expect("a chunk")),
+            GATE_CHUNK
+        );
+    }
+}
+
+#[test]
+fn a_last_chunk_that_drive_takes_whole_with_no_file_made_ends_the_session() {
+    // Drive answers 308 to the chunk that ends the upload and names no
+    // byte that it lacks: no range at all, or the range of the whole
+    // file. Nothing is left to send, and a chunk of no bytes is a
+    // request that Drive refuses for good.
+    for names_the_whole_file in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let (source, content) = a_file_of_many_chunks(&scratch);
+        let mut session = an_open_chunked_upload(&provider, &transport, &source);
+        send_all_but_the_last_chunk(&mut session, &transport);
+        let chunks = chunks_sent(&transport).len();
+        if names_the_whole_file {
+            acknowledged_up_to(&transport, content.len() as u64);
+        } else {
+            transport.push_response(308, "");
+        }
+        transport.push_response(499, r#"{"error":{"code":499}}"#); // the DELETE
+        let error = session
+            .step(GATE_CHUNK)
+            .expect_err("no file was made, and nothing is left to send");
+        assert_eq!(error.kind, ProviderErrorKind::Transient, "{error:?}");
+        let sent = chunks_sent(&transport);
+        assert_eq!(sent.len(), chunks + 1, "no chunk after the answer");
+        assert!(
+            sent.iter().all(|(_, bytes)| !bytes.is_empty()),
+            "no chunk of no bytes goes out"
+        );
+        assert_eq!(
+            sessions_given_back(&transport),
+            vec!["https://upload.example/session-gate".to_string()]
+        );
+        drop(session);
+        assert!(
+            started_records(&provider).is_empty(),
+            "no file was made, so no check of a new name is owed"
+        );
+    }
+}
+
+#[test]
+fn a_last_answer_that_cannot_be_read_is_an_answer_that_did_not_come() {
+    // Drive answers 200 to the chunk that ends the upload, so the
+    // object is there. The body is no JSON (it was cut, or it is the
+    // page of a proxy): nothing says what the object holds, and the
+    // hash of what was sent must not stand in as the outcome.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    send_all_but_the_last_chunk(&mut session, &transport);
+    transport.push_response(200, r#"{"id":"big","md5Check"#);
+    let error = session
+        .step(GATE_CHUNK)
+        .expect_err("an answer that says nothing is no outcome");
+    assert_eq!(error.kind, ProviderErrorKind::Transient, "{error:?}");
+    assert!(
+        sessions_given_back(&transport).is_empty(),
+        "the session ended at Drive with the file"
+    );
+    drop(session);
+    let owed = started_records(&provider);
+    assert_eq!(
+        owed.len(),
+        1,
+        "the check of the new name is owed, as after an answer that did not come: {owed:?}"
+    );
+    assert!(owed[0].contains(&md5_hex_of_bytes(&content)), "{owed:?}");
+}
+
+#[test]
+fn the_part_of_a_chunk_that_goes_again_keeps_to_the_bytes_of_its_step() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let (source, content) = a_file_of_many_chunks(&scratch);
+    let mut session = an_open_chunked_upload(&provider, &transport, &source);
+    // Drive takes one unit of a chunk of four. Three units stay in
+    // memory.
+    acknowledged_up_to(&transport, CHUNK_GRANULARITY);
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("chunk 1")),
+        CHUNK_GRANULARITY
+    );
+    rewrite_unseen(
+        &source,
+        CHUNK_GRANULARITY,
+        &vec![0xEE; (GATE_CHUNK - CHUNK_GRANULARITY) as usize],
+    );
+    // The next step may move one unit: one unit goes, and Drive takes a
+    // part of it.
+    let part = 1_000;
+    acknowledged_up_to(&transport, CHUNK_GRANULARITY + part);
+    assert_eq!(
+        moved(session.step(CHUNK_GRANULARITY).expect("one unit")),
+        part
+    );
+    let sent = chunks_sent(&transport);
+    assert_eq!(
+        sent[1].1.len() as u64,
+        CHUNK_GRANULARITY,
+        "a step moves no more than its bytes, also from memory"
+    );
+    // Then the rest of what is in memory, in one step that may move
+    // all of it.
+    transport.push_response(308, "");
+    assert_eq!(
+        moved(session.step(GATE_CHUNK).expect("the rest of chunk 1")),
+        GATE_CHUNK - CHUNK_GRANULARITY
+    );
+
+    let outcome = send_the_rest(&mut session, &transport, &content);
+
+    assert_eq!(outcome.content_hash, md5_hex_of_bytes(&content));
+    let sent = chunks_sent(&transport);
+    assert_eq!(
+        sent[2].0,
+        format!(
+            "bytes {}-{}/{}",
+            CHUNK_GRANULARITY + part,
+            GATE_CHUNK + part - 1,
+            content.len()
+        ),
+        "what Drive did not take of the unit, the rest in memory, and new bytes up to a whole unit"
+    );
+    assert!(
+        what_drive_holds(&sent) == content,
+        "Drive holds the bytes that the engine planned to send"
+    );
+}
+
 #[test]
 fn an_upload_in_one_request_has_no_session_to_give_back() {
     let transport = Arc::new(ScriptedHttpTransport::new());
@@ -1094,8 +1243,11 @@ fn an_upload_reports_the_checksum_that_drive_stored_also_when_it_is_another() {
         )],
     );
     transport.push_response(308, "");
-    // Drive answers with the checksum of other bytes.
-    transport.push_response(200, r#"{"id":"big","md5Checksum":"0123456789abcdef"}"#);
+    // Drive answers with the checksum and the size of other bytes.
+    transport.push_response(
+        200,
+        r#"{"id":"big","size":"19","md5Checksum":"0123456789abcdef"}"#,
+    );
 
     let scratch = tempfile::TempDir::new().expect("scratch");
     let source = scratch.path().join("big.bin");
@@ -1120,7 +1272,56 @@ fn an_upload_reports_the_checksum_that_drive_stored_also_when_it_is_another() {
         panic!("the last chunk ends the upload");
     };
     assert_eq!(outcome.content_hash, "0123456789abcdef");
+    assert_eq!(outcome.bytes_total, 19, "the size of what the object holds");
     assert_eq!(outcome.remote_id.as_deref(), Some("big"));
+}
+
+#[test]
+fn an_upload_in_one_request_reports_the_size_of_what_it_sent() {
+    // A program writes more into the file and takes it back. The upload
+    // begins while the file is longer, and reads it when it holds the
+    // planned bytes again. They land, and the outcome must not hold the
+    // size from the moment the upload began.
+    let content = b"the planned bytes";
+    for stored_size in [None, Some(content.len())] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let source = scratch.path().join("note.txt");
+        std::fs::write(&source, content).expect("seed");
+        let planned = planned_hash(&source);
+        std::fs::write(&source, b"the planned bytes and more").expect("a longer file");
+        transport.push_response(200, r#"{"files":[]}"#); // the name is free
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned,
+                local_source: source.clone(),
+                remote_path: RemotePath::new("note.txt").expect("path"),
+                op_id: "dev-op-size".to_string(),
+                precondition: RemotePrecondition::None,
+            })
+            .expect("session");
+        std::fs::write(&source, content).expect("the planned bytes again");
+        let size = stored_size.map_or(String::new(), |size| format!(r#""size":"{size}","#));
+        transport.push_response(
+            200,
+            format!(
+                r#"{{"id":"note",{size}"md5Checksum":"{}"}}"#,
+                md5_hex_of_bytes(content)
+            ),
+        );
+        let TransferStep::Completed(outcome) = session.step(u64::MAX).expect("the bytes land")
+        else {
+            panic!("one request ends the upload");
+        };
+        assert_eq!(outcome.content_hash, md5_hex_of_bytes(content));
+        assert_eq!(
+            outcome.bytes_total,
+            content.len() as u64,
+            "with the size in the answer: {}",
+            stored_size.is_some()
+        );
+    }
 }
 
 #[test]

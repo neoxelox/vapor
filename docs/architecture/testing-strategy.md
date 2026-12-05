@@ -183,7 +183,9 @@ Priority scenarios:
   writer no conflict copy. The engine asks no provider for a file
   whose size or time changed since its hash. An upload whose stored
   hash is not the planned one is recorded as the cloud holds it and
-  is sent again.
+  is sent again. A file that is saved while its cloud object moves
+  after a rename, with the event of that save lost, goes up at the
+  next reconcile.
 - The Google Drive provider under the engine. A daemon test builds
   the provider on the scripted transport (`drive_fixture` in
   `core/daemon/src/executor.rs`) and runs an intent through the

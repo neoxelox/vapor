@@ -313,6 +313,9 @@ pub enum TransferStep {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferOutcome {
+    /// The size of the object that the transfer wrote or read. After an
+    /// upload it is the size that the store reports, when it reports
+    /// one: the index row holds what the cloud holds.
     pub bytes_total: u64,
     /// Hash of the transferred content in the provider's
     /// [`HashAlgorithm`], hex-encoded.

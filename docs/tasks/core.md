@@ -1119,7 +1119,9 @@ is not counted as open work (`README.md`).
       runtime directory was copied to another device and gives the
       copy a new device id. Found by the review of the pull request,
       2026-11-29.
-- [ ] P-48 Check a new Google Drive folder whose record a kill lost.
+- [ ] P-48 Check the new Google Drive objects whose record a kill
+      lost and that no check reaches: a folder, and three kinds of
+      file.
       An upload makes the folders of its path on its way, and the
       check after a create takes the later one of two folders of one
       name out (`docs/architecture/data-flow.md` §The check after a
@@ -1139,3 +1141,17 @@ is not counted as open work (`README.md`).
       searches Drive for the folders with that property, and checks
       each one that has no record. Found while the create with no
       record was built, 2026-12-05.
+      The engine tells the provider of a new file whose record a kill
+      lost, from its record of the upload. Three kinds of file are not
+      reached: a file in a folder that this device made as the later
+      one of two, or below it (the path names the other folder, and
+      the merge of the two then keeps the later folder); a new object
+      at a path that still has its index row (the cloud lost the
+      object and this device changed the file); and a file of a
+      `push-only` profile, which writes no record of an upload. In
+      each case a second object of the name stays when another device
+      made the name in that moment, and nothing is lost. The idea: the
+      record of an upload is written in every mode, the engine tells
+      of a create for a path with a row too, and the provider reads
+      the later folder of a path as well. Found by the review of the
+      pull request, 2026-12-05.
