@@ -350,7 +350,10 @@ file, so it holds the profile instead of failing work
   when it lifts. A sign-in that is given while the cloud cannot be
   reached ends the ask at the next check: the daemon read the stored
   sign-in, so the reason names the cloud from then on. A sign-in that
-  the cloud refuses once it can be reached puts the hold back. In the macOS app the menu bar mark turns orange, and
+  the cloud refuses once it can be reached puts the hold back. A
+  sign-in that is given while the profile waits for a cloud folder
+  that is missing or replaced ends the ask, and the reason is the wait
+  for the folder again. A pause stays a pause. In the macOS app the menu bar mark turns orange, and
   the Dashboard and the menu show the notice with a Sign In button,
   which runs `vapor auth login --profile <id> --browser` from
   the bundled CLI.

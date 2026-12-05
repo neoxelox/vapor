@@ -75,6 +75,7 @@ in its pull request and in the documents under `docs/`.
 - A broken `vapor.json` no longer makes the daemon sync a default folder.
 - Google Drive: an upload over 5 MiB records its checksum, so the next edit of that file can upload (built from the API documents, not yet checked against a live account). Two files with one name no longer take turns. A full Drive holds uploads and lets downloads go on.
 - After an update of a prerelease, the daemon asks for a new sign-in. It no longer waits on a keychain dialog that nobody sees.
+- After you sign in again while a sync folder is missing, the status says that the folder is missing, not that Vapor needs a sign-in. A paused profile stays paused when its keychain locks.
 - On macOS no sign-in waits on a keychain dialog. With no login keychain or a locked one, it says what to do before the browser opens and keeps the sign-in you had, and the status of a daemon that waits for a locked keychain says how to unlock it.
 - A profile that waits for a Google Drive sign-in keeps waiting while the keychain is locked, and its status says to unlock the keychain. Before, it said that a sign-in was stored.
 - In `push-only`, a name that the cloud respells gets this device's spelling back.
