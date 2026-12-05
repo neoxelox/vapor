@@ -125,8 +125,17 @@ pub fn run() -> DoctorReport {
         check_daemon_binary(daemon_binary::locate()),
         check_secret_store(
             vapor_platform::open_store(vapor_platform::SecretAccess::Interactive),
+            // As an install writes it into the job: the program by its
+            // full path.
             vapor_platform::CommandSecretStore::from_environment()
                 .and(std::env::var(constants::env::VAPOR_SECRETS_COMMAND).ok())
+                .map(|command| {
+                    super::service::with_the_program_found(
+                        &command,
+                        std::env::var_os("PATH").as_deref(),
+                        &std::env::current_dir().unwrap_or_default(),
+                    )
+                })
                 .as_deref(),
             installed_daemon_environment().as_deref(),
         ),
@@ -472,11 +481,16 @@ fn check_secret_store(
 }
 
 /// The environment of the installed daemon job, on a host with a
-/// service manager.
+/// service manager, when the job serves the runtime directory of this
+/// process: each directory has a scope of its own in a store, so the
+/// job of another one (a real install, seen from a dev checkout) says
+/// nothing of this one.
 fn installed_daemon_environment() -> Option<Vec<(String, String)>> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        super::service::installed_daemon_environment()
+        super::service::installed_daemon_environment().filter(|job| {
+            super::service::job_serves(job, &vapor_shared::runtime_paths::vapor_directory())
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

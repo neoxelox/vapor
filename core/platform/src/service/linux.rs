@@ -64,12 +64,14 @@ impl NativeServiceInstaller {
 
     /// The unit file. Paths and arguments are quoted the systemd way
     /// (double quotes, backslash escapes) so a space in the runtime
-    /// directory survives.
+    /// directory survives, and a `%` (and a `$` on the command line) is
+    /// doubled, so systemd reads it as the character and not as a
+    /// specifier or a variable.
     pub fn unit_contents(&self) -> String {
-        let mut exec = quote(&self.descriptor.executable_path.display().to_string());
+        let mut exec = quote_exec(&self.descriptor.executable_path.display().to_string());
         for argument in &self.descriptor.arguments {
             exec.push(' ');
-            exec.push_str(&quote(argument));
+            exec.push_str(&quote_exec(argument));
         }
         let mut unit = String::new();
         unit.push_str("[Unit]\n");
@@ -213,6 +215,8 @@ fn current_uid() -> u32 {
 }
 
 /// systemd quoting: double quotes with `\\` and `"` escaped.
+/// A value of an `Environment=` line: quoted, with `%` doubled, which
+/// systemd reads as one `%` and never as a specifier (`%h`, `%u`).
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -220,11 +224,29 @@ fn quote(value: &str) -> String {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
             other => out.push(other),
         }
     }
     out.push('"');
     out
+}
+
+/// A word of the `ExecStart=` line: as [`quote`], and with `$` doubled,
+/// which systemd reads as one `$` and never as a variable there.
+fn quote_exec(value: &str) -> String {
+    quote(value).replace('$', "$$")
+}
+
+/// The verb that starts the job after an install. A definition that
+/// changed reaches a process that runs only by a restart, as launchd's
+/// boot-out and boot-in do on macOS; the same definition keeps the
+/// process that runs.
+fn start_verb(before: Option<&str>, after: &str) -> &'static str {
+    match before {
+        Some(before) if before != after => "restart",
+        _ => "start",
+    }
 }
 
 /// The `Environment=` lines of a unit as [`NativeServiceInstaller`]
@@ -242,16 +264,19 @@ fn unit_environment(text: &str) -> Vec<(String, String)> {
 }
 
 /// The reverse of [`quote`]: the text between the double quotes, with
-/// its backslash escapes read.
+/// its backslash escapes and its doubled `%` read.
 fn unquote(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
+    let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            out.push(chars.next()?);
-        } else {
-            out.push(c);
+        match c {
+            '\\' => out.push(chars.next()?),
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                out.push('%');
+            }
+            other => out.push(other),
         }
     }
     Some(out)
@@ -267,10 +292,14 @@ impl ServiceInstaller for NativeServiceInstaller {
     }
 
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
+        let before = fs::read_to_string(&self.unit_path).ok();
         self.write_unit()?;
         self.systemctl_ok(&["daemon-reload"])?;
         self.systemctl_ok(&["enable", &self.unit_name()])?;
-        self.systemctl_ok(&["start", &self.unit_name()])
+        self.systemctl_ok(&[
+            start_verb(before.as_deref(), &self.unit_contents()),
+            &self.unit_name(),
+        ])
     }
 
     fn disable_and_uninstall(&self) -> Result<(), ServiceInstallError> {
@@ -376,6 +405,45 @@ mod tests {
             installer.installed_environment().expect("read back"),
             environment
         );
+
+        // A `%` is doubled, so systemd reads no specifier in it.
+        let specifiers = NativeServiceInstaller::with_unit_path(
+            ServiceDescriptor {
+                environment: vec![(
+                    "VAPOR_SECRETS_COMMAND".to_string(),
+                    "/usr/local/bin/vault-wrap --path kv/vapor%2Ftoken %h".to_string(),
+                )],
+                arguments: vec!["$HOME".to_string()],
+                ..descriptor(false)
+            },
+            unit_path.clone(),
+        );
+        let unit = specifiers.unit_contents();
+        assert!(
+            unit.contains(
+                "Environment=\"VAPOR_SECRETS_COMMAND=/usr/local/bin/vault-wrap --path \
+                 kv/vapor%%2Ftoken %%h\"\n"
+            ),
+            "{unit}"
+        );
+        assert!(unit.contains(" \"$$HOME\"\n"), "{unit}");
+        std::fs::write(&unit_path, unit).expect("write unit");
+        assert_eq!(
+            specifiers.installed_environment().expect("read back"),
+            vec![(
+                "VAPOR_SECRETS_COMMAND".to_string(),
+                "/usr/local/bin/vault-wrap --path kv/vapor%2Ftoken %h".to_string()
+            )]
+        );
+    }
+
+    /// A changed definition restarts the job, so a process that runs
+    /// gets it; the same definition keeps the process.
+    #[test]
+    fn an_install_restarts_the_job_only_when_its_definition_changed() {
+        assert_eq!(start_verb(None, "unit"), "start");
+        assert_eq!(start_verb(Some("unit"), "unit"), "start");
+        assert_eq!(start_verb(Some("old unit"), "unit"), "restart");
     }
 
     #[test]

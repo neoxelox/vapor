@@ -194,16 +194,30 @@ keeps the login keychain and a Linux desktop the Secret Service.
   store as `vapor auth login` in that shell (owner, 2026-12-05). The
   command line is readable in that file, so it must hold no secret:
   name a file or a vault entry that holds it, never the secret itself.
+- The service manager starts the daemon with a short PATH of its own
+  and none of the variables of the shell. So the install writes the
+  program by its full path, found on the PATH of the shell, and the
+  program must need nothing else from the shell (a `PASSWORD_STORE_DIR`
+  or a `VAULT_ADDR` goes into the program or its arguments). A change
+  of the command restarts a daemon that runs, on macOS and Linux.
 - An install with no variable (the app at its start, a shell that
   never set it) keeps the command that the job carries, and
   `vapor service install` says so. An empty value takes it out:
   `VAPOR_SECRETS_COMMAND= vapor service install` gives the daemon the
-  store of the OS again. Another value replaces it.
+  store of the OS again. Another value replaces it. An uninstall
+  removes the job and its command, and says so: an install after it
+  with no variable gives the daemon the store of the OS (the app's
+  Launch at login switch, off and on, does that).
 - `vapor service status` names the store of the installed daemon
   (`secretStore` with `--json`), and the `secret-store` row of
   `vapor doctor` warns when the store of the shell and the store of
   the installed service differ, with the command that fixes it. Both
-  name the program by its file name, never its arguments.
+  name the program by its file name, never its arguments. Both read
+  the command from the service file, so one that the service manager
+  adds by itself (`launchctl setenv`, an `environment.d` file, a
+  drop-in) is not seen: give it through `vapor service install`.
+  Doctor compares only with a service of the same runtime directory,
+  because each directory keeps its sign-ins apart.
 - When the variable is set, the program is the store. The keychain or
   the Secret Service is not read and not written, and `vapord` writes
   no item for the CLI.

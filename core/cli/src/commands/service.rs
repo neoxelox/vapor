@@ -280,7 +280,9 @@ pub fn dispatch(
             } else {
                 probed
             };
-            let installed = installer.installed_environment()?;
+            // A definition that cannot be read (rewritten as a binary
+            // plist, say) names no store, and the status stays readable.
+            let installed = installer.installed_environment().ok();
             Ok(ServiceCommandOutcome::Status(ServiceStatusReport {
                 status,
                 label: constants::service::DAEMON_LABEL.to_string(),
@@ -289,8 +291,9 @@ pub fn dispatch(
                 health: manager.observe_daemon_health_for(probed, now)?,
                 supervisor_installed: false,
                 answers: None,
-                secret_store: (probed != ServiceStatus::NotInstalled)
-                    .then(|| secret_store_of_the_job(&installed)),
+                secret_store: installed
+                    .filter(|_| probed != ServiceStatus::NotInstalled)
+                    .map(|environment| secret_store_of_the_job(&environment)),
             }))
         }
         ServiceCommand::Check => Ok(ServiceCommandOutcome::Health(
@@ -533,7 +536,7 @@ pub fn build_native(
             .ok()
             .as_deref(),
         &installed,
-    )?;
+    );
     let installer = Arc::new(NativeServiceInstaller::for_current_user(descriptor)?);
     let settings: Arc<dyn AutoLaunchSettingStore> =
         Arc::new(JsonFileAutoLaunchSettingStore::new(config_path));
@@ -578,20 +581,67 @@ fn service_environment(vapor_directory: &std::path::Path) -> Vec<(String, String
 /// The environment of the daemon job: [`service_environment`], and
 /// `VAPOR_SECRETS_COMMAND` as [`secret_command_of_the_job`] decides from
 /// `this_command` (the variable of the command that installs) and the
-/// job that `installed` holds now.
+/// job that `installed` holds now. A command of this shell gets its
+/// program by its full path ([`with_the_program_found`]).
+///
+/// A definition that cannot be read (a plist that `defaults` rewrote as
+/// binary) has no command to keep. An install then writes a new one,
+/// as it did before the definition was read back, and no other service
+/// command fails over it.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn daemon_environment(
     vapor_directory: &std::path::Path,
     this_command: Option<&str>,
     installed: &dyn ServiceInstaller,
-) -> Result<Vec<(String, String)>, ServiceCommandError> {
+) -> Vec<(String, String)> {
     let mut environment = service_environment(vapor_directory);
-    if let Some(command) =
-        secret_command_of_the_job(this_command, &installed.installed_environment()?)
-    {
+    let this_command = this_command.map(|command| {
+        with_the_program_found(
+            command,
+            std::env::var_os("PATH").as_deref(),
+            &std::env::current_dir().unwrap_or_default(),
+        )
+    });
+    if let Some(command) = secret_command_of_the_job(
+        this_command.as_deref(),
+        &installed.installed_environment().unwrap_or_default(),
+    ) {
         environment.push((constants::env::VAPOR_SECRETS_COMMAND.to_string(), command));
     }
-    Ok(environment)
+    environment
+}
+
+/// `command` with its program as a full path. The service manager
+/// starts the daemon with a short PATH of its own (`/usr/bin:/bin` on
+/// macOS), where a program that this shell finds by its name (in
+/// `/opt/homebrew/bin`, in `~/.local/bin`) is not. A name is looked
+/// up on `path`, a relative path joins `directory`, and a program that
+/// is not found stays as it was. The arguments stay as they are.
+pub fn with_the_program_found(
+    command: &str,
+    path: Option<&std::ffi::OsStr>,
+    directory: &std::path::Path,
+) -> String {
+    let command = command.trim_start();
+    let (program, rest) = match command.find(char::is_whitespace) {
+        Some(end) => command.split_at(end),
+        None => (command, ""),
+    };
+    let as_written = std::path::Path::new(program);
+    let found = if program.is_empty() || as_written.is_absolute() {
+        None
+    } else if program.contains('/') {
+        Some(directory.join(as_written))
+    } else {
+        path.into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|folder| folder.join(program))
+            .find(|candidate| candidate.is_file())
+    };
+    match found {
+        Some(found) => format!("{}{rest}", found.display()),
+        None => command.to_string(),
+    }
 }
 
 /// The `VAPOR_SECRETS_COMMAND` that the daemon job carries after an
@@ -599,7 +649,8 @@ fn daemon_environment(
 /// when it sets an empty one, which takes the command out of the job;
 /// and when it sets none, the one that the installed job carries, so an
 /// install with no variable (the app at its start) never moves the
-/// daemon to another store.
+/// daemon of a job that exists to another store. After an uninstall
+/// there is no job to keep it from, and the uninstall says so.
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn secret_command_of_the_job(
     this_command: Option<&str>,
@@ -649,6 +700,29 @@ pub fn kept_secret_command_note(
             secret_store_of_the_job(job),
             constants::env::VAPOR_SECRETS_COMMAND
         )
+    })
+}
+
+/// The line that an uninstall prints when the job carried a secret
+/// command: a later install with no variable has none to keep.
+pub fn uninstalled_secret_command_note(job: &[(String, String)]) -> Option<String> {
+    installed_secret_command(job).map(|_| {
+        format!(
+            "the service kept its sign-ins in {}; an install with no {} gives the daemon the \
+             store of the OS",
+            secret_store_of_the_job(job),
+            constants::env::VAPOR_SECRETS_COMMAND
+        )
+    })
+}
+
+/// Whether the daemon job with `environment` serves the runtime
+/// directory `directory`. Each directory has a scope of its own in a
+/// store, so the store of a job of another directory says nothing of
+/// this one.
+pub fn job_serves(environment: &[(String, String)], directory: &std::path::Path) -> bool {
+    environment.iter().any(|(name, value)| {
+        name == constants::env::VAPOR_DIR && std::path::Path::new(value) == directory
     })
 }
 
@@ -1991,7 +2065,6 @@ mod tests {
         job.install_and_enable().expect("install");
         let carried = |this_command: Option<&str>, installed: &InMemoryServiceInstaller| {
             daemon_environment(directory, this_command, installed)
-                .expect("environment")
                 .into_iter()
                 .find(|(name, _)| name == "VAPOR_SECRETS_COMMAND")
                 .map(|(_, value)| value)
@@ -2005,6 +2078,55 @@ mod tests {
         );
         // With no job, nothing is kept.
         assert_eq!(carried(None, &fake_installer()), None);
+    }
+
+    /// A program that this shell finds by its name goes into the job by
+    /// its full path: the service manager starts the daemon with a
+    /// PATH of its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_job_gets_the_program_of_the_secret_command_by_its_full_path() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::write(bin.join("pass-vapor"), "#!/bin/sh\n").expect("program");
+        let path =
+            std::env::join_paths([std::path::Path::new("/nonexistent"), &bin]).expect("a PATH");
+        let found = |command: &str| with_the_program_found(command, Some(&path), temp.path());
+        assert_eq!(
+            found("pass-vapor --store team"),
+            format!("{} --store team", bin.join("pass-vapor").display())
+        );
+        assert_eq!(found("/opt/tools/keeper --x"), "/opt/tools/keeper --x");
+        assert_eq!(
+            found("bin/pass-vapor"),
+            temp.path().join("bin/pass-vapor").display().to_string()
+        );
+        // Not on the PATH: it stays as it was.
+        assert_eq!(found("no-such-keeper --x"), "no-such-keeper --x");
+    }
+
+    #[test]
+    fn an_uninstall_says_when_the_job_carried_a_secret_command() {
+        let job = vec![(
+            "VAPOR_SECRETS_COMMAND".to_string(),
+            "/opt/tools/pass-vapor --token-file /Users/sam/secret.txt".to_string(),
+        )];
+        let note = uninstalled_secret_command_note(&job).expect("a note");
+        assert!(note.contains("external command `pass-vapor`"), "{note}");
+        assert!(!note.contains("/Users/sam"), "{note}");
+        assert_eq!(uninstalled_secret_command_note(&[]), None);
+    }
+
+    #[test]
+    fn a_job_serves_the_runtime_directory_that_it_names() {
+        let job = vec![("VAPOR_DIR".to_string(), "/Users/sam/.vapor".to_string())];
+        assert!(job_serves(&job, std::path::Path::new("/Users/sam/.vapor")));
+        assert!(!job_serves(
+            &job,
+            std::path::Path::new("/Users/sam/code/vapor/.vapor")
+        ));
+        assert!(!job_serves(&[], std::path::Path::new("/Users/sam/.vapor")));
     }
 
     #[test]

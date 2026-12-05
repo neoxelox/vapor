@@ -147,6 +147,18 @@ a default, not a ban.
 
 Each decision is built as one change with its own pull request.
 
+D23 is built as the coordinator approved it on 2026-12-05. An install
+or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
+installed job, so the app at its start never moves the daemon to
+another store; an empty value takes it out; another value replaces it;
+the install writes the program by its full path. `vapor service
+status` names the store of the installed daemon (`secretStore`), and
+the `secret-store` row of `vapor doctor` warns when the shell and the
+service of the same runtime directory use different stores. Both show
+the program by its file name only. The `ServiceInstaller` trait reads
+the environment of an installed job back from its file
+(`installed_environment`).
+
 - D1: the answer to the root question clears the index rows and the
   queued intents of the profile in one write, before the scan that
   the answer starts. Where no question opens, because the folder at

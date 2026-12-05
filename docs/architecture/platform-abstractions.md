@@ -121,7 +121,11 @@ no longer answers. `installed_environment` reads the environment of the
 installed definition back from its file (the plist, the unit), with
 no call to the service manager: an install that sets no
 `VAPOR_SECRETS_COMMAND` keeps the one of the job, and `vapor doctor`
-compares it with the store of the shell.
+compares it with the store of the shell. An install of a definition
+that changed restarts the job on both systems, so a process that runs
+gets it: launchd by its boot-out and boot-in, systemd by `restart`. The
+unit doubles every `%` (and every `$` of the command line), so systemd
+reads a value as it was written and never as a specifier.
 
 The contract body, `core/platform/src/service/contract.rs`, is the one
 of this crate outside `cfg(test)`. The tests of the crate run it

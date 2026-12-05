@@ -1736,6 +1736,11 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         let supervisor = service_cmd::supervisor_installer().map_err(|e| e.to_string())?;
+        // What the job carries, read before an uninstall removes it.
+        let carried = matches!(command, ServiceCommand::Uninstall { .. })
+            .then(|| vapor_platform::ServiceInstaller::installed_environment(installer.as_ref()))
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let mut outcome = if matches!(command, ServiceCommand::Bootstrap | ServiceCommand::Install)
         {
             service_cmd::install_with_supervisor(
@@ -1774,6 +1779,9 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             _ => {}
         }
         // On stderr: stdout carries the answer a surface parses.
+        if let Some(note) = service_cmd::uninstalled_secret_command_note(&carried) {
+            eprintln!("vapor: {note}");
+        }
         if command == ServiceCommand::Install
             && let Some(note) = service_cmd::kept_secret_command_note(
                 std::env::var(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND)
