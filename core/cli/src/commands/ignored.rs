@@ -1,21 +1,32 @@
-//! `vapor ignored`: what the ignore rules keep out of sync on this
-//! device, each with the rule that does it.
+//! `vapor ignored`: what does not sync on this device, and why. An
+//! entry is out of sync by an ignore rule, or because it is a folder on
+//! another volume than its sync folder: a disk mounted inside it.
 //!
 //! The default rules name things that are safe to skip for most people
 //! (`node_modules/`, `build/`, `*.log`). A folder of the user's own can
 //! have one of those names, and then nothing under it syncs. This list
 //! is how the user finds out. The walk reads the local roots only, so
-//! it works with or without a running daemon.
+//! it works with or without a running daemon. A disk mounted inside a
+//! cloud folder is seen by the daemon only: the list names those that
+//! the daemon names in its status.
 
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
 use vapor_daemon::profiles::resolve_profiles;
+use vapor_daemon::volumes::VolumeBoundary;
+use vapor_ipc::StatusResponse;
 use vapor_shared::config::VaporConfig;
 
 /// The most entries one answer lists.
 pub const LIST_LIMIT: usize = 5_000;
+
+/// The cause of an entry that an ignore rule keeps out of sync.
+pub const CAUSE_RULE: &str = "rule";
+/// The cause of a folder on another volume than its sync folder.
+pub const CAUSE_OTHER_VOLUME: &str = "other-volume";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,8 +35,13 @@ pub struct IgnoredEntry {
     pub path: PathBuf,
     /// `file` or `folder`. A folder stands for everything under it.
     pub kind: &'static str,
-    /// The rule as it is written: `build/`, `*.log`.
-    pub rule: String,
+    /// Why the entry does not sync: [`CAUSE_RULE`] or
+    /// [`CAUSE_OTHER_VOLUME`].
+    pub cause: &'static str,
+    /// The rule as it is written (`build/`, `*.log`), for the cause
+    /// [`CAUSE_RULE`] only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -34,15 +50,52 @@ pub struct IgnoredReport {
     pub entries: Vec<IgnoredEntry>,
     /// True when the list stopped at its limit.
     pub truncated: bool,
+    /// Whether the daemon answered. With no answer, the folders on
+    /// another volume inside a cloud folder are not in the list.
+    pub daemon_answered: bool,
+    /// Per profile, when the daemon counts more folders on another
+    /// volume than the list names: the profile, the count of the
+    /// daemon, and how many the list names. The daemon log names each
+    /// one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_volume_not_listed: Vec<NotListed>,
 }
 
-/// The ignored entries of `profile`, or of every profile, up to
-/// `limit`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotListed {
+    pub profile_id: String,
+    pub counted: u64,
+    pub listed: u64,
+}
+
+/// The entries of `profile`, or of every profile, up to `limit`.
+/// `daemon` is the status of the running daemon, when it answered: the
+/// folders on another volume that it names are added.
 pub fn list_ignored(
     config: &VaporConfig,
     profile: Option<&str>,
     limit: usize,
+    daemon: Option<&StatusResponse>,
 ) -> Result<IgnoredReport, String> {
+    list_with(config, profile, limit, daemon, |root| {
+        let boundary = VolumeBoundary::new(root);
+        move |path: &Path, metadata: &Metadata| boundary.look().entry_is_outside(path, metadata)
+    })
+}
+
+/// [`list_ignored`], with the test of another volume made for each root
+/// by `outside_of`.
+fn list_with<F>(
+    config: &VaporConfig,
+    profile: Option<&str>,
+    limit: usize,
+    daemon: Option<&StatusResponse>,
+    outside_of: impl Fn(&Path) -> F,
+) -> Result<IgnoredReport, String>
+where
+    F: Fn(&Path, &Metadata) -> bool,
+{
     let profiles = resolve_profiles(config);
     if let Some(wanted) = profile
         && !profiles.iter().any(|candidate| candidate.id == wanted)
@@ -53,6 +106,8 @@ pub fn list_ignored(
     let mut report = IgnoredReport {
         entries: Vec::new(),
         truncated: false,
+        daemon_answered: daemon.is_some(),
+        other_volume_not_listed: Vec::new(),
     };
     for candidate in profiles
         .iter()
@@ -65,7 +120,55 @@ pub fn list_ignored(
             continue;
         }
         let filter = EventPathFilter::for_watch_root(root, &options);
-        collect(&filter, &candidate.id, root, limit, &mut report);
+        collect(
+            &filter,
+            &outside_of(root),
+            &candidate.id,
+            root,
+            limit,
+            &mut report,
+        );
+        let Some(status) =
+            daemon.and_then(|status| status.profiles.iter().find(|row| row.id == candidate.id))
+        else {
+            continue;
+        };
+        for folder in &status.other_volume_folders {
+            let path = PathBuf::from(folder);
+            let listed = report.entries.iter().any(|entry| {
+                entry.profile_id == candidate.id
+                    && entry.cause == CAUSE_OTHER_VOLUME
+                    && entry.path == path
+            });
+            if listed {
+                continue;
+            }
+            if report.entries.len() >= limit {
+                report.truncated = true;
+                break;
+            }
+            report.entries.push(IgnoredEntry {
+                profile_id: candidate.id.clone(),
+                path,
+                kind: "folder",
+                cause: CAUSE_OTHER_VOLUME,
+                rule: None,
+            });
+        }
+        let listed = report
+            .entries
+            .iter()
+            .filter(|entry| entry.profile_id == candidate.id && entry.cause == CAUSE_OTHER_VOLUME)
+            .count() as u64;
+        if let Some(counted) = status.other_volume_folder_count
+            && counted > listed
+        {
+            report.other_volume_not_listed.push(NotListed {
+                profile_id: candidate.id.clone(),
+                counted,
+                listed,
+            });
+        }
     }
     report.entries.sort_by(|a, b| {
         a.profile_id
@@ -77,6 +180,7 @@ pub fn list_ignored(
 
 fn collect(
     filter: &EventPathFilter,
+    outside: &impl Fn(&Path, &Metadata) -> bool,
     profile_id: &str,
     root: &Path,
     limit: usize,
@@ -91,47 +195,87 @@ fn collect(
             let path = entry.path();
             // A link counts as what it is, never as its target.
             let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if let Some(rule) = filter.ignored_by_rule(&path, is_folder) {
-                if report.entries.len() >= limit {
-                    report.truncated = true;
-                    return;
+            // The rules first, as the daemon judges an entry.
+            let (cause, rule) = if let Some(rule) = filter.ignored_by_rule(&path, is_folder) {
+                (CAUSE_RULE, Some(rule.to_string()))
+            } else if is_folder
+                && entry
+                    .metadata()
+                    .is_ok_and(|metadata| outside(&path, &metadata))
+            {
+                (CAUSE_OTHER_VOLUME, None)
+            } else {
+                if is_folder && !filter.should_ignore_kind(&path, true) {
+                    pending.push(path);
                 }
-                report.entries.push(IgnoredEntry {
-                    profile_id: profile_id.to_string(),
-                    path,
-                    kind: if is_folder { "folder" } else { "file" },
-                    rule: rule.to_string(),
-                });
-            } else if is_folder && !filter.should_ignore_kind(&path, true) {
-                pending.push(path);
+                continue;
+            };
+            if report.entries.len() >= limit {
+                report.truncated = true;
+                return;
             }
+            report.entries.push(IgnoredEntry {
+                profile_id: profile_id.to_string(),
+                path,
+                kind: if is_folder { "folder" } else { "file" },
+                cause,
+                rule,
+            });
         }
     }
 }
 
+/// What the list says when no daemon answers.
+pub const WITH_NO_DAEMON: &str = "Vapor does not run, so this list leaves out the folders on another disk inside a cloud folder.";
+
 pub fn render(report: &IgnoredReport) -> String {
-    if report.entries.is_empty() {
-        return "No file or folder on this device is ignored.".to_string();
-    }
     let mut lines: Vec<String> = report
         .entries
         .iter()
         .map(|entry| {
-            format!(
-                "{}{} [{}] rule: {}",
-                entry.path.display(),
-                if entry.kind == "folder" { "/" } else { "" },
-                entry.profile_id,
-                entry.rule
-            )
+            let folder = if entry.kind == "folder" { "/" } else { "" };
+            match &entry.rule {
+                Some(rule) => format!(
+                    "{}{folder} [{}] rule: {rule}",
+                    entry.path.display(),
+                    entry.profile_id
+                ),
+                None => format!(
+                    "{}{folder} [{}] on another disk",
+                    entry.path.display(),
+                    entry.profile_id
+                ),
+            }
         })
         .collect();
-    lines.push(format!(
-        "{}{} path(s) are not synced. A folder stands for everything under it. Change the rules \
-         in a .vaporignore file or with preIgnoreRules and postIgnoreRules.",
-        report.entries.len(),
-        if report.truncated { " or more" } else { "" }
-    ));
+    if report.entries.is_empty() {
+        lines.push("No file or folder on this device is ignored.".to_string());
+    } else {
+        lines.push(format!(
+            "{}{} path(s) are not synced. A folder stands for everything under it. Change the rules \
+             in a .vaporignore file or with preIgnoreRules and postIgnoreRules.",
+            report.entries.len(),
+            if report.truncated { " or more" } else { "" }
+        ));
+    }
+    if report
+        .entries
+        .iter()
+        .any(|entry| entry.cause == CAUSE_OTHER_VOLUME)
+    {
+        lines.push(
+            "A folder on another disk does not sync while the disk is mounted there.".to_string(),
+        );
+    }
+    for gap in &report.other_volume_not_listed {
+        lines.push(format!(
+            "[{}] Vapor counts {} folder(s) on another disk and this list names {}; the daemon log names each one.",
+            gap.profile_id, gap.counted, gap.listed
+        ));
+    }
+    if !report.daemon_answered {
+        lines.push(WITH_NO_DAEMON.to_string());
+    }
     lines.join("\n")
 }
 
@@ -148,74 +292,187 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_list_names_each_hidden_entry_and_its_rule_and_never_looks_inside_one() {
-        let temp = TempDir::new().expect("temp");
-        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
-        for file in [
-            "notes/plan.txt",
-            "notes/build",
-            "build/huge/a.o",
-            "build/huge/b.o",
-            "photos/trip.log",
-            ".vapor-tmp-upload",
-        ] {
+    fn seed(root: &Path, files: &[&str]) {
+        for file in files {
             let path = root.join(file);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
             std::fs::write(path, b"x").expect("seed");
         }
+    }
 
-        let report = list_ignored(&config(&root), None, LIST_LIMIT).expect("list");
-        let listed: Vec<(String, &str, &str)> = report
+    /// Each entry as its path under `root`, its kind, and its rule or
+    /// cause.
+    fn listed(report: &IgnoredReport, root: &Path) -> Vec<(String, &'static str, String)> {
+        report
             .entries
             .iter()
             .map(|entry| {
-                (
-                    entry
-                        .path
-                        .strip_prefix(&root)
-                        .expect("under the root")
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                    entry.kind,
-                    entry.rule.as_str(),
-                )
+                let path = entry.path.strip_prefix(root).map_or_else(
+                    |_| entry.path.display().to_string(),
+                    |relative| {
+                        relative
+                            .components()
+                            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    },
+                );
+                let why = entry
+                    .rule
+                    .clone()
+                    .unwrap_or_else(|| entry.cause.to_string());
+                (path, entry.kind, why)
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_list_names_each_hidden_entry_and_its_rule_and_never_looks_inside_one() {
+        let temp = TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        seed(
+            &root,
+            &[
+                "notes/plan.txt",
+                "notes/build",
+                "build/huge/a.o",
+                "build/huge/b.o",
+                "photos/trip.log",
+                ".vapor-tmp-upload",
+            ],
+        );
+
+        let report = list_ignored(&config(&root), None, LIST_LIMIT, None).expect("list");
         assert_eq!(
-            listed,
+            listed(&report, &root),
             vec![
                 // The folder, one time: not the files under it.
-                ("build".to_string(), "folder", "build/"),
-                ("photos/trip.log".to_string(), "file", "*.log"),
+                ("build".to_string(), "folder", "build/".to_string()),
+                ("photos/trip.log".to_string(), "file", "*.log".to_string()),
             ],
             "a file named build syncs, and Vapor's own files are not listed"
         );
         assert!(!report.truncated);
         assert!(render(&report).contains("2 path(s) are not synced"));
 
-        let short = list_ignored(&config(&root), None, 1).expect("list");
+        let short = list_ignored(&config(&root), None, 1, None).expect("list");
         assert_eq!(short.entries.len(), 1);
         assert!(short.truncated);
-        assert!(list_ignored(&config(&root), Some("other"), 10).is_err());
+        assert!(list_ignored(&config(&root), Some("other"), 10, None).is_err());
+    }
+
+    #[test]
+    fn a_folder_on_another_disk_is_listed_once_with_its_cause_and_what_is_not_seen_is_said() {
+        let temp = TempDir::new().expect("temp");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical");
+        seed(
+            &root,
+            &[
+                "disk/inside.log",
+                "disk/deep/file.txt",
+                "build/disk/a.o",
+                "photos/trip.jpg",
+            ],
+        );
+        let disk = root.join("disk");
+        // Every folder named `disk` is on another volume here.
+        let outside_of = |_: &Path| {
+            |path: &Path, _: &Metadata| path.file_name().is_some_and(|name| name == "disk")
+        };
+
+        // With no daemon: the folder of this device, and nothing under
+        // it; a folder that a rule hides stays the rule's.
+        let alone = list_with(&config(&root), None, LIST_LIMIT, None, outside_of).expect("list");
+        assert_eq!(
+            listed(&alone, &root),
+            vec![
+                ("build".to_string(), "folder", "build/".to_string()),
+                ("disk".to_string(), "folder", CAUSE_OTHER_VOLUME.to_string()),
+            ]
+        );
+        let text = render(&alone);
+        assert!(
+            text.contains(&format!("{}/ [default] on another disk", disk.display())),
+            "{text}"
+        );
+        assert!(text.contains(WITH_NO_DAEMON), "{text}");
+
+        // The daemon names the folder of this device, one on the cloud
+        // side, and counts four in all.
+        let cloud_disk = "/tmp/vapor-test-cloud/archive".to_string();
+        let status = StatusResponse {
+            profiles: vec![vapor_ipc::ProfileStatus {
+                id: "default".to_string(),
+                other_volume_folder_count: Some(4),
+                other_volume_folders: vec![cloud_disk.clone(), disk.display().to_string()],
+                ..vapor_ipc::ProfileStatus::default()
+            }],
+            ..StatusResponse::default()
+        };
+        let report =
+            list_with(&config(&root), None, LIST_LIMIT, Some(&status), outside_of).expect("list");
+        let mut both = listed(&report, &root);
+        both.sort();
+        let mut expected = vec![
+            ("build".to_string(), "folder", "build/".to_string()),
+            ("disk".to_string(), "folder", CAUSE_OTHER_VOLUME.to_string()),
+            (cloud_disk, "folder", CAUSE_OTHER_VOLUME.to_string()),
+        ];
+        expected.sort();
+        assert_eq!(both, expected, "the folder that both name is listed once");
+        assert_eq!(
+            report.other_volume_not_listed,
+            vec![NotListed {
+                profile_id: "default".to_string(),
+                counted: 4,
+                listed: 2,
+            }]
+        );
+        let text = render(&report);
+        assert!(!text.contains(WITH_NO_DAEMON), "{text}");
+        assert!(
+            text.contains(
+                "[default] Vapor counts 4 folder(s) on another disk and this list names 2"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
     fn the_json_shape_is_stable() {
         let report = IgnoredReport {
-            entries: vec![IgnoredEntry {
-                profile_id: "default".to_string(),
-                path: PathBuf::from("/r/build"),
-                kind: "folder",
-                rule: "build/".to_string(),
-            }],
+            entries: vec![
+                IgnoredEntry {
+                    profile_id: "default".to_string(),
+                    path: PathBuf::from("/r/build"),
+                    kind: "folder",
+                    cause: CAUSE_RULE,
+                    rule: Some("build/".to_string()),
+                },
+                IgnoredEntry {
+                    profile_id: "default".to_string(),
+                    path: PathBuf::from("/r/disk"),
+                    kind: "folder",
+                    cause: CAUSE_OTHER_VOLUME,
+                    rule: None,
+                },
+            ],
             truncated: false,
+            daemon_answered: true,
+            other_volume_not_listed: vec![NotListed {
+                profile_id: "default".to_string(),
+                counted: 12,
+                listed: 10,
+            }],
         };
         assert_eq!(
             serde_json::to_string(&report).expect("serialize"),
-            r#"{"entries":[{"profileId":"default","path":"/r/build","kind":"folder","rule":"build/"}],"truncated":false}"#
+            concat!(
+                r#"{"entries":[{"profileId":"default","path":"/r/build","kind":"folder","cause":"rule","rule":"build/"},"#,
+                r#"{"profileId":"default","path":"/r/disk","kind":"folder","cause":"other-volume"}],"#,
+                r#""truncated":false,"daemonAnswered":true,"#,
+                r#""otherVolumeNotListed":[{"profileId":"default","counted":12,"listed":10}]}"#
+            )
         );
     }
 }

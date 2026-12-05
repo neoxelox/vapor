@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
@@ -218,6 +218,21 @@ impl BoundedEventIntentMaps {
 
     pub fn pending_event_count(&self) -> usize {
         self.event_map.len()
+    }
+
+    /// How many files have changed for longer than `longer_than` at
+    /// `now` with no pause as long as their quiet window: their writer
+    /// is still at work, and they wait for it. A removal waits for no
+    /// writer.
+    pub fn files_written_for_longer_than(&self, now: SystemTime, longer_than: Duration) -> usize {
+        self.event_map
+            .values()
+            .filter(|record| record.last_event_kind != FsEventKind::Removed)
+            .filter(|record| {
+                now.duration_since(record.first_observed_at)
+                    .is_ok_and(|waited| waited > longer_than)
+            })
+            .count()
     }
 
     pub fn pending_intent_count(&self) -> usize {

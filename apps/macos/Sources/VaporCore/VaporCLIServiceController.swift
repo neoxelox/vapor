@@ -240,7 +240,10 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       runReason: runReason.isEmpty ? nil : runReason,
       reconcileState: response.reconcile?.state ?? "",
       reconcileDetail: response.reconcile?.detail ?? "",
-      signInRequired: response.signInRequired
+      signInRequired: response.signInRequired,
+      otherVolumeFolders: response.otherVolumeFolders,
+      filesStillWritten: (response.waitingForWriter?.local ?? 0)
+        + (response.waitingForWriter?.cloud ?? 0)
     )
   }
 
@@ -341,6 +344,13 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
       let id: String?
       let provider: String?
       let signInRequired: Bool?
+      let otherVolumeFolderCount: UInt64?
+      let otherVolumeFolders: [String]?
+    }
+
+    struct WriterWait: Decodable {
+      let local: UInt64?
+      let cloud: UInt64?
     }
 
     let run: StateReason
@@ -351,7 +361,18 @@ public final class VaporCLIServiceController: LaunchAgentControlling {
     let decisions: UInt64?
     let restartRequired: String?
     let reconcile: Reconcile?
+    let waitingForWriter: WriterWait?
     let profiles: [ProfileResponse]?
+
+    /// The folders on another disk across the profiles, in the order
+    /// of the profiles.
+    var otherVolumeFolders: OtherVolumeFolders {
+      let profiles = profiles ?? []
+      return OtherVolumeFolders(
+        count: profiles.reduce(0) { $0 + ($1.otherVolumeFolderCount ?? 0) },
+        named: profiles.flatMap { $0.otherVolumeFolders ?? [] }
+      )
+    }
 
     /// The profiles whose provider refused the sign-in.
     var signInRequired: [SignInRequest] {

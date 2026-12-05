@@ -134,9 +134,11 @@ enum Command {
         #[command(subcommand)]
         action: ProfilesAction,
     },
-    /// List the files and folders on this device that the ignore rules
-    /// keep out of sync, each with its rule. Works with or without a
-    /// running daemon.
+    /// List the files and folders that do not sync: those that the
+    /// ignore rules keep out, each with its rule, and the folders on
+    /// another disk inside a sync folder. Works with or without a
+    /// running daemon; a disk inside a cloud folder shows only while
+    /// the daemon runs.
     Ignored {
         /// Only this profile (default: every profile).
         #[arg(long, value_name = "ID")]
@@ -763,8 +765,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             if let Some(issue) = loaded.load_issue {
                 eprintln!("vapor: warning: {issue}");
             }
-            let report =
-                ignored::list_ignored(&loaded.config, profile.as_deref(), ignored::LIST_LIMIT)?;
+            // The daemon sees the disks inside a cloud folder; with no
+            // daemon the list says that it leaves them out.
+            let daemon = vapor_cli::commands::ipc::status().ok();
+            let report = ignored::list_ignored(
+                &loaded.config,
+                profile.as_deref(),
+                ignored::LIST_LIMIT,
+                daemon.as_ref(),
+            )?;
             if json {
                 println!(
                     "{}",

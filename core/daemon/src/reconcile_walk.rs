@@ -46,6 +46,7 @@ use crate::fs_events::SharedEventPathFilter;
 use crate::local_hash::{SetAsideFile, SetAsideVerdict};
 use crate::provider_jobs::{ProviderCall, ProviderCallMode};
 use crate::state_db::{DurableStateDb, StateDbError};
+use crate::volumes::DiskSide;
 
 #[derive(Debug)]
 pub enum WalkError {
@@ -65,7 +66,10 @@ pub struct WalkStats {
     pub intents_enqueued: usize,
     /// Strict-mirror removals scheduled by this walk.
     pub mirror_deletes: usize,
-    /// Strict-mirror overwrites scheduled by this walk.
+    /// Strict-mirror overwrites scheduled by this walk: the downloads
+    /// of `pull-only`, and the cloud entries that `push-only` moves back
+    /// to their name on this device. An upload of `push-only` counts
+    /// where it lands, in the executor.
     pub mirror_reverts: usize,
     /// Entries on this device that an ignore rule kept out of the walk:
     /// a file, or a folder with everything under it, counted one time.
@@ -172,7 +176,7 @@ pub struct ReconcileWalker {
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
     /// mounted inside the cloud folder). Each is a path of this device.
-    other_volume_dirs: Vec<PathBuf>,
+    other_volume_dirs: Vec<(PathBuf, DiskSide)>,
     /// Which entries are on the volume of the local root. An entry on
     /// another volume is left out in both directions, as an ignored
     /// name is.
@@ -358,7 +362,7 @@ impl ReconcileWalker {
     /// The folders this walk left for the reload of the ignore rules.
     /// The folders this walk left out so far because they are on
     /// another volume than the local root.
-    pub fn take_other_volume_dirs(&mut self) -> Vec<PathBuf> {
+    pub fn take_other_volume_dirs(&mut self) -> Vec<(PathBuf, DiskSide)> {
         std::mem::take(&mut self.other_volume_dirs)
     }
 
@@ -929,7 +933,7 @@ impl ReconcileWalker {
                 // folder holds, so nothing in it is compared: an empty
                 // answer would read as a folder that the cloud
                 // emptied.
-                self.other_volume_dirs.push(directory);
+                self.other_volume_dirs.push((directory, DiskSide::Cloud));
                 if !should_continue() {
                     break;
                 }
@@ -988,8 +992,8 @@ impl ReconcileWalker {
             // whose cloud folder is on a disk that is mounted inside
             // the cloud folder, is not compared, so its cloud folder
             // is not listed either.
-            if self.volumes.look().path_is_outside(&directory) {
-                self.other_volume_dirs.push(directory);
+            if let Some(side) = self.volumes.look().side_of_the_disk(&directory) {
+                self.other_volume_dirs.push((directory, side));
                 continue;
             }
             let remote_dir = if directory == self.scope_root {
@@ -1051,11 +1055,11 @@ impl ReconcileWalker {
             std::collections::BTreeSet::new();
 
         let volumes = self.volumes.look();
-        if volumes.path_is_outside(directory) {
+        if let Some(side) = volumes.side_of_the_disk(directory) {
             // The folder itself is on a disk mounted inside the root (a
             // walk that an event or a cloud change asked for there).
             // Nothing in it syncs, so nothing in it is compared.
-            self.other_volume_dirs.push(directory.to_path_buf());
+            self.other_volume_dirs.push((directory.to_path_buf(), side));
             return Ok(());
         }
         // The names that the provider left out of the cloud listing: a
@@ -1069,7 +1073,8 @@ impl ReconcileWalker {
             .map(|name| as_this_folder_reads(name))
             .collect();
         for name in &left_out_in_the_cloud {
-            self.other_volume_dirs.push(directory.join(name));
+            self.other_volume_dirs
+                .push((directory.join(name), DiskSide::Cloud));
             left_out.insert(name.clone());
         }
         // An entry of this device is under such a name by the rule of
@@ -1206,7 +1211,8 @@ impl ReconcileWalker {
                     // synced through it would read as deleted here. So
                     // it is left out, with the cloud entry of its name.
                     if volumes.entry_is_outside(&entry.path(), &metadata) {
-                        self.other_volume_dirs.push(entry.path());
+                        self.other_volume_dirs
+                            .push((entry.path(), DiskSide::ThisDevice));
                         on_another_volume.insert(as_this_folder_reads(&name));
                         hidden.insert(name);
                         continue;
@@ -1396,7 +1402,6 @@ impl ReconcileWalker {
                                 }
                                 SyncMode::PushOnly => {
                                     batch.push((local_path, PendingIntentKind::Upload, now));
-                                    self.stats.mirror_reverts += 1;
                                 }
                             }
                         }
@@ -2351,7 +2356,10 @@ mod tests {
             .expect("walk step");
         assert!(done);
         assert_eq!(walker.stats().directories_compared, 0);
-        assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
+        assert_eq!(
+            walker.take_other_volume_dirs(),
+            vec![(inside, DiskSide::ThisDevice)]
+        );
         assert_eq!(fixture.queued_kinds(), vec![]);
     }
 
@@ -2471,7 +2479,9 @@ mod tests {
             ]
         );
         assert_eq!(stats.mirror_deletes, 1);
-        assert_eq!(stats.mirror_reverts, 1);
+        // The upload counts its revert when it lands, and only when it
+        // replaces other bytes.
+        assert_eq!(stats.mirror_reverts, 0);
     }
 
     #[test]
@@ -3961,8 +3971,8 @@ mod tests {
         assert!(done);
         assert_eq!(
             walker.take_other_volume_dirs(),
-            vec![fixture.local_root.join("docs")],
-            "the runtime names the folder, as it names one on a local disk"
+            vec![(fixture.local_root.join("docs"), DiskSide::Cloud)],
+            "the disk is in the cloud folder, not on this device"
         );
 
         // A walk that starts under the folder asks the cloud nothing.
@@ -3982,7 +3992,10 @@ mod tests {
             .expect("walk step");
         assert!(done);
         assert_eq!(walker.stats().directories_compared, 0);
-        assert_eq!(walker.take_other_volume_dirs(), vec![inside]);
+        assert_eq!(
+            walker.take_other_volume_dirs(),
+            vec![(inside, DiskSide::Cloud)]
+        );
         assert_eq!(fixture.queued_kinds(), vec![]);
     }
 
@@ -4120,7 +4133,7 @@ mod tests {
             assert_eq!(fixture.queued_kinds(), vec![], "{mode:?}");
             assert_eq!(
                 walker.take_other_volume_dirs(),
-                vec![fixture.local_root.join("docs")],
+                vec![(fixture.local_root.join("docs"), DiskSide::Cloud)],
                 "{mode:?}"
             );
             assert!(
@@ -4176,15 +4189,16 @@ mod tests {
         );
 
         // The mirror modes compare the pair too, each in its direction.
-        for (mode, kind) in [
-            (SyncMode::PushOnly, PendingIntentKind::Upload),
-            (SyncMode::PullOnly, PendingIntentKind::Download),
+        // An upload counts its revert when it lands.
+        for (mode, kind, reverts) in [
+            (SyncMode::PushOnly, PendingIntentKind::Upload, 0),
+            (SyncMode::PullOnly, PendingIntentKind::Download, 1),
         ] {
             let mut fixture = Fixture::new();
             let path = seed_a_row_with_no_local_time(&mut fixture, ts(0));
             let stats = fixture.run_walk(mode);
             assert_eq!(fixture.queued_kinds(), vec![(path, kind)], "{mode:?}");
-            assert_eq!(stats.mirror_reverts, 1, "{mode:?}");
+            assert_eq!(stats.mirror_reverts, reverts, "{mode:?}");
         }
     }
 
@@ -4293,6 +4307,7 @@ mod tests {
             fixture.queued_kinds(),
             vec![(path, PendingIntentKind::Upload)]
         );
-        assert_eq!(stats.mirror_reverts, 1);
+        // The upload counts its revert when it lands.
+        assert_eq!(stats.mirror_reverts, 0);
     }
 }

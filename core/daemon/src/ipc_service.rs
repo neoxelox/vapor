@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use vapor_ipc::{
     AckResponse, DiagnosticsResponse, MirrorCounts, ProfileStatus, ReconcileStatus,
     ResourcesStatus, Service, StateReason, StatusResponse, TimelineEntry, TimelineResponse,
-    WorkItem, daemon_supported_versions,
+    WorkItem, WriterWait, daemon_supported_versions,
 };
 use vapor_shared::ThrottleState;
 use vapor_shared::constants;
@@ -41,6 +41,7 @@ pub struct DaemonStatusSnapshot {
     pub suppressed_echoes: u64,
     pub reconcile: ReconcileStatus,
     pub mirror: MirrorCounts,
+    pub waiting_for_writer: WriterWait,
     pub dropped_events: u64,
     pub profiles: Vec<ProfileStatus>,
     pub work_items: Vec<WorkItem>,
@@ -70,6 +71,7 @@ impl Default for DaemonStatusSnapshot {
                 detail: String::new(),
             },
             mirror: MirrorCounts::default(),
+            waiting_for_writer: WriterWait::default(),
             dropped_events: 0,
             profiles: Vec::new(),
             work_items: Vec::new(),
@@ -243,6 +245,7 @@ impl Service for DaemonIpcService {
             blocked_files: snapshot.blocked_files,
             decisions: snapshot.decisions,
             mirror: snapshot.mirror,
+            waiting_for_writer: snapshot.waiting_for_writer,
             restart_required: snapshot.restart_required,
             resources: snapshot.resources,
             profiles: snapshot.profiles,

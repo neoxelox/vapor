@@ -255,6 +255,20 @@ pub struct MirrorCounts {
     pub deletes: u64,
 }
 
+/// Files that change with no pause long enough for Vapor to take them:
+/// each has waited longer than the longest quiet window for its writer
+/// to stop. `local` counts the files of this device, which wait in the
+/// debounce; `cloud` the files of the cloud folder, which wait in the
+/// changes feed of the provider. Neither has a queue row.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriterWait {
+    #[serde(default)]
+    pub local: u64,
+    #[serde(default)]
+    pub cloud: u64,
+}
+
 /// `Status` method response: the daemon as a whole, then one row per
 /// profile. The daemon-wide run state is the most severe profile's.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -295,6 +309,9 @@ pub struct StatusResponse {
     pub decisions: u64,
     #[serde(default)]
     pub mirror: MirrorCounts,
+    /// Files that wait for their writer, across profiles.
+    #[serde(default)]
+    pub waiting_for_writer: WriterWait,
     /// Set when a restart-required key of `vapor.json` changed under the
     /// running daemon; names the keys and the command to run.
     #[serde(default)]
@@ -371,6 +388,23 @@ pub struct ProfileStatus {
     /// has finished. `vapor ignored` lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_paths: Option<u64>,
+    /// How many folders the scans left out because they are on another
+    /// volume than their sync folder: a disk mounted inside the local
+    /// folder, or inside a cloud folder on a disk. A folder stands for
+    /// everything under it. Absent until a whole-scope scan has
+    /// finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_volume_folder_count: Option<u64>,
+    /// The first of those folders by path, at most
+    /// `constants::state::STATUS_OTHER_VOLUME_FOLDERS_MAX`, so that the
+    /// status stays small: the count above is the whole number. A
+    /// folder of this device is named by its path here, a folder of the
+    /// cloud side by its path under the cloud folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_volume_folders: Vec<String>,
+    /// Files of this profile that wait for their writer.
+    #[serde(default)]
+    pub waiting_for_writer: WriterWait,
 }
 
 /// A resource ceiling and how much of it is in use.

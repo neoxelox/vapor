@@ -350,6 +350,43 @@ func daemonStatusListsTheProfilesWaitingOnASignIn() throws {
 }
 
 @Test
+func daemonStatusDecodesWhatDoesNotSyncAndWhy() throws {
+  // Mirrors `the_json_shape_of_what_a_profile_does_not_sync_is_stable`
+  // in core/cli/src/commands/ipc.rs.
+  let runner = ScriptedCLIRunner(
+    standardOutput: """
+      {
+        "provider": "filesystem",
+        "run": {"state": "running"},
+        "throttle": {"state": "idle"},
+        "waitingForWriter": {"local": 1, "cloud": 2},
+        "profiles": [
+          {"id": "default", "otherVolumeFolderCount": 12, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
+           "waitingForWriter": {"local": 1, "cloud": 2}},
+          {"id": "work", "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Work/Disk"]},
+          {"id": "new"}
+        ]
+      }
+      """)
+  let controller = VaporCLIServiceController(runner: runner)
+
+  let snapshot = try controller.daemonStatus()
+
+  #expect(snapshot.filesStillWritten == 3)
+  #expect(
+    snapshot.otherVolumeFolders
+      == OtherVolumeFolders(
+        count: 13, named: ["/Users/sam/Vapor/Backup", "/Users/sam/Work/Disk"]))
+
+  // A daemon before its first scan says nothing about either.
+  runner.standardOutput =
+    #"{"provider":"filesystem","run":{"state":"running"},"throttle":{"state":"idle"}}"#
+  let before = try controller.daemonStatus()
+  #expect(before.filesStillWritten == 0)
+  #expect(before.otherVolumeFolders == .none)
+}
+
+@Test
 func signInRunsTheBrowserLoginWithTheLongerBound() throws {
   let runner = ScriptedCLIRunner(
     standardOutput: "Signed profile work in to gdrive.")

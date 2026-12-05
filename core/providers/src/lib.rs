@@ -604,6 +604,23 @@ pub trait Provider: Send + Sync {
         LeftOutUnder::Nothing
     }
 
+    /// How many files of the cloud root wait for their writer at this
+    /// moment: each changed, and its feed holds it back until it stays
+    /// the same, for longer than
+    /// `constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS`. `vapor status`
+    /// reports the count: such a file has no queue row, and one that
+    /// never stays the same never comes down.
+    ///
+    /// The engine calls this on its tick thread: memory only, no
+    /// request, no read of a file or a folder, and no lock that such a
+    /// read is made under. The count can be as old as the last poll.
+    ///
+    /// The default is for a backend whose feed reports only a version
+    /// that its writer finished.
+    fn files_waiting_for_writer(&self) -> usize {
+        0
+    }
+
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
 

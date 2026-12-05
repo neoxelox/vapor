@@ -208,6 +208,37 @@ pub fn render_status(status: &StatusResponse) -> String {
             rendered.push_str("\n  (vapor diagnostics lists the rest)");
         }
     }
+    let writing = &status.waiting_for_writer;
+    if writing.local > 0 || writing.cloud > 0 {
+        rendered.push_str(&format!(
+            "\nStill being written: {} file(s) on this device, {} in the cloud; each one syncs when its writes pause",
+            writing.local, writing.cloud
+        ));
+    }
+    let other_disks: u64 = status
+        .profiles
+        .iter()
+        .filter_map(|profile| profile.other_volume_folder_count)
+        .sum();
+    if other_disks > 0 {
+        rendered.push_str(&format!(
+            "\nOn another disk: {other_disks} folder(s) inside a sync folder do not sync"
+        ));
+        let named: Vec<&String> = status
+            .profiles
+            .iter()
+            .flat_map(|profile| &profile.other_volume_folders)
+            .collect();
+        for folder in &named {
+            rendered.push_str(&format!("\n  {folder}"));
+        }
+        if other_disks as usize > named.len() {
+            rendered.push_str(&format!(
+                "\n  and {} more",
+                other_disks as usize - named.len()
+            ));
+        }
+    }
     if status.mirror.reverts > 0 || status.mirror.deletes > 0 {
         rendered.push_str(&format!(
             "\nStrict mirror: {} reverts, {} deletes",
@@ -654,6 +685,10 @@ mod tests {
     "reverts": 0,
     "deletes": 0
   },
+  "waitingForWriter": {
+    "local": 0,
+    "cloud": 0
+  },
   "restartRequired": null,
   "resources": {
     "cpu": {
@@ -767,9 +802,79 @@ mod tests {
     "deletes": 0
   },
   "suspended": false,
-  "signInRequired": true
+  "signInRequired": true,
+  "waitingForWriter": {
+    "local": 0,
+    "cloud": 0
+  }
 }"#
         );
+    }
+
+    #[test]
+    fn the_json_shape_of_what_a_profile_does_not_sync_is_stable() {
+        let profile = vapor_ipc::ProfileStatus {
+            id: "default".to_string(),
+            ignored_paths: Some(214),
+            other_volume_folder_count: Some(12),
+            other_volume_folders: vec!["/Users/sam/Vapor/Backup".to_string()],
+            waiting_for_writer: vapor_ipc::WriterWait { local: 1, cloud: 2 },
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let value = serde_json::to_value(&profile).expect("json");
+        assert_eq!(value["ignoredPaths"], 214);
+        assert_eq!(value["otherVolumeFolderCount"], 12);
+        assert_eq!(
+            value["otherVolumeFolders"],
+            serde_json::json!(["/Users/sam/Vapor/Backup"])
+        );
+        assert_eq!(
+            value["waitingForWriter"],
+            serde_json::json!({ "local": 1, "cloud": 2 })
+        );
+        // Before the first scan the profile says nothing about either.
+        let before = serde_json::to_value(vapor_ipc::ProfileStatus::default()).expect("json");
+        assert!(before.get("otherVolumeFolderCount").is_none());
+        assert!(before.get("otherVolumeFolders").is_none());
+    }
+
+    #[test]
+    fn status_names_the_files_still_written_and_the_folders_on_another_disk() {
+        let status = StatusResponse {
+            schema_version: 5,
+            waiting_for_writer: vapor_ipc::WriterWait { local: 1, cloud: 2 },
+            profiles: vec![
+                vapor_ipc::ProfileStatus {
+                    id: "default".to_string(),
+                    other_volume_folder_count: Some(2),
+                    other_volume_folders: vec!["/Users/sam/Vapor/Backup".to_string()],
+                    ..vapor_ipc::ProfileStatus::default()
+                },
+                vapor_ipc::ProfileStatus {
+                    id: "work".to_string(),
+                    other_volume_folder_count: Some(0),
+                    ..vapor_ipc::ProfileStatus::default()
+                },
+            ],
+            ..StatusResponse::default()
+        };
+        let rendered = render_status(&status);
+        assert!(
+            rendered.contains(
+                "Still being written: 1 file(s) on this device, 2 in the cloud; each one syncs when its writes pause"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "On another disk: 2 folder(s) inside a sync folder do not sync\n  /Users/sam/Vapor/Backup\n  and 1 more"
+            ),
+            "{rendered}"
+        );
+
+        let quiet = render_status(&StatusResponse::default());
+        assert!(!quiet.contains("Still being written"), "{quiet}");
+        assert!(!quiet.contains("On another disk"), "{quiet}");
     }
 
     #[test]

@@ -122,6 +122,16 @@ pub struct VolumeLook<'a> {
     root_volume: Option<VolumeId>,
 }
 
+/// The side on which a disk keeps a path out of sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskSide {
+    /// A disk mounted inside the local root.
+    ThisDevice,
+    /// A disk mounted inside the cloud folder, at the place of the
+    /// path there: the provider leaves that place out.
+    Cloud,
+}
+
 impl VolumeLook<'_> {
     /// Whether the entry at `path`, whose metadata is in hand, is on
     /// another volume than the root. Costs no call to the OS.
@@ -144,9 +154,19 @@ impl VolumeLook<'_> {
     /// definition, also when the root is a link to a folder on another
     /// volume.
     pub fn path_is_outside(&self, path: &Path) -> bool {
-        self.pretended(path)
-            || self.is_on_another_volume(path)
-            || self.place_in_the_cloud_is_left_out(path)
+        self.side_of_the_disk(path).is_some()
+    }
+
+    /// The side whose disk keeps `path` out of sync, as
+    /// [`Self::path_is_outside`] judges it: this device first.
+    pub fn side_of_the_disk(&self, path: &Path) -> Option<DiskSide> {
+        if self.pretended(path) || self.is_on_another_volume(path) {
+            Some(DiskSide::ThisDevice)
+        } else if self.place_in_the_cloud_is_left_out(path) {
+            Some(DiskSide::Cloud)
+        } else {
+            None
+        }
     }
 
     fn is_on_another_volume(&self, path: &Path) -> bool {

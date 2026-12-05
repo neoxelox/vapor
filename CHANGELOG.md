@@ -36,6 +36,7 @@ in its pull request and in the documents under `docs/`.
 - The daemon runs on Linux: inotify, a systemd user unit, the freedesktop trash, and the Secret Service or an external secrets command.
 - On macOS, sign-in tokens live in the login keychain, and the throttle reads the real device: CPU, power, thermal state, Low Power Mode, memory, keyboard and pointer.
 - On macOS, `VAPOR_SECRETS_COMMAND` names a program that keeps the sign-ins in place of the login keychain, as on Linux, and `vapor service install` gives it to the installed daemon. `vapor doctor` and the daemon log name the store in use. The e2e suite also runs against Google Drive (`./scripts/e2e.sh --provider gdrive`).
+- `vapor status` and the Mac app say what waits and why: a file still being written, on either side, and a folder on another disk, which `vapor ignored` lists too (breaking: each entry of `vapor ignored --json` has a `cause`, and a `rule` only for the cause `rule`). A held throttle state gives its own reason, a profile whose local folder moved drops the failures of the old path, and a `push-only` revert counts only when an upload replaced other bytes.
 
 ### Changed
 

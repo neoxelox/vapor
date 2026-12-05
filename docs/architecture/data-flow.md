@@ -1414,10 +1414,14 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   profile is at another path than the adopted one, every row and
   every queued intent names a path of the folder before: such an
   intent can never run, because every path of a profile is inside its
-  local root. So the queue goes with the index, and with it each open
+  local root. So the queue goes with the index, and with it the
+  failed intents, which would keep the profile in `error` for paths it
+  no longer has, each open
   question about one path, and each answer about one path that was not
   applied yet: both are recorded as withdrawn, and a withdrawn
   question never holds back the same question about that path later.
+  A file of the new folder that fails still is found again by the scan
+  that follows, and fails again on its own path.
   That happens at the answer (`reattach`,
   `recreate`), in the same write. A path that is set back before the
   answer loses nothing: the profile is composed again on its adopted
@@ -1484,3 +1488,5 @@ Two enabled profiles may have the same local root: each sends it to its own clou
 - App queries daemon over IPC for status, queue depths, reasons (see `docs/architecture/ipc-contracts.md`).
 - App issues controls: pause/resume and reconcile (the app's Sync now) over IPC; settings go through `vapor.json`, which the daemon reloads.
 - Diagnostics expose throttle cause, retry state, conflict outcomes, current effective resource ceilings, measured utilization, and the active idle-boost state with a human-readable reason.
+- The throttle reason belongs to the state that the status shows. A relaxation inside the minimum time of a state keeps that state (§User resource budgets). While it holds, the reason is the one for which the state was entered or last kept, in the past tense, with a note that the state is held for a few more seconds. The reason of the state that comes next shows when that state does. A change of the cause, or of whether the state is held, publishes the status again at once.
+- The status says what does not sync for now, and why, besides what the queue holds. It counts the folders on another volume than their sync folder (§Directory and symlink semantics), on this device and in a cloud folder on a disk, and names the first ten: a folder of this device by its path here, a folder of the cloud side by its path in the cloud folder, never by the path that it would have on this device. A whole-scope scan counts them again; a scan of one folder counts again what is at or under that folder, so a disk that left it leaves the count. It also counts the files that wait for their writer: a file whose writes never pause as long as its quiet window, on this device in the debounce, in the cloud folder in the changes feed of the provider. Such a file has no queue row. It counts once it has waited longer than the longest quiet window (`MAX_DEBOUNCE_WINDOW_MILLIS`, 8 seconds), so a file that is written for a moment never counts. Both counts are read from memory on the tick thread: the debounce map, and a count that the feed stores at the end of each poll (`Provider::files_waiting_for_writer`), which is as old as that poll. `vapor ignored` lists every folder on another volume of this device with its own walk, and the folders of the cloud side that the daemon names.

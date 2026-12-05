@@ -102,6 +102,9 @@ pub struct StagedExecutorReport {
     /// Strict-mirror local removals performed this advance (pull-only
     /// restore path found no remote counterpart).
     pub mirror_deletes: usize,
+    /// `push-only` uploads that landed this advance over what the cloud
+    /// held and this device did not last sync.
+    pub mirror_reverts: usize,
     /// The files this advance kept both versions of: one path for each
     /// conflict copy it created.
     pub conflict_paths: Vec<PathBuf>,
@@ -440,6 +443,12 @@ struct TransferPlan {
     /// probe saw it. An upload that sends no bytes records its time and
     /// its tag, so the quick check of the next look passes.
     seen_object: Option<SeenObject>,
+    /// A `push-only` upload that puts the file of this device over what
+    /// the cloud holds and this device did not last sync: an object
+    /// that another writer changed or removed, or an object with other
+    /// bytes that the index has no row for. The upload counts one
+    /// mirror revert when it lands; one that sends nothing counts none.
+    reverts_the_cloud: bool,
 }
 
 /// A cloud object as a probe of the planner saw it.
@@ -2033,6 +2042,9 @@ impl StagedExecutor {
                         now,
                     );
                     record_remote_id(state_db, &plan.local_path, outcome.remote_id.as_deref());
+                    if plan.reverts_the_cloud {
+                        report.mirror_reverts += 1;
+                    }
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
@@ -4061,6 +4073,7 @@ fn plan_intent(
                 remote_op_id: None,
                 remote_size: None,
                 seen_object: None,
+                reverts_the_cloud: false,
             };
             // Best-effort: probe the remote object's op-id so the sync
             // index records the writer's id, not this device's download
@@ -4196,6 +4209,7 @@ fn plan_delete(
         remote_op_id: None,
         remote_size: None,
         seen_object: None,
+        reverts_the_cloud: false,
     };
     // Every mode probes first: the stat tells a directory (which
     // expands into per-entry deletes, since no provider deletes a tree
@@ -4708,6 +4722,7 @@ fn plan_upload(
         remote_op_id: None,
         remote_size: None,
         seen_object: None,
+        reverts_the_cloud: false,
     };
     let mirror = match env.sync_mode {
         vapor_shared::SyncMode::TwoWay => false,
@@ -4775,6 +4790,8 @@ fn continue_plan_mirror_upload(
     match stat {
         Ok(None) => {
             plan.precondition = RemotePrecondition::Absent;
+            // The cloud removed a file that this device synced.
+            plan.reverts_the_cloud = index.is_some();
             PlanOutcome::Upload(plan)
         }
         Ok(Some(remote_entry))
@@ -4809,21 +4826,32 @@ fn continue_plan_mirror_upload(
             // with no tag is the one of a row that recorded none when
             // its size and its time agree: the probe read no hash of
             // it, and the mirror sends when they do not agree.
-            let described_by_the_row = index
-                .as_ref()
-                .filter(|row| {
-                    remote_entry.op_id.as_deref().unwrap_or("") == row.last_op_id
-                        && row.matches_remote(remote_entry.size_bytes, remote_entry.modified_at)
-                })
-                .and_then(|row| known_hash(&row.content_hash).map(str::to_string));
+            let the_row = index.as_ref().filter(|row| {
+                remote_entry.op_id.as_deref().unwrap_or("") == row.last_op_id
+                    && row.matches_remote(remote_entry.size_bytes, remote_entry.modified_at)
+            });
+            let read_hash = remote_entry
+                .content_hash
+                .clone()
+                .or_else(|| probe.content_hash_ok());
+            // What the upload replaces, when it sends: with a row, an
+            // object that is not the one the row recorded, unless its
+            // bytes are; with none, an object whose bytes are known,
+            // since the gate sends nothing over the same bytes.
+            plan.reverts_the_cloud = match &index {
+                Some(row) => {
+                    the_row.is_none()
+                        && (read_hash.is_none()
+                            || read_hash.as_deref() != known_hash(&row.content_hash))
+                }
+                None => read_hash.is_some(),
+            };
             plan.seen_object = Some(SeenObject {
                 modified_at: remote_entry.modified_at,
                 op_id: remote_entry.op_id.clone(),
-                content_hash: remote_entry
-                    .content_hash
-                    .clone()
-                    .or_else(|| probe.content_hash_ok())
-                    .or(described_by_the_row),
+                content_hash: read_hash.or_else(|| {
+                    the_row.and_then(|row| known_hash(&row.content_hash).map(str::to_string))
+                }),
             });
             PlanOutcome::Upload(plan)
         }
@@ -7513,6 +7541,7 @@ mod tests {
                 total.retried += report.retried;
                 total.failed += report.failed;
                 total.mirror_deletes += report.mirror_deletes;
+                total.mirror_reverts += report.mirror_reverts;
                 total.cloud_root_suspect |= report.cloud_root_suspect;
                 if self.executor.snapshot().active_total == 0 {
                     break;
@@ -10246,6 +10275,7 @@ mod tests {
             remote_op_id: None,
             remote_size: None,
             seen_object: None,
+            reverts_the_cloud: false,
         };
         let mut env = ExecutionEnv {
             local_root: Some(&fixture.local_root),
@@ -10622,7 +10652,11 @@ mod tests {
     }
 
     /// Runs one intent of `kind` for `path` to its end.
-    fn run_intent(fixture: &mut Fixture, path: &Path, kind: PendingIntentKind) {
+    fn run_intent(
+        fixture: &mut Fixture,
+        path: &Path,
+        kind: PendingIntentKind,
+    ) -> StagedExecutorReport {
         let intent = fixture.enqueue_and_lease(path, kind);
         assert_eq!(
             fixture
@@ -10633,6 +10667,7 @@ mod tests {
         let report = fixture.run_to_quiescence(16);
         assert_eq!(report.completed, 1);
         assert_eq!(report.failed, 0);
+        report
     }
 
     fn indexed_hash(fixture: &Fixture, path: &Path) -> String {
@@ -12311,6 +12346,55 @@ mod tests {
                 if hashes_in_stat { 0 } else { 2 },
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn a_mirror_counts_a_revert_only_for_an_upload_that_replaced_what_the_cloud_held() {
+        for hashes_in_stat in [false, true] {
+            let (mut fixture, noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some("otherdev-p00000000-op7-a0-t1"));
+            fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+            noted
+                .hashes_in_stat
+                .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+            let object = fixture.cloud_root.join("doc.txt");
+            let case = format!("hashes in the stat: {hashes_in_stat}");
+            let reverts = |fixture: &mut Fixture, path: &Path| {
+                run_intent(fixture, path, PendingIntentKind::Upload).mirror_reverts
+            };
+
+            // The cloud holds the same bytes: nothing goes up.
+            assert_eq!(reverts(&mut fixture, &local), 0, "{case}");
+            assert_eq!(noted.uploads(), 0, "{case}");
+
+            // An edit of this device replaces what it last synced.
+            std::fs::write(&local, b"a later edit").expect("edit");
+            assert_eq!(reverts(&mut fixture, &local), 0, "{case}");
+
+            // Another writer changes the object in place.
+            std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+            assert_eq!(reverts(&mut fixture, &local), 1, "{case}");
+
+            // The cloud removes the object.
+            std::fs::remove_file(&object).expect("their removal");
+            assert_eq!(reverts(&mut fixture, &local), 1, "{case}");
+
+            // No row, and the cloud holds other bytes.
+            fixture
+                .state_db
+                .remove_sync_index(&local)
+                .expect("forget the row");
+            std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+            assert_eq!(reverts(&mut fixture, &local), 1, "{case}");
+
+            // A new file of this device: no row, and no object.
+            let new = fixture.local_root.join("new.txt");
+            std::fs::write(&new, b"new").expect("a new file");
+            assert_eq!(reverts(&mut fixture, &new), 0, "{case}");
+
+            assert_eq!(noted.uploads(), 5, "{case}");
+            assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
         }
     }
 

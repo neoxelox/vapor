@@ -143,6 +143,7 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   ],
   "decisions": 1,
   "mirror": { "reverts": 0, "deletes": 0 },
+  "waitingForWriter": { "local": 1, "cloud": 0 },
   "restartRequired": null,
   "resources": {
     "cpu": { "limitPercent": 15, "usedPercent": 2 },
@@ -157,7 +158,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "reconcile": { "state": "idle", "detail": "" },
       "queued": 0, "failed": 0, "blocked": 1, "decisions": 1,
       "mirror": { "reverts": 0, "deletes": 0 },
-      "suspended": false, "signInRequired": false, "ignoredPaths": 214
+      "suspended": false, "signInRequired": false, "ignoredPaths": 214,
+      "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
+      "waitingForWriter": { "local": 1, "cloud": 0 }
     }
   ]
 }
@@ -174,6 +177,12 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   profile's `run.reason` says what is watched, what blocks sync, or which
   decision it waits on; the throttle reason is separate and never
   overwrites it.
+- `throttle.reason` always belongs to `throttle.state`. A state that
+  the daemon holds for its minimum time after its cause ended gives the
+  reason for which it was entered, in the past tense, and adds that it
+  is held for a few more seconds ("user activity was active; held for a
+  few more seconds"). It never gives the reason of the state that comes
+  next.
 - `decisions` counts open decisions, conflicts included
   (`conflict-resolution.md`). A question can offer no option: a
   `root-missing` question for the side that a one-way mode copies from
@@ -206,6 +215,29 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 - `ignoredPaths` is the number of local paths the ignore rules kept out
   of the last whole-scope scan, absent before the first scan.
   `vapor ignored` lists them.
+- `otherVolumeFolderCount` counts the folders that the scans left out
+  because they are on another volume than their sync folder: a disk
+  mounted inside the local folder, or inside a cloud folder that is a
+  folder on this device. A folder stands for everything under it. A
+  whole-scope scan counts them again, a scan of one folder adds what
+  it finds, and the count is absent before the first whole-scope scan.
+  Two fields keep the status small: the count is the whole number, and
+  `otherVolumeFolders` names the first of the folders by path, at most
+  `STATUS_OTHER_VOLUME_FOLDERS_MAX` (10). A folder of this device has
+  its path here, a folder of the cloud side its path under the cloud
+  folder. `vapor ignored` lists those of this device with its own walk
+  and adds those that the daemon names; when the daemon counts more
+  than it can name, it says so.
+- `waitingForWriter` counts the files that change with no pause as long
+  as their quiet window: `local` on this device, where the debounce
+  holds them, and `cloud` in the cloud folder, where the provider's
+  changes feed holds them. A file counts once it has waited longer
+  than the longest quiet window, `MAX_DEBOUNCE_WINDOW_MILLIS` (8 s),
+  so a file that is written for a moment never counts. Such a file has
+  no queue row: it is in neither `queued` nor `blocked`, and it syncs
+  once its writes pause. The top-level count is the sum of the
+  profiles. A provider whose feed reports only finished versions
+  counts no `cloud` file.
 - The daemon-wide `provider` is the configured provider of the profile
   whose state is reported, and `throttle` comes from a profile that is
   running, never from a suspended one's stand-in.
