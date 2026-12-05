@@ -2,7 +2,7 @@
 //! through the whole runtime: the scan of a start asks for its download
 //! while the program writes, the download waits, and it starts when
 //! the changes feed reports the file as one that stays the same, not
-//! at the end of a retry delay that grew while the program wrote.
+//! at the end of a wait that grew while the program wrote.
 //!
 //! The runtime starts a watcher of the host on the local folder, so the
 //! test runs where the daemon has one.
@@ -103,18 +103,18 @@ fn a_download_that_waited_for_a_writer_starts_when_the_file_stays_the_same() {
         .join("big.bin");
 
     // The program writes a piece each second. The scan of the start
-    // asks for the download, and each try is refused, so the retry
-    // delay doubles each time. The program stops right after the fifth
-    // refusal: the feed finds the file quiet a few seconds later, well
+    // asks for the download, and each try is refused: a wait with no try
+    // spent, which doubles each time. The program stops right after the
+    // fifth refusal: the feed finds the file quiet a few seconds later,
     // inside the grace in which the engine takes a new change for the
-    // trace of a try and not as a reason to try again.
+    // trace of a failed try and not as a reason to try again.
     let mut tick = 0u64;
     let row = loop {
         if tick.is_multiple_of(4) {
             append(&source, 2);
             run.feed.emit_modified(&source, run.clock.now_system());
         }
-        let attempts_before = run.download_row(&target).map_or(0, |row| row.attempt_count);
+        let waits_before = run.download_row(&target).map_or(0, |row| row.wait_count);
         run.tick();
         tick += 1;
         assert!(
@@ -122,8 +122,8 @@ fn a_download_that_waited_for_a_writer_starts_when_the_file_stays_the_same() {
             "no copy of a file that a program still writes comes down"
         );
         if let Some(row) = run.download_row(&target)
-            && row.attempt_count >= 5
-            && row.attempt_count > attempts_before
+            && row.wait_count >= 5
+            && row.wait_count > waits_before
         {
             break row;
         }
@@ -132,6 +132,7 @@ fn a_download_that_waited_for_a_writer_starts_when_the_file_stays_the_same() {
             "the download was not refused five times in two minutes"
         );
     };
+    assert_eq!(row.attempt_count, 0, "a refusal spends no try: {row:?}");
     let retry_due = row.available_at;
     let written = run.clock.now_system();
     assert!(

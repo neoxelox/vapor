@@ -166,7 +166,7 @@ pub struct FilesystemProvider {
     caps: Arc<dyn FilesystemCapabilities>,
     tags: OpIdTagStore,
     root: Mutex<Option<PathBuf>>,
-    feed: feed::ChangesFeed,
+    feed: Arc<feed::ChangesFeed>,
     feed_mode: FeedMode,
     /// Entries of the cloud folder whose name cannot be a sync path and
     /// that this provider has said so about, so each is reported one
@@ -250,6 +250,24 @@ impl VolumeEdge {
         }
     }
 
+    /// The edge of a root with no disk mounted inside it, whose mounts
+    /// come from `table`.
+    #[cfg(test)]
+    pub(crate) fn with_table(root: &Path, table: Arc<dyn MountTable>) -> Self {
+        Self {
+            table,
+            ..Self::with_no_mount(root)
+        }
+    }
+
+    /// The same edge, on a volume that takes two spellings of a name
+    /// for one name.
+    #[cfg(test)]
+    pub(crate) fn folding_names(mut self) -> Self {
+        self.mounts.names = NameRule::Folded;
+        self
+    }
+
     /// Whether the entry at `path`, whose metadata is in hand, is on
     /// another volume than the cloud root.
     pub(crate) fn entry_is_beyond(&self, path: &Path, metadata: &fs::Metadata) -> bool {
@@ -300,6 +318,33 @@ impl VolumeEdge {
     pub(crate) fn mount_at_or_above(&self, path: &Path) -> Option<&Path> {
         mounts::mount_inside(&self.mounts.inside, &self.root, path, self.mounts.names)
     }
+
+    /// The same edge with the mounts of this moment, read one time: for
+    /// many paths that were found gone at once. A list that cannot be
+    /// read keeps the reading before.
+    pub(crate) fn read_again(&self) -> VolumeEdge {
+        let inside = match self.table.mount_points() {
+            Ok(points) => mounts::mounts_inside(&points, &self.root, self.mounts.names).into(),
+            Err(_) => self.mounts.inside.clone(),
+        };
+        VolumeEdge {
+            root: self.root.clone(),
+            root_volume: self.root_volume.clone(),
+            mounts: MountsSeen {
+                read_at: Instant::now(),
+                root: self.root.clone(),
+                names: self.mounts.names,
+                inside,
+            },
+            table: self.table.clone(),
+        }
+    }
+
+    /// Whether the volume of the cloud root takes two spellings of a
+    /// name for one name.
+    pub(crate) fn folds_names(&self) -> bool {
+        self.mounts.names == NameRule::Folded
+    }
 }
 
 /// What the scope check of one remote path found.
@@ -325,7 +370,7 @@ impl FilesystemProvider {
             tags: OpIdTagStore::new(caps.clone()),
             caps,
             root: Mutex::new(None),
-            feed: feed::ChangesFeed::new(),
+            feed: Arc::new(feed::ChangesFeed::new()),
             feed_mode: FeedMode::Native,
             reported_names: Mutex::new(std::collections::BTreeSet::new()),
             deleted_retention: Mutex::new(None),
@@ -1229,6 +1274,12 @@ impl Provider for FilesystemProvider {
                         ))
                     }
                 })?;
+                let target_began_with = FileVersion::of(&target_file).map_err(|error| {
+                    ProviderError::transient(format!(
+                        "cannot read the size of upload target {}: {error}",
+                        request.remote_path
+                    ))
+                })?;
                 (
                     false,
                     Some(HashGuard {
@@ -1240,8 +1291,10 @@ impl Provider for FilesystemProvider {
                             .and_then(|metadata| file_node(&metadata)),
                     }),
                     UploadPhase::VerifyingHash {
+                        began_with: target_began_with,
                         target: target_file,
                         hasher: Sha256::new(),
+                        verified: 0,
                     },
                 )
             }
@@ -1318,10 +1371,13 @@ impl Provider for FilesystemProvider {
                 "A download waits: the file is still being written in the cloud folder",
                 &[("path", request.remote_path.to_string())],
             );
-            return Err(ProviderError::transient(format!(
-                "{} is still being written in the cloud folder; it comes down when it stays the same",
-                request.remote_path
-            )));
+            return Err(ProviderError::new(
+                vapor_shared::ProviderErrorKind::SourceChanged,
+                format!(
+                    "{} is still being written in the cloud folder; it comes down when it stays the same",
+                    request.remote_path
+                ),
+            ));
         }
         if let Some(parent) = request.destination.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -1346,6 +1402,7 @@ impl Provider for FilesystemProvider {
             hasher: Sha256::new(),
             bytes_total: 0,
             began_with,
+            feed: self.feed.clone(),
             finished: false,
         }))
     }
@@ -1837,8 +1894,14 @@ fn file_node(_metadata: &fs::Metadata) -> Option<FileNode> {
 /// stalls the tick loop: the old remote copy is hashed in budgeted
 /// chunks across `step()` calls before any payload is streamed.
 enum UploadPhase {
-    /// Reading the existing target to verify a `HashEquals` precondition.
-    VerifyingHash { target: fs::File, hasher: Sha256 },
+    /// Reading the existing target to verify a `HashEquals` precondition:
+    /// the version it had when the upload began, and no more.
+    VerifyingHash {
+        target: fs::File,
+        hasher: Sha256,
+        began_with: FileVersion,
+        verified: u64,
+    },
     /// Streaming the source payload into the temp file.
     Streaming,
 }
@@ -1898,9 +1961,10 @@ fn changed_while_read(path: &str, side: &str) -> ProviderError {
         "A transfer landed nothing: its file changed while it was read",
         &[("path", path.to_string()), ("side", side.to_string())],
     );
-    ProviderError::transient(format!(
-        "{path} changed {side} while it was read; it is sent again when it stays the same"
-    ))
+    ProviderError::new(
+        vapor_shared::ProviderErrorKind::SourceChanged,
+        format!("{path} changed {side} while it was read; it is sent again when it stays the same"),
+    )
 }
 
 /// A failed write of an upload's temp file. A volume with no room left
@@ -2119,10 +2183,19 @@ impl FilesystemUploadSession {
     /// One budgeted read of the existing target during hash verification.
     /// Returns `true` once the target reaches EOF (verification complete).
     fn verify_step(&mut self, max_bytes: u64) -> Result<(u64, bool), ProviderError> {
-        let UploadPhase::VerifyingHash { target, hasher } = &mut self.phase else {
+        let UploadPhase::VerifyingHash {
+            target,
+            hasher,
+            began_with,
+            verified,
+        } = &mut self.phase
+        else {
             unreachable!("verify_step called outside the verification phase");
         };
-        let mut remaining = max_bytes.max(1);
+        // No more than the version the guard was planned against: a
+        // target that another program writes on would otherwise keep the
+        // check reading for as long as it grows.
+        let mut remaining = max_bytes.max(1).min(began_with.len - *verified);
         let mut buffer = vec![0_u8; 64 * 1024];
         let mut consumed = 0_u64;
         while remaining > 0 {
@@ -2134,30 +2207,39 @@ impl FilesystemUploadSession {
                 ))
             })?;
             if read == 0 {
-                let current = hex_encode(&std::mem::take(hasher).finalize());
-                let guard = self
-                    .hash_guard
-                    .as_mut()
-                    .expect("verification phase implies a hash guard");
-                if current != guard.expected {
-                    return Err(ProviderError::precondition_failed(format!(
-                        "upload target {} changed since planning",
-                        self.remote_path
-                    )));
-                }
-                // The size and the time of the file that was read, not
-                // of whatever is under the name by now.
-                guard.verified_size_mtime = target
-                    .metadata()
-                    .ok()
-                    .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)));
-                return Ok((consumed, true));
+                break;
             }
             hasher.update(&buffer[..read]);
+            *verified += read as u64;
             consumed += read as u64;
             remaining -= read as u64;
         }
-        Ok((consumed, false))
+        if *verified < began_with.len && remaining > 0 {
+            // Shorter than when the upload began: it changed.
+            return Err(ProviderError::precondition_failed(format!(
+                "upload target {} changed since planning",
+                self.remote_path
+            )));
+        }
+        if *verified < began_with.len {
+            return Ok((consumed, false));
+        }
+        let current = hex_encode(&std::mem::take(hasher).finalize());
+        let guard = self
+            .hash_guard
+            .as_mut()
+            .expect("verification phase implies a hash guard");
+        if current != guard.expected || FileVersion::of(target).ok() != Some(*began_with) {
+            return Err(ProviderError::precondition_failed(format!(
+                "upload target {} changed since planning",
+                self.remote_path
+            )));
+        }
+        // The size and the time of the version that was read.
+        guard.verified_size_mtime = began_with
+            .modified
+            .map(|modified| (began_with.len, modified));
+        Ok((consumed, true))
     }
 }
 
@@ -2427,18 +2509,23 @@ struct FilesystemDownloadSession {
     bytes_total: u64,
     /// The remote file as the download began: the version it fetches.
     began_with: FileVersion,
+    /// Told when the file changed while it was read, so its report
+    /// comes when the engine tries the download again.
+    feed: Arc<feed::ChangesFeed>,
     finished: bool,
 }
 
 impl FilesystemDownloadSession {
+    fn changed_while_read(&self) -> ProviderError {
+        self.feed.note_refusal(&self.remote_path);
+        changed_while_read(self.remote_path.as_str(), "in the cloud folder")
+    }
+
     /// Ends the download of a whole version: the remote file must still
     /// be that version, or the payload is no version at all.
     fn finish(&mut self) -> Result<TransferStep, ProviderError> {
         if FileVersion::of(&self.source).ok() != Some(self.began_with) {
-            return Err(changed_while_read(
-                self.remote_path.as_str(),
-                "in the cloud folder",
-            ));
+            return Err(self.changed_while_read());
         }
         let destination = self
             .destination
@@ -2486,10 +2573,7 @@ impl TransferSession for FilesystemDownloadSession {
             })?;
             if read == 0 {
                 // Shorter than when the download began.
-                return Err(changed_while_read(
-                    self.remote_path.as_str(),
-                    "in the cloud folder",
-                ));
+                return Err(self.changed_while_read());
             }
             let destination = self
                 .destination
@@ -3293,6 +3377,134 @@ mod tests {
         (None, budgets)
     }
 
+    fn poll_time(offset_ms: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(1_750_000_000_000 + offset_ms)
+    }
+
+    /// The paths of the changes of one poll at `at`, and the next cursor.
+    fn changes_at(
+        provider: &FilesystemProvider,
+        feed: &ManualFeedHandle,
+        cursor: &str,
+        at: SystemTime,
+    ) -> (Vec<String>, String) {
+        feed.set_poll_time(at);
+        match provider.poll_changes(Some(cursor), 100).expect("poll") {
+            ChangesPoll::Page(page) => (
+                page.changes
+                    .iter()
+                    .map(|change| change.path.as_str().to_string())
+                    .collect(),
+                page.next_cursor,
+            ),
+            ChangesPoll::CursorExpired => panic!("the cursor expired"),
+        }
+    }
+
+    #[test]
+    fn a_download_that_found_its_file_changed_waits_for_the_report_of_the_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let (provider, feed) = FilesystemProvider::with_manual_feed(
+            &cloud,
+            Arc::new(NativeFilesystemCapabilities::for_current_host()),
+        )
+        .expect("provider");
+        let cloud = vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud");
+        let source = cloud.join("big.bin");
+        feed.set_poll_time(poll_time(0));
+        let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
+        else {
+            panic!("a baseline is a page");
+        };
+        fs::write(&source, vec![1_u8; 64 * 1024]).expect("first piece");
+        feed.emit_created(&source, poll_time(0));
+        let (_, cursor) = changes_at(&provider, &feed, &baseline.next_cursor, poll_time(0));
+        let (reported, cursor) = changes_at(&provider, &feed, &cursor, poll_time(1_000));
+        assert_eq!(reported, ["big.bin"]);
+
+        // The download begins on a file that stays the same, and the
+        // program writes again while it is read.
+        feed.set_poll_time(poll_time(1_500));
+        let mut session = provider
+            .begin_download(DownloadRequest {
+                remote_path: RemotePath::new("big.bin").expect("path"),
+                destination: dir.path().join("staging/big.bin"),
+            })
+            .expect("download session");
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .expect("writer");
+        writer.write_all(&[2_u8; 1024]).expect("next piece");
+        feed.emit_modified(&source, poll_time(1_500));
+        let (outcome, _) = drive_as_the_engine_does(session.as_mut(), 8);
+        let error = match outcome {
+            Some(Err(error)) => error,
+            other => panic!("the file changed while it was read: {other:?}"),
+        };
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::SourceChanged,
+            "a wait with no try spent, which the report of the file ends"
+        );
+
+        // The report comes when the file stays the same; the engine
+        // makes the waiting download due on it.
+        let (changes, cursor) = changes_at(&provider, &feed, &cursor, poll_time(1_500));
+        assert!(changes.is_empty(), "{changes:?}");
+        let (changes, _) = changes_at(&provider, &feed, &cursor, poll_time(2_500));
+        assert_eq!(changes, ["big.bin"]);
+    }
+
+    #[test]
+    fn the_hash_check_of_a_cloud_file_that_another_program_writes_on_ends() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let target = cloud.join("shared.bin");
+        let synced = vec![3_u8; 256 * 1024];
+        fs::write(&target, &synced).expect("synced version");
+        let source = dir.path().join("shared.bin");
+        fs::write(&source, b"the edit of this device").expect("local edit");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                local_source: source,
+                remote_path: RemotePath::new("shared.bin").expect("path"),
+                op_id: "op-guarded".to_string(),
+                precondition: RemotePrecondition::HashEquals(hash_hex_of_bytes(&synced)),
+            })
+            .expect("upload session");
+
+        // Another program writes on in the cloud faster than the check
+        // reads: a small step each time, a large piece between steps.
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&target)
+            .expect("writer");
+        let mut outcome = None;
+        for _ in 0..64 {
+            writer.write_all(&[4_u8; 128 * 1024]).expect("piece");
+            match session.step(64 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => {}
+                Ok(TransferStep::Completed(_)) => panic!("an upload over a version that changed"),
+                Err(error) => {
+                    outcome = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = outcome.expect("the check ends in a few steps");
+        assert_eq!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::PreconditionFailed,
+            "{}",
+            error.message
+        );
+    }
+
     #[test]
     fn a_download_whose_cloud_file_grows_while_it_is_read_ends_in_whole_steps() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -3335,7 +3547,7 @@ mod tests {
             ),
             Err(error) => error,
         };
-        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::SourceChanged);
     }
 
     #[test]
@@ -3377,7 +3589,7 @@ mod tests {
             ),
             Err(error) => error,
         };
-        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::SourceChanged);
         assert!(
             !cloud.join("big.bin").exists(),
             "no version that the device never held may reach the cloud"

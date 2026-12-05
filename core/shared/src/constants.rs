@@ -1243,6 +1243,10 @@ pub mod engine {
     /// cloud starts. The queue row is the record of the wait, so a
     /// request for sync finds the waiting uploads after a restart too.
     pub const CLOUD_FULL_WAIT_PREFIX: &str = "waits for room in the cloud: ";
+    /// How the stored error of a transfer starts whose file changed
+    /// while it was read. The queue row is the record of the wait: a new
+    /// event for its path makes it due at once, with no grace.
+    pub const SOURCE_CHANGED_WAIT_PREFIX: &str = "waits for its file to stay the same: ";
     /// After a path-scoped decision is applied, the reconcile walk gives
     /// the answer this long to land before it may ask about the same
     /// path again.

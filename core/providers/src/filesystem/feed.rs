@@ -23,7 +23,7 @@
 //! looks at each path that waits, one stat each, so a file that a
 //! program never stops writing costs that stat and nothing else.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -114,6 +114,11 @@ struct FeedRing {
     /// The place in the order of the events that the next path that
     /// starts to wait gets.
     next_settling_order: u64,
+    /// The paths of the downloads that failed because their file was
+    /// being written: a refusal at the begin, or a file that changed
+    /// while it was read. The report of such a path is what starts its
+    /// download again, also for a change from before a baseline.
+    refusals: BTreeSet<String>,
 }
 
 /// A path of the cloud folder that changed and is not reported yet: a
@@ -133,9 +138,11 @@ struct SettlingPath {
     /// The time the removal carries: when the watcher saw it, or the
     /// poll that found the file gone.
     removed_at: Option<SystemTime>,
-    /// When a download of the file was refused because the file was
-    /// still being written.
-    refused_at: Option<SystemTime>,
+    /// The path changed before the last poll with no cursor. The scan
+    /// that follows such a poll compares the path, so it is reported
+    /// only when a download of it was refused: that report is what
+    /// starts the download again.
+    before_baseline: bool,
     /// The log said that the file waits for its writer.
     told_waiting: bool,
 }
@@ -145,14 +152,15 @@ struct SettlingPath {
 /// does not come down finds the reason there.
 const WAIT_WORTH_A_LOG_LINE: Duration = Duration::from_secs(60);
 
-/// How long after a refused download the report of its file comes: the
-/// engine makes a waiting try due at once on a new change only when
-/// the try is older than this grace. A report inside the grace would
-/// leave the download to its retry delay, which grows with each try.
-/// One second more covers the time from the refusal to the moment the
-/// engine records its try.
-const REPORT_AFTER_REFUSAL: Duration =
-    Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS + 1_000);
+/// The short quiet window, and the slack within which a write can be
+/// the second half of a rename whose first half is a removal.
+const SHORT_WINDOW: Duration =
+    Duration::from_millis(constants::engine::SETTLED_FILE_DEBOUNCE_WINDOW_MILLIS);
+
+/// The long quiet window: the most that a removal waits for a write
+/// that can be the other half of its rename.
+const LONG_WINDOW: Duration =
+    Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS);
 
 impl SettlingPath {
     /// Whether the path kept its state for its quiet window at `now`.
@@ -165,20 +173,29 @@ impl SettlingPath {
             .duration_since(self.first_changed_at)
             .unwrap_or_default();
         let window = if span > Duration::from_millis(constants::engine::GROWING_FILE_SPAN_MILLIS) {
-            constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS
+            LONG_WINDOW
         } else {
-            constants::engine::SETTLED_FILE_DEBOUNCE_WINDOW_MILLIS
+            SHORT_WINDOW
         };
         now.duration_since(self.last_changed_at)
-            .is_ok_and(|quiet| quiet >= Duration::from_millis(window))
+            .is_ok_and(|quiet| quiet >= window)
     }
+}
 
-    fn may_report(&self, now: SystemTime) -> bool {
-        self.is_quiet(now)
-            && self.refused_at.is_none_or(|refused| {
-                now.duration_since(refused)
-                    .is_ok_and(|since| since >= REPORT_AFTER_REFUSAL)
-            })
+fn change_of(
+    remote_path: &RemotePath,
+    kind: RemoteChangeKind,
+    observed_at: SystemTime,
+) -> RemoteChange {
+    RemoteChange {
+        path: remote_path.clone(),
+        kind,
+        observed_at,
+        op_id: None,
+        content_hash: None,
+        size_bytes: None,
+        modified_at: None,
+        id: None,
     }
 }
 
@@ -235,10 +252,12 @@ impl FeedRing {
                 if waiting.seen != seen {
                     waiting.seen = seen;
                     waiting.last_changed_at = now;
+                    waiting.before_baseline = false;
                 }
                 waiting.removed_at = match (waiting.removed_at, removed_at) {
+                    (_, None) => None,
                     (Some(before), Some(after)) => Some(before.max(after)),
-                    (_, after) => after,
+                    (None, after) => after,
                 };
             }
             std::collections::btree_map::Entry::Vacant(slot) => {
@@ -250,7 +269,7 @@ impl FeedRing {
                     first_changed_at: now,
                     last_changed_at: now,
                     removed_at,
-                    refused_at: None,
+                    before_baseline: false,
                     told_waiting: false,
                 });
             }
@@ -267,8 +286,17 @@ impl FeedRing {
         }
     }
 
+    /// A poll with no cursor: the engine scans everything after it, so
+    /// what waits now is a change from before.
+    fn mark_baseline(&mut self) {
+        for waiting in self.settling.values_mut() {
+            waiting.before_baseline = true;
+        }
+    }
+
     /// Looks at each path that waits, and reports the ones that stayed
-    /// the same for their quiet window. One stat for each path.
+    /// the same for their quiet window. One stat for each path, and one
+    /// more reading of the mounts for the paths that are gone.
     fn release_settled(
         &mut self,
         root: &Path,
@@ -276,15 +304,58 @@ impl FeedRing {
         edge: &VolumeEdge,
         now: SystemTime,
     ) {
+        let FeedRing {
+            settling, refusals, ..
+        } = self;
+        let mut mounts_now: Option<VolumeEdge> = None;
         let mut done = Vec::new();
         let mut reports = Vec::new();
-        for (key, waiting) in &mut self.settling {
+        let mut removals = Vec::new();
+        // The last change of each written file that still waits.
+        let mut writes_waiting = Vec::new();
+        for (key, waiting) in settling.iter_mut() {
+            let waited = now
+                .duration_since(waiting.first_changed_at)
+                .unwrap_or_default();
+            if waiting.seen.is_some() && waited >= WAIT_WORTH_A_LOG_LINE && !waiting.told_waiting {
+                waiting.told_waiting = true;
+                logging::info(
+                    "A file in the cloud folder waits for the program that writes it; it comes down when it stays the same",
+                    &[
+                        ("path", waiting.remote_path.to_string()),
+                        ("waited_seconds", waited.as_secs().to_string()),
+                    ],
+                );
+            }
+            if waiting.last_changed_at >= now {
+                // The events of this poll looked at it a moment ago, or
+                // the clock went back.
+                waiting.first_changed_at = waiting.first_changed_at.min(now);
+                waiting.last_changed_at = now;
+                if waiting.seen.is_some() {
+                    writes_waiting.push(now);
+                }
+                continue;
+            }
             let path = waiting.remote_path.to_local(root);
             let state = match fs::symlink_metadata(&path) {
                 Ok(metadata)
                     if metadata.file_type().is_file()
                         && !edge.entry_is_beyond(&path, &metadata) =>
                 {
+                    // A volume that folds names answers for another
+                    // spelling. The object of this name went, and the
+                    // object under the other spelling has changes of
+                    // its own.
+                    if edge.folds_names()
+                        && matches!(
+                            vapor_shared::paths::stored_spelling(&path),
+                            vapor_shared::paths::StoredSpelling::Other(_)
+                        )
+                    {
+                        done.push(key.clone());
+                        continue;
+                    }
                     Some(FileVersion::of_metadata(&metadata))
                 }
                 // A folder, a link, a pipe, or a file of a disk that
@@ -300,41 +371,56 @@ impl FeedRing {
                 {
                     // A disk that was mounted over the path makes the
                     // object under it look gone. That is no removal.
-                    if edge.path_is_beyond_now(&path) {
+                    let mounts_now = mounts_now.get_or_insert_with(|| edge.read_again());
+                    if mounts_now.mount_at_or_above(&path).is_some() || edge.path_is_beyond(&path) {
                         done.push(key.clone());
                         continue;
                     }
                     None
                 }
-                // Looked at again at the next poll.
-                Err(_) => continue,
+                // As for an event whose file cannot be read: the change
+                // is reported, and the engine looks at the object
+                // before it acts.
+                Err(error) => {
+                    logging::warning(
+                        "Reporting a change of the cloud folder whose file cannot be read",
+                        &[
+                            ("path", waiting.remote_path.to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                    reports.push((
+                        waiting.order,
+                        change_of(
+                            &waiting.remote_path,
+                            RemoteChangeKind::CreatedOrModified,
+                            now,
+                        ),
+                    ));
+                    done.push(key.clone());
+                    continue;
+                }
             };
-            let waited = now
-                .duration_since(waiting.first_changed_at)
-                .unwrap_or_default();
-            if state.is_some() && waited >= WAIT_WORTH_A_LOG_LINE && !waiting.told_waiting {
-                waiting.told_waiting = true;
-                logging::info(
-                    "A file in the cloud folder waits for the program that writes it; it comes down when it stays the same",
-                    &[
-                        ("path", waiting.remote_path.to_string()),
-                        ("waited_seconds", waited.as_secs().to_string()),
-                    ],
-                );
-            }
             if state != waiting.seen {
                 waiting.removed_at = state.is_none().then_some(now);
                 waiting.seen = state;
                 waiting.last_changed_at = now;
+                waiting.before_baseline = false;
+                if state.is_some() {
+                    writes_waiting.push(now);
+                }
                 continue;
             }
-            // A clock that went back starts the window again.
-            if now < waiting.last_changed_at {
-                waiting.last_changed_at = now;
-                continue;
-            }
-            let change = match state {
-                Some(version) if waiting.may_report(now) => {
+            match state {
+                Some(version) => {
+                    if !waiting.is_quiet(now) {
+                        writes_waiting.push(waiting.last_changed_at);
+                        continue;
+                    }
+                    done.push(key.clone());
+                    if waiting.before_baseline && !refusals.contains(key) {
+                        continue;
+                    }
                     if waiting.told_waiting {
                         logging::info(
                             "A file in the cloud folder that waited for its writer stays the same now; it comes down",
@@ -344,35 +430,63 @@ impl FeedRing {
                             ],
                         );
                     }
-                    RemoteChange {
-                        path: waiting.remote_path.clone(),
-                        kind: RemoteChangeKind::CreatedOrModified,
-                        observed_at: now,
-                        op_id: tags.read_op_id(&path),
-                        content_hash: None,
-                        size_bytes: Some(version.len),
-                        modified_at: version.modified,
-                        id: None,
-                    }
+                    reports.push((
+                        waiting.order,
+                        RemoteChange {
+                            op_id: tags.read_op_id(&path),
+                            size_bytes: Some(version.len),
+                            modified_at: version.modified,
+                            ..change_of(
+                                &waiting.remote_path,
+                                RemoteChangeKind::CreatedOrModified,
+                                now,
+                            )
+                        },
+                    ));
                 }
-                None if waiting.is_quiet(now) => RemoteChange {
-                    path: waiting.remote_path.clone(),
-                    kind: RemoteChangeKind::Removed,
-                    observed_at: waiting.removed_at.unwrap_or(now),
-                    op_id: None,
-                    content_hash: None,
-                    size_bytes: None,
-                    modified_at: None,
-                    id: None,
-                },
-                _ => continue,
-            };
-            reports.push((waiting.order, change));
-            done.push(key.clone());
+                None if waiting.is_quiet(now) => {
+                    if waiting.before_baseline {
+                        done.push(key.clone());
+                        continue;
+                    }
+                    removals.push((
+                        key.clone(),
+                        waiting.order,
+                        waiting.last_changed_at,
+                        change_of(
+                            &waiting.remote_path,
+                            RemoteChangeKind::Removed,
+                            waiting.removed_at.unwrap_or(now),
+                        ),
+                    ));
+                }
+                None => {}
+            }
+        }
+        // A removal can be the first half of a rename whose second half
+        // came a poll later, or that landed on a file that still waits.
+        // It waits for such a write, one long window at most, so that
+        // the engine gets the two halves in one page.
+        for (key, order, changed_at, change) in removals {
+            let partner_waits = writes_waiting
+                .iter()
+                .any(|write| *write + SHORT_WINDOW >= changed_at);
+            let waited_long = now
+                .duration_since(changed_at)
+                .is_ok_and(|waited| waited >= LONG_WINDOW);
+            if partner_waits && !waited_long {
+                continue;
+            }
+            reports.push((order, change));
+            done.push(key);
         }
         for key in done {
-            self.settling.remove(&key);
+            settling.remove(&key);
+            refusals.remove(&key);
         }
+        // A refusal of a path that no longer waits has done its work:
+        // the events of a write are taken before this look.
+        refusals.retain(|key| settling.contains_key(key));
         reports.sort_by_key(|(order, _)| *order);
         for (_, change) in reports {
             self.push(change);
@@ -393,6 +507,7 @@ impl ChangesFeed {
                 lost_events: false,
                 settling: BTreeMap::new(),
                 next_settling_order: 0,
+                refusals: BTreeSet::new(),
             }),
             poll_time: Arc::new(Mutex::new(None)),
         }
@@ -436,14 +551,25 @@ impl ChangesFeed {
             return false;
         };
         let mut ring = self.ring.lock().expect("changes feed ring mutex poisoned");
-        let Some(waiting) = ring.settling.get_mut(remote_path.as_str()) else {
+        let Some(waiting) = ring.settling.get(remote_path.as_str()) else {
             return false;
         };
         if waiting.seen == Some(version) && waiting.is_quiet(now) {
             return false;
         }
-        waiting.refused_at = Some(now);
+        ring.refusals.insert(remote_path.as_str().to_string());
         true
+    }
+
+    /// A download of `remote_path` found the file changed while it read
+    /// it. The writes that changed it reach the feed, and their report,
+    /// when the file stays the same, starts the download again.
+    pub(crate) fn note_refusal(&self, remote_path: &RemotePath) {
+        self.ring
+            .lock()
+            .expect("changes feed ring mutex poisoned")
+            .refusals
+            .insert(remote_path.as_str().to_string());
     }
 
     pub(crate) fn ensure_native_watcher(&self, root: &Path) -> Result<(), ProviderError> {
@@ -493,6 +619,7 @@ impl ChangesFeed {
             // Baseline: changes before this poll are the reconcile's
             // job; the feed starts reporting from "now".
             ring.lost_events = false;
+            ring.mark_baseline();
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: ring.head_cursor().to_string(),
@@ -597,11 +724,20 @@ fn take_watch_events(
             // ring rolls the cursor over, which the engine answers
             // with a reconcile.
             let mut reported = 0usize;
+            // The paths of the files take the spelling that the folder
+            // stores, as the path of an event does, so a download that
+            // asks for one finds it.
+            let stored = match vapor_shared::paths::stored_spelling(&event.path) {
+                vapor_shared::paths::StoredSpelling::Other(stored) if stored.starts_with(root) => {
+                    stored
+                }
+                _ => event.path.clone(),
+            };
             report_directory_files(
                 root,
                 tags,
                 edge,
-                &event.path,
+                &stored,
                 event.observed_at,
                 &mut |change| {
                     reported += 1;
@@ -1587,20 +1723,18 @@ mod tests {
     }
 
     #[test]
-    fn after_a_refused_download_the_report_comes_when_the_engine_tries_again_at_once() {
+    fn after_a_refused_download_the_file_is_reported_as_soon_as_it_stays_the_same() {
         let (dir, feed, handle, tags) = feed_fixture();
         let root = dir.path();
         handle.set_poll_time(ts(0));
-        let mut cursor =
-            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
         let file = root.join("big.bin");
         let remote = RemotePath::new("big.bin").expect("remote path");
         let version =
             || FileVersion::of_metadata(&std::fs::symlink_metadata(&file).expect("metadata"));
         append(&file, &[1_u8; 512]);
         handle.emit_created(&file, ts(0));
-        let (_, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
-        cursor = next;
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
         // A scan asks for the file while it is written: the download
         // waits.
         handle.set_poll_time(ts(400));
@@ -1611,28 +1745,16 @@ mod tests {
         handle.set_poll_time(ts(1_000));
         assert!(!feed.refuses_while_written(&remote, version()));
 
-        // The report waits for the grace of the engine after the
-        // refusal: a report inside it would not make the waiting try
-        // due, and the try would wait for its retry delay.
-        let wake = ts(400) + REPORT_AFTER_REFUSAL;
-        let mut at = ts(1_000);
-        while at < wake {
-            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, at);
-            assert!(changes.is_empty(), "{at:?}: {changes:?}");
-            cursor = next;
-            at += Duration::from_secs(1);
-        }
-        handle.set_poll_time(wake);
-        let page = expect_page(feed.poll(root, &tags, Some(&cursor), 100).expect("poll"));
-        assert_eq!(page.changes.len(), 1);
-        assert_eq!(page.changes[0].observed_at, wake);
-        assert!(
-            page.changes[0]
-                .observed_at
-                .duration_since(ts(400))
-                .is_ok_and(|since| since
-                    > Duration::from_millis(constants::state::RETRY_WAKE_GRACE_MILLIS)),
-            "the engine takes a change as a reason to try again only after its grace"
+        // The report comes with the end of the quiet window. It is the
+        // event that makes the waiting download due.
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_000));
+        assert_eq!(
+            changes,
+            vec![(
+                "big.bin".to_string(),
+                RemoteChangeKind::CreatedOrModified,
+                Some(512)
+            )]
         );
     }
 
@@ -1656,5 +1778,317 @@ mod tests {
         // A file the feed does not hold is no business of the feed.
         let other = RemotePath::new("other.bin").expect("remote path");
         assert!(!feed.refuses_while_written(&other, grown));
+    }
+
+    /// Polls once at `at` through `edge`, and gives the paths, kinds,
+    /// and sizes of the changes, with the cursor to go on from.
+    fn poll_through(
+        feed: &ChangesFeed,
+        handle: &ManualFeedHandle,
+        root: &Path,
+        tags: &OpIdTagStore,
+        edge: &VolumeEdge,
+        cursor: &str,
+        at: SystemTime,
+    ) -> (Vec<(String, RemoteChangeKind, Option<u64>)>, String) {
+        handle.set_poll_time(at);
+        let page = expect_page(
+            feed.poll_within(root, tags, edge, Some(cursor), 100)
+                .expect("poll"),
+        );
+        let changes = page
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change.path.as_str().to_string(),
+                    change.kind.clone(),
+                    change.size_bytes,
+                )
+            })
+            .collect();
+        (changes, page.next_cursor)
+    }
+
+    /// Whether the volume of `dir` takes two spellings of a name for one.
+    fn folds_names(dir: &Path) -> bool {
+        std::fs::write(dir.join("probe-spelling"), b"").expect("probe");
+        let folds = std::fs::metadata(dir.join("PROBE-SPELLING")).is_ok();
+        std::fs::remove_file(dir.join("probe-spelling")).expect("remove probe");
+        folds
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_while_it_waits_is_reported_and_waits_no_more() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::create_dir(root.join("locked")).expect("folder");
+        std::fs::write(root.join("locked/secret.txt"), b"secret").expect("file");
+        handle.emit_created(root.join("locked/secret.txt"), ts(0));
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        assert!(changes.is_empty());
+
+        // The folder loses its permissions, which gives no event for
+        // the file.
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .expect("lock");
+        // Root reads a folder whatever its mode says.
+        let readable_anyway = std::fs::read_dir(root.join("locked")).is_ok();
+        let (changes, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_000));
+        let (later, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(2_000));
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .expect("unlock");
+
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].0, "locked/secret.txt");
+        assert_eq!(changes[0].1, RemoteChangeKind::CreatedOrModified);
+        if !readable_anyway {
+            assert_eq!(changes[0].2, None, "a file that cannot be read has no size");
+        }
+        assert!(later.is_empty(), "the file waits no more: {later:?}");
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_holds_a_waiting_file_for_one_window_at_most() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(100_000));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let file = root.join("big.bin");
+        append(&file, &[1_u8; 64]);
+        handle.emit_created(&file, ts(100_000));
+        let (_, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100_000));
+        cursor = next;
+
+        // The clock steps back by 90 seconds, and the file stays the same.
+        let back = ts(10_000);
+        let limit = back + SHORT_WINDOW + SHORT_WINDOW;
+        let mut at = back;
+        let mut reported_at = None;
+        while at <= limit {
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, at);
+            cursor = next;
+            if !changes.is_empty() {
+                reported_at = Some(at);
+                break;
+            }
+            at += Duration::from_secs(1);
+        }
+        assert!(
+            reported_at.is_some(),
+            "the report comes one window after the step back, not after the length of the step"
+        );
+    }
+
+    #[test]
+    fn a_removal_is_not_a_write_where_the_volume_folds_names() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        if !folds_names(root) {
+            return;
+        }
+        let edge = VolumeEdge::with_no_mount(root).folding_names();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        )
+        .next_cursor;
+        // `report.txt` goes, and a poll later `Report.txt` comes.
+        handle.emit_removed(root.join("report.txt"), ts(0));
+        let (_, cursor) = poll_through(&feed, &handle, root, &tags, &edge, &cursor, ts(0));
+        std::fs::write(root.join("Report.txt"), b"new report").expect("file");
+        handle.emit_created(root.join("Report.txt"), ts(1_000));
+        let (first, cursor) = poll_through(&feed, &handle, root, &tags, &edge, &cursor, ts(1_000));
+        let (second, _) = poll_through(&feed, &handle, root, &tags, &edge, &cursor, ts(2_000));
+
+        let all: Vec<_> = first.into_iter().chain(second).collect();
+        assert!(
+            all.iter().all(|(path, _, _)| path != "report.txt"),
+            "the path that went is never reported as a write of the other spelling: {all:?}"
+        );
+        assert!(
+            all.contains(&(
+                "Report.txt".to_string(),
+                RemoteChangeKind::CreatedOrModified,
+                Some(10)
+            )),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_folder_that_appears_wait_under_the_spelling_the_folder_stores() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        if !folds_names(dir.path()) {
+            return;
+        }
+        let root = vapor_shared::paths::canonicalize(dir.path()).expect("canonical root");
+        let root = root.as_path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        let file = root.join("Docs/big.bin");
+        std::fs::write(&file, [5_u8; 64]).expect("file");
+        // The event names the folder in another spelling.
+        handle.emit_created(root.join("docs"), ts(0));
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        assert!(changes.is_empty());
+
+        let version = FileVersion::of_metadata(&std::fs::metadata(&file).expect("metadata"));
+        assert!(
+            feed.refuses_while_written(&RemotePath::new("Docs/big.bin").expect("path"), version),
+            "a download that asks for the stored spelling finds the file that waits"
+        );
+    }
+
+    /// Counts how often the list of mounts is read.
+    struct CountedMounts {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl vapor_platform::mounts::MountTable for CountedMounts {
+        fn mount_points(&self) -> io::Result<Vec<std::path::PathBuf>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+
+        fn covers_every_volume(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn many_removals_that_wait_cost_one_reading_of_the_mounts_at_each_poll() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let mounts = Arc::new(CountedMounts {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let edge = VolumeEdge::with_table(root, mounts.clone());
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(
+            feed.poll_within(root, &tags, &edge, None, 100)
+                .expect("baseline"),
+        )
+        .next_cursor;
+        for index in 0..50 {
+            handle.emit_removed(root.join(format!("gone-{index}.txt")), ts(0));
+        }
+        let (_, cursor) = poll_through(&feed, &handle, root, &tags, &edge, &cursor, ts(0));
+        let before = mounts.reads.load(std::sync::atomic::Ordering::SeqCst);
+        let (changes, _) = poll_through(&feed, &handle, root, &tags, &edge, &cursor, ts(1_000));
+        let reads = mounts.reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(changes.len(), 50);
+        assert!(reads <= 1, "{reads} readings of the mounts for one poll");
+    }
+
+    #[test]
+    fn the_halves_of_a_rename_that_two_polls_split_are_reported_in_one_page() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::write(root.join("old.txt"), b"synced").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::rename(root.join("old.txt"), root.join("new.txt")).expect("rename");
+        // The watcher gives the first half to one poll and the second
+        // half to the next.
+        handle.emit(root.join("old.txt"), WatchEventKind::Renamed, ts(0));
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        handle.emit(root.join("new.txt"), WatchEventKind::Renamed, ts(1_000));
+        let (second, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_000));
+        let (mut third, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(2_000));
+
+        assert!(
+            first.is_empty() && second.is_empty(),
+            "{first:?} {second:?}"
+        );
+        third.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            third,
+            vec![
+                (
+                    "new.txt".to_string(),
+                    RemoteChangeKind::CreatedOrModified,
+                    Some(6)
+                ),
+                ("old.txt".to_string(), RemoteChangeKind::Removed, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removal_next_to_a_file_that_never_stays_the_same_waits_one_long_window_at_most() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let log = root.join("app.log");
+        handle.emit_removed(root.join("gone.txt"), ts(0));
+        let mut removed_at = None;
+        for second in 0..10u64 {
+            append(&log, b"one more line\n");
+            handle.emit_modified(&log, ts(second * 1_000));
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, ts(second * 1_000));
+            cursor = next;
+            if changes.iter().any(|(path, _, _)| path == "gone.txt") {
+                removed_at = Some(second);
+                break;
+            }
+        }
+        let removed_at = removed_at.expect("the removal is reported while the log is written");
+        assert!(removed_at <= 4, "the removal waited {removed_at} s");
+    }
+
+    #[test]
+    fn a_change_from_before_a_poll_with_no_cursor_is_left_to_the_scan() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let file = root.join("big.bin");
+        append(&file, &[1_u8; 64]);
+        handle.emit_created(&file, ts(0));
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_000));
+        let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(2_000));
+        assert!(
+            first.is_empty() && second.is_empty(),
+            "the scan after the baseline compares the file: {first:?} {second:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_from_before_a_poll_with_no_cursor_is_reported_after_a_refused_download() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let file = root.join("big.bin");
+        append(&file, &[1_u8; 64]);
+        handle.emit_created(&file, ts(0));
+        handle.set_poll_time(ts(0));
+        let mut cursor =
+            expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        // The scan of the start asks for the file at once.
+        handle.set_poll_time(ts(300));
+        let version = FileVersion::of_metadata(&std::fs::metadata(&file).expect("metadata"));
+        assert!(feed.refuses_while_written(&RemotePath::new("big.bin").expect("path"), version));
+
+        let mut reported = false;
+        let mut at = ts(1_000);
+        while at <= ts(300) + LONG_WINDOW + SHORT_WINDOW {
+            let (changes, next) = poll_at(&feed, &handle, root, &tags, &cursor, at);
+            cursor = next;
+            reported |= !changes.is_empty();
+            at += Duration::from_secs(1);
+        }
+        assert!(
+            reported,
+            "the report is what starts the refused download again"
+        );
     }
 }

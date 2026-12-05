@@ -1062,11 +1062,14 @@ fn run_transfer(
                 if promised.is_some_and(|left| moved_in_job > left) {
                     session.abort();
                     return ProviderJobOutcome::TransferFailed {
-                        error: ProviderError::transient(format!(
-                            "the transfer moved {moved_in_job} bytes of the {} it had left; \
-                             its source changed while it was read",
-                            promised.unwrap_or(0)
-                        )),
+                        error: ProviderError::new(
+                            vapor_shared::ProviderErrorKind::SourceChanged,
+                            format!(
+                                "the transfer moved {moved_in_job} bytes of the {} it had left; \
+                                 its source changed while it was read",
+                                promised.unwrap_or(0)
+                            ),
+                        ),
                         phase: TransferPhase::Step,
                     };
                 }
@@ -1467,7 +1470,7 @@ mod tests {
             matches!(
                 &outcome,
                 ProviderJobOutcome::TransferFailed { error, phase: TransferPhase::Step }
-                    if error.kind == vapor_shared::ProviderErrorKind::Transient
+                    if error.kind == vapor_shared::ProviderErrorKind::SourceChanged
             ),
             "the job ends as a failure that is tried again"
         );

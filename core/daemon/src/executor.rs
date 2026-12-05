@@ -3044,6 +3044,37 @@ impl StagedExecutor {
             report.retried += 1;
             return Ok(());
         }
+        if error.kind == vapor_shared::ProviderErrorKind::SourceChanged {
+            // The file changed while it was read, or a program still
+            // writes it. The transfer waits with no try spent, so a file
+            // that is written often never fails for good. The event of
+            // the file when it stays the same makes it due at once. With
+            // no event it is tried again one quiet window later at the
+            // earliest, and each wait doubles: one read of the file at
+            // each step while the writer goes on.
+            let doubling = crate::retry::RetryPolicy::default()
+                .decide(
+                    intent.id,
+                    intent.wait_count.saturating_add(1),
+                    RetryFailureKind::Transient,
+                    now,
+                )
+                .available_at
+                .unwrap_or(now);
+            let quiet =
+                now + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS);
+            state_db.defer_leased(
+                intent.id,
+                doubling.max(quiet),
+                &format!(
+                    "{}{}",
+                    constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
+                    error.message
+                ),
+            )?;
+            report.retried += 1;
+            return Ok(());
+        }
         let failure = error.kind.retry_classification();
         self.resolve_failure(app, state_db, intent, failure, &error.message, now, report)
     }
@@ -6672,6 +6703,15 @@ mod tests {
         /// Drives the executor until the given intent completes or the
         /// tick budget runs out. Returns the accumulated report.
         fn run_to_quiescence(&mut self, max_ticks: usize) -> StagedExecutorReport {
+            self.run_to_quiescence_at(fixture_now(), max_ticks)
+        }
+
+        /// [`Self::run_to_quiescence`] with the wall clock at `now`.
+        fn run_to_quiescence_at(
+            &mut self,
+            now: SystemTime,
+            max_ticks: usize,
+        ) -> StagedExecutorReport {
             let mut total = StagedExecutorReport::default();
             for _ in 0..max_ticks {
                 self.clock.advance(Duration::from_millis(250));
@@ -6699,7 +6739,7 @@ mod tests {
                 // flight; move tests seed their own timing.
                 let report = self
                     .executor
-                    .advance(&mut self.app, &mut self.state_db, &mut env, fixture_now())
+                    .advance(&mut self.app, &mut self.state_db, &mut env, now)
                     .expect("advance");
                 total.completed += report.completed;
                 total.retried += report.retried;
@@ -10252,5 +10292,246 @@ mod tests {
                 .expect("read")
                 .is_some()
         );
+    }
+
+    /// Wraps the filesystem provider, and plays a program that writes
+    /// the local file of an upload while the upload reads it: right
+    /// after the upload began, for as many uploads as `writes_left`
+    /// says.
+    struct WriterDuringUpload {
+        inner: FilesystemProvider,
+        begins: Arc<std::sync::atomic::AtomicUsize>,
+        writes_left: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl vapor_providers::Provider for WriterDuringUpload {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+            self.inner.ensure_cloud_root(dir)
+        }
+        fn enumerate(
+            &self,
+            directory: &RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, ProviderError> {
+            self.inner.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
+            self.inner.stat(path)
+        }
+        fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: UploadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            use std::io::Write;
+            use std::sync::atomic::Ordering;
+            self.begins.fetch_add(1, Ordering::SeqCst);
+            let source = request.local_source.clone();
+            let session = self.inner.begin_upload(request)?;
+            if self
+                .writes_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&source)
+                    .expect("the program opens its file")
+                    .write_all(&[9_u8; 1024])
+                    .expect("the program writes");
+            }
+            Ok(session)
+        }
+        fn begin_download(
+            &self,
+            request: DownloadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            self.inner.begin_download(request)
+        }
+        fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError> {
+            self.inner.delete(path, op_id)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    /// A fixture whose uploads meet a program that writes their file,
+    /// `writes` times; and its count of uploads begun.
+    fn fixture_with_a_writer(writes: usize) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>) {
+        let begins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = begins.clone();
+        let fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(WriterDuringUpload {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                begins: counted,
+                writes_left: Arc::new(std::sync::atomic::AtomicUsize::new(writes)),
+            })
+        });
+        (fixture, begins)
+    }
+
+    /// The queue rows of the uploads of `path`.
+    fn upload_rows(fixture: &Fixture, path: &Path) -> Vec<DurableIntentRecord> {
+        fixture
+            .state_db
+            .list_queue_intents(100)
+            .expect("queue rows")
+            .into_iter()
+            .filter(|row| row.path == path && row.kind == PendingIntentKind::Upload)
+            .collect()
+    }
+
+    /// Leases the next intent that is due at `at` and runs it to its end.
+    fn run_due_intent_at(fixture: &mut Fixture, at: SystemTime) {
+        let intent = fixture
+            .state_db
+            .lease_next_ready(at)
+            .expect("lease")
+            .expect("an intent is due");
+        assert_eq!(
+            fixture.executor.try_start(&mut fixture.app, intent, at),
+            StartDecision::Started
+        );
+        fixture.run_to_quiescence_at(at, 16);
+    }
+
+    #[test]
+    fn an_upload_whose_file_changed_is_due_with_the_event_of_the_file_that_follows() {
+        let (mut fixture, _) = fixture_with_a_writer(5);
+        let local = fixture.local_root.join("notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        // Five tries, and at each one the program writes while the file
+        // is read.
+        let mut at = fixture_now();
+        for _ in 0..5 {
+            at = at.max(upload_rows(&fixture, &local)[0].available_at);
+            run_due_intent_at(&mut fixture, at);
+        }
+        let row = upload_rows(&fixture, &local).remove(0);
+        assert_eq!(
+            row.attempt_count, 0,
+            "a file that changed spends no try: {row:?}"
+        );
+        assert!(
+            row.available_at > at + Duration::from_secs(20),
+            "the wait grew while the program wrote: {row:?}"
+        );
+
+        // The program stopped during the last try. The event of the file
+        // that stays the same comes three seconds after it, inside the
+        // grace in which an event is taken for the trace of a failed try.
+        let event = at + Duration::from_secs(3);
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(local.clone(), PendingIntentKind::Upload, event)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("the event of the file");
+        let rows = upload_rows(&fixture, &local);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].available_at <= event,
+            "the upload is due with the event, not at the end of its wait: {rows:?}"
+        );
+        run_due_intent_at(&mut fixture, event);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("notes.log")).expect("cloud copy"),
+            std::fs::read(&local).expect("local copy")
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_file_stayed_the_same_before_its_failure_is_due_within_one_quiet_window() {
+        let (mut fixture, _) = fixture_with_a_writer(1);
+        let local = fixture.local_root.join("notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        let at = fixture_now();
+        let intent = fixture
+            .state_db
+            .lease_next_ready(at)
+            .expect("lease")
+            .expect("due");
+        assert_eq!(
+            fixture.executor.try_start(&mut fixture.app, intent, at),
+            StartDecision::Started
+        );
+        // The event of the file that stays the same reaches the queue
+        // while the upload is still in work: no event comes after the
+        // failure.
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(
+                    local.clone(),
+                    PendingIntentKind::Upload,
+                    at + Duration::from_secs(1),
+                )],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("the event of the file");
+        fixture.run_to_quiescence_at(at, 16);
+
+        let due = upload_rows(&fixture, &local)
+            .iter()
+            .map(|row| row.available_at)
+            .min()
+            .expect("an upload of the file waits");
+        assert!(
+            due <= at + Duration::from_millis(constants::engine::DEFAULT_DEBOUNCE_WINDOW_MILLIS),
+            "an upload of the file is due one quiet window after the failure at the most"
+        );
+    }
+
+    #[test]
+    fn a_file_that_a_program_writes_with_no_pause_is_read_one_time_for_each_step_of_its_wait() {
+        let (mut fixture, begins) = fixture_with_a_writer(usize::MAX);
+        let local = fixture.local_root.join("notes.log");
+        std::fs::write(&local, vec![1_u8; 64 * 1024]).expect("file");
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        let end = fixture_now() + Duration::from_secs(120);
+        let mut at = fixture_now();
+        loop {
+            let row = upload_rows(&fixture, &local).remove(0);
+            if row.available_at > end {
+                assert_eq!(row.attempt_count, 0, "{row:?}");
+                break;
+            }
+            at = at.max(row.available_at);
+            run_due_intent_at(&mut fixture, at);
+        }
+        // Waits of one quiet window (4 s) at the least, each one about
+        // twice the one before: seven tries fit in two minutes, with the
+        // jitter of the retry policy.
+        let tries = begins.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(tries <= 7, "{tries} uploads began in two minutes");
     }
 }

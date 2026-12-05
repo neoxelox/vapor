@@ -40,7 +40,8 @@ Reference implementations:
 
 Error taxonomy: every failure maps into `vapor_shared::ProviderErrorKind`
 (`Transient`, `RateLimited`, `Authentication`, `PreconditionFailed`,
-`NotFound`, `CloudRootUnavailable`, `StorageFull`, `Permanent`).
+`NotFound`, `CloudRootUnavailable`, `StorageFull`, `SourceChanged`,
+`Permanent`).
 Classification drives retry/backoff, so err on `Transient` only for
 genuinely retryable failures and use `Authentication` for anything a
 user must fix (include the fixing command in the message).
@@ -49,7 +50,9 @@ holds the profile and checks the root again, and no intent fails for
 it. `StorageFull` means the cloud has no room for an upload: the upload
 waits and is tried again each 15 minutes without spending an attempt
 (at once when the user asks for a sync), and downloads and deletions
-continue.
+continue. `SourceChanged` means the file of a transfer changed while it
+was read, or a program still writes it: the transfer waits with no
+attempt spent, and the next event of the file starts it again.
 
 ## Object ids
 

@@ -1399,6 +1399,7 @@ impl DurableStateDb {
             if let Some((existing_id, existing_rank)) = existing_pending {
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;
+                    wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
                 }
                 let new_rank = i64::from(crate::safeguards::durable_intent_priority_rank(
                     path, *kind, source,
@@ -1413,6 +1414,7 @@ impl DurableStateDb {
             }
             if source == crate::safeguards::IntentSource::Fresh {
                 wake_retries_of(&transaction, &path_text, *observed_at)?;
+                wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
             }
             let id = insert_intent(
                 &transaction,
@@ -2559,6 +2561,32 @@ fn wake_retries_of(
             waiting_retry_predicate()
         ),
         params![now_ms, path_text, now_ms.saturating_sub(grace_ms)],
+    )?)
+}
+
+/// A new event for `path_text`: a transfer that waits because its file
+/// changed while it was read is due now. The event comes when the file
+/// stays the same, so it is no trace of the try, and the grace of
+/// [`wake_retries_of`] does not apply: a file whose writer stopped a
+/// moment after the try would otherwise wait out a delay that grew while
+/// the writer wrote.
+fn wake_waits_for_a_quiet_file(
+    connection: &Connection,
+    path_text: &str,
+    observed_at: SystemTime,
+) -> Result<usize, StateDbError> {
+    let prefix = constants::engine::SOURCE_CHANGED_WAIT_PREFIX;
+    Ok(connection.execute(
+        "UPDATE queue_intents SET available_at_ms = ?1
+         WHERE path_text = ?2 AND state = ?3 AND available_at_ms > ?1
+           AND substr(last_error, 1, ?4) = ?5",
+        params![
+            system_time_to_millis(observed_at)?,
+            path_text,
+            STATE_PENDING,
+            prefix.len() as i64,
+            prefix
+        ],
     )?)
 }
 

@@ -56,7 +56,10 @@ Target modules with heavy coverage expected in `core/daemon`:
   local file holds; content of another writer and a path with no base
   give no call; the move of a folder that this device renamed waits
   for a deletion that is in work under its old name, and is given up
-  for an upload that is in work under its new one.
+  for an upload that is in work under its new one; an upload whose file
+  changed while it was read waits with no try spent, is due with the
+  next event of its file, and is read one time for each step of its
+  wait while the file goes on changing.
 - `local_hash.rs`: which local files a worker reads (the quick check
   and the size decide); a hash is not used for a file that changed
   after it was read.
