@@ -813,6 +813,10 @@ pub struct DaemonRuntime {
     /// tries failed and when the next one is due. In memory only; a
     /// restart tries each answer again at once.
     decision_retries: std::collections::HashMap<i64, DecisionRetry>,
+    /// The trash moves that answers wait for, by decision id: a folder,
+    /// or an item that only a copy moves, goes on a worker.
+    decision_discards:
+        std::collections::HashMap<i64, crate::provider_jobs::ProviderCall<std::io::Result<()>>>,
     /// Deadline of the reconcile boost (monotonic). `vapor reconcile`
     /// starts it; while it runs, deferred reconciles release at once,
     /// whatever their not-before time.
@@ -2388,6 +2392,7 @@ impl DaemonRuntime {
             last_conflict_sync_inst: None,
             decision_changes: 0,
             decision_retries: std::collections::HashMap::new(),
+            decision_discards: std::collections::HashMap::new(),
             reconcile_boost_until_inst: None,
         };
         if cloud_root_is_another_folder {
@@ -5185,6 +5190,8 @@ impl DaemonRuntime {
         let resolved = self.state_db.resolved_unapplied_decisions()?;
         self.decision_retries
             .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
+        self.decision_discards
+            .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
         for decision in resolved {
             if self
                 .decision_retries
@@ -5229,7 +5236,10 @@ impl DaemonRuntime {
             let summary = match (decision.kind.as_str(), choice.as_str()) {
                 (crate::type_mismatch::DECISION_KIND, choice) => {
                     match self.apply_type_mismatch(&decision, choice, now) {
-                        Ok(summary) => summary,
+                        Ok(Some(summary)) => summary,
+                        // A worker moves the local side: a later tick
+                        // takes its answer.
+                        Ok(None) => continue,
                         Err(message) => {
                             self.retry_decision_later(&decision, message, now);
                             continue;
@@ -5414,13 +5424,14 @@ impl DaemonRuntime {
     /// the trash) and let the cloud side come down; `prefer-local`
     /// removes the cloud side and lets the local side go up. The
     /// local move is echo-suppressed so the watcher's `Removed` never
-    /// turns into a delete of the cloud side.
+    /// turns into a delete of the cloud side. `Ok(None)` says that a
+    /// worker still moves the local side to the trash.
     fn apply_type_mismatch(
         &mut self,
         decision: &crate::state_db::DecisionRecord,
         choice: &str,
         now: SystemTime,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD, OPTION_PREFER_LOCAL};
         let path = decision
             .path
@@ -5465,49 +5476,8 @@ impl DaemonRuntime {
                 }
             }
             OPTION_PREFER_CLOUD => {
-                let trash = self
-                    .trash
-                    .clone()
-                    .ok_or_else(|| "no trash attached".to_string())?;
-                match trash.discard_without_copy(&path, constants::trash::REASON_CLOUD_DELETE, now)
-                {
-                    Ok(_) => {}
-                    // A try before this one moved it (the copy below).
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                        // Only a copy moves it to the trash, and this
-                        // thread reads no file: a thread of its own
-                        // makes the copy, and the answer is applied at
-                        // the next try, which finds the path free.
-                        let copied = path.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("vapor-trash-copy".to_string())
-                            .spawn(move || {
-                                if let Err(error) = trash.discard(
-                                    &copied,
-                                    constants::trash::REASON_CLOUD_DELETE,
-                                    now,
-                                ) {
-                                    logging::warning(
-                                        "Could not copy the local side of a decision to the trash",
-                                        &[
-                                            ("path", copied.display().to_string()),
-                                            ("error", error.to_string()),
-                                        ],
-                                    );
-                                }
-                            });
-                        return Err(format!(
-                            "{} is being copied to the trash on another volume",
-                            path.display()
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "cannot move {} to the trash: {error}",
-                            path.display()
-                        ));
-                    }
+                if !self.local_side_in_the_trash(decision.id, &path, now)? {
+                    return Ok(None);
                 }
                 self.local_echoes
                     .record_delete(crate::executor::path_key(&path), now);
@@ -5542,7 +5512,65 @@ impl DaemonRuntime {
             .map_err(|error| error.to_string())?;
         self.enqueue_startup_reconstruction_reconcile(now)
             .map_err(|error| format!("{error:?}"))?;
-        Ok(summary)
+        Ok(Some(summary))
+    }
+
+    /// Moves the local side of a `prefer-cloud` answer to the trash.
+    /// `Ok(false)` while a worker moves it: the tick thread walks no
+    /// folder and copies no file, so a folder, and an item that only a
+    /// copy moves, go on a worker, and a later tick takes the answer.
+    fn local_side_in_the_trash(
+        &mut self,
+        decision_id: i64,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<bool, String> {
+        let trash = self
+            .trash
+            .clone()
+            .ok_or_else(|| "no trash attached".to_string())?;
+        let moved = match self.decision_discards.get_mut(&decision_id) {
+            Some(call) => match call.take() {
+                None => return Ok(false),
+                Some(done) => {
+                    self.decision_discards.remove(&decision_id);
+                    done?
+                }
+            },
+            None => {
+                match trash.discard_without_copy(path, constants::trash::REASON_CLOUD_DELETE, now) {
+                    Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                        let item = path.to_path_buf();
+                        let mut call = crate::provider_jobs::ProviderCall::start(
+                            &self.provider_call_mode,
+                            "trash-move",
+                            move || {
+                                trash
+                                    .discard(&item, constants::trash::REASON_CLOUD_DELETE, now)
+                                    .map(|_| ())
+                            },
+                        );
+                        match call.take() {
+                            None => {
+                                self.decision_discards.insert(decision_id, call);
+                                return Ok(false);
+                            }
+                            Some(done) => done?,
+                        }
+                    }
+                    other => other.map(|_| ()),
+                }
+            }
+        };
+        match moved {
+            Ok(()) => Ok(true),
+            // A try before this one moved it.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(format!(
+                "cannot move {} to the trash: {error}",
+                path.display()
+            )),
+        }
     }
 
     /// Applies a `reattach` or a `recreate` answer: the folder now at
@@ -13719,6 +13747,54 @@ mod tests {
     }
 
     #[test]
+    fn prefer_cloud_waits_for_the_worker_that_moves_the_local_folder() {
+        use crate::clock::Clock as _;
+        let fixture = OfflineFixture::new();
+        let local = mismatched_pair(&fixture, true);
+        let decision = open_mismatch(&fixture.run(&[]));
+        {
+            let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+            db.resolve_decision(decision.id, "prefer-cloud", timestamp_ms(1))
+                .expect("resolve");
+        }
+        // As in the daemon: the folder moves on a worker, and a later
+        // tick takes its answer.
+        let (mut runtime, clock) = fixture.start();
+        runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture.temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        runtime.provider_call_mode =
+            crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+        // Bounded by iteration count: the loop ends as soon as the cloud
+        // file has the name.
+        for _ in 0..1_000_000 {
+            clock.advance(Duration::from_millis(250));
+            clock.advance_system(Duration::from_millis(250));
+            runtime
+                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
+                .expect("tick");
+            assert!(
+                runtime.decision_retries.is_empty(),
+                "a move on a worker is no failed try"
+            );
+            if local.is_file() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            std::fs::read(&local).expect("the cloud file took the name"),
+            b"the cloud file"
+        );
+        let trashed = runtime.trash().expect("trash").list();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].kind, "directory");
+    }
+
+    #[test]
     fn prefer_local_removes_the_cloud_side_and_uploads_the_local_folder() {
         let fixture = OfflineFixture::new();
         let local = mismatched_pair(&fixture, true);
@@ -16401,6 +16477,203 @@ mod tests {
             fixture.tick(6_000);
         }
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_disk_mounted_while_a_mirror_moves_its_folder_keeps_the_folder_until_it_leaves() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        let cloud_file = fixture.cloud_root.join("parent/plain.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"plain").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(cloud_file.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(24);
+        let parent = vapor_shared::paths::canonicalize(&fixture.watch_root.join("parent"))
+            .expect("mirrored");
+        std::fs::create_dir(parent.join("disk")).expect("a folder for the disk");
+
+        // One list of mounts for the root and for the trash. The disk is
+        // mounted after the planner looked, while the folder moves to
+        // the trash: it moves with the folder, and the mounts list it
+        // under the new path, and under the old one once it is back.
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let boundary = fixture
+            .runtime
+            .volumes
+            .take()
+            .expect("a boundary for the local root")
+            .with_mounts(mounts.clone());
+        fixture.runtime.volumes = Some(boundary);
+        let trash_root = fixture.watch_root.parent().expect("temp").join("trash");
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            trash_root.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(fixture.watch_root.clone()))
+        .with_mounts(mounts.clone());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (seen, hook_root, hook_parent, hook_armed) = (
+            mounts.clone(),
+            trash_root.clone(),
+            parent.clone(),
+            armed.clone(),
+        );
+        trash.after_move = Some(Arc::new(move || {
+            if !hook_armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let entry = std::fs::read_dir(&hook_root)
+                .expect("the trash")
+                .flatten()
+                .next()
+                .expect("an entry");
+            seen.mount(
+                vapor_shared::paths::canonicalize(&entry.path().join("parent"))
+                    .expect("landed")
+                    .join("disk"),
+            );
+            seen.mount(hook_parent.join("disk"));
+        }));
+        fixture.runtime.attach_trash(trash);
+
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            !armed.load(std::sync::atomic::Ordering::SeqCst),
+            "the folder went to the trash once"
+        );
+        assert!(parent.join("plain.txt").is_file(), "the folder is back");
+        assert!(parent.join("disk").is_dir());
+        assert!(
+            fixture.runtime.trash().expect("a trash").list().is_empty(),
+            "nothing is in the trash"
+        );
+        let waiting = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("read the queue")
+            .into_iter()
+            .find(|intent| intent.path == parent)
+            .expect("the removal waits in the queue");
+        assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+        assert!(waiting.wait_count > 0);
+
+        // The disk leaves: the mirror moves the folder to the trash.
+        mounts.unmount(&parent.join("disk"));
+        let landed = vapor_platform::MountTable::mount_points(mounts.as_ref()).expect("mounts");
+        for point in landed.iter().filter(|point| point.starts_with(&trash_root)) {
+            mounts.unmount(point);
+        }
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!parent.exists());
+        assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
+    }
+
+    /// The disk goes back with the folder on each try, and is listed
+    /// under the old path no more: what says that the removal waits is
+    /// the answer of the worker, not a later look at the folder.
+    #[test]
+    fn a_folder_that_goes_back_with_a_disk_on_each_try_spends_no_attempt() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        let cloud_file = fixture.cloud_root.join("parent/plain.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"plain").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(cloud_file.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(24);
+        let parent = vapor_shared::paths::canonicalize(&fixture.watch_root.join("parent"))
+            .expect("mirrored");
+        std::fs::create_dir(parent.join("disk")).expect("a folder for the disk");
+
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let boundary = fixture
+            .runtime
+            .volumes
+            .take()
+            .expect("a boundary for the local root")
+            .with_mounts(mounts.clone());
+        fixture.runtime.volumes = Some(boundary);
+        let trash_root = fixture.watch_root.parent().expect("temp").join("trash");
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            trash_root.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(fixture.watch_root.clone()))
+        .with_mounts(mounts.clone());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, hook_root, hook_armed, hook_tries) = (
+            mounts.clone(),
+            trash_root.clone(),
+            armed.clone(),
+            tries.clone(),
+        );
+        trash.after_move = Some(Arc::new(move || {
+            if !hook_armed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            hook_tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entry = std::fs::read_dir(&hook_root)
+                .expect("the trash")
+                .flatten()
+                .next()
+                .expect("an entry");
+            seen.mount(
+                vapor_shared::paths::canonicalize(&entry.path().join("parent"))
+                    .expect("landed")
+                    .join("disk"),
+            );
+        }));
+        fixture.runtime.attach_trash(trash);
+
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+        assert!(tries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(parent.join("plain.txt").is_file(), "the folder is back");
+        let waiting = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("read the queue")
+            .into_iter()
+            .find(|intent| intent.path == parent)
+            .expect("the removal waits in the queue");
+        assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+        assert!(waiting.wait_count >= 2);
+
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!parent.exists());
+        assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
     }
 
     #[test]

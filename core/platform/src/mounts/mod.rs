@@ -147,6 +147,18 @@ pub fn mounts_inside(mount_points: &[PathBuf], root: &Path, names: NameRule) -> 
         .collect()
 }
 
+/// The path of the mount point `point` under `root`: the names that
+/// follow those of `root`, as `point` spells them. `None` for a point
+/// that is not inside `root`. The two can spell the names they share
+/// in two ways, by `names` and on the data volume of a Mac.
+pub fn path_under(point: &Path, root: &Path, names: NameRule) -> Option<PathBuf> {
+    if !is_inside(point, root, names) {
+        return None;
+    }
+    let depth = in_one_spelling(root).components().count();
+    Some(in_one_spelling(point).components().skip(depth).collect())
+}
+
 fn is_inside(point: &Path, root: &Path, names: NameRule) -> bool {
     names.starts_with(point, root) && !names.same(point, root)
 }
@@ -329,6 +341,19 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            path_under(&points[0], Path::new("/SYNC"), NameRule::Folded),
+            Some(PathBuf::from("Photos/D\u{e9}j\u{e0} Vu"))
+        );
+        assert_eq!(
+            path_under(&points[0], Path::new("/SYNC"), NameRule::Exact),
+            None
+        );
+        assert_eq!(
+            path_under(&points[0], &points[0], NameRule::Folded),
+            None,
+            "the root is not under itself"
+        );
     }
 
     /// A mount made through either spelling of a folder of the data
@@ -356,6 +381,10 @@ mod tests {
             assert_eq!(
                 mount_inside(&points, Path::new("/Users/sam/Sync"), long, names),
                 None
+            );
+            assert_eq!(
+                path_under(&points[2], long, names),
+                Some(PathBuf::from("dir/disk"))
             );
         }
     }

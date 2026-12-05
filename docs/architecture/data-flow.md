@@ -444,7 +444,9 @@ as invisible while its scope enforcement rejects any path that resolves
 through a symlink to *outside* the configured root (classic
 path-traversal risk). Event paths are symlink-resolved per component on
 the runtime thread, and events that resolve outside the watch root are
-dropped with a logged warning. This is deliberate: following symlinks
+dropped with a logged warning. The trash refuses a path in the root
+that a link on the way takes out of it: the path names no item of the
+root. A discard reads it as gone, and a restore writes nothing there. This is deliberate: following symlinks
 would let one link pull an arbitrary external tree (or a cycle) into
 sync scope, cloud providers have no faithful symlink representation, and
 Windows symlink creation requires elevated privileges, so the safe,
@@ -483,10 +485,44 @@ call that reads no folder: a mount point at the folder or anywhere
 inside it holds the removal. The folder is compared in the spelling
 that the volume stores, with no link on the way, as the OS holds a
 mount point, and by the name rule of the volume of the root. When the
-mounts or the folder cannot be read, the folder stays. On a host
-where a volume can sit in a folder with no mount point of its own (a
-btrfs subvolume on Linux), the planner still looks at the device of
-each folder under it, as before (`docs/tasks/core.md`). A
+mounts or the folder cannot be read, the folder stays. The wait
+spends no attempt, and the daemon log names it one time.
+
+The trash takes nothing of another volume (`core/daemon/src/trash.rs`).
+An item on another volume than the root stays where it is, and a
+folder goes to the trash on a worker only. Each step after the look
+works on the volume of the item as it was looked at, and not on a new
+reading of the path: a disk mounted since at the path, or at a folder
+above it, puts an item of the disk there, and that item stays. The
+mounts are read before the move and again after it: a disk that was
+mounted in the folder between the look and the move went with the
+folder, and the folder goes back to its place by a rename. When that
+rename fails (another folder took the place), the item stays listed
+with the disk in it, and can be restored when the disk left. Such an
+item in the trash of the user moves on to the managed trash, whose
+purge never enters the disk. A folder that a trash on another volume
+takes as a copy is read through open folders
+(`fs_ops::copy_on_volume`), so a disk mounted during the copy is
+never read. A copied file keeps its content, its mode, its time, and
+on macOS its extended attributes (Finder tags, where a download came
+from). The folder is looked at again before it is removed, and a
+disk that came meanwhile keeps the folder and removes the copy. Every
+removal of a tree, by the purge, by a trash that is off, or after a
+copy, goes through open folders and never enters another device
+(`fs_ops::remove_on_one_volume`): it stops at a disk, and the item
+that holds the disk stays listed until the disk left. The purge takes
+only the folders that have the name of an entry, so a disk mounted at
+a trash location keeps its folders. A restore makes the folders on the
+way from the root through open folders (`fs_ops::FolderOnOneVolume`):
+a folder on a disk stops it, and the item stays in the trash until the
+disk left. A restore makes no root that is missing. A trash that is
+off removes no part of a folder that holds a disk. A discard on a
+worker that a disk stops says so in its answer, and the removal waits
+for the disk with no attempt spent. On a host where a volume can sit
+in a folder with no mount point of its own (a btrfs subvolume on
+Linux), the planner still looks at the device of each folder under
+it, as before, and the trash looks the same way on its worker
+(`docs/tasks/core.md`). A
 name or a place that the cloud changed is not one rename on this
 device when the old or the new path is on another volume: the entry
 is handled file by file, and each of those files ends with no action.
@@ -566,7 +602,10 @@ never left to tell the two apart from a name that is missing.
   waits while a disk is mounted inside the cloud folder of that name
   (`Provider::leaves_out_under`), as it waits for a disk on this
   device: the files of this device under the mount point's name are
-  out of sync, not extra.
+  out of sync, not extra. When the provider cannot read the mounts,
+  the answer is "not known": the mirror waits as for a disk, and the
+  walk sets the name aside, asks no question, and walks its folder
+  again 15 minutes later (`RECONCILE_UNREADABLE_RETRY_SECONDS`).
 - A cloud folder that holds a mounted disk, at any depth, cannot
   leave the cloud: no removal empties it. The walk never queues its
   removal as a folder. It goes into the folder, and each file in it is
@@ -577,21 +616,38 @@ never left to tell the two apart from a name that is missing.
   would have no end. A file of this device does not take the name of
   such a folder: `two-way` asks, and a `push-only` mirror waits for
   the disk to leave.
-- An upload whose folder a disk covers while its bytes are sent fails
-  as transient. The object under the mount is out of sight, which is
-  no conflict, and nothing is written under the mount. The trash of a
+- An upload makes the folders on the way to its object, and its
+  staged file, through open folders from the cloud root down, each on
+  the volume of the root (`fs_ops::FolderOnOneVolume`). A disk that is
+  mounted on the way gets nothing: the upload waits for it to leave,
+  and the folders that it made go again. An upload whose folder a
+  disk covers while its bytes are sent fails as transient. The object
+  under the mount is out of sight, which is no conflict, and nothing
+  is written on the disk. The staged file and the folders made for it
+  go through the open folders, under the disk, so nothing of the
+  upload is there when the disk leaves. An upload that ends before
+  its commit for another reason takes them back the same way; a
+  folder that holds anything else stays. The trash of a
   cloud folder takes a file by a rename only: a file on another volume
   is never copied into it.
 
-When the disk leaves, the next scan compares the folder again. The
-rows say what each side held. An edit made on this device meanwhile
-goes up as a change of this device, with no conflict copy. A file
-that the user removed here meanwhile leaves the cloud: the cloud copy
-is what its row last saw. Nothing else is deleted. The runtime gets
-each folder that is left out from the walk, for either side, and the
-daemon log names it one time. Nothing asks for that scan when a disk
-leaves, on either side: the files wait for the next scan of
-everything or for `vapor reconcile` (`docs/tasks/core.md`).
+When the disk leaves, a walk compares the folder again. The rows say
+what each side held. An edit made on this device meanwhile goes up as
+a change of this device, with no conflict copy. A file that the user
+removed here meanwhile leaves the cloud: the cloud copy is what its
+row last saw. Nothing else is deleted. The runtime gets each folder
+that is left out from the walk, for either side, and the daemon log
+names it one time. The feed of the cloud folder compares the mount
+points inside it at each poll with those of the poll before, and
+reports a disk that left as a change of the folder at its mount point
+(`FolderMoved`), one time for disks stacked there, whatever spelling
+of the root the list of the mounts holds: the engine walks the folder
+that held it, with no
+wait for the scan of everything. A reading of the mounts that failed
+changes nothing. On this device, the watcher of macOS reports the
+mount point when the disk leaves, and the daemon takes it for a folder
+that appeared: it reports each file in it, and each one takes the mark
+off its row. On Linux that event is not checked (`docs/tasks/core.md`).
 
 ## A name or a place that the cloud changed
 
@@ -961,7 +1017,8 @@ say which reading is right. The rules:
   to a conflict name and the cloud side comes down under the original
   name), `prefer-local` (the cloud side is removed, guarded, and the
   local side goes up), and `prefer-cloud` (the local side goes to the
-  trash and the cloud side comes down). Both sides stay untouched while
+  trash and the cloud side comes down; a local folder moves on a
+  worker, and the answer is applied on the tick after the move lands). Both sides stay untouched while
   it is open, the question is asked once, and an applied answer gets
   `DECISION_APPLY_GRACE_SECONDS` to land before the walk may ask about
   the path again. `one-way-mode` (profile scope, option `enable`): the data-loss

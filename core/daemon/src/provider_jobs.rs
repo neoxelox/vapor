@@ -282,7 +282,17 @@ pub(crate) enum ProviderJobKind {
     Hash(crate::executor::StreamingFileHash),
     /// Local disk work that reads file content and belongs on no tick:
     /// the copy of a discarded file to a trash on another volume.
-    LocalWork(Box<dyn FnOnce() -> Result<(), String> + Send>),
+    LocalWork(Box<dyn FnOnce() -> Result<(), LocalWorkError> + Send>),
+}
+
+/// Why a [`ProviderJobKind::LocalWork`] job did not finish.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LocalWorkError {
+    /// What it removes is a disk mounted inside the sync folder, or
+    /// holds one: it waits for the disk to leave.
+    OnAnotherVolume,
+    /// Any other failure.
+    Failed(String),
 }
 
 pub(crate) enum ProviderJobOutcome {
@@ -309,7 +319,7 @@ pub(crate) enum ProviderJobOutcome {
     /// The local file is hashed (or could not be read).
     Hashed(std::io::Result<String>),
     /// What a [`ProviderJobKind::LocalWork`] job answered.
-    LocalWork(Result<(), String>),
+    LocalWork(Result<(), LocalWorkError>),
     /// Hashing stopped at a step boundary because the throttle no
     /// longer allows it; the executor dispatches it again when it does.
     HashHeld(crate::executor::StreamingFileHash),

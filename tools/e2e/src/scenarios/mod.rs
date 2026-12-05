@@ -6,6 +6,7 @@ use crate::scenario::Scenario;
 
 pub mod basics;
 pub mod cli;
+pub mod disks;
 pub mod drive;
 pub mod modes;
 pub mod resilience;
@@ -22,6 +23,7 @@ pub fn all() -> Vec<Scenario> {
     list.extend(resilience::scenarios());
     list.extend(modes::scenarios());
     list.extend(drive::scenarios());
+    list.extend(disks::scenarios());
     list.extend(service::scenarios());
     // Stable run order: S scenarios by their number, then the R phase.
     list.sort_by_key(|scenario| {

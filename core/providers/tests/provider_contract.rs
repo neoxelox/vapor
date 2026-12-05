@@ -25,9 +25,10 @@ use std::time::SystemTime;
 use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
 use vapor_providers::filesystem::hash_hex_of_bytes;
 use vapor_providers::{
-    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, Provider, ProviderCapabilities,
-    ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemoteListing, RemotePath,
-    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
+    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder, Provider,
+    ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity,
+    RemoteListing, RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep,
+    UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -1205,8 +1206,9 @@ fn contract_a_listing_names_what_it_leaves_out_and_lists_nothing_of_it() {
                     entry.path
                 );
             }
-            assert!(
-                !provider.leaves_out_under(&directory),
+            assert_eq!(
+                provider.leaves_out_under(&directory),
+                LeftOutUnder::Nothing,
                 "{name}: {directory} holds nothing that is left out"
             );
         }
@@ -1260,9 +1262,15 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
     assert!(provider.leaves_out(&disk));
     assert!(provider.leaves_out(&hidden));
     assert!(!provider.leaves_out(&RemotePath::new("docs/listed.txt").expect("path")));
-    assert!(provider.leaves_out_under(&disk));
-    assert!(provider.leaves_out_under(&RemotePath::root()));
-    assert!(!provider.leaves_out_under(&RemotePath::new("docs").expect("path")));
+    assert_eq!(provider.leaves_out_under(&disk), LeftOutUnder::Something);
+    assert_eq!(
+        provider.leaves_out_under(&RemotePath::root()),
+        LeftOutUnder::Something
+    );
+    assert_eq!(
+        provider.leaves_out_under(&RemotePath::new("docs").expect("path")),
+        LeftOutUnder::Nothing
+    );
 
     // The folder itself: an answer that holds nothing and says why.
     let (listing, left_out) = provider
@@ -1298,7 +1306,10 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
     assert_eq!(entry_names(&listing), ["disk", "docs"]);
     assert_eq!(left_out, LeftOut::default());
     assert!(!provider.leaves_out(&hidden));
-    assert!(!provider.leaves_out_under(&RemotePath::root()));
+    assert_eq!(
+        provider.leaves_out_under(&RemotePath::root()),
+        LeftOutUnder::Nothing
+    );
     let entry = provider
         .stat(&hidden)
         .expect("stat")

@@ -105,13 +105,9 @@ decides the order; this is the order by what a user loses.
   E-57 (status does not name a folder that is left out).
 - Left by the cloud side of that boundary (2026-11-29): `core.md`
   E-73 (a scan fails each second without end when the listing of one
-  cloud folder keeps failing), E-74 (nothing asks for a scan when a
-  disk leaves), E-75 (on Linux the look for a disk still walks the
-  folder, for a btrfs subvolume), E-76 (a disk mounted between the
-  look and the removal), C6-15 (the mounts of a Windows host), P-26
-  (the staged file of an upload that a disk covered stays behind),
-  P-27 (two small gaps of the provider next to a disk in the cloud
-  folder).
+  cloud folder keeps failing), E-75 (on Linux the look for a
+  disk still walks the folder, for a btrfs subvolume), C6-15 (the
+  mounts of a Windows host).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
@@ -152,6 +148,9 @@ decides the order; this is the order by what a user loses.
   app).
 - Left by the slow writer into a cloud folder (2026-11-30): `core.md`
   E-108 (nothing says that a file waits for its writer).
+- Left by the review of a disk that comes or goes inside a sync folder
+  (2026-12-05): `core.md` E-122 (a discard already on a worker when
+  another disk comes at the path of the root).
 
 ### Before the next wave: findings of the perf gate, 2026-11-29
 
@@ -316,6 +315,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   bind mount), and a btrfs subvolume that it takes for one.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
+- `core.md` E-74: a disk that leaves a folder of this device may ask
+  for no walk on Linux, where inotify is not checked.
 - `core.md` CT-16: the contract of `ServiceInstaller` against a user
   systemd, in a container or a Linux guest.
 - `core.md` TR-10: the rest of the Linux soak.

@@ -225,6 +225,18 @@ pub struct LeftOut {
     pub folds_names: bool,
 }
 
+/// What a backend leaves out at or under a folder
+/// ([`Provider::leaves_out_under`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftOutUnder {
+    /// Nothing at or under the folder is left out.
+    Nothing,
+    /// Something at or under the folder is left out.
+    Something,
+    /// The backend cannot read, at this moment, what it answers from.
+    NotKnown,
+}
+
 /// Write guard for uploads (deterministic race resolution). A
 /// failed guard surfaces as [`ProviderErrorKind::PreconditionFailed`],
 /// which the engine treats as "re-plan against fresh remote state".
@@ -347,7 +359,10 @@ pub enum RemoteChangeKind {
     /// change did. With the root as its path it says that the place of
     /// something that changed could not be read, and the engine walks
     /// everything. A feed that reports each file under such a folder
-    /// never sends this.
+    /// never sends this for a move. It sends it for a folder whose
+    /// content it left out and has in sight again with no event for
+    /// each file: a folder that a disk was mounted at, after the disk
+    /// left.
     FolderMoved,
 }
 
@@ -539,16 +554,18 @@ pub trait Provider: Send + Sync {
     /// waits for as long as the answer is yes. The walk asks before it
     /// queues the removal of the cloud folder as a folder: a folder
     /// that holds what the backend leaves out cannot leave the cloud.
-    /// A backend that cannot read what it answers from says yes.
+    /// A backend that cannot read what it answers from says
+    /// [`LeftOutUnder::NotKnown`]: a removal takes that for yes, and
+    /// the walk judges the name at a later walk.
     ///
     /// Called on the tick thread, as [`Self::leaves_out`] is: no
     /// request, no read of a file or of a folder. The answer is of
     /// this moment, never an older one.
     ///
     /// The default is for a backend that leaves nothing out.
-    fn leaves_out_under(&self, folder: &RemotePath) -> bool {
+    fn leaves_out_under(&self, folder: &RemotePath) -> LeftOutUnder {
         let _ = folder;
-        false
+        LeftOutUnder::Nothing
     }
 
     /// Metadata for a single remote path; `Ok(None)` when absent.
