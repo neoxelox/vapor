@@ -194,6 +194,9 @@ goes over it, and a `push-only` mirror sends only what the cloud does
 not hold (`docs/architecture/data-flow.md` §Conflict handling). What
 the change found and did not build:
 
+- A deletion that acts on an old read: `core.md` E-119 (a writer
+  between the probe and the cloud deletion loses its version to the
+  trash of the provider).
 - A count that says too much: `core.md` E-95 (a mirror revert is
   counted for an upload that sends nothing).
 - One writer that still gets a copy: `core.md` P-46 (a file changed

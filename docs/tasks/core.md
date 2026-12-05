@@ -459,10 +459,22 @@ and did not build:
       sends nothing for a file whose bytes the cloud holds, so a first
       sync onto a folder with the same files counts each file as a
       revert. The executor knows when an upload replaced other bytes;
-      the count could come from there. The e2e scenario S127 asserts
-      it and fails: `KNOWN-GAP S127: the mirror sent nothing, and
+      the count could come from there. The e2e scenario S130 asserts
+      it and fails: `KNOWN-GAP S130: the mirror sent nothing, and
       status counts 3 reverts`. Found while the mirror comparison was
       built, 2026-11-29.
+- [ ] E-119 Delete in the cloud only the object that the probe saw. A
+      deletion reads the cloud object, decides on what it read, and
+      the delete job runs later. A writer that replaces the object in
+      that time loses its version to the deletion, and only the trash
+      of the provider keeps it. This holds for every deletion of the
+      engine. To close it: the request that removes an object answers
+      with the object as it went, and an object that is not what the
+      probe showed comes back, as the check after a Google Drive
+      create does for a twin (`take_out` and `put_back` in
+      `core/providers/src/gdrive/twins.rs`). On a cloud folder on a
+      disk, the same check runs after the move into the trash. Found
+      by the review of the pull request, 2026-12-05.
 
 ## Providers
 

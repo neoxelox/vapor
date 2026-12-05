@@ -113,7 +113,7 @@ pub fn scenarios() -> Vec<Scenario> {
             run: push_only_sends_only_what_differs,
         },
         Scenario {
-            id: "S127",
+            id: "S130",
             name: "push-only-counts-no-revert-for-what-it-does-not-send",
             proves: "a push-only first sync onto a cloud folder that holds the same files sends nothing and counts no mirror revert in `vapor status`",
             needs: &[Need::NativeWatcher, Need::Filesystem],
