@@ -141,9 +141,8 @@ decides the order; this is the order by what a user loses.
 Status: open. The first runs of the latency suite found these, by
 what a user loses:
 
-- Waits: `core.md` E-85 (the first save next to a storm, 25 s), P-37
-  (a rename made in a cloud folder on a disk, 4 s for some
-  starts of the daemon).
+- Waits: `core.md` P-37 (a rename made in a cloud folder on a disk,
+  4 s for some starts of the daemon).
 - Figures that gate nothing yet: `core.md` PT-8 (ten figures that a
   change to the feed of a cloud folder moved, and the restart under
   the supervisor).

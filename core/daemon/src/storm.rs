@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -272,7 +273,8 @@ impl StormDetector {
 
         self.maybe_prune_inactive_windows(observed_at);
 
-        if let Some((root, reason)) = candidate {
+        if let Some((tripped, reason)) = candidate {
+            let root = self.storm_root_under(tripped, reason, observed_at);
             return Some(self.deferred_record(root, reason, observed_at));
         }
 
@@ -285,6 +287,54 @@ impl StormDetector {
         }
 
         None
+    }
+
+    /// The folder that holds the storm that took `tripped` over a
+    /// threshold. A few changes next to a burst take the folder above
+    /// the burst over a threshold a moment before the folder of the
+    /// burst, and a compaction of that folder would hold the folders
+    /// next to the burst for as long as it lasts. So the storm goes
+    /// down, one level at a time, to the folder under it whose window
+    /// holds more than half of what `tripped` holds, until no folder
+    /// does. Two folders next to each other count separate events, so
+    /// at most one of them holds more than half. The event that tripped
+    /// does not choose the folder: it can be one of the changes next to
+    /// the burst. This runs once for each storm, never for each event.
+    fn storm_root_under(
+        &mut self,
+        tripped: PathBuf,
+        reason: StormReason,
+        observed_at: SystemTime,
+    ) -> PathBuf {
+        let measure = |window: &DirectoryStormWindow| match reason {
+            StormReason::DirectoryUniquePathsThreshold => window.unique_path_count(),
+            _ => window.event_count(),
+        };
+        let Some(total) = self.directory_windows.get(&tripped).map(measure) else {
+            return tripped;
+        };
+        let window_duration = self.thresholds.window;
+        let mut holders: Vec<PathBuf> = Vec::new();
+        for (directory, window) in self
+            .directory_windows
+            .range_mut::<Path, _>((Bound::Excluded(tripped.as_path()), Bound::Unbounded))
+            .take_while(|(directory, _)| directory.starts_with(&tripped))
+        {
+            // A window that saw no event for a while still counts the
+            // old ones until it is pruned.
+            window.prune(observed_at, window_duration);
+            if measure(window) * 2 > total {
+                holders.push(directory.clone());
+            }
+        }
+        let mut root = tripped;
+        while let Some(next) = holders
+            .iter()
+            .find(|directory| directory.parent() == Some(root.as_path()))
+        {
+            root = next.clone();
+        }
+        root
     }
 
     fn deferred_record(
@@ -584,6 +634,145 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A folder with a project next to the busy one: `code/other`, its
+    /// file, and the busy folder itself are three changes that the
+    /// window of `code` counts and the window of the busy folder does
+    /// not.
+    fn changes_next_to_the_burst(
+        detector: &mut StormDetector,
+        code: &Path,
+        busy: &Path,
+    ) -> Option<DeferredReconcileRecord> {
+        let other = code.join("other");
+        [other.clone(), other.join("seed.ts"), busy.to_path_buf()]
+            .iter()
+            .find_map(|path| detector.observe_event(path, timestamp(1), 1))
+    }
+
+    fn burst_thresholds(unique_paths: usize, events: usize) -> StormThresholds {
+        StormThresholds {
+            directory_unique_paths_threshold: unique_paths,
+            directory_event_count_threshold: events,
+            global_pending_event_count_threshold: usize::MAX,
+            ..StormThresholds::default()
+        }
+    }
+
+    #[test]
+    fn a_burst_of_events_is_compacted_in_its_own_folder_when_changes_next_to_it_trip_the_folder_above()
+     {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let busy = code.join("demo");
+        let generated = busy.join("gen");
+        let mut detector = StormDetector::with_thresholds(watch_root, burst_thresholds(99, 10));
+        assert!(changes_next_to_the_burst(&mut detector, &code, &busy).is_none());
+
+        // Two events for each file: `code` counts ten at the first
+        // event of the fourth file, and `code/demo/gen` seven.
+        let storm = (0..4)
+            .flat_map(|index| [index, index])
+            .find_map(|index| {
+                detector.observe_event(&generated.join(format!("f{index}.ts")), timestamp(1), 1)
+            })
+            .expect("the burst trips `code`");
+
+        assert_eq!(storm.root, generated);
+        assert_eq!(storm.reason, StormReason::DirectoryEventCountThreshold);
+    }
+
+    #[test]
+    fn a_burst_of_new_paths_is_compacted_in_its_own_folder_when_changes_next_to_it_trip_the_folder_above()
+     {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let busy = code.join("demo");
+        let mut detector = StormDetector::with_thresholds(watch_root, burst_thresholds(7, 99));
+        assert!(changes_next_to_the_burst(&mut detector, &code, &busy).is_none());
+
+        // `code` counts seven paths at the fourth file, `code/demo` four.
+        let storm = (0..4)
+            .find_map(|index| {
+                detector.observe_event(&busy.join(format!("f{index}.ts")), timestamp(1), 1)
+            })
+            .expect("the burst trips `code`");
+
+        assert_eq!(storm.root, busy);
+        assert_eq!(storm.reason, StormReason::DirectoryUniquePathsThreshold);
+    }
+
+    #[test]
+    fn a_change_next_to_a_burst_that_trips_the_folder_above_does_not_choose_the_folder() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let busy = code.join("demo");
+        let mut detector = StormDetector::with_thresholds(watch_root, burst_thresholds(99, 10));
+        for index in 0..9 {
+            assert!(
+                detector
+                    .observe_event(&busy.join(format!("f{index}.ts")), timestamp(1), 1)
+                    .is_none()
+            );
+        }
+
+        // The tenth event of `code` is a save in the folder next to the
+        // burst: the folders above it hold one event and ten.
+        let storm = detector
+            .observe_event(&code.join("other").join("save.ts"), timestamp(1), 1)
+            .expect("the save trips `code`");
+
+        assert_eq!(storm.root, busy);
+    }
+
+    #[test]
+    fn an_even_storm_in_two_folders_is_compacted_in_the_folder_above_them() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let mut detector = StormDetector::with_thresholds(watch_root, burst_thresholds(99, 10));
+        let events = (0..5).flat_map(|index| {
+            ["a", "b"].map(|folder| code.join(folder).join(format!("f{index}.ts")))
+        });
+        let storm = events
+            .into_iter()
+            .find_map(|path| detector.observe_event(&path, timestamp(1), 1))
+            .expect("ten events trip `code`");
+
+        assert_eq!(
+            storm.root, code,
+            "neither folder holds more than half of the storm"
+        );
+    }
+
+    #[test]
+    fn events_that_left_the_window_do_not_take_the_storm_down() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let mut detector =
+            StormDetector::with_thresholds(watch_root.clone(), burst_thresholds(99, 10));
+        let at = |millis| UNIX_EPOCH + Duration::from_millis(millis);
+        let elsewhere = watch_root.join("elsewhere").join("a.ts");
+        // The first event prunes every window; the next prune is due
+        // two seconds later.
+        assert!(detector.observe_event(&elsewhere, at(0), 1).is_none());
+        for index in 0..9 {
+            let path = code.join("old").join(format!("f{index}.ts"));
+            assert!(detector.observe_event(&path, at(1_000), 1).is_none());
+        }
+        // The prune at two seconds keeps the burst of `code/old`; the
+        // next one is not due when the new storm comes, and by then
+        // the burst is out of the window.
+        assert!(detector.observe_event(&elsewhere, at(2_000), 1).is_none());
+        let events = (0..5).flat_map(|index| {
+            ["a", "b"].map(|folder| code.join(folder).join(format!("f{index}.ts")))
+        });
+        let storm = events
+            .into_iter()
+            .find_map(|path| detector.observe_event(&path, at(3_500), 1))
+            .expect("ten new events trip `code`");
+
+        assert_eq!(storm.root, code);
     }
 
     fn timestamp(seconds: u64) -> SystemTime {
