@@ -27,15 +27,6 @@ stable and are never reused.
       folders, shared drives, and two folders with one name, which
       Google Drive allows. The app onboarding gets the same menu
       (`macos.md` O-1), from the same listing.
-- [ ] L1-14 A `--json` command that gives the limits in effect, after
-      the merge of the top-level groups with the groups of every
-      enabled profile. `vapor profiles list --json` gives the fields
-      that a profile sets itself, and `vapor status --json` gives the
-      three ceilings that hold now. No command gives the merged
-      `concurrentTransfers` and the merged `idleBoost` fields, or says
-      which profile a merged value comes from. The app needs them for
-      its profile settings. Found with the limit flags of
-      `vapor profiles set`, 2026-11-29.
 
 ## Service lifecycle
 
@@ -65,13 +56,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 Ideas that may be done: an entry here never holds work back, and it
 is not counted as open work (`README.md`).
 
-- [ ] L1-16 `vapor profiles set` does not say when a limit that it
-      wrote changes nothing: a `resourceLimits` value above the
-      top-level one, or a boost ceiling below its `resourceLimits`
-      ceiling, which the daemon counts as equal to it. The command
-      gives the general rule only.
-      It needs the limits in effect (L1-14). Found with the limit
-      flags of `vapor profiles set`, 2026-11-29.
 - [ ] L5-2 Dockerfile + example `docker-compose.yml` demonstrating
       `vapor run` in a container.
 - [ ] L5-3 `core/cli/README.md` deployment recipes: a server set up

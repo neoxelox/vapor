@@ -295,6 +295,48 @@ them. `vapor profiles list` shows the limits that a profile sets, and
 with `--json` each profile has `resourceLimits` and `idleBoost` with
 the fields that it sets, and neither key when it sets none.
 
+The limits in effect are what the daemon applies after the merge, and
+`vapor profiles list --json` gives them under `inEffect`, by the same
+code that the daemon uses:
+
+```json
+"inEffect": {
+  "resourceLimits": {
+    "cpuPercent": { "value": 5, "profile": "work" },
+    "memoryPercent": { "value": 10, "profile": null },
+    "bandwidthPercent": { "value": 25, "profile": null },
+    "concurrentTransfers": { "value": null, "profile": null }
+  },
+  "idleBoost": {
+    "enabled": { "value": false, "profile": "work" },
+    "minIdleSeconds": { "value": 600, "profile": "work" },
+    "cpuPercent": { "value": 50, "profile": null },
+    "memoryPercent": { "value": 20, "profile": null },
+    "bandwidthPercent": { "value": 80, "profile": null },
+    "headroomCpuPercent": { "value": 30, "profile": null },
+    "rampUpSeconds": { "value": 30, "profile": null },
+    "rampDownSeconds": { "value": 10, "profile": null }
+  }
+}
+```
+
+- `profile` is the id of the enabled profile whose entry gives the
+  value, and `null` for the top-level value. On a tie the earlier
+  source stays: the top level, then the profiles in the order of the
+  file. An entry that the daemon skips, for an id that it cannot use
+  or one that an earlier entry has, counts for nothing.
+- `concurrentTransfers` with a `value` of `null` is automatic.
+- A value that a rule sets has the source of the value that set it: a
+  boost ceiling under its base ceiling is the base, and a down-ramp
+  longer than the up-ramp is the up-ramp.
+- A value outside its range is the nearest value inside it, as the
+  daemon uses it.
+
+The text form shows the same values under "Limits in effect" when an
+enabled profile sets a limit of its own. `vapor profiles set` names
+each limit that it wrote and that the daemon does not use as written,
+with the value that the daemon uses instead.
+
 ### `resourceLimits`
 
 Ceilings on the daemon. Each one is a measured limit: the daemon

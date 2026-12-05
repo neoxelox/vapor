@@ -133,6 +133,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: user_activity_applies_live,
         },
+        Scenario {
+            id: "S127",
+            name: "profiles-list-gives-the-limits-in-effect",
+            proves: "vapor profiles list gives the limits in effect after the merge of the global groups with those of the enabled profiles, each with the profile it comes from, and the running daemon applies the same CPU ceiling and boost state; profiles set says which limit it wrote the daemon does not use as written; a disabled profile counts for nothing",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: profiles_list_gives_the_limits_in_effect,
+        },
     ]
 }
 
@@ -1318,5 +1326,180 @@ fn user_activity_applies_live(ctx: &mut Ctx) -> Result<(), Failure> {
             .is_some_and(|status| status.throttle.state != constants::throttle_state::SUSPENDED),
         "a user activity setting stopped sync"
     );
+    Ok(())
+}
+
+fn profiles_list_gives_the_limits_in_effect(ctx: &mut Ctx) -> Result<(), Failure> {
+    let roots = |id: &str| {
+        (
+            ctx.sandbox.root.join(format!("{id}-local")),
+            ctx.sandbox.root.join("cloud").join(id),
+        )
+    };
+    let (alpha_local, alpha_cloud) = roots("alpha");
+    let (beta_local, beta_cloud) = roots("beta");
+    let cli = ctx.cli();
+    for (id, local, cloud) in [
+        ("alpha", &alpha_local, &alpha_cloud),
+        ("beta", &beta_local, &beta_cloud),
+    ] {
+        cli.json(&[
+            "profiles",
+            "add",
+            "--id",
+            id,
+            "--provider",
+            "filesystem",
+            "--local",
+            &local.to_string_lossy(),
+            "--cloud",
+            &cloud.to_string_lossy(),
+            "--json",
+        ])?;
+    }
+    ctx.start_daemon()?;
+    let runs = |id: &str| {
+        cli.status().is_some_and(|status| {
+            status
+                .profiles
+                .iter()
+                .any(|profile| profile.id == id && profile.run.state == "running")
+        })
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "both profiles to run", || {
+        runs("alpha") && runs("beta")
+    })?;
+    write_file(&alpha_local.join("a.txt"), "alpha\n")?;
+    write_file(&beta_local.join("b.txt"), "beta\n")?;
+    ctx.wait_exists(&alpha_cloud.join("a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&beta_cloud.join("b.txt"), CONVERGE_TIMEOUT)?;
+
+    // One limit in effect as `{ value, profile }`; a null profile is
+    // the global value.
+    let in_effect = |key: &str| -> Result<serde_json::Value, Failure> {
+        let (group, field) = key.split_once('.').unwrap_or((key, ""));
+        Ok(cli.json(&["profiles", "list", "--json"])?["inEffect"][group][field].clone())
+    };
+    let global_cpu = constants::resource_limits::DEFAULT_CPU_PERCENT;
+    let value = |value: serde_json::Value, profile: Option<&str>| serde_json::json!({ "value": value, "profile": profile });
+    for (key, expected) in [
+        ("resourceLimits.cpuPercent", value(global_cpu.into(), None)),
+        (
+            "resourceLimits.concurrentTransfers",
+            value(serde_json::Value::Null, None),
+        ),
+        ("idleBoost.enabled", value(true.into(), None)),
+    ] {
+        let got = in_effect(key)?;
+        ensure!(got == expected, "{key} in effect is {got}, not {expected}");
+    }
+
+    // Each profile tightens other limits; the most cautious one holds
+    // for the whole daemon, with the profile that set it.
+    cli.ok(&[
+        "profiles",
+        "set",
+        "alpha",
+        "--resource-limits-cpu-percent",
+        "9",
+        "--resource-limits-concurrent-transfers",
+        "3",
+    ])?;
+    cli.ok(&[
+        "profiles",
+        "set",
+        "beta",
+        "--resource-limits-cpu-percent",
+        "6",
+        "--idle-boost-cpu-percent",
+        "2",
+        "--idle-boost-enabled",
+        "off",
+    ])?;
+    for (key, expected) in [
+        ("resourceLimits.cpuPercent", value(6.into(), Some("beta"))),
+        (
+            "resourceLimits.concurrentTransfers",
+            value(3.into(), Some("alpha")),
+        ),
+        ("idleBoost.enabled", value(false.into(), Some("beta"))),
+        // Under its base, a boost ceiling is the base.
+        ("idleBoost.cpuPercent", value(6.into(), Some("beta"))),
+    ] {
+        let got = in_effect(key)?;
+        ensure!(got == expected, "{key} in effect is {got}, not {expected}");
+    }
+    let text = cli.ok(&["profiles", "list"])?;
+    ensure!(
+        text.contains("resourceLimits: cpuPercent 6 (profile beta)")
+            && text.contains("concurrentTransfers 3 (profile alpha)")
+            && text.contains("idleBoost: enabled false (profile beta)"),
+        "the text of profiles list does not say what the JSON says: {text}"
+    );
+    let applied = || {
+        cli.status()
+            .and_then(|status| status.resources)
+            .map(|resources| {
+                (
+                    resources.cpu.limit_percent,
+                    resources
+                        .idle_boost
+                        .reason
+                        .contains("disabled by configuration"),
+                )
+            })
+    };
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to apply the limits that profiles list gives",
+        || applied() == Some((6, true)),
+    )?;
+
+    // A ceiling above the one in effect does not hold as written, and
+    // set says so.
+    let said = cli.ok(&[
+        "profiles",
+        "set",
+        "alpha",
+        "--resource-limits-cpu-percent",
+        "40",
+    ])?;
+    ensure!(
+        said.contains("The daemon does not use these limits as written: resourceLimits.cpuPercent 40 (it uses 6, profile beta)"),
+        "profiles set does not say that the daemon does not use its limit as written: {said}"
+    );
+
+    // A disabled profile counts for nothing: the global values hold
+    // again, in the list and in the daemon.
+    cli.ok(&["profiles", "disable", "beta"])?;
+    for (key, expected) in [
+        ("resourceLimits.cpuPercent", value(global_cpu.into(), None)),
+        ("idleBoost.enabled", value(true.into(), None)),
+    ] {
+        let got = in_effect(key)?;
+        ensure!(got == expected, "{key} in effect is {got}, not {expected}");
+    }
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the running daemon to drop the limits of the disabled profile",
+        || applied() == Some((global_cpu, false)),
+    )?;
+    write_file(&alpha_local.join("after.txt"), "after the limits\n")?;
+    ctx.wait_exists(&alpha_cloud.join("after.txt"), CONVERGE_TIMEOUT)?;
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    for (label, local, cloud) in [
+        ("alpha", &alpha_local, &alpha_cloud),
+        ("beta", &beta_local, &beta_cloud),
+    ] {
+        let report = oracle.compare(local, cloud)?;
+        ensure!(report.is_clean(), "profile {label}: {}", report.summary(10));
+    }
+    ctx.set_oracle(OracleMode::Skip(
+        "profiles use their own roots; compared explicitly above".to_string(),
+    ));
     Ok(())
 }

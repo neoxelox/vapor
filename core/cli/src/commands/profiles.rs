@@ -21,6 +21,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use vapor_daemon::profiles::{ProfileSet, ResolvedProfile, is_valid_profile_id};
+use vapor_daemon::resource_budget::LimitsInEffect;
 use vapor_shared::config::{IdleBoostOverride, ProfileConfig, ResourceLimitsOverride, VaporConfig};
 use vapor_shared::{SyncMode, constants};
 
@@ -126,6 +127,42 @@ pub struct ProfilesListReport {
     pub profiles: Vec<ProfileRow>,
     /// What stops `vapor.json` from giving the profiles it means to.
     pub problems: Vec<String>,
+    /// The limits that the daemon applies, merged from the global
+    /// groups and those of the enabled profiles, as the daemon merges
+    /// them, each with the profile it comes from.
+    pub in_effect: LimitsInEffect,
+}
+
+/// Where a limit in effect comes from, in words.
+fn source_text(profile: Option<&str>) -> String {
+    profile.map_or_else(|| "global".to_string(), |id| format!("profile {id}"))
+}
+
+/// A value of a limit as the text forms write it.
+fn limit_value_text(value: &Value) -> String {
+    match value {
+        // Only `concurrentTransfers` has no number: the throttle tier
+        // sets it.
+        Value::Null => "automatic".to_string(),
+        value => value.to_string(),
+    }
+}
+
+impl LimitField {
+    /// The value in effect for this field and the profile it comes
+    /// from, as the JSON of `vapor profiles list` gives them.
+    fn in_effect(self, limits: &LimitsInEffect) -> Option<(Value, Option<String>)> {
+        let (group, key) = self.place();
+        let entry = serde_json::to_value(limits)
+            .ok()?
+            .get(group)?
+            .get(key)?
+            .clone();
+        Some((
+            entry.get("value")?.clone(),
+            entry.get("profile")?.as_str().map(str::to_string),
+        ))
+    }
 }
 
 impl ProfilesListReport {
@@ -166,6 +203,36 @@ impl ProfilesListReport {
         }
         for problem in &self.problems {
             out.push_str(&format!("problem: {problem}\n"));
+        }
+        // With no limit of a profile in the merge, the lines would only
+        // repeat the global values.
+        let merged = self.profiles.iter().any(|profile| {
+            profile.enabled && (profile.resource_limits.is_some() || profile.idle_boost.is_some())
+        });
+        if merged {
+            out.push_str(
+                "Limits in effect, the most cautious of the global values and those of the \
+                 enabled profiles:\n",
+            );
+            for group in [
+                constants::profile::KEY_RESOURCE_LIMITS,
+                constants::profile::KEY_IDLE_BOOST,
+            ] {
+                let values: Vec<String> = LimitField::ALL
+                    .iter()
+                    .filter(|field| field.place().0 == group)
+                    .filter_map(|field| {
+                        let (value, profile) = field.in_effect(&self.in_effect)?;
+                        Some(format!(
+                            "{} {} ({})",
+                            field.place().1,
+                            limit_value_text(&value),
+                            source_text(profile.as_deref())
+                        ))
+                    })
+                    .collect();
+                out.push_str(&format!("    {group}: {}\n", values.join(", ")));
+            }
         }
         out
     }
@@ -250,6 +317,7 @@ pub fn list(config_path: &Path) -> ProfilesListReport {
             .map(|profile| row(profile, &load.config))
             .collect(),
         problems,
+        in_effect: LimitsInEffect::of(&load.config),
     }
 }
 
@@ -1055,6 +1123,11 @@ pub struct ChangeOutcome {
     scope_changed: bool,
     #[serde(skip)]
     limits_changed: bool,
+    /// The limits that this `set` wrote and that the daemon does not
+    /// use as written: a more cautious value holds, or a boost ceiling
+    /// under its base counts as the base.
+    #[serde(skip)]
+    not_as_written: Vec<String>,
 }
 
 /// What `set` says about when a daemon that runs takes new limits. The
@@ -1141,6 +1214,13 @@ impl ChangeOutcome {
                              values.\n"
                         ),
                     });
+                    if !self.not_as_written.is_empty() {
+                        text.push_str(&format!(
+                            "The daemon does not use these limits as written: {}. See every \
+                             limit in effect with: vapor profiles list\n",
+                            self.not_as_written.join(", ")
+                        ));
+                    }
                     if profile.enabled {
                         text.push_str(limits_apply(
                             constants::config::LIVE_RELOAD_KEYS
@@ -1214,6 +1294,7 @@ pub fn change(
                 change: change.clone(),
                 scope_changed: false,
                 limits_changed: false,
+                not_as_written: Vec::new(),
             };
         if let Some(settings) = &settings
             && let Some(provider) = &settings.provider
@@ -1364,12 +1445,42 @@ pub fn change(
             }
         }
         vapor_shared::runtime_paths::write_config_document(config_path, &Value::Object(document))?;
+        let not_as_written = match &settings {
+            Some(settings) if limits_changed && changed.enabled => {
+                not_as_written(&after_config, &settings.limits)
+            }
+            _ => Vec::new(),
+        };
         Ok(ChangeOutcome {
             scope_changed,
             limits_changed,
+            not_as_written,
             ..outcome(changed, &after_config, true)
         })
     })
+}
+
+/// Each limit in `written` that the daemon does not use as written,
+/// with the value that it uses and where that value comes from. A
+/// value equal to the one in effect holds as written and needs no
+/// word.
+fn not_as_written(config: &VaporConfig, written: &[(LimitField, Option<Value>)]) -> Vec<String> {
+    let in_effect = LimitsInEffect::of(config);
+    written
+        .iter()
+        .filter_map(|(field, value)| {
+            let value = value.as_ref()?;
+            let (used, profile) = field.in_effect(&in_effect)?;
+            (used != *value).then(|| {
+                format!(
+                    "{} {value} (it uses {}, {})",
+                    field.dotted_key(),
+                    limit_value_text(&used),
+                    source_text(profile.as_deref())
+                )
+            })
+        })
+        .collect()
 }
 
 /// What `add` refuses in a new profile, for a profile that `set`
@@ -3278,6 +3389,139 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
     }
 
+    /// `inEffect` of `vapor profiles list` with every limit at its
+    /// default from the global groups, and then each `(group.key,
+    /// value, profile)` of `changes`.
+    fn in_effect(changes: &[(&str, Value, Option<&str>)]) -> Value {
+        use constants::{idle_boost as boost, resource_limits as limits};
+        let global = |value: Value| json!({ "value": value, "profile": null });
+        let mut in_effect = json!({
+            "resourceLimits": {
+                "cpuPercent": global(json!(limits::DEFAULT_CPU_PERCENT)),
+                "memoryPercent": global(json!(limits::DEFAULT_MEMORY_PERCENT)),
+                "bandwidthPercent": global(json!(limits::DEFAULT_BANDWIDTH_PERCENT)),
+                "concurrentTransfers": global(Value::Null)
+            },
+            "idleBoost": {
+                "enabled": global(json!(boost::DEFAULT_ENABLED)),
+                "minIdleSeconds": global(json!(boost::DEFAULT_MIN_IDLE_SECONDS)),
+                "cpuPercent": global(json!(boost::DEFAULT_CPU_PERCENT)),
+                "memoryPercent": global(json!(boost::DEFAULT_MEMORY_PERCENT)),
+                "bandwidthPercent": global(json!(boost::DEFAULT_BANDWIDTH_PERCENT)),
+                "headroomCpuPercent": global(json!(boost::DEFAULT_HEADROOM_CPU_PERCENT)),
+                "rampUpSeconds": global(json!(boost::DEFAULT_RAMP_UP_SECONDS)),
+                "rampDownSeconds": global(json!(boost::DEFAULT_RAMP_DOWN_SECONDS))
+            }
+        });
+        for (key, value, profile) in changes {
+            let (group, field) = key.split_once('.').expect("group.key");
+            in_effect[group][field] = json!({ "value": value, "profile": profile });
+        }
+        in_effect
+    }
+
+    #[test]
+    fn set_says_which_limit_does_not_hold_as_written_and_list_says_what_holds() {
+        use LimitField::*;
+        let temp = TempDir::new().expect("temp");
+        let path = config_path(&temp);
+        add(&path, &storage(&temp), &request(&temp, "home"), None, now()).expect("first");
+        let work = AddRequest {
+            id: Some("work".to_string()),
+            ..request(&temp, "work")
+        };
+        add(&path, &storage(&temp), &work, None, now()).expect("second");
+        assert!(
+            !list(&path).render_text().contains("Limits in effect"),
+            "with no limit of a profile the global values need no lines"
+        );
+        change(&path, "default", &Change::Set(limits(&[(CpuPercent, "5")]))).expect("home");
+
+        // A ceiling above the one in effect, and a boost ceiling under
+        // its base, do not hold as written; a lower transfer ceiling
+        // does.
+        let outcome = change(
+            &path,
+            "work",
+            &Change::Set(limits(&[
+                (CpuPercent, "50"),
+                (BoostCpuPercent, "3"),
+                (ConcurrentTransfers, "4"),
+            ])),
+        )
+        .expect("work");
+        let text = outcome.render_text();
+        assert!(
+            text.contains(
+                "The daemon does not use these limits as written: resourceLimits.cpuPercent 50 \
+                 (it uses 5, profile default), idleBoost.cpuPercent 3 (it uses 5, profile \
+                 default). See every limit in effect with: vapor profiles list\n"
+            ),
+            "{text}"
+        );
+        let report = list(&path);
+        let text = report.render_text();
+        assert!(
+            text.contains(
+                "Limits in effect, the most cautious of the global values and those of the \
+                 enabled profiles:\n    resourceLimits: cpuPercent 5 (profile default), \
+                 memoryPercent 10 (global), bandwidthPercent 25 (global), \
+                 concurrentTransfers 4 (profile work)\n    idleBoost: enabled true (global), \
+                 minIdleSeconds 300 (global), cpuPercent 5 (profile default), memoryPercent"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::to_value(&report.in_effect).expect("json"),
+            in_effect(&[
+                ("resourceLimits.cpuPercent", json!(5), Some("default")),
+                ("resourceLimits.concurrentTransfers", json!(4), Some("work")),
+                ("idleBoost.cpuPercent", json!(5), Some("default")),
+            ])
+        );
+
+        // A value equal to the one in effect needs no word.
+        let same = change(
+            &path,
+            "work",
+            &Change::Set(limits(&[(MemoryPercent, "10")])),
+        )
+        .expect("same as global");
+        assert!(
+            !same.render_text().contains("as written"),
+            "{}",
+            same.render_text()
+        );
+
+        // A profile that relaxes its own limit moves the value in
+        // effect, to a value that is not the one written.
+        let relaxed = change(
+            &path,
+            "default",
+            &Change::Set(limits(&[(CpuPercent, "40")])),
+        )
+        .expect("relax");
+        assert!(
+            relaxed.render_text().contains(
+                "The daemon does not use these limits as written: resourceLimits.cpuPercent 40 \
+                 (it uses 15, global)."
+            ),
+            "{}",
+            relaxed.render_text()
+        );
+
+        // A disabled profile counts for nothing: the boost ceiling of
+        // work is under the global base, which holds.
+        change(&path, "default", &Change::Disable).expect("disable");
+        assert_eq!(
+            serde_json::to_value(&list(&path).in_effect).expect("json"),
+            in_effect(&[
+                ("resourceLimits.concurrentTransfers", json!(4), Some("work")),
+                ("idleBoost.cpuPercent", json!(15), None),
+            ])
+        );
+    }
+
     #[test]
     fn the_json_shapes_are_stable() {
         let temp = TempDir::new().expect("temp");
@@ -3327,7 +3571,8 @@ mod tests {
                     "syncMode": "push-only",
                     "enabled": true
                 }],
-                "problems": []
+                "problems": [],
+                "inEffect": in_effect(&[])
             })
         );
         assert_eq!(
@@ -3380,7 +3625,16 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(list(&path)).expect("json"),
-            json!({ "profiles": [with_limits], "problems": [] })
+            json!({
+                "profiles": [with_limits],
+                "problems": [],
+                "inEffect": in_effect(&[
+                    ("resourceLimits.cpuPercent", json!(5), Some("default")),
+                    ("resourceLimits.concurrentTransfers", json!(2), Some("default")),
+                    ("idleBoost.enabled", json!(false), Some("default")),
+                    ("idleBoost.rampUpSeconds", json!(45), Some("default")),
+                ])
+            })
         );
         let mut yes = |_: &ProfileRow| Ok(true);
         assert_eq!(
