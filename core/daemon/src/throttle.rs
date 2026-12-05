@@ -67,9 +67,48 @@ pub(crate) fn idle_read_tokens() -> usize {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThrottleDecision {
     pub state: ThrottleState,
+    /// The state of the host's conditions: every input except the
+    /// daemon's own CPU, through the same dwell. Idle boost reads it,
+    /// because boost is what lets that CPU go higher.
+    pub host_state: ThrottleState,
     pub cause: ThrottleCause,
     pub reason: String,
     pub caps: ThrottleCaps,
+}
+
+/// A state held through its minimum dwell. Dwell stops oscillating
+/// samples from relaxing caps too eagerly, so only a relaxation waits:
+/// the first state is always honoured, so boot settles to the right
+/// tier at once, and an escalation (a more conservative state) applies
+/// at once, because a thermally critical or low-power machine must
+/// not wait out a dwell window at full caps.
+#[derive(Clone, Copy, Debug, Default)]
+struct DwellHold {
+    state: Option<ThrottleState>,
+    changed_at: Option<Instant>,
+}
+
+impl DwellHold {
+    fn next(&mut self, selected: ThrottleState, now: Instant) -> ThrottleState {
+        let next = match (self.state, self.changed_at) {
+            (Some(prev), Some(changed_at)) => {
+                let dwell = ThrottleController::min_dwell_for(prev);
+                let within_dwell = now.saturating_duration_since(changed_at) < dwell;
+                let is_relaxation = throttle_state_rank(selected) < throttle_state_rank(prev);
+                if within_dwell && is_relaxation {
+                    prev
+                } else {
+                    selected
+                }
+            }
+            _ => selected,
+        };
+        if self.state != Some(next) {
+            self.changed_at = Some(now);
+        }
+        self.state = Some(next);
+        next
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,8 +169,8 @@ impl CpuRegulator {
 pub struct ThrottleController {
     sample_interval: Duration,
     clock: Arc<dyn Clock>,
-    last_state: Option<ThrottleState>,
-    last_state_change_inst: Option<Instant>,
+    published: DwellHold,
+    host: DwellHold,
     /// The ceiling the daemon's own CPU is above although every
     /// concurrency cap is already at one; `None` while regulation
     /// keeps it under.
@@ -158,8 +197,8 @@ impl ThrottleController {
                 constants::engine::THROTTLE_SAMPLE_INTERVAL_MILLIS,
             ),
             clock,
-            last_state: None,
-            last_state_change_inst: None,
+            published: DwellHold::default(),
+            host: DwellHold::default(),
             vapor_cpu_ceiling_exceeded: None,
             link_capacity_kbps: None,
         }
@@ -198,52 +237,30 @@ impl ThrottleController {
     }
 
     pub fn evaluate(&mut self, inputs: ThrottleInputs) -> ThrottleDecision {
-        let mut selected = ThrottleCandidate {
+        let mut host = ThrottleCandidate {
             state: ThrottleState::Idle,
             cause: ThrottleCause::IdleReady,
             priority: 0,
         };
 
-        self.consider(&mut selected, self.low_power_candidate(inputs));
-        self.consider(&mut selected, self.thermal_candidate(inputs));
-        self.consider(&mut selected, self.system_cpu_candidate(inputs));
-        self.consider(&mut selected, self.vapor_cpu_candidate());
-        self.consider(&mut selected, self.disk_candidate(inputs));
-        self.consider(&mut selected, self.user_activity_candidate(inputs));
-        self.consider(&mut selected, self.network_error_candidate(inputs));
-        self.consider(&mut selected, self.link_capacity_candidate());
-        self.consider(&mut selected, self.battery_candidate(inputs));
+        self.consider(&mut host, self.low_power_candidate(inputs));
+        self.consider(&mut host, self.thermal_candidate(inputs));
+        self.consider(&mut host, self.system_cpu_candidate(inputs));
+        self.consider(&mut host, self.disk_candidate(inputs));
+        self.consider(&mut host, self.user_activity_candidate(inputs));
+        self.consider(&mut host, self.network_error_candidate(inputs));
+        self.consider(&mut host, self.link_capacity_candidate());
+        self.consider(&mut host, self.battery_candidate(inputs));
 
-        // Hysteresis / min-dwell: if the previous decision is still inside
-        // its dwell window, hold the existing state and reuse the cause we
-        // recorded on entry. This stops oscillating CPU / network samples
-        // from flipping the throttle state more than once per dwell window.
-        // Two deliberate carve-outs:
-        //
-        // - The first transition (no prior state) is always honored so
-        // boot still settles to the right tier immediately.
-        // - Escalations (a candidate *more* conservative than the held
-        // state) bypass the dwell entirely. Dwell exists to stop
-        // oscillating samples from relaxing caps too eagerly; making a
-        // thermally-critical or low-power machine wait out a dwell
-        // window at full caps would invert the "defer under pressure"
-        // invariant.
+        let mut selected = host;
+        self.consider(&mut selected, self.vapor_cpu_candidate());
+
+        // The published state and the host state each hold through
+        // the minimum dwell on their own, so a sample that oscillates
+        // flips neither more than once per dwell window.
         let now_inst = self.clock.now();
-        let next_state = if let (Some(prev_state), Some(changed_at)) =
-            (self.last_state, self.last_state_change_inst)
-        {
-            let dwell = Self::min_dwell_for(prev_state);
-            let within_dwell = now_inst.saturating_duration_since(changed_at) < dwell;
-            let is_relaxation =
-                throttle_state_rank(selected.state) < throttle_state_rank(prev_state);
-            if within_dwell && is_relaxation {
-                prev_state
-            } else {
-                selected.state
-            }
-        } else {
-            selected.state
-        };
+        let next_state = self.published.next(selected.state, now_inst);
+        let host_state = self.host.next(host.state, now_inst);
 
         // The cause field is diagnostic, not behavioral. When hysteresis
         // holds the prior state we still report the cause that *would*
@@ -259,23 +276,13 @@ impl ThrottleController {
             caps.allow_downloads = false;
             caps.download_concurrency = 0;
         }
-        let decision = ThrottleDecision {
+        ThrottleDecision {
             state: next_state,
+            host_state,
             cause,
             reason: self.describe_reason(cause, inputs),
             caps,
-        };
-
-        // Record the transition only when we actually changed state.
-        match self.last_state {
-            Some(prev) if prev == decision.state => {}
-            _ => {
-                self.last_state_change_inst = Some(now_inst);
-            }
         }
-        self.last_state = Some(decision.state);
-
-        decision
     }
 
     pub fn caps_for(&self, state: ThrottleState) -> ThrottleCaps {
@@ -364,12 +371,15 @@ impl ThrottleController {
         })
     }
 
+    /// How busy the device is: the load of the rest of the device. The
+    /// daemon's own CPU has its own measured ceiling; counted here too,
+    /// it would throttle the daemon for the load that its ceiling
+    /// allows.
     fn system_cpu_candidate(&self, inputs: ThrottleInputs) -> Option<ThrottleCandidate> {
-        let state = if inputs.system_cpu_load_percent
-            >= constants::engine::THROTTLED_SYSTEM_CPU_PERCENT
-        {
+        let other_cpu = other_cpu_percent(inputs);
+        let state = if other_cpu >= constants::engine::THROTTLED_SYSTEM_CPU_PERCENT {
             ThrottleState::Throttled
-        } else if inputs.system_cpu_load_percent >= constants::engine::LIGHT_SYSTEM_CPU_PERCENT {
+        } else if other_cpu >= constants::engine::LIGHT_SYSTEM_CPU_PERCENT {
             ThrottleState::Light
         } else {
             return None;
@@ -470,7 +480,13 @@ impl ThrottleController {
                 format!("thermal pressure is {}", inputs.thermal_pressure.label())
             }
             ThrottleCause::SystemCpuLoad => {
-                format!("system CPU load is {}%", inputs.system_cpu_load_percent)
+                let other_cpu = other_cpu_percent(inputs);
+                let threshold = if other_cpu >= constants::engine::THROTTLED_SYSTEM_CPU_PERCENT {
+                    constants::engine::THROTTLED_SYSTEM_CPU_PERCENT
+                } else {
+                    constants::engine::LIGHT_SYSTEM_CPU_PERCENT
+                };
+                format!("the CPU load outside Vapor is {other_cpu}%, at or above {threshold}%")
             }
             ThrottleCause::VaporCpuLoad => match self.vapor_cpu_ceiling_exceeded {
                 Some(ceiling) => format!(
@@ -507,6 +523,15 @@ fn throttle_state_rank(state: ThrottleState) -> u8 {
         ThrottleState::Throttled => 2,
         ThrottleState::Suspended => 3,
     }
+}
+
+/// The CPU load of everything on the device but the daemon. The two
+/// figures are not read at the same instant, so the daemon's own can be
+/// above the system's.
+fn other_cpu_percent(inputs: ThrottleInputs) -> u8 {
+    inputs
+        .system_cpu_load_percent
+        .saturating_sub(inputs.vapor_cpu_load_percent)
 }
 
 #[cfg(test)]
@@ -689,12 +714,53 @@ mod tests {
         let mut controller = ThrottleController::default();
         let decision = controller.evaluate(ThrottleInputs {
             system_cpu_load_percent: 90,
+            vapor_cpu_load_percent: 0,
             ..ThrottleInputs::default()
         });
 
         assert_eq!(decision.state, ThrottleState::Throttled);
         assert_eq!(decision.cause, ThrottleCause::SystemCpuLoad);
-        assert_eq!(decision.reason, "system CPU load is 90%");
+        assert_eq!(
+            decision.reason,
+            "the CPU load outside Vapor is 90%, at or above 60%"
+        );
+    }
+
+    #[test]
+    fn the_cpu_thresholds_read_the_load_outside_vapor() {
+        let state_for = |system_cpu_load_percent, vapor_cpu_load_percent| {
+            ThrottleController::default().evaluate(ThrottleInputs {
+                system_cpu_load_percent,
+                vapor_cpu_load_percent,
+                ..ThrottleInputs::default()
+            })
+        };
+
+        // Vapor's own load is held by its ceiling, not by these.
+        let boosted = state_for(45, 40);
+        assert_eq!(boosted.state, ThrottleState::Idle);
+        assert_eq!(boosted.host_state, ThrottleState::Idle);
+
+        let busy = state_for(45, 5);
+        assert_eq!(busy.state, ThrottleState::Light);
+        assert_eq!(busy.host_state, ThrottleState::Light);
+        assert_eq!(
+            busy.reason,
+            "the CPU load outside Vapor is 40%, at or above 35%"
+        );
+
+        let busier = state_for(70, 5);
+        assert_eq!(busier.state, ThrottleState::Throttled);
+        assert_eq!(
+            busier.reason,
+            "the CPU load outside Vapor is 65%, at or above 60%"
+        );
+
+        // The two figures are read at different instants: the daemon's
+        // own can be above the system's, and that is no load at all.
+        let skewed = state_for(10, 30);
+        assert_eq!(skewed.state, ThrottleState::Idle);
+        assert_eq!(skewed.host_state, ThrottleState::Idle);
     }
 
     #[test]
@@ -715,6 +781,82 @@ mod tests {
             decision.reason,
             "Vapor CPU load is 40%, above its ceiling of 15%"
         );
+    }
+
+    #[test]
+    fn the_host_state_leaves_out_the_daemons_own_cpu_and_keeps_every_other_input() {
+        let mut controller = ThrottleController::default();
+        controller.set_vapor_cpu_ceiling_exceeded(Some(15));
+        let busy = ThrottleInputs {
+            vapor_cpu_load_percent: 40,
+            ..ThrottleInputs::default()
+        };
+
+        let decision = controller.evaluate(busy);
+        assert_eq!(decision.state, ThrottleState::Throttled);
+        assert_eq!(decision.host_state, ThrottleState::Idle);
+
+        let on_battery = controller.evaluate(ThrottleInputs {
+            on_battery: true,
+            ..busy
+        });
+        assert_eq!(on_battery.state, ThrottleState::Throttled);
+        assert_eq!(on_battery.host_state, ThrottleState::Light);
+
+        let user_active = controller.evaluate(ThrottleInputs {
+            user_active: true,
+            ..busy
+        });
+        assert_eq!(user_active.host_state, ThrottleState::Throttled);
+        assert_eq!(
+            user_active.cause,
+            ThrottleCause::VaporCpuLoad,
+            "the cause names the own CPU, and the host state still sees the user"
+        );
+    }
+
+    #[test]
+    fn the_host_state_holds_through_its_own_dwell() {
+        use crate::clock::ManualClock;
+
+        let clock = Arc::new(ManualClock::at_now());
+        let mut controller = ThrottleController::with_clock(clock.clone());
+        controller.set_vapor_cpu_ceiling_exceeded(Some(15));
+        let busy = ThrottleInputs {
+            vapor_cpu_load_percent: 40,
+            ..ThrottleInputs::default()
+        };
+
+        let typing = controller.evaluate(ThrottleInputs {
+            user_active: true,
+            ..busy
+        });
+        assert_eq!(typing.host_state, ThrottleState::Throttled);
+
+        // The user stops; the own CPU holds the published state.
+        clock.advance(Duration::from_secs(1));
+        let held = controller.evaluate(busy);
+        assert_eq!(held.state, ThrottleState::Throttled);
+        assert_eq!(
+            held.host_state,
+            ThrottleState::Throttled,
+            "a relaxation of the host waits out the dwell"
+        );
+
+        clock.advance(Duration::from_secs(
+            constants::engine::MIN_DWELL_THROTTLED_SECONDS,
+        ));
+        let relaxed = controller.evaluate(busy);
+        assert_eq!(relaxed.state, ThrottleState::Throttled);
+        assert_eq!(relaxed.host_state, ThrottleState::Idle);
+
+        // An escalation of the host passes at once.
+        clock.advance(Duration::from_millis(500));
+        let hot = controller.evaluate(ThrottleInputs {
+            thermal_pressure: ThermalPressure::Serious,
+            ..busy
+        });
+        assert_eq!(hot.host_state, ThrottleState::Throttled);
     }
 
     #[test]

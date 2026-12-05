@@ -79,3 +79,8 @@ Policy: `AGENTS.md §9`. Full taxonomy:
 - [ ] LT-1 `insta` snapshots for the `--json` shape locks, one per
       command with a fixed fixture (`core.md` CT-4). Explicit
       field-by-field tests lock the shapes today.
+
+## Backlog
+
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).

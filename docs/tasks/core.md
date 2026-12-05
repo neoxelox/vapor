@@ -480,38 +480,6 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
-### Found by the resource-ceiling tests (2026-12-05)
-
-- [ ] E-116 On an idle device, a daemon that starts under load keeps
-      the base CPU ceiling and never uses idle boost, for as long as its
-      own load stays over that ceiling. A daemon starts in `Light`. The
-      CPU regulator measures its room against the tier of the state the
-      daemon is in, before the controller evaluates the inputs
-      (`widest_unregulated_cap` in `core/daemon/src/lib.rs`), and the
-      Light tier has one worker to take. So an own CPU over the base
-      ceiling at the first sample makes the state `Throttled` at once.
-      The Throttled tier has no worker to take, so the state stays
-      while the own CPU stays over the ceiling, and boost engages only
-      in `Idle`. The same inputs after one idle sample give `Idle` and
-      boost at 50%. Where it holds on a real host, read from the code
-      and not measured: a device on which one worker uses more than the
-      base ceiling, such as one hashing worker on 4 cores (about 25% of
-      the device). With 8 cores or more one worker is under 15%, so the
-      state relaxes there after the dwell of 5 seconds. The failing
-      variant: in `core/daemon/tests/resource_ceilings.rs`, give
-      `Workload::Storm` its storm sample alone, with no idle sample
-      before it (own CPU 20%, system CPU 30%, 2.5 GiB of 16 GiB, idle
-      for a day, boost on at its defaults). After two minutes
-      `boost_holds_a_burst_under_its_raised_cpu_ceiling_with_no_worker_taken`
-      expects boost `active`, a CPU ceiling of 50%, `Idle`, and no
-      worker taken. It gets boost `off`, a CPU ceiling of 15%,
-      `Throttled` ("Vapor CPU load is 20%, above its ceiling of 15%"),
-      and one worker taken. Notes, not a design:
-      - The regulator could measure its room against the tier of the
-        state that the controller chooses from the same inputs.
-      - The boost gates could take a `Throttled` state whose only cause
-        is the daemon's own CPU as idle.
-
 ## Providers
 
 - [ ] P-26 An upload that is in flight when a disk is mounted over
@@ -1099,3 +1067,8 @@ runners. What remains before Linux ships a surface:
       layout (six documents), and the test tiers (five places). The
       other places link to the owner. The toolchain baseline and the
       script list have one owner each already.
+
+## Backlog
+
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).

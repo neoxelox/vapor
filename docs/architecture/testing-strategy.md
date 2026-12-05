@@ -133,8 +133,12 @@ Priority scenarios:
   lowered value written for the daemon or in a profile. Each cell
   checks the ceilings that hold, the throttle state, the worker caps,
   and the cache trim, and that the work reaches the cloud with sync
-  never stopped. Which cells run and why the others repeat them:
-  `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
+  never stopped. More cells hold where the CPU thresholds and boost
+  meet: the daemon's own load never trips the thresholds of how busy
+  the device is, a daemon over even the boosted ceiling is throttled
+  at it and keeps boost, and a user who comes back snaps the ceilings
+  to base in the same tick. Which cells run and why the others repeat
+  them: `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 - Storm-scale event bursts stay bounded; compaction triggers and the
   reconcile marker takes over.
 - Reconcile is interruptible at slice boundaries and on throttle

@@ -351,8 +351,10 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
 - A design question is not yours to settle. If the spec and the brief do not answer
   it, and the answer changes what a user gets, report it as a question.
 - Before you touch a file outside your list, ask the coordinator.
-- A bug or a possible improvement that you find and do not fix becomes a task under
-  docs/tasks/ in your PR. Name it in the final report.
+- A bug or an improvement that you find and that is related to your stage: fix it in
+  your PR, with no task. One that your stage cannot hold: a TODO task under
+  docs/tasks/ in your PR, or a BACKLOG entry when it is an idea. Name it in the final
+  report.
 - The one child work that you start is the adversarial review of vapor-pr step 5.
   Start its reviewers with delegate_task and target {providerInstanceId:<reviewer
   instance id>, model:<reviewer model id>, options:<reviewer options>}. This target
@@ -449,7 +451,8 @@ worker's claim is not evidence. Check it.
     gave the stage, or that the final report says why it could not,
     and that each finding has a verdict with evidence;
   - check the documentation duties of `vapor-docs`: one `CHANGELOG.md`
-    line, the tasks closed, each finding added as a task;
+    line, the tasks closed, each related finding fixed, and each other one
+    added as a TODO task or a BACKLOG entry;
   - read the diff, the commit message, the branch name, and the PR
     text for personal information (`AGENTS.md` §6.1);
   - look for conflicts with other open PRs: the same files, the same

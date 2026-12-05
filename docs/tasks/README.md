@@ -32,6 +32,19 @@ Status legend (used in every task file):
 - `[~]` in progress
 - `[x]` complete
 
+A task list has two states:
+
+- **TODO**: a task that must be done. It sits in the sections of its
+  file, and it counts as open work.
+- **BACKLOG**: an idea that may be done. It sits under `## Backlog` at
+  the end of its file, in the same form as a task (a checkbox and an
+  id). It never holds a release, a stage, or another task back, and
+  it is not counted as open work.
+
+A bug or an improvement that a change finds, and that is related to
+that change, is fixed in that change and gets no task (`AGENTS.md`
+§8).
+
 ## Scope and prioritization
 
 **The focus is a very good, performant, and polished core runtime, CLI,
@@ -145,9 +158,6 @@ decides the order; this is the order by what a user loses.
   removed with everything in it can send a file of this device to the
   trash before the root counts as missing; it closes before the Mac
   app).
-- Found by the resource-ceiling tests (2026-12-05): `core.md` E-116
-  (on an idle device, a daemon that starts under load keeps the base
-  CPU ceiling and never uses idle boost).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 

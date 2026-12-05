@@ -3773,7 +3773,7 @@ impl DaemonRuntime {
                 u32::try_from(bytes_per_second * 8 / 1_000).unwrap_or(u32::MAX)
             });
             self.app.set_link_capacity_kbps(slower_direction_kbps);
-            self.app.apply_throttle_inputs(inputs);
+            let decision = self.app.apply_throttle_inputs(inputs);
             self.last_throttle_sample_inst = Some(now_inst);
             // Loop-prevention TTL sweeps share the 1s sampling cadence
             // (`data-flow.md §Loop prevention`).
@@ -3783,13 +3783,14 @@ impl DaemonRuntime {
             // Resource budget evaluation on the same
             // cadence: resolve ceilings, scale workgate caps, retarget
             // the bandwidth shaper, and react to the memory ceiling.
+            // Idle boost reads the state of the host, which leaves the
+            // daemon's own CPU out: boost is what lets that CPU go higher.
             let idle_for = self.idle_notifier.idle_for();
-            let throttle_state = self.app.snapshot().throttle_state;
             let ceilings = self
                 .resource_budget
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .tick(throttle_state, &inputs, idle_for, now_inst);
+                .tick(decision.host_state, &inputs, idle_for, now_inst);
             self.app
                 .apply_resource_cpu_ceiling(ceilings.cpu_percent, now);
             // The ceiling is a share of what the link carries, and the

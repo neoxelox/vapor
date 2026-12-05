@@ -361,11 +361,12 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     in §3 to §6 does not license more of it: fix it when the fix is
     small and in the area being changed, otherwise report it and add a
     task under `docs/tasks/`.
-  - A finding is never lost. Whoever finds a bug, something broken, or
-    an improvement that could be made, and does not fix it in the same
-    change, adds it as a task under `docs/tasks/` in that change set
-    and names it in the report. The owner decides later what to do
-    with each one (owner, 2026-11-21).
+  - A finding is fixed where it is found. A bug or an improvement
+    that a change finds, and that is related to that change, is fixed
+    in the same change, with no task of its own. A finding that the
+    change cannot hold goes under `docs/tasks/` in that change set and
+    into the report: a TODO task when it must be done, a BACKLOG entry
+    when it is an idea (owner, 2026-12-05).
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.

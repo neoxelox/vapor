@@ -370,3 +370,8 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       --token -` takes it inside a guest. Decide with the
       owner whether it is a leg of `./scripts/release.sh` next to the
       Drive leg of Tier E2E (`core.md` TR-8).
+
+## Backlog
+
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).

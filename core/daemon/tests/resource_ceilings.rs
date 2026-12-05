@@ -15,11 +15,11 @@
 //! them: `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use vapor_daemon::clock::{Clock, ManualClock};
-use vapor_daemon::metrics::ScriptedMetricsSampler;
+use vapor_daemon::metrics::MetricsSampler;
 use vapor_daemon::multi_runtime::MultiProfileRuntime;
 use vapor_daemon::path_filter::EventPathFilterOptions;
 use vapor_daemon::profiles::resolve_profiles;
@@ -37,6 +37,16 @@ const TICK: Duration = Duration::from_secs(6);
 /// worker a sample that the CPU regulator takes from an 8-wide tier.
 const SETTLE_TICKS: usize = 20;
 const CONVERGE_TICKS: usize = 400;
+const IDLE_FOR_A_DAY: Duration = Duration::from_secs(86_400);
+
+/// The host's readings: one sample, which holds until a test changes it.
+struct Host(Mutex<ThrottleInputs>);
+
+impl MetricsSampler for Host {
+    fn sample(&self) -> ThrottleInputs {
+        *self.0.lock().expect("host readings")
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Budget {
@@ -53,14 +63,20 @@ enum Workload {
     Idle,
     /// The user types: a lasting condition.
     Active,
-    /// A burst of queued work that comes to an idle device: after one
-    /// idle sample, the daemon's own CPU (20%) and memory (2.5 GiB) are
-    /// over both base ceilings, while the rest of the device stays
-    /// quiet. The idle sample is there because a daemon starts in
-    /// `Light`: a burst at the very first sample is a start under load,
-    /// which the CPU regulator meets with the narrow tier of that
-    /// state, and not a burst on an idle device.
+    /// A burst of queued work on an idle device, from the first
+    /// sample: the daemon's own CPU (20%) and memory (2.5 GiB) are over
+    /// both base ceilings, while the rest of the device stays quiet
+    /// (10%).
     Storm,
+    /// The daemon works at 40% of the CPU, over the base ceiling and
+    /// under the boosted one, while the rest of the device uses 5%.
+    Heavy,
+    /// Other programs use 25% of the CPU and the daemon its base
+    /// ceiling of 15%; nobody is at the device.
+    Shared,
+    /// The daemon's own CPU (60%) is over even the boosted ceiling,
+    /// while the rest of the device uses 5%.
+    Overload,
 }
 
 /// Where the lowered value is written: for the whole daemon, or in the
@@ -89,8 +105,9 @@ impl Cell {
         }
     }
 
-    /// The samples in order; the last one holds from then on.
-    fn inputs(self) -> Vec<ThrottleInputs> {
+    /// What the host reads at every sample. The system CPU counts the
+    /// daemon's own.
+    fn inputs(self) -> ThrottleInputs {
         let sample = |user_active, system_cpu, own_cpu, resident| ThrottleInputs {
             user_active,
             system_cpu_load_percent: system_cpu,
@@ -99,25 +116,27 @@ impl Cell {
             device_memory_bytes: Some(DEVICE_MEMORY),
             ..ThrottleInputs::default()
         };
-        let idle = sample(false, 10, 2, GIB);
         match self.workload {
-            Workload::Idle => vec![idle],
-            Workload::Active => vec![sample(true, 10, 2, GIB)],
-            Workload::Storm => vec![idle, sample(false, 30, 20, 5 * GIB / 2)],
+            Workload::Idle => sample(false, 10, 2, GIB),
+            Workload::Active => sample(true, 10, 2, GIB),
+            Workload::Storm => sample(false, 30, 20, 5 * GIB / 2),
+            Workload::Heavy => sample(false, 45, 40, GIB),
+            Workload::Shared => sample(false, 40, 15, GIB),
+            Workload::Overload => sample(false, 65, 60, GIB),
         }
     }
 
     fn idle_for(self) -> Duration {
         match self.workload {
             Workload::Active => Duration::ZERO,
-            Workload::Idle | Workload::Storm => Duration::from_secs(86_400),
+            _ => IDLE_FOR_A_DAY,
         }
     }
 
     fn file_count(self) -> usize {
         match self.workload {
             Workload::Storm => 120,
-            Workload::Idle | Workload::Active => 4,
+            _ => 4,
         }
     }
 
@@ -176,6 +195,8 @@ struct Held {
 struct Daemon {
     _temp: tempfile::TempDir,
     clock: Arc<ManualClock>,
+    host: Arc<Host>,
+    idle: Arc<ManualIdleNotifier>,
     multi: MultiProfileRuntime,
     local: PathBuf,
     cloud: PathBuf,
@@ -205,10 +226,12 @@ impl Daemon {
 
         let config = cell.config(&local, &cloud);
         let clock = Arc::new(ManualClock::at_now());
+        let host = Arc::new(Host(Mutex::new(cell.inputs())));
+        let idle = Arc::new(ManualIdleNotifier::new(cell.idle_for()));
         let mut multi = MultiProfileRuntime::start_with_state_root(
             resolve_profiles(&config),
             EventPathFilterOptions::from_config(&config),
-            Arc::new(ScriptedMetricsSampler::new(cell.inputs())),
+            host.clone(),
             clock.clone(),
             "ceilings",
             false,
@@ -216,11 +239,13 @@ impl Daemon {
             EffectiveBudgetConfig::resolve(&config),
         )
         .expect("daemon");
-        multi.set_idle_notifier(Arc::new(ManualIdleNotifier::new(cell.idle_for())));
+        multi.set_idle_notifier(idle.clone());
         let timeline_capacity = multi.timeline().max_entries();
         Self {
             _temp: temp,
             clock,
+            host,
+            idle,
             multi,
             local,
             cloud,
@@ -258,6 +283,17 @@ impl Daemon {
         for _ in 0..SETTLE_TICKS {
             self.tick();
         }
+        self.held()
+    }
+
+    /// The user comes back to the device: input now, and the host
+    /// reads it.
+    fn user_returns(&self) {
+        self.idle.set(Duration::ZERO);
+        self.host.0.lock().expect("host readings").user_active = true;
+    }
+
+    fn held(&mut self) -> Held {
         let caches_trimmed = self.multi.timeline().max_entries() < self.timeline_capacity;
         let runtime = self.multi.runtime_for(PROFILE).expect("profile");
         let resources = runtime.resources_status().expect("ceilings are published");
@@ -384,6 +420,65 @@ fn without_boost_a_burst_over_its_cpu_ceiling_loses_workers_then_is_throttled_ne
         "{held:?}"
     );
     assert!(held.caches_trimmed, "{held:?}");
+}
+
+#[test]
+fn boost_lets_the_daemon_hold_its_raised_cpu_ceiling_with_no_flap() {
+    let cell = Cell::global(Budget::Default, Workload::Heavy, true);
+    let mut daemon = Daemon::start(cell);
+    let settled = daemon.settle();
+    assert_eq!(settled.boost, "active", "{settled:?}");
+    // Every sample of a minute more: the daemon's own 40% never trips
+    // the thresholds of how busy the device is, so neither the state
+    // nor the ceiling moves.
+    for _ in 0..SETTLE_TICKS {
+        daemon.tick();
+        let held = daemon.held();
+        assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+        assert_eq!(held.cpu_percent, 50, "{held:?}");
+        assert_eq!(held.boost, "active", "{held:?}");
+    }
+    daemon.converge();
+}
+
+#[test]
+fn other_load_under_its_threshold_leaves_the_idle_tier_and_the_daemon_held_at_its_ceiling() {
+    let held = run(Cell::global(Budget::Default, Workload::Shared, false));
+    assert_eq!(held.state, ThrottleState::Idle, "{held:?}");
+    assert_eq!(held.reason, "idle, plugged in, and cool", "{held:?}");
+    assert_eq!(base_ceilings(&held), (15, 10, 25), "{held:?}");
+    assert_eq!(held.caps.upload_concurrency, idle_concurrency(), "{held:?}");
+    assert_eq!(held.workers_taken, 0, "{held:?}");
+}
+
+#[test]
+fn over_its_boosted_ceiling_the_daemon_is_throttled_at_that_ceiling_and_boost_stays() {
+    let held = run(Cell::global(Budget::Default, Workload::Overload, true));
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
+    assert_eq!(
+        held.reason, "Vapor CPU load is 60%, above its ceiling of 50%",
+        "{held:?}"
+    );
+    assert_eq!(held.boost, "active", "{held:?}");
+    assert_eq!(base_ceilings(&held), (50, 20, 80), "{held:?}");
+}
+
+#[test]
+fn when_the_user_comes_back_the_boosted_ceilings_snap_to_base_in_the_same_tick() {
+    let cell = Cell::global(Budget::Default, Workload::Overload, true);
+    let mut daemon = Daemon::start(cell);
+    let boosted = daemon.settle();
+    assert_eq!(boosted.state, ThrottleState::Throttled, "{boosted:?}");
+    assert_eq!(boosted.boost, "active", "{boosted:?}");
+
+    // The state was `Throttled` already, for the daemon's own CPU; the
+    // host leaves idle all the same.
+    daemon.user_returns();
+    daemon.tick();
+    let held = daemon.held();
+    assert_eq!(held.boost, "off", "{held:?}");
+    assert_eq!(base_ceilings(&held), (15, 10, 25), "{held:?}");
+    assert_eq!(held.state, ThrottleState::Throttled, "{held:?}");
 }
 
 #[test]
