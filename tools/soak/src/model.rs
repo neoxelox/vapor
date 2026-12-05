@@ -114,9 +114,11 @@ pub struct CameBack {
 /// may be undone.
 #[derive(Clone, Debug, Default)]
 struct PhaseTrack {
-    /// The phase before did not end with both trees equal to the
-    /// model, so no path was synced for certain.
+    /// The phase before did not converge, so no path was synced for
+    /// certain.
     unsettled: bool,
+    /// The paths that the phase before ended with a violation on.
+    unsynced: BTreeSet<String>,
     /// The paths that entered the model in this phase. The sync index
     /// may have no row for them.
     entered: BTreeSet<String>,
@@ -172,11 +174,13 @@ impl Model {
         }
     }
 
-    /// Starts a phase. `settled` says that the phase before ended with
-    /// both trees equal to the model, so every path in it was synced.
-    pub fn begin_phase(&mut self, settled: bool) {
+    /// Starts a phase. `converged` says that the phase before
+    /// converged, and `unsynced` names the paths that it ended with a
+    /// violation on: every other path of the model was synced.
+    pub fn begin_phase(&mut self, converged: bool, unsynced: BTreeSet<String>) {
         self.phase = PhaseTrack {
-            unsettled: !settled,
+            unsettled: !converged,
+            unsynced,
             ..PhaseTrack::default()
         };
     }
@@ -259,8 +263,11 @@ impl Model {
     fn may_come_back(&self, path: &str, remover: Side) -> Option<String> {
         if self.phase.unsettled {
             return Some(
-                "the phase before did not converge clean, so no sync of it was certain".to_string(),
+                "the phase before did not converge, so no sync of it was certain".to_string(),
             );
+        }
+        if self.phase.unsynced.contains(path) {
+            return Some("the phase before ended with a violation on it".to_string());
         }
         if self.phase.entered.contains(path) {
             return Some(
@@ -485,6 +492,16 @@ impl Model {
 
     /// The oracle. Compares both real trees against the model.
     pub fn check(&self, local_root: &Path, cloud_root: &Path) -> Result<Vec<Violation>, Failure> {
+        Ok(self.check_and_list(local_root, cloud_root)?.0)
+    }
+
+    /// The oracle, and the removed paths that came back by right, for
+    /// the report.
+    pub fn check_and_list(
+        &self,
+        local_root: &Path,
+        cloud_root: &Path,
+    ) -> Result<(Vec<Violation>, Vec<CameBack>), Failure> {
         // Modes carry over on transfers but a permissions-only change
         // does not propagate (`data-flow.md`), so the executable bit is
         // not part of the convergence contract here.
@@ -638,8 +655,15 @@ impl Model {
 
         // 6. A removed path stays removed when the sync index had it
         //    and the other copy did not change.
+        let mut by_right = Vec::new();
         for (path, removal) in self.came_back(&local, &cloud) {
-            if removal.may_come_back.is_some() {
+            if let Some(reason) = &removal.may_come_back {
+                by_right.push(CameBack {
+                    path: path.clone(),
+                    side: removal.side,
+                    op: removal.op.clone(),
+                    reason: reason.clone(),
+                });
                 continue;
             }
             let sides: Vec<&str> = [("local", &local), ("cloud", &cloud)]
@@ -658,7 +682,7 @@ impl Model {
                 ),
             });
         }
-        Ok(violations)
+        Ok((violations, by_right))
     }
 
     /// The removed paths that are on one side or both, and that the
@@ -673,20 +697,6 @@ impl Model {
                 && !self.contested.contains_key(*path)
                 && (local.contains_key(*path) || cloud.contains_key(*path))
         })
-    }
-
-    /// The removed paths in `tree` that came back by right.
-    pub fn came_back_by_right(&self, tree: &BTreeMap<String, FileFacts>) -> Vec<CameBack> {
-        self.came_back(tree, tree)
-            .filter_map(|(path, removal)| {
-                removal.may_come_back.as_ref().map(|reason| CameBack {
-                    path: path.clone(),
-                    side: removal.side,
-                    op: removal.op.clone(),
-                    reason: reason.clone(),
-                })
-            })
-            .collect()
     }
 
     /// After a clean phase, with `tree` equal on both sides: a removed
@@ -1099,7 +1109,7 @@ mod tests {
         );
         write(&local, "a.txt", &bytes);
         write(&cloud, "a.txt", &bytes);
-        model.begin_phase(true);
+        model.begin_phase(true, BTreeSet::new());
         (model, local, cloud)
     }
 
@@ -1134,7 +1144,7 @@ mod tests {
         );
         let violations = model.check(&local, &cloud).unwrap();
         assert_eq!(named(&violations), [("came-back", "a.txt")]);
-        assert!(model.came_back_by_right(&tree_of(&local)).is_empty());
+        assert!(model.check_and_list(&local, &cloud).unwrap().1.is_empty());
         fs::remove_file(local.join("a.txt")).unwrap();
         fs::remove_file(cloud.join("a.txt")).unwrap();
         assert!(model.check(&local, &cloud).unwrap().is_empty());
@@ -1197,15 +1207,20 @@ mod tests {
         write(&local, "new.txt", &bytes);
         write(&cloud, "new.txt", &bytes);
         assert!(model.check(&local, &cloud).unwrap().is_empty());
-        let listed = model.came_back_by_right(&tree_of(&local));
+        let listed = model.check_and_list(&local, &cloud).unwrap().1;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, "new.txt");
         assert!(listed[0].reason.contains("entered the model"));
+        // Listed from the side that holds it, also when the trees differ.
+        fs::remove_file(local.join("new.txt")).unwrap();
+        let (violations, listed) = model.check_and_list(&local, &cloud).unwrap();
+        assert_eq!(named(&violations), [("divergence", "new.txt")]);
+        assert_eq!(listed.len(), 1);
 
         // The phase before did not converge clean.
         let temp = TempDir::new().unwrap();
         let (mut model, local, cloud) = synced_file(&temp);
-        model.begin_phase(false);
+        model.begin_phase(false, BTreeSet::new());
         model.record(
             Side::Local,
             &Op::Delete {
@@ -1215,9 +1230,28 @@ mod tests {
         );
         assert!(model.check(&local, &cloud).unwrap().is_empty());
         assert!(
-            model.came_back_by_right(&tree_of(&local))[0]
+            model.check_and_list(&local, &cloud).unwrap().1[0]
                 .reason
                 .contains("did not converge")
+        );
+
+        // The phase before ended with a violation on this path, and on
+        // no other.
+        let temp = TempDir::new().unwrap();
+        let (mut model, local, cloud) = synced_file(&temp);
+        model.begin_phase(true, BTreeSet::from(["a.txt".to_string()]));
+        model.record(
+            Side::Local,
+            &Op::Delete {
+                path: "a.txt".into(),
+            },
+            None,
+        );
+        assert!(model.check(&local, &cloud).unwrap().is_empty());
+        assert!(
+            model.check_and_list(&local, &cloud).unwrap().1[0]
+                .reason
+                .contains("violation on it")
         );
 
         // The other side changed the file before this side removed it.
@@ -1243,7 +1277,7 @@ mod tests {
         write(&cloud, "a.txt", &bytes);
         assert!(model.check(&local, &cloud).unwrap().is_empty());
         assert!(
-            model.came_back_by_right(&tree_of(&local))[0]
+            model.check_and_list(&local, &cloud).unwrap().1[0]
                 .reason
                 .contains("other side")
         );
@@ -1272,7 +1306,7 @@ mod tests {
 
         // The phase ends with the file gone on both sides.
         model.settle_removals(&tree_of(&local));
-        model.begin_phase(true);
+        model.begin_phase(true, BTreeSet::new());
         write(&local, "new.txt", &bytes);
         write(&cloud, "new.txt", &bytes);
         let violations = model.check(&local, &cloud).unwrap();

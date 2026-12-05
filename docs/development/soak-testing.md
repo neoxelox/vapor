@@ -151,8 +151,8 @@ order:
    the sync index (`AGENTS.md` §4), so a removal may be undone only
    when that evidence was not certain: the path entered the model in
    the same phase, so the index may have had no row for it; the phase
-   before did not converge clean; or the other side changed the path
-   in the same phase. Such a path is listed under `came_back` in the
+   before did not converge, or ended with a violation on that path; or
+   the other side changed the path in the same phase. Such a path is listed under `came_back` in the
    phase report, with the reason and the operation that removed it,
    and is no violation. A crash is no such reason: the index row and
    the queued intent survive a kill. Once a phase ends clean with the

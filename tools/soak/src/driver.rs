@@ -755,11 +755,21 @@ impl Driver {
         let index = self.phase_index;
         let started = Instant::now();
         let mut faults_this_phase = Vec::new();
-        let settled = self
-            .phases
-            .last()
-            .is_none_or(|phase| phase.violations.is_empty());
-        self.model.begin_phase(settled);
+        // A violation with no path, other than a line of the daemon
+        // log, means that the trees did not converge or were not
+        // compared. Any other violation is about its own path.
+        let last_violations = self.phases.last().map(|phase| phase.violations.as_slice());
+        let converged = last_violations
+            .unwrap_or_default()
+            .iter()
+            .all(|violation| !violation.path.is_empty() || violation.kind == "daemon-error");
+        let unsynced = last_violations
+            .unwrap_or_default()
+            .iter()
+            .filter(|violation| !violation.path.is_empty())
+            .map(|violation| violation.path.clone())
+            .collect();
+        self.model.begin_phase(converged, unsynced);
         self.note(format!("phase {index} {} starting", kind.name()));
 
         // Phase-level faults.
@@ -876,8 +886,15 @@ impl Driver {
                 detail: error.message,
             }],
         };
-        match self.model.check(&self.home.local, &self.home.cloud) {
-            Ok(found) => violations.extend(found),
+        let mut came_back = Vec::new();
+        match self
+            .model
+            .check_and_list(&self.home.local, &self.home.cloud)
+        {
+            Ok((found, listed)) => {
+                violations.extend(found);
+                came_back = listed;
+            }
             Err(error) => violations.push(Violation {
                 kind: "oracle-error".to_string(),
                 path: String::new(),
@@ -896,12 +913,6 @@ impl Driver {
             }
         }
 
-        let oracle = TreeOracle::new(&OracleOptions {
-            extra_ignore_rules: Vec::new(),
-            compare_mode: cfg!(unix),
-        })?;
-        let (local_tree, _) = oracle.snapshot(&self.home.local)?;
-        let came_back = self.model.came_back_by_right(&local_tree);
         for entry in &came_back {
             self.log_event(serde_json::json!({
                 "came_back": entry.path, "reason": entry.reason,
@@ -918,6 +929,11 @@ impl Driver {
         // Adopt what the daemon legitimately created (conflict copies,
         // restored files) so later phases can touch them.
         if violations.is_empty() {
+            let oracle = TreeOracle::new(&OracleOptions {
+                extra_ignore_rules: Vec::new(),
+                compare_mode: cfg!(unix),
+            })?;
+            let (local_tree, _) = oracle.snapshot(&self.home.local)?;
             self.model.absorb_conflicts(&local_tree);
             self.model.adopt_known_content(&local_tree);
             self.model.settle_removals(&local_tree);
