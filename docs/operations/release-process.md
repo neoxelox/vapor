@@ -97,6 +97,9 @@ is inherited from an already-configured platform.
 - Move each platform's signing and notarization secrets into its own environment instead of leaving them as repository-wide secrets.
 - Keep workflow permissions least-privilege:
   - `contents: read` for preflight, lint, test, perf, soak, and package
+  - `actions: read` for test too: `test.yml` asks for it to read the
+    records of earlier passes on a pull request, and a called workflow
+    gets no more than its caller gives
   - `contents: write` only for the `publish` job
 - Release preflight relies on the default authenticated checkout credentials for `git fetch origin main`.
 

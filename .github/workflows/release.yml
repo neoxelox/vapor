@@ -111,6 +111,11 @@ jobs:
 
   test:
     needs: preflight
+    # test.yml asks for `actions: read`, and a called workflow gets no
+    # more than its caller gives.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/test.yml
 
   perf:
