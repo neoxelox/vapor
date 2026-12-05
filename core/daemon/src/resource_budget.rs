@@ -416,7 +416,7 @@ impl ResourceBudget {
             BoostState::RampingUp { started } => {
                 if throttle_state != ThrottleState::Idle {
                     // §Ceiling transitions rule 1: snap, no down-ramp.
-                    self.snap_to_base("throttle left idle; snapped to base ceilings");
+                    self.snap_to_base("the host left idle; snapped to base ceilings");
                 } else if !gates_pass {
                     self.state = BoostState::RampingDown {
                         started: now_inst,
@@ -438,7 +438,7 @@ impl ResourceBudget {
             }
             BoostState::Active => {
                 if throttle_state != ThrottleState::Idle {
-                    self.snap_to_base("throttle left idle; snapped to base ceilings");
+                    self.snap_to_base("the host left idle; snapped to base ceilings");
                 } else if !gates_pass {
                     self.state = BoostState::RampingDown {
                         started: now_inst,
@@ -449,7 +449,7 @@ impl ResourceBudget {
             }
             BoostState::RampingDown { started, from_cpu } => {
                 if throttle_state != ThrottleState::Idle {
-                    self.snap_to_base("throttle left idle; snapped to base ceilings");
+                    self.snap_to_base("the host left idle; snapped to base ceilings");
                 } else if gates_pass {
                     // Headroom recovered mid-descent (e.g. a 1s background
                     // CPU blip). Re-checking the gate here, instead of
@@ -548,7 +548,7 @@ impl ResourceBudget {
             "idle boost disabled by configuration".to_string()
         } else if throttle_state != ThrottleState::Idle {
             format!(
-                "throttle state is {}; boost requires idle",
+                "the host state is {}; boost requires idle",
                 throttle_state.wire_name()
             )
         } else if idle_for < self.config.min_idle {

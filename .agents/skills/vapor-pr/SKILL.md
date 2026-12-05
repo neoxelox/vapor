@@ -297,9 +297,9 @@ claim with a test or an e2e scenario. Then classify and act:
 
 - Real defect or gap in the diff: fix it, with the test or scenario
   that would have caught it.
-- Real, but older than the PR: report it and add a task under
-  `docs/tasks/`. Fix it here only when it is small, safe, and in the
-  same area.
+- Real, but older than the PR: fix it here when it is related to the
+  change (`AGENTS.md` §8). Otherwise report it and add a TODO task
+  under `docs/tasks/`, or a BACKLOG entry when it is an idea.
 - Wrong premise: decline it, with the evidence.
 - Style or preference: apply it only when `AGENTS.md`, a spec, or a
   skill backs it.

@@ -36,13 +36,6 @@ stable and are never reused.
       which profile a merged value comes from. The app needs them for
       its profile settings. Found with the limit flags of
       `vapor profiles set`, 2026-11-29.
-- [ ] L1-16 `vapor profiles set` does not say when a limit that it
-      wrote changes nothing: a `resourceLimits` value above the
-      top-level one, or a boost ceiling below its `resourceLimits`
-      ceiling, which the daemon counts as equal to it. The command
-      gives the general rule only.
-      It needs the limits in effect (L1-14). Found with the limit
-      flags of `vapor profiles set`, 2026-11-29.
 
 ## Service lifecycle
 
@@ -53,15 +46,6 @@ stable and are never reused.
       does not give a plain job.
 - [ ] L2-7 The same round-trip automated on Windows CI (Task Scheduler)
       once `docs/tasks/core.md` C6-2 lands.
-
-## Headless and server use
-
-- [ ] L5-2 Dockerfile + example `docker-compose.yml` demonstrating
-      `vapor run` in a container.
-- [ ] L5-3 `core/cli/README.md` deployment recipes: a server set up
-      with `vapor init` and its flags (the systemd user unit, the
-      supervisor, lingering), and Docker (`vapor init --auto-launch
-      off`, then `vapor run`).
 
 ## Distribution
 
@@ -76,6 +60,24 @@ C7-10, and the Windows installer is C6-11.
 Policy: `AGENTS.md §9`. Full taxonomy:
 `docs/architecture/testing-strategy.md`.
 
+## Backlog
+
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).
+
+- [ ] L1-16 `vapor profiles set` does not say when a limit that it
+      wrote changes nothing: a `resourceLimits` value above the
+      top-level one, or a boost ceiling below its `resourceLimits`
+      ceiling, which the daemon counts as equal to it. The command
+      gives the general rule only.
+      It needs the limits in effect (L1-14). Found with the limit
+      flags of `vapor profiles set`, 2026-11-29.
+- [ ] L5-2 Dockerfile + example `docker-compose.yml` demonstrating
+      `vapor run` in a container.
+- [ ] L5-3 `core/cli/README.md` deployment recipes: a server set up
+      with `vapor init` and its flags (the systemd user unit, the
+      supervisor, lingering), and Docker (`vapor init --auto-launch
+      off`, then `vapor run`).
 - [ ] LT-1 `insta` snapshots for the `--json` shape locks, one per
       command with a fixed fixture (`core.md` CT-4). Explicit
       field-by-field tests lock the shapes today.

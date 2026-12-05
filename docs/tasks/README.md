@@ -32,6 +32,19 @@ Status legend (used in every task file):
 - `[~]` in progress
 - `[x]` complete
 
+A task list has two states:
+
+- **TODO**: a task that must be done. It sits in the sections of its
+  file, and it counts as open work.
+- **BACKLOG**: an idea that may be done. It sits under `## Backlog` at
+  the end of its file, in the same form as a task (a checkbox and an
+  id). It never holds a release, a stage, or another task back, and
+  it is not counted as open work.
+
+A bug or an improvement that a change finds, and that is related to
+that change, is fixed in that change and gets no task (`AGENTS.md`
+§8).
+
 ## Scope and prioritization
 
 **The focus is a very good, performant, and polished core runtime, CLI,
@@ -86,7 +99,7 @@ decides the order; this is the order by what a user loses.
   `core.md` PT-3 measures each of them in the perf gate, so a
   slower build fails it.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
-  CT-12, CT-13, `macos.md` O-5, M3-20, M3-21.
+  CT-12, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
   E-57 (status does not name a folder that is left out).
 - Left by the cloud side of that boundary (2026-11-29): `core.md`
@@ -124,27 +137,25 @@ decides the order; this is the order by what a user loses.
   killed between an upload and its record), and what stays of P-12.
 - Left by the limit flags of `vapor profiles set` (2026-11-29):
   `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values), L1-16 (the command does
-  not say when a limit changes nothing), `core.md` E-89 (two provider
-  tests fail when Tier 1 runs as root in the Linux container).
+  after the merge with the top-level values), `core.md` E-89 (two
+  provider tests fail when Tier 1 runs as root in the Linux
+  container).
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
   script the Drive provider). P-25 says what the check changed for
   two cloud root folders.
-- A run that repeats the session: `core.md` TR-13. Real providers in a
-  guest: `macos.md` MT-6.
+- Real providers in a guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
-  `macos.md` MT-8 (a guest that takes whichever place is free), MT-9
-  (work with the lock of the tier that has no time limit), MT-10 (the
-  cause of Tart's internal error). Found while the pace of the daemon
-  was measured in a guest: `core.md` E-92 (a throttle state with the
-  reason of another state), E-93 (an upload that waited for room
-  stayed queued; seen one time).
+  `macos.md` MT-9 (work with the lock of the tier that has no time
+  limit), MT-10 (the cause of Tart's internal error). Found while the
+  pace of the daemon was measured in a guest: `core.md` E-92 (a
+  throttle state with the reason of another state), E-93 (an upload
+  that waited for room stayed queued; seen one time).
 - Found by the CI and the review of the contract of the service
   installer (2026-11-30): `core.md` E-111 (a cloud root that is
   removed with everything in it can send a file of this device to the
   trash before the root counts as missing; it closes before the Mac
-  app), CT-17 (three tests that pass without the path that they name).
+  app).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
@@ -229,8 +240,8 @@ holds the app, the daemon, and the CLI, and links `vapor` onto the
 
 Status: pending.
 
-- `cli.md` L5-2 and L5-3: headless / server ergonomics (Docker
-  recipe, deployment recipes).
+- The Docker and deployment recipes (`cli.md` L5-2, L5-3) are in the
+  backlog.
 - `cli.md` L1-8: the menu of cloud folders in `vapor init`, shared
   with the app onboarding (`macos.md` O-1).
 
@@ -321,8 +332,8 @@ under `assets/linux/`; see `assets/README.md`.
 
 Not a wave. `core.md` "Tests and tools" holds work
 that lands when its trigger comes: the Drive leg of the harness when
-the test account exists (TR-8, TR-12), fuzz and `loom` in the Tier 2
-gate (CT-9, CT-10). The standing invariants that
+the test account exists (TR-8, TR-12), fuzz targets in the Tier 2
+gate (CT-9). The standing invariants that
 every change must keep (crash and restart recovery, throttle
 discipline, a light watcher callback, echo suppression, the conflict
 policy, scope safety) are rules, not tasks: `AGENTS.md` §9.2 and §11

@@ -1365,13 +1365,17 @@ mod tests {
 
     #[test]
     fn check_does_not_count_an_expected_stop_as_a_crash() {
-        let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let installer = installed_installer();
         let store = Arc::new(InMemoryLifecycleStateStore::new());
         let clock = Arc::new(FixedWallClock::at(0));
         let manager = durable_manager_with(installer.clone(), store.clone(), clock, check_policy());
 
         let t0 = Instant::now();
-        manager.start_daemon_if_allowed(t0).expect("start");
+        assert_eq!(
+            manager.start_daemon_if_allowed(t0).expect("start"),
+            DaemonLifecycleActionResult::Started
+        );
+        assert!(store.current().expect("state").daemon_should_be_running);
         manager
             .stop_daemon_for_termination(t0 + Duration::from_secs(1))
             .expect("stop");
@@ -1382,11 +1386,16 @@ mod tests {
             .expect("check");
         assert_eq!(outcome, DaemonHealthCheckOutcome::StoppedExpected);
         assert_eq!(store.current().expect("state").consecutive_crashes, 0);
+        assert_eq!(
+            installer.operations(),
+            ["start", "stop"],
+            "a stop the user asked for is not answered with a restart"
+        );
     }
 
     #[test]
     fn a_daemon_that_is_slow_to_exit_after_a_stop_is_not_counted_as_a_crash() {
-        let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let installer = installed_installer();
         let store = Arc::new(InMemoryLifecycleStateStore::new());
         let clock = Arc::new(FixedWallClock::at(1_000_000));
         let manager = durable_manager_with(
@@ -1397,7 +1406,10 @@ mod tests {
         );
 
         let t0 = Instant::now();
-        manager.start_daemon_if_allowed(t0).expect("start");
+        assert_eq!(
+            manager.start_daemon_if_allowed(t0).expect("start"),
+            DaemonLifecycleActionResult::Started
+        );
         manager
             .stop_daemon_for_termination(t0 + Duration::from_secs(1))
             .expect("stop");
@@ -1423,12 +1435,16 @@ mod tests {
         let state = store.current().expect("state");
         assert_eq!(state.consecutive_crashes, 0);
         assert_eq!(state.stop_requested_at_ms, None);
+        assert_eq!(installer.operations(), ["start", "stop"], "no restart");
 
         // Long after a stop request, a daemon that runs was started by
         // someone, and is supervised again.
-        manager
-            .start_daemon_if_allowed(t0 + Duration::from_secs(30))
-            .expect("start");
+        assert_eq!(
+            manager
+                .start_daemon_if_allowed(t0 + Duration::from_secs(30))
+                .expect("start"),
+            DaemonLifecycleActionResult::Started
+        );
         manager
             .stop_daemon_for_termination(t0 + Duration::from_secs(31))
             .expect("stop");
@@ -1563,23 +1579,36 @@ mod tests {
 
     #[test]
     fn check_clears_pending_restart_bookkeeping_when_daemon_reappears() {
-        let installer = Arc::new(InMemoryServiceInstaller::new(descriptor()));
+        let installer = installed_installer();
         let store = Arc::new(InMemoryLifecycleStateStore::new());
         let clock = Arc::new(FixedWallClock::at(10_000));
         let manager = durable_manager_with(installer.clone(), store.clone(), clock, check_policy());
 
         let t0 = Instant::now();
-        manager.start_daemon_if_allowed(t0).expect("start");
+        assert_eq!(
+            manager.start_daemon_if_allowed(t0).expect("start"),
+            DaemonLifecycleActionResult::Started
+        );
         installer.set_status_for_testing(ServiceStatus::Stopped);
-        let _ = manager
-            .check_daemon_health(t0 + Duration::from_secs(1))
-            .expect("check"); // crash 1 → restarted
+        assert_eq!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(1))
+                .expect("check"),
+            DaemonHealthCheckOutcome::RestartedAfterCrash
+        );
         installer.set_status_for_testing(ServiceStatus::Stopped);
-        let _ = manager
-            .check_daemon_health(t0 + Duration::from_secs(2))
-            .expect("check"); // crash 2 → deferred
+        assert!(matches!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(2))
+                .expect("check"),
+            DaemonHealthCheckOutcome::RestartDeferred(_)
+        ));
+        assert!(
+            store.current().expect("state").awaiting_restart,
+            "the second crash waits for its backoff"
+        );
 
-        // Someone starts it manually while the backoff is pending.
+        // Someone starts it by hand while the backoff runs.
         installer.set_status_for_testing(ServiceStatus::Running);
         let outcome = manager
             .check_daemon_health(t0 + Duration::from_secs(3))
@@ -1588,6 +1617,17 @@ mod tests {
         let state = store.current().expect("state");
         assert!(!state.awaiting_restart);
         assert!(state.daemon_should_be_running);
+
+        // The wait is gone: the next exit is a crash of its own, counted
+        // as one, and not the end of the backoff of the one before.
+        installer.set_status_for_testing(ServiceStatus::Stopped);
+        assert_eq!(
+            manager
+                .check_daemon_health(t0 + Duration::from_secs(60))
+                .expect("check"),
+            DaemonHealthCheckOutcome::CrashLoopPaused
+        );
+        assert_eq!(store.current().expect("state").consecutive_crashes, 3);
     }
 
     #[test]

@@ -43,10 +43,10 @@ Testing runs in five tiers. Authoritative definition:
   does not count the compiler.** If a change pushes this past the
   budget, split slow tests out to Tier 2 or make them faster.
 - **Tier 2**: `perf.yml` (release gate, invoked by `release.yml`, and
-  `workflow_dispatch` for a run by hand; no schedule). One soak cell
-  against the release profile with the SLO checks on its report. Long
-  property cases, fuzz targets, and `loom` tests are open work and
-  join this tier when they exist. **Not a PR gate.**
+  `workflow_dispatch` for a run by hand; no schedule). The property
+  tests at 4 000 cases each, then one soak cell against the release
+  profile with the SLO checks on its report. Fuzz targets are open
+  work and join this tier when they exist. **Not a PR gate.**
 - **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Five soak cells
   across sync modes, loads, faults, and throttle walks, on macOS and

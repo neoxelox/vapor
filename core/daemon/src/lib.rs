@@ -758,17 +758,27 @@ mod tests {
             .max(full.download_concurrency);
         let ceiling = vapor_shared::constants::resource_limits::DEFAULT_CPU_PERCENT;
         let busy = ThrottleInputs {
-            vapor_cpu_load_percent: ceiling + 20,
+            vapor_cpu_load_percent: ceiling + 5,
             ..ThrottleInputs::default()
         };
 
-        // One sample above the ceiling: one worker less, same state.
+        // One sample above the ceiling: the caps go to the share of the
+        // ceiling, one worker less at least, and the state stays.
         let decision = app.apply_throttle_inputs(busy);
         assert_eq!(decision.state, ThrottleState::Idle);
+        let share = widest * usize::from(ceiling) / usize::from(ceiling + 5);
+        let taken = widest - share;
+        assert!(taken >= 1);
+        assert_eq!(app.cpu_regulation_steps(), taken);
         let caps = app.workgate_snapshot().caps;
-        assert_eq!(caps.upload_concurrency, full.upload_concurrency - 1);
-        assert_eq!(caps.planner_workers, full.planner_workers - 1);
-        assert_eq!(app.cpu_regulation_steps(), 1);
+        assert_eq!(
+            caps.upload_concurrency,
+            full.upload_concurrency.saturating_sub(taken).max(1)
+        );
+        assert_eq!(
+            caps.planner_workers,
+            full.planner_workers.saturating_sub(taken).max(1)
+        );
 
         // Still above with every cap at one: only then the state steps
         // down, and the reason names the ceiling.
@@ -784,7 +794,7 @@ mod tests {
             decision.reason,
             format!(
                 "Vapor CPU load is {}%, above its ceiling of {ceiling}%",
-                ceiling + 20
+                ceiling + 5
             )
         );
 

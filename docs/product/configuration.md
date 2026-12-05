@@ -303,7 +303,10 @@ possible and a lasting one is not. Defaults `{ cpuPercent: 15,
 memoryPercent: 10, bandwidthPercent: 25 }`.
 
 - `cpuPercent`: share of the whole device's CPU. While the daemon is
-  above it, it takes one worker away at each sample, down to one.
+  above it, each sample cuts its workers to the share that the ceiling
+  allows, one worker at least and down to one: at twice the ceiling,
+  half of them go. Below three quarters of the ceiling, one worker
+  comes back at each sample.
 - `memoryPercent`: resident size as a share of physical memory.
 - `bandwidthPercent`: share of what the link carries, for uploads and
   for downloads separately. Vapor measures that capacity from its own
@@ -325,9 +328,11 @@ true, minIdleSeconds: 300, cpuPercent: 50, memoryPercent: 20,
 bandwidthPercent: 80, headroomCpuPercent: 30, rampUpSeconds: 30,
 rampDownSeconds: 10 }`.
 
-The boost runs when the throttle state is `idle`, no input arrived for
-`minIdleSeconds`, and other processes use at most `headroomCpuPercent`
-of the CPU. It raises the ceilings to its own `cpuPercent`,
+The boost runs when every throttle input but Vapor's own CPU gives
+`idle`, no input arrived for `minIdleSeconds`, and other processes use
+at most `headroomCpuPercent` of the CPU. Vapor's own CPU above the
+boosted ceiling takes workers away, as it does below boost, and the
+boost stays. It raises the ceilings to its own `cpuPercent`,
 `memoryPercent`, and `bandwidthPercent`; a boost ceiling below its
 `resourceLimits` counterpart counts as equal to it. Ramping down is
 faster than ramping up, so a returning user never meets a busy daemon.

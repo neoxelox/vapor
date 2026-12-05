@@ -1137,6 +1137,9 @@ pub mod engine {
     /// found within a day and not at the next restart.
     pub const WHOLE_SCOPE_RECONCILE_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
     pub const LEASE_TIMEOUT_MILLIS: u64 = 15 * 60 * 1_000;
+    /// The CPU load outside Vapor (the system CPU less the daemon's
+    /// own) that gives `Light` and `Throttled`. The daemon's own CPU
+    /// has its own measured ceiling.
     pub const LIGHT_SYSTEM_CPU_PERCENT: u8 = 35;
     pub const THROTTLED_SYSTEM_CPU_PERCENT: u8 = 60;
     pub const LIGHT_NETWORK_ERROR_RATE_PERCENT: u8 = 10;

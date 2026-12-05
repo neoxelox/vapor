@@ -8,7 +8,10 @@
 //! - the same provider on a filesystem WITHOUT xattr support (the
 //!   side-file constraint mode of FAT/network mounts),
 //! - an in-memory mock with object-store-style constraints (no op-id
-//!   tags, no changes feed: the S3/R2-shaped capability profile).
+//!   tags, no changes feed: the S3/R2-shaped capability profile),
+//! - an in-memory mock with ids, in the shape of Google Drive: every
+//!   file and folder has an id, a move keeps it, and an upload writes
+//!   its content and its tag at its last step.
 //!
 //! Capability honesty is the core rule: a provider must implement what
 //! it advertises and error loudly on what it does not, never silently
@@ -36,6 +39,9 @@ struct ProviderUnderTest {
     /// and gives it back. An entry of one that does not reads `None`,
     /// and the engine then tells its own writes by their hash.
     stores_op_ids: bool,
+    /// Whether this provider gives every file and folder an id
+    /// ([`RemoteEntry::id`]).
+    has_ids: bool,
     _sandbox: Option<tempfile::TempDir>,
 }
 
@@ -49,6 +55,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         name: "filesystem",
         provider: Box::new(FilesystemProvider::with_root(&cloud).expect("provider")),
         stores_op_ids: true,
+        has_ids: false,
         _sandbox: Some(sandbox),
     });
 
@@ -67,6 +74,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         name: "filesystem-no-xattr",
         provider: Box::new(provider),
         stores_op_ids: true,
+        has_ids: false,
         _sandbox: Some(sandbox),
     });
 
@@ -74,6 +82,15 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         name: "object-store-mock",
         provider: Box::new(MockObjectStoreProvider::new()),
         stores_op_ids: false,
+        has_ids: false,
+        _sandbox: None,
+    });
+
+    providers.push(ProviderUnderTest {
+        name: "id-store-mock",
+        provider: Box::new(MockIdStoreProvider::new()),
+        stores_op_ids: true,
+        has_ids: true,
         _sandbox: None,
     });
 
@@ -336,7 +353,7 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
             RemotePrecondition::Absent,
         )
         .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
-        upload(
+        let second = upload(
             provider,
             scratch.path(),
             "ids/second.txt",
@@ -349,59 +366,102 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
         // of them, and a backend without ids has none anywhere. The
         // engine pairs a renamed entry by its id, so an id on some
         // entries only would pair some renames and not others.
-        let mut entries = provider
-            .enumerate(&RemotePath::root())
-            .unwrap_or_else(|error| panic!("{name}: enumerate failed: {error}"));
-        entries.extend(
+        let listed = |folder: &str| {
+            let folder = if folder.is_empty() {
+                RemotePath::root()
+            } else {
+                path(folder)
+            };
             provider
-                .enumerate(&path("ids"))
-                .unwrap_or_else(|error| panic!("{name}: enumerate failed: {error}")),
-        );
+                .enumerate(&folder)
+                .unwrap_or_else(|error| panic!("{name}: enumerate failed: {error}"))
+        };
+        let mut entries = listed("");
+        entries.extend(listed("ids"));
         assert_eq!(entries.len(), 3, "{name}: {entries:?}");
         let ids: Vec<&str> = entries
             .iter()
             .filter_map(|entry| entry.id.as_deref())
             .collect();
-        // No backend of this suite has ids today, so the branch for a
-        // backend with ids runs for none of them: what is locked here
-        // is that a backend without ids reports none anywhere. The
-        // Google Drive tests on the scripted transport lock the ids.
-        let has_ids = !ids.is_empty();
-        assert!(
-            ids.is_empty() || ids.len() == entries.len(),
+        let expected = if under_test.has_ids { entries.len() } else { 0 };
+        assert_eq!(
+            ids.len(),
+            expected,
             "{name}: an id for every entry or for none: {entries:?}"
         );
-        assert_eq!(
-            written.remote_id.is_some(),
-            has_ids,
-            "{name}: a transfer reports the id of its object when the backend has ids"
-        );
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "{name}: one id, one object");
+
+        // One object, one id, in every call that names it: the listing,
+        // a lookup, and the transfers that wrote and read it.
         let stat_id = |text: &str| {
             provider
                 .stat(&path(text))
                 .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
                 .and_then(|entry| entry.id)
         };
-        if has_ids {
-            let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
-            assert_eq!(unique.len(), ids.len(), "{name}: one id, one object");
+        let listed_id = |entries: &[RemoteEntry], text: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path.as_str() == text)
+                .unwrap_or_else(|| panic!("{name}: {text} is not listed: {entries:?}"))
+                .id
+                .clone()
+        };
+        for (text, transfer) in [("ids/first.txt", &written), ("ids/second.txt", &second)] {
             assert_eq!(
-                stat_id("ids/first.txt"),
-                written.remote_id,
-                "{name}: a lookup and a transfer name the object by the same id"
+                listed_id(&entries, text),
+                transfer.remote_id,
+                "{name}: the listing and the upload name {text} by one id"
             );
-        } else {
-            assert_eq!(stat_id("ids/first.txt"), None, "{name}");
+            assert_eq!(
+                stat_id(text),
+                transfer.remote_id,
+                "{name}: a lookup and the upload name {text} by one id"
+            );
         }
+        assert_eq!(
+            stat_id("ids"),
+            listed_id(&entries, "ids"),
+            "{name}: a lookup and the listing name the folder by one id"
+        );
+        let downloaded = provider
+            .begin_download(DownloadRequest {
+                remote_path: path("ids/first.txt"),
+                destination: scratch.path().join("first.bin"),
+            })
+            .and_then(drive)
+            .unwrap_or_else(|error| panic!("{name}: download failed: {error}"));
+        assert_eq!(
+            downloaded.remote_id, written.remote_id,
+            "{name}: a download names the object it read by the id of its upload"
+        );
+
+        // An overwrite writes the same object: its id stays.
+        let overwritten = upload(
+            provider,
+            scratch.path(),
+            "ids/first.txt",
+            b"first, again",
+            RemotePrecondition::HashEquals(written.content_hash.clone()),
+        )
+        .unwrap_or_else(|error| panic!("{name}: overwrite failed: {error}"));
+        assert_eq!(overwritten.remote_id, written.remote_id, "{name}");
+        assert_eq!(stat_id("ids/first.txt"), written.remote_id, "{name}");
 
         // The id is the object's, not the path's: it stays under a new
-        // name.
-        if provider.capabilities().supports_server_side_move {
-            let before = stat_id("ids/first.txt");
+        // name, in a lookup and in the listing.
+        let moved = provider.capabilities().supports_server_side_move;
+        if moved {
             provider
                 .move_object(&path("ids/first.txt"), &path("ids/moved.txt"), "op-move")
                 .unwrap_or_else(|error| panic!("{name}: move failed: {error}"));
-            assert_eq!(stat_id("ids/moved.txt"), before, "{name}");
+            assert_eq!(stat_id("ids/moved.txt"), written.remote_id, "{name}");
+            assert_eq!(
+                listed_id(&listed("ids"), "ids/moved.txt"),
+                written.remote_id,
+                "{name}"
+            );
         }
 
         // The ids that the engine stored come back at a start. They
@@ -419,13 +479,45 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
             "{name}: a path that came back is no object"
         );
         assert_eq!(
-            provider
-                .enumerate(&path("ids"))
-                .unwrap_or_else(|error| panic!("{name}: enumerate failed: {error}"))
-                .len(),
+            listed("ids").len(),
             2,
             "{name}: the listing is what the backend holds"
         );
+
+        // A name that is free again, after a removal or a move, holds a
+        // new object, with an id that no object had before.
+        if under_test.has_ids {
+            provider
+                .delete(&path("ids/second.txt"), "op-delete")
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"));
+            let mut freed = vec![("ids/second.txt", &second)];
+            if moved {
+                freed.push(("ids/first.txt", &written));
+            }
+            for (text, before) in freed {
+                let again = upload(
+                    provider,
+                    scratch.path(),
+                    text,
+                    b"a new object",
+                    RemotePrecondition::Absent,
+                )
+                .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+                assert!(
+                    again.remote_id.is_some() && again.remote_id != before.remote_id,
+                    "{name}: {text} holds a new object: {again:?}"
+                );
+                assert_eq!(stat_id(text), again.remote_id, "{name}");
+            }
+            let now = listed("ids");
+            let unique: std::collections::BTreeSet<Option<&str>> =
+                now.iter().map(|entry| entry.id.as_deref()).collect();
+            assert_eq!(
+                unique.len(),
+                now.len(),
+                "{name}: one id, one object: {now:?}"
+            );
+        }
     }
 }
 
@@ -659,6 +751,337 @@ impl TransferSession for ImmediateSession {
     }
 
     fn abort(&mut self) {}
+}
+
+// ---------------------------------------------------------------------
+// Mock with ids, in the shape of Google Drive: every file and folder
+// has an id that no object under the root had before, a move and an
+// overwrite keep it, and an upload writes its content and its op-id tag
+// together at its last step, so one that is given up writes nothing. No
+// changes feed.
+// ---------------------------------------------------------------------
+
+struct MockIdStoreProvider {
+    store: Arc<Mutex<IdStore>>,
+}
+
+#[derive(Default)]
+struct IdStore {
+    /// How many ids were given out. An id is never given out twice.
+    issued: u64,
+    /// How many writes landed: the clock of the modification times.
+    writes: u64,
+    objects: BTreeMap<String, IdObject>,
+}
+
+struct IdObject {
+    id: String,
+    /// `None` for a folder.
+    file: Option<IdFile>,
+}
+
+struct IdFile {
+    content: Vec<u8>,
+    op_id: String,
+    modified_at: SystemTime,
+}
+
+impl IdStore {
+    fn new_id(&mut self) -> String {
+        self.issued += 1;
+        format!("id-{}", self.issued)
+    }
+
+    fn entry(&self, path: &RemotePath) -> Option<RemoteEntry> {
+        let object = self.objects.get(path.as_str())?;
+        Some(match &object.file {
+            Some(file) => RemoteEntry {
+                path: path.clone(),
+                kind: RemoteEntryKind::File,
+                size_bytes: file.content.len() as u64,
+                modified_at: file.modified_at,
+                content_hash: Some(hash_hex_of_bytes(&file.content)),
+                op_id: Some(file.op_id.clone()),
+                id: Some(object.id.clone()),
+            },
+            None => RemoteEntry {
+                path: path.clone(),
+                kind: RemoteEntryKind::Directory,
+                size_bytes: 0,
+                modified_at: SystemTime::UNIX_EPOCH,
+                content_hash: None,
+                op_id: None,
+                id: Some(object.id.clone()),
+            },
+        })
+    }
+
+    fn file(&self, path: &RemotePath) -> Result<(&str, &IdFile), ProviderError> {
+        match self.objects.get(path.as_str()) {
+            Some(IdObject {
+                id,
+                file: Some(file),
+            }) => Ok((id, file)),
+            _ => Err(ProviderError::not_found(format!("no file at {path}"))),
+        }
+    }
+
+    fn check(
+        &self,
+        path: &RemotePath,
+        precondition: &RemotePrecondition,
+    ) -> Result<(), ProviderError> {
+        let current = self.objects.get(path.as_str());
+        if current.is_some_and(|object| object.file.is_none()) {
+            return Err(ProviderError::precondition_failed("a folder has the name"));
+        }
+        let current_hash = current
+            .and_then(|object| object.file.as_ref())
+            .map(|file| hash_hex_of_bytes(&file.content));
+        match precondition {
+            RemotePrecondition::None => Ok(()),
+            RemotePrecondition::Absent if current.is_none() => Ok(()),
+            RemotePrecondition::HashEquals(expected) if current_hash.as_ref() == Some(expected) => {
+                Ok(())
+            }
+            _ => Err(ProviderError::precondition_failed("object diverged")),
+        }
+    }
+
+    /// Makes the folders on the way to `path` that are not there yet.
+    fn make_parents(&mut self, path: &RemotePath) -> Result<(), ProviderError> {
+        let mut missing = Vec::new();
+        let mut parent = path.parent();
+        while let Some(folder) = parent.filter(|folder| !folder.is_root()) {
+            match self.objects.get(folder.as_str()) {
+                Some(object) if object.file.is_some() => {
+                    return Err(ProviderError::permanent(format!(
+                        "a file has the name of the folder {folder}"
+                    )));
+                }
+                Some(_) => break,
+                None => missing.push(folder.as_str().to_string()),
+            }
+            parent = folder.parent();
+        }
+        for folder in missing.into_iter().rev() {
+            let id = self.new_id();
+            self.objects.insert(folder, IdObject { id, file: None });
+        }
+        Ok(())
+    }
+}
+
+impl MockIdStoreProvider {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(Mutex::new(IdStore::default())),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, IdStore> {
+        self.store.lock().expect("id store mutex")
+    }
+}
+
+impl Provider for MockIdStoreProvider {
+    fn name(&self) -> &'static str {
+        "id_store_mock"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_remote_changes_feed: false,
+            supports_server_side_move: true,
+            changes_feed_is_watched: false,
+            small_transfers_share_a_commit: false,
+        }
+    }
+
+    fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
+        let store = self.lock();
+        if !directory.is_root()
+            && store.entry(directory).map(|entry| entry.kind) != Some(RemoteEntryKind::Directory)
+        {
+            return Err(ProviderError::not_found(format!(
+                "no folder at {directory}"
+            )));
+        }
+        let mut entries = Vec::new();
+        for key in store.objects.keys() {
+            let path = RemotePath::new(key.as_str()).expect("stored path");
+            if path.parent().as_ref() == Some(directory) {
+                entries.extend(store.entry(&path));
+            }
+        }
+        Ok(entries)
+    }
+
+    fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
+        Ok(self.lock().entry(path))
+    }
+
+    fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+        let store = self.lock();
+        let (_, file) = store.file(path)?;
+        Ok(hash_hex_of_bytes(&file.content))
+    }
+
+    fn begin_upload(
+        &self,
+        request: UploadRequest,
+    ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        let content = std::fs::read(&request.local_source)
+            .map_err(|error| ProviderError::transient(format!("cannot read source: {error}")))?;
+        self.lock()
+            .check(&request.remote_path, &request.precondition)?;
+        Ok(Box::new(IdUploadSession {
+            store: Arc::clone(&self.store),
+            request,
+            content,
+            sent: 0,
+            finished: false,
+        }))
+    }
+
+    fn begin_download(
+        &self,
+        request: DownloadRequest,
+    ) -> Result<Box<dyn TransferSession>, ProviderError> {
+        let store = self.lock();
+        let (id, file) = store.file(&request.remote_path)?;
+        std::fs::write(&request.destination, &file.content)
+            .map_err(|error| ProviderError::transient(format!("cannot write dest: {error}")))?;
+        Ok(Box::new(ImmediateSession {
+            outcome: Some(TransferOutcome {
+                bytes_total: file.content.len() as u64,
+                content_hash: hash_hex_of_bytes(&file.content),
+                remote_modified_at: Some(file.modified_at),
+                remote_id: Some(id.to_string()),
+            }),
+        }))
+    }
+
+    /// Removes a file, or a folder that holds nothing, as the
+    /// filesystem provider does.
+    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+        let mut store = self.lock();
+        if !store.objects.contains_key(path.as_str()) {
+            return Err(ProviderError::not_found(format!("no object at {path}")));
+        }
+        let under = format!("{}/", path.as_str());
+        if store.objects.keys().any(|key| key.starts_with(&under)) {
+            return Err(ProviderError::permanent(format!(
+                "folder {path} is not empty"
+            )));
+        }
+        store.objects.remove(path.as_str());
+        Ok(())
+    }
+
+    fn move_object(
+        &self,
+        from: &RemotePath,
+        to: &RemotePath,
+        op_id: &str,
+    ) -> Result<(), ProviderError> {
+        let mut store = self.lock();
+        store.file(from)?;
+        if store.objects.contains_key(to.as_str()) {
+            return Err(ProviderError::precondition_failed(
+                "the destination is taken",
+            ));
+        }
+        store.make_parents(to)?;
+        let mut object = store.objects.remove(from.as_str()).expect("checked above");
+        if let Some(file) = object.file.as_mut() {
+            file.op_id = op_id.to_string();
+        }
+        store.objects.insert(to.as_str().to_string(), object);
+        Ok(())
+    }
+
+    fn poll_changes(
+        &self,
+        _cursor: Option<&str>,
+        _max_changes: usize,
+    ) -> Result<ChangesPoll, ProviderError> {
+        Err(ProviderError::permanent("no changes feed"))
+    }
+}
+
+/// An upload that holds its bytes until its last step, which checks the
+/// precondition again and writes the content with its tag in one go.
+struct IdUploadSession {
+    store: Arc<Mutex<IdStore>>,
+    request: UploadRequest,
+    content: Vec<u8>,
+    sent: u64,
+    finished: bool,
+}
+
+impl IdUploadSession {
+    fn commit(&mut self) -> Result<TransferOutcome, ProviderError> {
+        let mut store = self.store.lock().expect("id store mutex");
+        let path = &self.request.remote_path;
+        store.check(path, &self.request.precondition)?;
+        store.make_parents(path)?;
+        let id = match store.objects.get(path.as_str()) {
+            Some(object) => object.id.clone(),
+            None => store.new_id(),
+        };
+        store.writes += 1;
+        let modified_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(store.writes);
+        let content = std::mem::take(&mut self.content);
+        let outcome = TransferOutcome {
+            bytes_total: content.len() as u64,
+            content_hash: hash_hex_of_bytes(&content),
+            remote_modified_at: Some(modified_at),
+            remote_id: Some(id.clone()),
+        };
+        store.objects.insert(
+            path.as_str().to_string(),
+            IdObject {
+                id,
+                file: Some(IdFile {
+                    content,
+                    op_id: self.request.op_id.clone(),
+                    modified_at,
+                }),
+            },
+        );
+        self.finished = true;
+        Ok(outcome)
+    }
+}
+
+impl TransferSession for IdUploadSession {
+    fn remaining_bytes(&self) -> Option<u64> {
+        Some((self.content.len() as u64).saturating_sub(self.sent).max(1))
+    }
+
+    /// Moves `max_bytes` at most, and the step that finds the end
+    /// writes the object, as the step of the filesystem provider does.
+    fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+        assert!(!self.finished, "session stepped past its end");
+        let left = self.content.len() as u64 - self.sent;
+        if left < max_bytes {
+            return self.commit().map(TransferStep::Completed);
+        }
+        self.sent += max_bytes;
+        Ok(TransferStep::Progressed {
+            bytes_transferred: max_bytes,
+        })
+    }
+
+    fn abort(&mut self) {
+        self.finished = true;
+        self.content.clear();
+    }
 }
 
 /// What a provider leaves out of sync is never an entry, and never a

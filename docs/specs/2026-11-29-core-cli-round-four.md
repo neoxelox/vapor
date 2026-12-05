@@ -134,6 +134,12 @@ a default, not a ban.
 
 | D18 | The daemon takes an external secret command on macOS too: `VAPOR_SECRETS_COMMAND` names a program that keeps the secrets, as it does on Linux today. With no such variable, macOS keeps the login keychain. The daemon logs at each start which store it uses, and `vapor doctor` shows it, so a store that somebody set is never hidden. The e2e runner uses the command to give each sandbox a store of its own in memory: a keychain on the host cannot be made silent, because a write to a locked keychain asks the user (owner, 2026-11-29). D18 widens the rule of `AGENTS.md` §6 for macOS. |
 
+### Round 6, 2026-12-05
+
+| # | Decision |
+|---|---|
+| D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

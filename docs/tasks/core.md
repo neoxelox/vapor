@@ -925,30 +925,10 @@ runners. What remains before Linux ships a surface:
 
 ## Tests and tools
 
-- [ ] CT-3 Audit the current `core/*` test corpus for trivial-test
-      smell per `AGENTS.md §9.3` (defaults that mirror constants,
-      Debug/Display string equality, serde round-trips of trivial
-      structs). Remove or replace with behavior-level assertions.
-      Document any kept legacy trivial test with a one-line rationale.
-- [ ] CT-4 Adopt `insta` for the `--json` shape locks in `core/cli`;
-      today every command has an explicit field-by-field test in its
-      module and `core/cli/tests/binary.rs` locks the shell contract
-      of the built binary on every CI OS. Document the `cargo insta
-      review` flow in `docs/development/runbook.md` when it lands.
 - [ ] CT-9 Add a `cargo-fuzz` harness for parsers: ignore-rule parser,
       IPC frame parser, JSON config loader, path normalization. Short
       corpus committed in-tree; long runs ride the Tier-2 release
       gate. Not a PR gate.
-- [ ] CT-10 Add `loom`-backed tests for `ThrottleWorkgate` permit
-      allocation under contention and `BoundedFsEventRecorder`
-      drop-count semantics. Run under the Tier-2 release gate; not a PR
-      gate. Keep the test set small: `loom` is slow.
-- [ ] CT-11 Add the properties that explicit cases cover today:
-      ignore-rule precedence and the IPC handshake skew matrix. Path
-      normalization, scheduler superseding, retry backoff, the order
-      of the durable queue, conflict copy names, and throttle
-      monotonicity have theirs, and the release gate runs all of them
-      at 4 000 cases each (`scripts/perf.sh`).
 - [ ] CT-12 A Tier 1 test of a profile that ends while the daemon
       runs with transfer workers on. The end of a runtime on its own
       thread, and a profile with the same id that waits for that end
@@ -956,16 +936,6 @@ runners. What remains before Linux ships a surface:
       Tier 1 test of the live profile set runs every provider call on
       the tick thread. Found by the review of the pull request,
       2026-11-24.
-- [ ] CT-13 Run a backend with ids through the provider contract
-      suite. The three backends of
-      `core/providers/tests/provider_contract.rs` have no ids, so the
-      suite locks only that such a backend reports none. That an id is
-      unique, stays with a moved object, and is the same in a listing,
-      a lookup, and a transfer is tested for Google Drive alone, on
-      the scripted transport. A small backend with ids in the suite
-      (or the Drive provider on that transport) would hold every later
-      backend to the same contract. Found by the review of the pull
-      request, 2026-11-26.
 - [ ] CT-15 A daemon test cannot build a Google Drive provider on the
       scripted transport. `ScriptedHttpTransport` is compiled for the
       tests of the providers crate only
@@ -992,35 +962,6 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] CT-17 Three tests pass without the path that their names name,
-      because each starts from an in-memory installer that is not
-      installed, and `start_daemon_if_allowed` then answers
-      `NotInstalled` and starts nothing. Each one runs its path when it
-      starts from an installed job (`installed_installer()` in
-      `core/lifecycle/src/manager.rs`):
-      - `check_clears_pending_restart_bookkeeping_when_daemon_reappears`
-        (`core/lifecycle/src/manager.rs`) promises that a daemon that
-        comes back while a restart waits clears that wait. The daemon
-        never counted as started, so no restart waits
-        (`awaiting_restart` is never true), and the comments "crash 1"
-        and "crash 2" do not hold.
-      - `check_does_not_count_an_expected_stop_as_a_crash` (same file)
-        promises that a stop the user asked for counts no crash. The
-        daemon never counted as started, so the check has nothing to
-        tell from a crash.
-      - The half of
-        `an_install_registers_the_supervisor_and_replaces_a_daemon_of_another_build`
-        (`core/cli/src/commands/service.rs`) under "Auto-launch off: a
-        bootstrap installs nothing, the supervisor included" proves the
-        guard for a daemon job that is not installed, not auto-launch
-        off. With auto-launch off and the daemon job still installed, a
-        bootstrap installs and starts the supervisor.
-      Found by the review of the pull request of the contract of
-      `ServiceInstaller`, 2026-11-30; read from the code.
-- [ ] T-16 Resource-ceiling integration tests over the cross-product in
-      `docs/performance/acceptance-budgets-and-benchmark-harness.md`
-      (`{default, cpuPercent=5, memoryPercent=5}` x `{idle, active,
-      storm}` x `{boost on, boost off}` x `{global, profile-lowered}`).
 - [ ] TR-8 Google Drive mode of the harness: a `CloudSide` the harness
       performs through the provider crate, a per-run `VaporE2E-<run-id>`
       folder created and deleted by the harness, the test account's
@@ -1037,33 +978,12 @@ runners. What remains before Linux ships a surface:
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
       `perf.yml`, and the Google Drive soak mode once TR-8 lands.
-- [ ] TR-11 Scenarios through the real binaries that nothing runs yet:
-      a backward wall-clock step while the daemon runs, which needs a
-      host whose clock a test may set, and the CLI of one build against
-      the daemon of a build with another IPC version, which needs two
-      builds. The skew matrix is in-process, and
-      `core/cli/tests/fake_daemon.rs` runs the built CLI against a
-      stand-in that answers as a daemon of another version. The
-      upgrade of the state database has its scenario (S84).
 - [ ] TR-12 The Google Drive leg of the release gate has not run yet:
       the first release after the dedicated test account exists runs
       `./scripts/release.sh` with the Drive leg for real, and TR-8's
       Drive-side scenarios land before or with it. Until then the leg
       is empty (every scenario declares the filesystem provider) and
       the gate refuses without credentials.
-- [ ] TR-13 Make the heavy-user session of 2026-11-22 a run that
-      anyone can repeat. Its workloads are in `tools/vm/workloads/`,
-      as they ran: scripts for a manual guest, started by hand, with a
-      README. They are edge-case batteries (names, file types,
-      operations, conflicts, lifecycle faults), a coding workload on a
-      real git repository that checks each file before it touches it
-      again, a probe that times single saves next to a busy project,
-      real `npm ci` and `rm -rf` cycles from an offline cache, a
-      workload that moves folders, and the Google Drive cases. Needs a
-      short design: whether they stay scripts or join the harness, how
-      a run reports, and which of them gate a release. Each fix of a
-      finding of the session adds its case to Tier 1 or Tier E2E
-      first; the soak model does not produce any of them today.
 - [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
       build fails the gate. `scripts/perf.sh` checks CPU and memory of
       a soak cell today and no latency. `tools/vm/workloads/latency.py`
@@ -1109,10 +1029,57 @@ runners. What remains before Linux ships a surface:
       still reads), or the container needs a user that is not root.
       Found with the Linux check of the limit flags, 2026-11-29.
 
-## Documents
+## Backlog
 
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).
+
+- [ ] CT-3 Audit the current `core/*` test corpus for trivial-test
+      smell per `AGENTS.md §9.3` (defaults that mirror constants,
+      Debug/Display string equality, serde round-trips of trivial
+      structs). Remove or replace with behavior-level assertions.
+      Document any kept legacy trivial test with a one-line rationale.
+- [ ] CT-4 Adopt `insta` for the `--json` shape locks in `core/cli`;
+      today every command has an explicit field-by-field test in its
+      module and `core/cli/tests/binary.rs` locks the shell contract
+      of the built binary on every CI OS. Document the `cargo insta
+      review` flow in `docs/development/runbook.md` when it lands.
+- [ ] TR-11 Scenarios through the real binaries that nothing runs yet:
+      a backward wall-clock step while the daemon runs, which needs a
+      host whose clock a test may set, and the CLI of one build against
+      the daemon of a build with another IPC version, which needs two
+      builds. The skew matrix is in-process, and
+      `core/cli/tests/fake_daemon.rs` runs the built CLI against a
+      stand-in that answers as a daemon of another version. The
+      upgrade of the state database has its scenario (S84).
+- [ ] TR-13 Make the heavy-user session of 2026-11-22 a run that
+      anyone can repeat. Its workloads are in `tools/vm/workloads/`,
+      as they ran: scripts for a manual guest, started by hand, with a
+      README. They are edge-case batteries (names, file types,
+      operations, conflicts, lifecycle faults), a coding workload on a
+      real git repository that checks each file before it touches it
+      again, a probe that times single saves next to a busy project,
+      real `npm ci` and `rm -rf` cycles from an offline cache, a
+      workload that moves folders, and the Google Drive cases. Needs a
+      short design: whether they stay scripts or join the harness, how
+      a run reports, and which of them gate a release. Each fix of a
+      finding of the session adds its case to Tier 1 or Tier E2E
+      first; the soak model does not produce any of them today.
 - [ ] D-1 One owner for each fact that several documents repeat: the
       crash-loop schedule (four documents and one skill), the bundle
       layout (six documents), and the test tiers (five places). The
       other places link to the owner. The toolchain baseline and the
       script list have one owner each already.
+- [ ] TR-25 Run `./scripts/e2e.sh --provider gdrive` one time on a
+      Linux host. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] TR-26 Run S25, S26, S36, S47, and S73 through `CloudSide`, so
+      that each one runs with both providers. Idea from the Google
+      Drive e2e work, 2026-11-30.
+- [ ] TR-27 A rate-limit scenario through the binaries. It needs a
+      product setting that sends a daemon to a stand-in Drive API.
+      The risk: such a setting can send the tokens to another
+      address. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] P-47 A count for each kind of request in `vapor diagnostics
+      --json`. With it, the token refresh scenario of the Drive leg
+      (S106) can prove that the refresh comes before the first
+      request. Idea from the Google Drive e2e work, 2026-11-30.

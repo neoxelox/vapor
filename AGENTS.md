@@ -358,14 +358,15 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
   - Never hide an error, weaken a type, loosen an assertion, or add a
     suppression to make a check pass.
   - Precedent is not a defence. Existing code that breaks an invariant
-    in §3 to §6 does not license more of it: fix it when the fix is
-    small and in the area being changed, otherwise report it and add a
-    task under `docs/tasks/`.
-  - A finding is never lost. Whoever finds a bug, something broken, or
-    an improvement that could be made, and does not fix it in the same
-    change, adds it as a task under `docs/tasks/` in that change set
-    and names it in the report. The owner decides later what to do
-    with each one (owner, 2026-11-21).
+    in §3 to §6 does not license more of it: fix it in the same change
+    when it is related to that change, otherwise report it and add a
+    TODO task under `docs/tasks/`.
+  - A finding is fixed where it is found. A bug or an improvement
+    that a change finds, and that is related to that change, is fixed
+    in the same change, with no task of its own. A finding that the
+    change cannot hold goes under `docs/tasks/` in that change set and
+    into the report: a TODO task when it must be done, a BACKLOG entry
+    when it is an idea (owner, 2026-12-05).
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.
@@ -664,18 +665,16 @@ of the following:
   `MultiProfileRuntime` tick harnesses for multi-module behavior
   (local→remote / remote→local propagation, restart recovery, offline
   edits found by the startup reconcile, throttle transitions during real
-  work, storm bursts, self-write-cache suppression, multi-profile
+  work, storm bursts, the resource ceilings under each budget, workload,
+  and idle-boost setting, self-write-cache suppression, multi-profile
   isolation, config reload mid-work).
 - **Property tests** for well-defined invariants where random inputs add
   value (path normalization, scheduler superseding, throttle
   monotonicity, retry backoff monotonicity, conflict-suffix determinism,
   durable-queue FIFO, ignore-rule precedence, IPC handshake skew
-  matrix). `proptest` covers path normalization, scheduler superseding,
-  retry backoff, durable-queue FIFO, conflict-suffix determinism, and
-  throttle monotonicity
+  matrix). `proptest` covers each of them
   (`core/daemon/tests/properties.rs`), 256 cases each in Tier 1 and
-  4 000 in the release gate; explicit cases cover the rest until their
-  properties land (`docs/tasks/core.md`).
+  4 000 in the release gate.
 - **Platform-trait contract tests.** Each trait's test body runs against
   the in-memory fake and the native impl on the shipping OS. The native
   `ServiceInstaller` registers real jobs, so its body runs against the
@@ -690,8 +689,8 @@ of the following:
   made the callback 100× slower" checks. Distinct from the SLO perf
   suite (Tier 2).
 - **`--json` shape locks** for every `vapor … --json` command: explicit
-  assertion tests today; `insta` snapshots are open work
-  (`docs/tasks/core.md`).
+  assertion tests. `insta` snapshots are an idea in the backlog of
+  `docs/tasks/core.md`.
 
 ### 9.3) What must NOT be tested
 
@@ -738,8 +737,7 @@ If a test's failure mode is "I typo'd a default value", skip it.
   demand.
   The property tests at 4 000 cases each, then one bounded soak cell
   against the release profile with the SLO checks asserted on its
-  report; fuzz corpora and `loom`-backed concurrency tests as they
-  land. Not a PR gate.
+  report; fuzz corpora as they land. Not a PR gate.
 - **Tier S**: `./scripts/soak.sh` (the `tools/soak` driver), a
   release gate in `soak.yml` and on demand. Hours of seeded file churn on
   both sides of a real daemon, fault injection, and a model-checked

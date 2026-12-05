@@ -86,8 +86,6 @@ decision waits; the sign-in notice has a Sign In button.
 - [ ] M3-14 Ignored paths: show the count that `vapor status --json`
       gives for each profile (`ignoredPaths`) and the list from `vapor
       ignored --json`, with the rule that hides each path.
-- [ ] M3-15 (idea) One long-lived status connection in place of a CLI
-      process for each health tick.
 - [ ] M3-16 The state before the first read of the daemon. The app
       reads the daemon 30 seconds after its start, and until then the
       menu and the Dashboard show `Idle` with the provider
@@ -325,15 +323,6 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       tool has no stable name for it. An AppKit menu, or the window
       style of the menu bar extra, keeps the identifiers. Both change
       how the menu is built, so the owner decides.
-- [ ] MT-8 A place that any guest can take. A guest asks for one of
-      the two places by name: the scenarios of the installed app and a
-      default manual guest for the place of the shared guest, the
-      scenarios of the install and `--guest --second` for the other
-      (`docs/development/vm-verification.md`, "Places and the queue").
-      So a run of app scenarios waits behind a default manual guest
-      while the other place is free. The two prepared guests are the
-      same, and a guest could take the place that is free. That
-      changes what `--second` means, so the owner decides.
 - [ ] MT-9 Work with the lock of Tier VM that has no time limit. The
       harness calls `tart list`, `clone`, `stop`, and `delete` with no
       limit, and it calls them with the lock that every checkout on
@@ -370,3 +359,20 @@ Policy: `AGENTS.md §9`. Full taxonomy:
       --token -` takes it inside a guest. Decide with the
       owner whether it is a leg of `./scripts/release.sh` next to the
       Drive leg of Tier E2E (`core.md` TR-8).
+
+## Backlog
+
+Ideas that may be done: an entry here never holds work back, and it
+is not counted as open work (`README.md`).
+
+- [ ] M3-15 (idea) One long-lived status connection in place of a CLI
+      process for each health tick.
+- [ ] MT-8 A place that any guest can take. A guest asks for one of
+      the two places by name: the scenarios of the installed app and a
+      default manual guest for the place of the shared guest, the
+      scenarios of the install and `--guest --second` for the other
+      (`docs/development/vm-verification.md`, "Places and the queue").
+      So a run of app scenarios waits behind a default manual guest
+      while the other place is free. The two prepared guests are the
+      same, and a guest could take the place that is free. That
+      changes what `--second` means, so the owner decides.
