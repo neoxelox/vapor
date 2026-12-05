@@ -153,6 +153,18 @@ a default, not a ban.
 
 Each decision is built as one change with its own pull request.
 
+D7 is built with two crates. The crate that `cargo-fuzz` builds on the
+nightly (`tools/fuzz/libfuzzer`) is outside the workspace. It builds
+with a copy of the workspace's lock, so it fuzzes the versions that
+ship. The four targets are plain functions in a workspace crate
+on stable (`tools/fuzz`, `vapor-fuzz`), so Tier 1 replays their corpus
+and `./scripts/fuzz.sh --stable` runs them on any host. The date of the
+nightly and the version of `cargo-fuzz` are pinned in
+`scripts/fuzz.sh`, and only the `fuzz` job of `perf.yml` installs them.
+Built 2026-12-05. The first runs found faults in the ignore rules, the
+IPC session, and the loader of `vapor.json`; each is fixed with a
+test in the same change.
+
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
 installed job, so the app at its start never moves the daemon to

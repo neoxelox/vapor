@@ -102,6 +102,17 @@ where
     body()
 }
 
+/// Reads the text of `vapor.json`. Every reader goes through here. An
+/// editor's byte-order mark at the start is not a part of the document,
+/// so it is dropped, and [`write_config_document`] never writes one.
+pub fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+    let mut text = fs::read_to_string(path)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
 /// Writes a whole `vapor.json` document atomically with private
 /// permissions: 0700 parent, pretty JSON plus a trailing newline staged
 /// in a per-writer temp file created 0600, synced to disk, then renamed

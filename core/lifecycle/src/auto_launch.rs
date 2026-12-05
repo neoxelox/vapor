@@ -7,7 +7,6 @@
 
 use std::error::Error;
 use std::fmt::{self, Display};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -159,7 +158,7 @@ impl AutoLaunchSettingStore for JsonFileAutoLaunchSettingStore {
 /// file is missing or effectively empty; `Err(Parse)` when it exists but
 /// is not valid JSON.
 fn read_document(path: &Path) -> Result<Option<serde_json::Value>, JsonFileError> {
-    let contents = match fs::read_to_string(path) {
+    let contents = match vapor_shared::runtime_paths::read_config_text(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(JsonFileError::Io(error)),
@@ -176,6 +175,8 @@ fn read_document(path: &Path) -> Result<Option<serde_json::Value>, JsonFileError
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use tempfile::TempDir;
 

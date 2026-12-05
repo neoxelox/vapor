@@ -8,7 +8,6 @@
 
 use std::error::Error;
 use std::fmt::{self, Display};
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -322,7 +321,7 @@ fn validate_key(key: &str) -> Result<Vec<&str>, ConfigError> {
 }
 
 fn read_or_empty_object(path: &Path) -> Result<Value, ConfigError> {
-    match fs::read_to_string(path) {
+    match vapor_shared::runtime_paths::read_config_text(path) {
         Ok(contents) if contents.trim().is_empty() => Ok(Value::Object(Default::default())),
         Ok(contents) => serde_json::from_str(&contents)
             .map_err(|error| ConfigError::Parse(format!("{} (at {})", error, path.display()))),
@@ -506,6 +505,8 @@ fn format_json_scalar(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use tempfile::TempDir;
 

@@ -471,13 +471,51 @@ next to it. Full process:
 evidence for the cells it ran, and the model is never edited to make a
 run green.
 
-### Fuzz tests (open work)
+### Fuzz tests (Tier 1 replay; Tier 2 runs)
 
-No fuzz target exists yet. The parsers that take outside input are the
-candidates: the ignore-rule parser (`path_filter.rs`), the IPC frame
-parser (`core/ipc/src/framing.rs`), the configuration loader, and path
-normalization (`fs_events.rs`). When they land they run in the Tier 2
-release gate, never on a PR (`docs/tasks/core.md`).
+`tools/fuzz` (crate `vapor-fuzz`) holds one target for each parser
+that reads input Vapor did not write:
+
+| Target | Parser | Entry |
+|---|---|---|
+| `ignore_rules` | the ignore rules: `preIgnoreRules`, `postIgnoreRules`, `.gitignore`, a nested `.vaporignore` | `EventPathFilter::for_watch_root` |
+| `ipc_frame` | a frame on the socket and the request in it | `read_frame`, `serve_connection` |
+| `config_file` | `vapor.json` | `load_from` |
+| `event_path` | the path of a filesystem event | `normalize_event_path` |
+
+A target is a plain function over bytes. It feeds them to the parser
+by the entry that the product uses, and panics when the parser panics
+or when its result breaks a rule of that parser: a frame read back
+must equal the frame written, a rule that is last must decide, a
+document written back after an edit must load the same. A target that
+returns is a pass. The same functions run in three places:
+
+- **Tier 1**: `tools/fuzz/tests/replay.rs` runs every file of
+  `tools/fuzz/corpus/<target>/` through its target, on stable, in
+  well under a second. It also holds each corpus to 64 inputs, each no
+  longer than the `max_len` of its target in `scripts/fuzz.sh`, and
+  checks that the crate, the corpus, the cargo-fuzz crate, and the
+  script name the same targets.
+- **The bounded run on stable**: `./scripts/fuzz.sh --stable` edits the
+  corpus with `proptest` (bit flips, splices, repeats, random bytes),
+  4 000 cases for each target. It runs on any host.
+- **Tier 2**: the `fuzz` job of `perf.yml` runs `./scripts/fuzz.sh`,
+  which drives the same functions under libFuzzer (`cargo-fuzz`,
+  `tools/fuzz/libfuzzer/`) for five minutes each. That crate is outside
+  the workspace and needs a pinned nightly toolchain, which only this
+  job installs (`docs/development/toolchain-baseline.md`). The four
+  parsers compile the same code on macOS and Linux, so a run on the
+  Linux runner covers the macOS build too. A run by hand may give each
+  target more time (the `fuzz_seconds` input of `perf.yml`).
+
+A finding is the input that failed: under `.vapor/fuzz/artifacts/` for
+libFuzzer, under `.vapor/fuzz/findings/` for the bounded run. It goes
+into the corpus with its fix, named `found-<what it found>`, and Tier 1
+replays it from then on. An input that takes seconds to replay in a
+debug build stays out of the corpus; a unit test of the parser holds
+its fault instead. The corpus that a libFuzzer run grows comes back
+minimized (`fuzz-corpus`), and an input from it joins the corpus in
+the tree when it reaches code that no input there reaches.
 
 ## What we deliberately do NOT test
 
@@ -565,9 +603,10 @@ value", the test is not worth writing.
   test.
 - **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
   one soak cell with the SLO checks, and the latency suite with the
-  budgets of the runner's class (`scripts/perf.sh`). Fuzz targets join
-  it when they exist. A release gate (`release.yml` calls
-  it) and on demand, never a PR gate.
+  budgets of the runner's class (`scripts/perf.sh`), and, in a job of
+  its own, each fuzz target under libFuzzer (`scripts/fuzz.sh`). A
+  release gate (`release.yml` calls it) and on demand, never a PR
+  gate.
 - **Tier S**: `soak.yml`, a release gate (`release.yml` calls it)
   and on demand, never a PR gate. Long soak cells across modes, loads,
   faults, and throttle walks, on macOS and Linux runners.

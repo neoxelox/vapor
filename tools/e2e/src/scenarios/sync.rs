@@ -72,6 +72,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: ignore_rules_decide_one_way,
         },
         Scenario {
+            id: "S144",
+            name: "ignore-file-with-a-line-that-is-not-text",
+            proves: "an ignore file with a byte that is not UTF-8 still hides what its rules name, at the start and for a live write, and the daemon log names the file",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: ignore_file_with_a_line_that_is_not_text,
+        },
+        Scenario {
+            id: "S147",
+            name: "many-ignore-files-keep-every-rule",
+            proves: "160 folders that each hold the common Node .gitignore keep every rule: a .env in the first and in the last folder stays on this device, and a plain file in each folder syncs",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: many_ignore_files_keep_every_rule,
+        },
+        Scenario {
             id: "S16",
             name: "local-delete-propagates",
             proves: "a plain local rm removes the cloud copy",
@@ -428,6 +444,108 @@ fn ignore_rules_decide_one_way(ctx: &mut Ctx) -> Result<(), Failure> {
         &home.cloud.join("keepers/keep.txt"),
         CONVERGE_TIMEOUT,
     )?;
+    Ok(())
+}
+
+fn ignore_file_with_a_line_that_is_not_text(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    // A comment saved as Latin-1 by an older editor: `\xe9` alone is not
+    // UTF-8.
+    write_file(
+        &home.local.join(".vaporignore"),
+        b"# caf\xe9 notes\nsecret.env\n*.key\n",
+    )?;
+    write_file(&home.local.join("secret.env"), "API_TOKEN=test\n")?;
+    write_file(&home.local.join("visible.txt"), "visible\n")?;
+    ctx.start_daemon()?;
+    ctx.wait_same_content(
+        &home.local.join("visible.txt"),
+        &home.cloud.join("visible.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+
+    let mark = ctx.mark();
+    write_file(&home.local.join("id.key"), "not a real key\n")?;
+    write_file(&home.local.join("control.txt"), "control\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("control.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        !home.cloud.join("secret.env").exists(),
+        "a file that the ignore file names synced"
+    );
+    ensure!(
+        !home.cloud.join("id.key").exists(),
+        "a live write that the ignore file names synced"
+    );
+    ensure!(
+        crate::logs::contains(
+            &home.daemon_log(),
+            "Ignore rule lines hold bytes that are not UTF-8 text"
+        ),
+        "the daemon log does not name the file"
+    );
+    // The two hidden files are on this device only, by the rules.
+    ctx.oracle_ignore("secret.env");
+    ctx.oracle_ignore("*.key");
+    Ok(())
+}
+
+/// The common `.gitignore` of a Node project: 59 rules.
+const NODE_GITIGNORE: &str = "logs\n*.log\nnpm-debug.log*\nyarn-debug.log*\nyarn-error.log*\n\
+    lerna-debug.log*\n.pnpm-debug.log*\nreport.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json\npids\n*.pid\n\
+    *.seed\n*.pid.lock\nlib-cov\ncoverage\n*.lcov\n.nyc_output\n.grunt\nbower_components\n\
+    .lock-wscript\nbuild/Release\nnode_modules/\njspm_packages/\nweb_modules/\n*.tsbuildinfo\n\
+    .npm\n.eslintcache\n.stylelintcache\n.rpt2_cache/\n.rts2_cache_cjs/\n.rts2_cache_es/\n\
+    .rts2_cache_umd/\n.node_repl_history\n*.tgz\n.yarn-integrity\n.env\n.env.development.local\n\
+    .env.test.local\n.env.production.local\n.env.local\n.cache\n.parcel-cache\n.next\nout\n\
+    .nuxt\ndist\n.cache/\n.vuepress/dist\n.temp\n.docusaurus\n.serverless/\n.fusebox/\n\
+    .dynamodb/\n.tern-port\n.vscode-test\n.yarn/cache\n.yarn/unplugged\n.yarn/build-state.yml\n\
+    .yarn/install-state.gz\n.pnp.*\n";
+
+fn many_ignore_files_keep_every_rule(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.configure_scope(&home)?;
+    // More globs than one automaton of the filter holds.
+    let folders = 160;
+    for index in 0..folders {
+        let project = home.local.join(format!("project-{index}"));
+        write_file(&project.join(".gitignore"), NODE_GITIGNORE)?;
+        write_file(&project.join("index.js"), format!("// project {index}\n"))?;
+    }
+    let last = folders - 1;
+    for index in [0, last] {
+        write_file(
+            &home.local.join(format!("project-{index}/.env")),
+            "API_TOKEN=test\n",
+        )?;
+    }
+    ctx.start_daemon()?;
+    for index in [0, last] {
+        ctx.wait_same_content(
+            &home.local.join(format!("project-{index}/index.js")),
+            &home.cloud.join(format!("project-{index}/index.js")),
+            CONVERGE_TIMEOUT,
+        )?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for index in 0..folders {
+        ensure!(
+            home.cloud
+                .join(format!("project-{index}/index.js"))
+                .exists(),
+            "project-{index}/index.js did not sync"
+        );
+    }
+    for index in [0, last] {
+        ensure!(
+            !home.cloud.join(format!("project-{index}/.env")).exists(),
+            "project-{index}/.env reached the cloud"
+        );
+    }
+    // The two hidden files are on this device only, by the rules.
+    ctx.oracle_ignore(".env");
     Ok(())
 }
 

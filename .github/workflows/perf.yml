@@ -3,7 +3,8 @@ name: perf
 # Tier 2: the property tests at 4 000 cases each, one bounded soak cell
 # against the release profile with the SLO checks asserted on its
 # report, and the latency suite with each figure against the budget of
-# this class of runner. A release gate: release.yml calls it next to
+# this class of runner; next to them, the fuzz targets of the parsers
+# under libFuzzer. A release gate: release.yml calls it next to
 # lint, test, and soak. Runs on demand through workflow_dispatch; never
 # on a schedule, never a PR gate. The defaults are the release numbers
 # (a fixed seed and length keep CPU and memory readings comparable from
@@ -38,6 +39,10 @@ on:
         description: "Rounds of the soak cell and the latency suite. More than 1 measures budgets and gates no latency figure"
         type: string
         default: "1"
+      fuzz_seconds:
+        description: "Seconds for each fuzz target. Empty runs the time of the gate"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -141,4 +146,80 @@ jobs:
             .vapor/e2e/perf-*/perf-report.json
             .vapor/e2e/perf-*/r*/*/home/logs/vapord.log
             .vapor/e2e/perf-*/r*/*/primary-daemon.out
+          if-no-files-found: ignore
+
+  # libFuzzer on each parser that reads input Vapor did not write
+  # (scripts/fuzz.sh). A job of its own: cargo-fuzz needs a nightly
+  # toolchain that no other job uses, and its load would move the
+  # figures of the perf job. It takes less time than the perf job, so
+  # the gate takes no longer.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    # A gate run takes under 40 minutes. A run by hand may give each
+    # target more time.
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Stable, for cargo-fuzz itself. The flags of a nightly build are
+      # cargo-fuzz's own: a lint that only the nightly has must not
+      # stop the run.
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+          rustflags: ""
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            tools/fuzz/libfuzzer/target/
+          key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('Cargo.lock', 'tools/fuzz/libfuzzer/Cargo.toml', 'scripts/fuzz.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-fuzz-
+
+      - name: Install the fuzz toolchain
+        shell: bash
+        run: ./scripts/fuzz.sh --install
+
+      # Only a run by hand picks the time: a release cannot pass
+      # `fuzz_seconds`, so it always runs the time of the gate.
+      - name: Run the fuzz targets
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.fuzz_seconds || '' }}
+        run: |
+          seconds=()
+          if [[ -n "$FUZZ_SECONDS" ]]; then
+            seconds=(--seconds "$FUZZ_SECONDS")
+          fi
+          ./scripts/fuzz.sh ${seconds[@]+"${seconds[@]}"}
+
+      # A finding is the input that failed, with the output of its run.
+      - name: Upload fuzz findings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-findings
+          path: |
+            .vapor/fuzz/artifacts/
+            .vapor/fuzz/*.log
+          if-no-files-found: ignore
+
+      # The corpus that the run grew, merged with the seeds and minimized:
+      # the inputs that reach new code. Inputs from it join the corpus in
+      # the tree by hand, within its caps.
+      - name: Upload the minimized corpus
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-corpus
+          path: .vapor/fuzz/minimized/
           if-no-files-found: ignore
