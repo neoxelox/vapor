@@ -2,7 +2,7 @@
 
 ## Local to remote
 
-1. The platform fs-watch source emits path metadata (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux).
+1. The platform fs-watch source emits path metadata (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux). inotify refuses a watch on a folder that the user may not read. The watcher leaves that folder out, watches the rest of the tree, and adds the watch when a change of permissions makes the folder readable. Until then the scans look at the folder, and they tell the user that they cannot read it. One limit stays: a tree that arrives later (a move, an archive that a tool unpacks) with such a folder in it gets no watch for the folders that come after that folder, and only the scans compare them.
 2. Daemon callback canonicalizes the watch root once at startup, then for each event performs only lexical path normalization, watch-root prefix check, and ignore-rule filtering before pushing the record onto a bounded incoming-events queue. Per-component symlink resolution is deliberately NOT done in the callback. Paired renames split into a delete for the source path and a create for the destination so both sides stay actionable. When the callback observes a change to an ignore file, it flags the shared path filter for a rebuild. The rebuild runs on a worker, the runtime swaps the new rules in between ticks, and a whole-scope reconcile follows, so a rule change applies without a daemon restart and to the files that already exist. A change to the rule keys of `vapor.json` takes the same path. Events dropped at the bounded-queue boundary are counted and repaired by a deferred whole-scope reconcile scheduled on the next drain.
 3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick, where it ALSO performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler.
 4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A compaction takes its burst with it: the windows of the folders above forget those paths, so one save in a folder next to it does not compact their common parent. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder.
@@ -1084,7 +1084,11 @@ say which reading is right. The rules:
   question is the user's notice. A rename fixes it, after which the
   next whole-scope walk finds the name gone and withdraws the
   question (a walk decides that when it has seen the whole scope, not
-  after each slice of it); `skip` stops the asking for that name. A
+  after each slice of it). A question under a folder that the walk did
+  not compare stays: a folder that it set aside or could not read, a
+  folder whose rename to the cloud's spelling waits for work under the
+  name, and a folder that is still owed a move. `skip` stops the asking
+  for that name. A
   name of that kind in the cloud folder of the filesystem provider is
   left where it is, with one warning in the log. Watcher events for
   such a path are dropped at the callback bridge, since the durable
@@ -1136,6 +1140,69 @@ see. Three things make the next try due at once: a new event for the
 path (the cause may be gone; an event within ten seconds of a failed
 try is taken for the trace of that try and is not counted), a
 `vapor reconcile`, and an answer of the user about the path.
+
+### A cloud folder that cannot be listed
+
+A listing of a cloud folder that fails is never read as an empty
+folder. The walk sets the folder aside and goes on with the others, as
+it does with a folder of this device that it cannot read. A folder that
+is set aside is in no comparison, on either side and in every sync
+mode: nothing under it is transferred or deleted, its index rows stay,
+and the open questions about names under it stay open.
+
+The retry class of the failure decides what the walk does:
+
+| Failure of the listing | What the walk does |
+|---|---|
+| No such folder | reads the folder as empty: the cloud removed it |
+| A fault of the folder: Google Drive refuses the folder, the folder changed while it was listed | sets the folder aside and goes on |
+| A network fault, a folder of a cloud folder on a disk that cannot be read | sets the folder aside and goes on; a second one in a row, with no listing that worked between them, stops the walk |
+| A rate limit, a store of secrets that is locked | stops the walk at once |
+| A refused sign-in, a cloud root that is away | holds the profile (§What stops a whole profile) |
+| The folder that the walk is about | ends the walk with the failure |
+
+A walk that stops keeps its place. Its scan waits for the retry delay of
+the class (a rate limit also slows the rest of the queue) and goes on
+from the folder where it stopped. The listings that were on their way
+are asked for again then, since their answers would be old. What the
+walk found before the stop (a question, a folder set aside) is acted on
+at the stop. The count of failures in a row starts again at zero. A stop
+after the walk compared a folder also starts the count of tries of the
+scan again: a scan that moves on between its stops never counts as
+blocked, and only stops in a row with no progress add up.
+
+The place holds only while no other walk runs, because the profile has
+one walk at a time. So every other scan of the profile waits until the
+scan that stopped goes on and ends, and the daemon log says so one time
+("Scans wait for a scan that stopped to go on from its place").
+Transfers and the rest of the work do not wait. The place is dropped
+when the walk can no longer be trusted: a root that came back or was
+attached again, and an answer about a root, start a scan that reads the
+tree from its root. `vapor reconcile` takes the place of a scan of one
+folder that stopped. A scan of the whole tree that stopped goes on from
+its place at once, and one more scan of the whole tree follows it, as
+for any request that comes while such a scan walks.
+
+Each folder that is set aside gets one scan of its own, one row in the
+durable queue for each folder, so a restart keeps its wait and its
+count of tries. The wait follows the retry class of the failure and
+grows with each one, as for a transfer: 2 seconds doubled up to 15
+minutes for a transient failure (a network fault, a folder that cannot
+be read, a folder that changed while it was listed), 15 seconds or the
+wait that the provider asks for after a rate limit, and 15 minutes each
+time after a permanent failure (`RECONCILE_UNREADABLE_RETRY_SECONDS`).
+After five failures of its own scan, six with the listing of the walk,
+the folder counts as blocked, as a file does: `vapor status` names it
+in `blockedFiles`, with the action `reconcile` and the reason of the
+last try. A folder with a permanent failure therefore shows 75 minutes
+after the walk set it aside. `vapor reconcile` (the app's Sync now)
+lists every such folder again at once, and any scan of the whole tree
+that lists such a folder ends its wait. The daemon log has one line
+when a folder is set aside ("Cannot list a cloud folder"): a WARNING for
+a permanent failure, which the user may have to act on, and INFO for a
+failure that passes on its own. It has one INFO line when the folder
+can be listed again ("A cloud folder that was set aside can be listed
+again").
 
 ### A file where the other side has a folder
 

@@ -87,6 +87,7 @@ in its pull request and in the documents under `docs/`.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
+- A cloud folder that Vapor cannot list no longer stops every scan: the scan syncs the other folders, tries that folder again with a growing wait, and `vapor status` names it when it keeps failing. A rate limit no longer starts a scan again each second.
 - Google Drive: two uploads at once into a new folder no longer make that folder twice, and a file whose name differs only in capitals, or a Google Doc of the same name, is no longer taken for the file at a path (built from the API documents, not yet checked against a live account).
 - A command run in a test or development directory can no longer read or remove the sign-in of the real install.
 - A long changelog section no longer fails a release: the release body is cut at GitHub's limit and links the changelog.
@@ -97,6 +98,7 @@ in its pull request and in the documents under `docs/`.
 - A file that a program saves again at the moment Vapor sends it no longer reaches the cloud as a mix of two versions, and one writer no longer gets a conflict copy for it after a crash. When two devices make the same new Google Drive file at the same moment, and the daemon of one is killed while it does, the file no longer stays there twice. A file that is saved again while Vapor moves its cloud object after a rename no longer keeps that save on the device.
 - A setting that is changed in the first seconds after Vapor starts no longer waits for the next change to take effect.
 - Files that your rules hide no longer sync from a tree with many ignore files, and an ignore file with a byte that is not text, or an editor's mark at its start, still hides what it lists. Names with `\` or `[`, a `vapor.json` saved by Notepad, and a large answer to the CLI work too.
+- On Linux, a folder that you may not read no longer stops the watch of the whole sync folder: Vapor still sees changes in the other folders at once, and in that folder when you can read it again.
 - A folder or a file that gets a name in other capitals while files in it still upload or download keeps one copy of each file under the new name. Before, a file could get a conflict copy of an edit that nobody made.
 
 ### Docs

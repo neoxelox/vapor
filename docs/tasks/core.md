@@ -285,24 +285,6 @@ a task costs a user.
       state database, and judge the pair from them before the profile
       is composed. Open point 9 of the spec
       `docs/specs/2026-11-26-core-runtime-round-three.md`.
-- [ ] E-73 A scan of everything fails each second without end when
-      the listing of one cloud folder keeps failing. Seen in a run on
-      2026-11-29, with the `filesystem` provider and a cloud subfolder
-      with mode 000: the listing of that folder fails (`Transient`,
-      "Permission denied"), the walk ends with that error, and the
-      runtime queues the whole scan again after one second
-      (`BLOCKED_INTENT_REQUEUE_DELAY_MILLIS`), with one `WARNING` for
-      each try: 12 tries in 12 seconds, for as long as the folder
-      cannot be read. No other folder of the profile is compared in
-      that time, so a change that only a scan finds waits. The same
-      holds for every listing error of every provider that is not
-      "no such folder", "the cloud root is away", or "sign in": a rate
-      limit of Google Drive too. The retry is in `runtime.rs` (the
-      branch for a walk that failed). To close it: a delay that grows
-      with each failure, and a walk that sets one folder aside when
-      its listing fails for good and goes on with the others, as it
-      does for a folder of this device that it cannot read
-      (`unreadable_dirs`).
 - [ ] E-75 On Linux the look for a disk inside a folder that a
       `pull-only` mirror removes still walks the folders under it on
       the tick thread. A btrfs subvolume that is not mounted on its
@@ -920,6 +902,21 @@ runners. What remains before Linux ships a surface:
       bind mount at a folder above an item, made between the look at
       the item and its move, puts an item of another folder in the
       trash.
+- [ ] PL-12 Say once that the host has no inotify watch left. With
+      `fs.inotify.max_user_watches` spent, the watcher does not start.
+      A local watch that does not start stops the start of its
+      profile, and the changes feed of a cloud folder on a disk fails
+      at each poll with a WARNING each time. The user sees one message
+      that names the sysctl to raise, and sync goes on by the scans
+      until the watcher starts. Found while the watcher learned to leave out a folder
+      that it may not read, 2026-12-05.
+- [ ] PL-13 Watch the rest of a tree that arrives with a folder that
+      may not be read in it (a move into the sync folder, an archive
+      that a tool unpacks). `notify` adds the watches of a new folder
+      itself and stops at the first folder that inotify refuses, with
+      no error, so the folders after it in that tree get no watch. The
+      scans still compare them. Found while the watcher learned to
+      leave out such a folder at its start, 2026-12-05.
 - The `vapor service` round-trip against a real `systemctl --user`
   session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
 
