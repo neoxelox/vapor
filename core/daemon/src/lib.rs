@@ -61,6 +61,8 @@ pub mod singleton;
 pub mod state_db;
 pub mod storm;
 pub mod sync_directories;
+#[cfg(test)]
+mod test_wait;
 pub mod throttle;
 pub mod timeline;
 pub mod trash;
