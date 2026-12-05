@@ -158,13 +158,12 @@ decides the order; this is the order by what a user loses.
 Status: open. The first runs of the latency suite found these, by
 what a user loses:
 
-- A daemon that crashes again soon after a restart: `cli.md` L1-17
-  (the supervisor sees it up to 30 s later).
 - Waits: `core.md` E-85 (the first save next to a storm, 25 s), P-37
   (a rename made in a cloud folder on a disk, 4 s for some
   starts of the daemon).
 - Figures that gate nothing yet: `core.md` PT-8 (ten figures that a
-  change to the feed of a cloud folder moved).
+  change to the feed of a cloud folder moved, and the restart under
+  the supervisor).
 - Loads that the soak does not make: `core.md` TR-22 (a rewrite that
   keeps the size of a file during a storm, which left an edit out of
   the cloud until 2026-11-29), TR-23 (a folder that gets another

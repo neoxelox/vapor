@@ -1073,13 +1073,15 @@ runners. What remains before Linux ships a surface:
       2026-11-29, and the soak never runs it: the workload renames and
       moves files and removes whole folders, and never gives a folder
       another name or place.
-- [ ] PT-8 Ten figures of the perf gate have no budget: `new-file-down`,
+- [ ] PT-8 Eleven figures of the perf gate have no budget: `new-file-down`,
       `edit-down`, `file-5mb-down`, `rename-down`, `delete-down`,
       `in-use-new-file-down`, `catch-up-pause`, `remote-apply-8k`,
-      `large-file-down`, and `large-file-down-ratio`. Since 2026-12-05
-      the changes feed of a cloud folder on a disk reports a file when
-      it stays the same, so each change in the cloud folder reaches
-      this device about one second later, and their old rounds left
+      `large-file-down`, `large-file-down-ratio`, and
+      `supervisor-restart`. Since 2026-12-05 the changes feed of a
+      cloud folder on a disk reports a file when it stays the same, so
+      each change in the cloud folder reaches this device about one
+      second later, and the supervisor looks again soon after it
+      restarts the daemon. Their old rounds left
       `tools/soak/src/perf/budgets.json`. Measure them with three
       rounds on `main`, on a runner of the class `github-macos-arm64`
       (3 CPUs), after the change to when a deletion in the cloud folder

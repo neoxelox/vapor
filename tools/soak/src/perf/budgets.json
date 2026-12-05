@@ -71,7 +71,7 @@
           "date": "2026-12-05",
           "commit": "e546d61",
           "rounds": 3,
-          "note": "new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down, large-file-down-ratio left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+          "note": "new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down, large-file-down-ratio left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later. supervisor-restart left the file: the supervisor now ticks soon after a restart, so a daemon that crashes again is restarted in seconds, not at the next 30 s tick."
         }
       ],
       "figures": {
@@ -1237,16 +1237,6 @@
               6.84,
               11.307,
               11.846
-            ]
-          }
-        ],
-        "supervisor-restart": [
-          {
-            "run": "47513924146",
-            "values": [
-              27.108,
-              26.97,
-              27.1
             ]
           }
         ],

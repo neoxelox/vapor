@@ -412,7 +412,6 @@ to get a runner of the class.
 | `remote-apply-growth` | time of the last quarter of that batch against its second quarter | 2 | 6 | 0.95 x | 1.38 x | 0.55 x | at most 1.93 x (noisy) |
 | `adapter-upload` | one small upload through the provider | 5 | 15 | 1.31 ms | 2.15 ms | 1.38 ms | at most 3.53 ms (noisy) |
 | `adapter-overhead` | that upload against a plain durable write of the same bytes | 5 | 15 | 1.17 x | 1.47 x | 0.42 x | at most 1.89 x |
-| `supervisor-restart` | a daemon killed under the supervisor of an install answers as running again | 1 | 3 | 27.1 s | 27.1 s | 6.78 s | at most 33.9 s |
 | `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 2 | 6 | 3.73 % | 4.14 % | 1.04 % | at most 5.18 % |
 | `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 2 | 6 | 0.24 % | 0.26 % | 0.50 % | at most 0.76 % |
 | `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 2 | 6 | 0.63 % | 0.80 % | 0.50 % | at most 1.30 % |
@@ -430,14 +429,14 @@ The runs that the figures come from:
 | [46305861176](https://github.com/neoxelox/vapor/actions/runs/46305861176) | 2026-11-29 | `9a21517` | 3 | `rename-down`, for the reason above. The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
 | [46314548513](https://github.com/neoxelox/vapor/actions/runs/46314548513) | 2026-11-29 | `ebbd1d7` | 3 | The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
 | [46386631597](https://github.com/neoxelox/vapor/actions/runs/46386631597) | 2026-11-30 | `126b6fa` | 3 | The idle figures: this run read an idle window of 90 seconds. The ten figures that the feed of the cloud folder moved left the file later. |
-| [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved left the file later. |
+| [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved, and `supervisor-restart`, left the file later. |
 
 The figures with one run in the column "Runs" are new in the last run:
 the four idle figures of the ten-minute window, two of the ratio
-figures, the two probes of the disk, and `supervisor-restart`.
+figures, and the two probes of the disk.
 
-Ten figures have no budget at the moment. Since 2026-12-05 the changes
-feed of a cloud folder on a disk reports a file when it stays the
+Eleven figures have no budget at the moment. For ten of them: since
+2026-12-05 the changes feed of a cloud folder on a disk reports a file when it stays the
 same, so each change in the cloud folder reaches this device about
 one second later. Measured on a Mac before and after that change, one
 round each: about 1 s more for `new-file-down`, `edit-down`,
@@ -450,6 +449,14 @@ from every run. They gate nothing until a measuring run on a runner of
 the class gives them budgets again, after the next change to when a
 deletion in the cloud folder reaches this device, which moves some of
 them again (`docs/tasks/core.md`).
+
+The eleventh is `supervisor-restart`. Since 2026-12-05 the supervisor
+of an install looks again soon after it restarts the daemon, so a
+daemon that crashes again is seen then and not at the next tick, 30 s
+later.
+The figure measured the old behaviour (27.1 s). Its rounds left the
+file, and it gates nothing until a measuring run gives it a budget
+again.
 
 Five figures are noisy: their budget is over 1.8 times their median,
 or for a rate a time for one unit over 1.8 times the median one.
