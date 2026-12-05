@@ -66,6 +66,7 @@ in its pull request and in the documents under `docs/`.
 - After a conflict with a slow download, the version that won is no longer deleted from the cloud.
 - Two devices that send the same new file or folder to Google Drive in the same moment no longer leave it there twice: one stays, and no question opens. Of two objects with one name that are in Drive already, the older one has the name now, not the one with the lower id.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
+- A file or a folder is now removed, on this device or in the cloud, only when a look at that moment still confirms it. A cloud folder that goes with all its files, a file that another device wrote a moment before, and a disk that takes the place of the sync folder lose nothing.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
@@ -98,7 +99,6 @@ in its pull request and in the documents under `docs/`.
 - A setting that is changed in the first seconds after Vapor starts no longer waits for the next change to take effect.
 - Files that your rules hide no longer sync from a tree with many ignore files, and an ignore file with a byte that is not text, or an editor's mark at its start, still hides what it lists. Names with `\` or `[`, a `vapor.json` saved by Notepad, and a large answer to the CLI work too.
 - A folder or a file that gets a name in other capitals while files in it still upload or download keeps one copy of each file under the new name. Before, a file could get a conflict copy of an edit that nobody made.
-- A file or a folder is now removed, on this device or in the cloud, only when a look at that moment still confirms it. A cloud folder that goes with all its files, a file that another device wrote a moment before, and a disk that takes the place of the sync folder lose nothing.
 
 ### Docs
 
