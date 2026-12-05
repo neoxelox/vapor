@@ -48,7 +48,7 @@ Each decision is the owner's, from the request.
 
 | # | Decision |
 |---|---|
-| D1 | Vapor has a coordinator skill for T3 Code. One coordinator thread plans stages and starts one worker thread for each stage. A worker takes its stage to a pull request. The owner talks to the coordinator only, and merges. |
+| D1 | Vapor has a coordinator skill for T3 Code. One coordinator thread plans stages and starts one worker thread for each stage. A worker takes its stage to a pull request. The owner talks to the coordinator only, and merges. Changed by D24. |
 | D2 | The coordinator uses the owner's personal provider accounts only, because Vapor is a personal project. |
 | D3 | Implementation runs on the latest Claude Opus or Claude Fable model. |
 | D4 | When that provider has no usage left, implementation can run on the latest Gemini Neon model. |
@@ -93,6 +93,16 @@ the change did not need. Each decision is the owner's.
 | D21 | A test that is broken or flaky is fixed, not recorded and left. |
 | D22 | D20 holds for the app of every system: a change to the Windows app or to the Linux app runs the jobs of that system only, as a change to the Mac app does. A change to the daemon, the runtime, the CLI, or anything that the systems share runs everything. |
 | D23 | No gate by file name inside the shared runtime. The native files of one system in the platform layer are part of the core, and a change to them runs everything: a gate there is a risk that the time it saves does not pay for. |
+
+### Round 5, 2026-12-05
+
+The owner merged each pull request of a project of eight open stages,
+and each merge put the other pull requests behind `main`. The decision
+is the owner's.
+
+| # | Decision |
+|---|---|
+| D24 | Only the coordinator can merge a pull request, because it has the context of the whole project and manages the other agents. By default it does not merge. It can ask the owner for the permission, and a permission holds for the rest of the session, or until the owner tells it to stop. No other agent merges. D24 changes D1: the owner is no longer the only one who merges. |
 
 ## Design
 

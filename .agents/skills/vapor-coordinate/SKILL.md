@@ -9,7 +9,8 @@ license: GPL-3.0-only
 The owner talks only to the coordinator. The coordinator plans, starts
 workers, answers them, checks their PRs, and reports. It does not
 implement. A worker does one stage, opens one PR with `vapor-pr`, and
-keeps it ready to merge. The owner merges.
+keeps it ready to merge. The owner merges. The coordinator merges only
+with the owner's permission ("Merge with the owner's permission").
 
 The owner reads **only the last status table** in the coordinator chat.
 Every rule below keeps that table correct, short, and easy to find.
@@ -100,8 +101,8 @@ usage left, a provider error), the worker's own subagents review, as
 reviewed. In two cases the family that reviewed also wrote a part of
 the change: the other family could not review, or you moved the worker
 to the family of its reviewer. The PR cell of the stage then says
-`review by the same family`, so that the owner knows it before the
-merge.
+`review by the same family`, so that the owner knows it before a
+merge, or reads it in the message that names the merge.
 
 ## Setup (once per project)
 
@@ -145,6 +146,8 @@ normal file tools. It holds:
   the stage closes, owned files, "after", the model family that the
   worker started on, and the reviewer that you gave it;
 - the owner's approval of the plan, word for word, with its date;
+- a merge permission of the owner, word for word, with its date and
+  the ID of the thread that got it;
 - the contracts list and the decisions so far;
 - the open owner items.
 
@@ -289,7 +292,7 @@ stop:true, reason})`.
 view <url> --json reviewDecision` gives `CHANGES_REQUESTED` when a
 person asked for changes. Never copy "ready" or "green" from a worker
 message without this check. `REVIEW_REQUIRED` and `mergeStateStatus:
-BLOCKED` are normal here: the owner merges through the admin bypass
+BLOCKED` are normal here: a merge goes through the admin bypass
 (`docs/ci/required-checks.md`).
 
 ## The brief
@@ -363,13 +366,15 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   provider error), your own subagents review, and your final report says so. Use no
   other provider instance.
 - After you open the PR, call watch_pull_request with until:"merged". On a conflict,
-  or when the coordinator says that main moved, repeat vapor-pr step 2 (the rebase)
-  and push one time. On red checks, fix them. Report "ready" only when vapor-pr
+  or when the coordinator asks you to rebase, repeat vapor-pr step 2 (the rebase)
+  and push one time. A coordinator that merges the PRs itself tells you when main
+  moved and calls you for your last rebase: when your PR is ready in every other way,
+  report "ready except the last rebase" and wait for the call. On red checks, fix them. Report "ready" only when vapor-pr
   step 7 holds: no conflict, the branch holds the latest main, nine green checks,
   every review finding fixed or declined, every human comment answered.
 - Before you report "ready", write your **final report** as a message in your own
-  thread, in Simplified Technical English. The owner reads it before merging, with
-  no other context. Sections:
+  thread, in Simplified Technical English. The owner, or the coordinator before a
+  merge, reads it with no other context. Sections:
   1. **Asked:** the task, in 2 or 3 lines.
   2. **Changed:** what you built or fixed, in plain words, then the main files.
   3. **Decisions:** each choice you made that the brief did not fix, and why.
@@ -473,10 +478,13 @@ worker's claim is not evidence. Check it.
   1. Check that `main` stays green for that commit (`gh run list
      --branch main --limit 5`). If the merge broke something, start a
      fix stage at once.
-  2. Tell each worker with an open PR that `main` moved, in one
-     message. The ruleset wants a branch that holds the latest `main`,
-     so the worker rebases and pushes one time. A worker with no PR
-     yet rebases when it opens one.
+  2. Tell each worker with an open PR that `main` moved, and ask it
+     to rebase, in one message. The ruleset wants a branch that holds
+     the latest `main`, so the worker rebases and pushes one time. A
+     worker with no PR yet rebases when it opens one. When you merge
+     the PRs yourself, ask only the worker of the next PR in the merge
+     order to rebase now. Tell the others that `main` moved and that
+     they rebase at their call.
   3. Start the stages that the merge unblocks.
 - **Lessons.** When a worker makes a mistake that a rule could prevent
   (for example, it runs a test against `~/.vapor`), add the rule to
@@ -494,13 +502,55 @@ worker's claim is not evidence. Check it.
      above). Check it on GitHub. Mark the stage **Ready to merge**
      only when there is no conflict, the branch holds the latest
      `main`, the nine checks are green, and no changes are requested.
-     Do not add an owner item for it.
+     Do not add an owner item for it. With the owner's permission to
+     merge, merge it ("Merge with the owner's permission").
    - **Conflict or red checks:** send the worker back.
    - **Stopped on a usage limit:** see "No usage left".
    - **Merged:** mark the stage done, settle the thread, and do the
-     three steps of "After a merge".
+     three steps of "After a merge". If you merged it yourself, the
+     three steps are done: only settle the thread.
 3. Update the status file.
 4. End the turn with an owner message or an internal line (below).
+
+## Merge with the owner's permission
+
+Only the coordinator can merge, and only with the owner's permission
+(`AGENTS.md` §10). It has the context of the whole project and manages
+the other agents, so the decision that a PR is ready is its own. A
+worker never merges.
+
+By default you do not merge: a ready PR shows as **Ready to merge**,
+and the owner merges it. You can ask the owner for the permission, in
+one Decide card for the permission, never in a card for each PR. A
+permission that the owner gives holds for the rest of the session, or
+until the owner tells you to stop (owner, 2026-12-05). The session is
+this coordinator thread, also after its context was summarized. A new
+thread asks again, a thread that takes the project over included.
+Write the owner's words, the date, and the ID of this thread in the
+status file.
+
+With the permission:
+
+1. Merge only a PR that passed your own check ("Ready" above).
+2. Read the PR on GitHub at the moment of the merge
+   (`pull_request_read` with `include:["checks","threads","comments"]`):
+   open, no conflict, the latest `main` (`behindBy` 0), nine green
+   checks, no open review thread, no human comment without an answer,
+   and no changes requested.
+3. Merge as a squash, with the head that you read:
+   `pull_request_merge({number, repository, method:"squash",
+   expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
+   a check that is red or still runs, or with a branch that is behind
+   `main`. The merge goes through the admin bypass, so GitHub does not
+   stop a merge that the ruleset would refuse: your check is the only
+   gate.
+4. Merge one PR at a time. Each merge puts the other PRs behind
+   `main`, so call the next worker for its last rebase only after the
+   merge. Then each PR is rebased one time. A worker that is ready
+   before its turn says "ready except the last rebase" and waits for
+   the call.
+5. Do the three steps of "After a merge", and name each merge in the
+   next owner message.
 
 ## Owner messages and internal lines
 
@@ -562,8 +612,9 @@ a fault.
 - **Heading:** ID, verb, and the action or question. Verbs: Decide (a
   choice), Do (a physical or account action), Answer (a fact that only
   the owner has).
-- **Never a card for a merge.** A PR that is ready to merge appears
-  only in the Status table, as **Ready to merge**.
+- **Never a card for the merge of a PR.** A PR that is ready to merge
+  appears only in the Status table, as **Ready to merge**. The one
+  card about merges is the ask for the merge permission.
 - **Stage:** linked to the worker thread, with one line on what the
   stage does.
 - **What happened:** the facts that the owner needs, in plain words.
@@ -589,7 +640,8 @@ you** and the item ID, so each card and its row point to each other. A
 stage whose PR is ready shows **Ready to merge**: the work is
 finished, and nothing waits to continue. Its Stage link opens the
 worker thread, which ends with the final report. The owner reads it,
-then merges. Its "Now" cell says in a few words what the PR does.
+then merges, or the coordinator merges it with the owner's permission.
+Its "Now" cell says in a few words what the PR does.
 
 When two or more PRs are ready, add one line under the table:
 `**Merge order:** #41, then #43`. After each merge, the other PRs need
@@ -655,6 +707,8 @@ or a new thread to continue a project:
 1. Do Setup steps 1 to 5. Keep the open worker threads. Do not
    restart them. If `~/.coordinator/<KEY>.md` exists, read it first.
 2. Write the status file with every stage: merged, open, and planned.
+   A merge permission in the file belongs to the thread that got it.
+   Do not merge until the owner gives the permission to this thread.
 3. Read each open worker thread with `t3_thread_configure({threadId,
    environmentId})`: it gives the instance, the model, and the
    options. Send no message to a thread on an instance that is not a
