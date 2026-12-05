@@ -673,11 +673,81 @@ fn remove_on_one_volume_impl(path: &Path) -> io::Result<()> {
 /// away as a link.
 #[cfg(windows)]
 fn remove_on_one_volume_impl(path: &Path) -> io::Result<()> {
-    if std::fs::symlink_metadata(path)?.is_dir() {
+    use std::os::windows::fs::FileTypeExt;
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
         std::fs::remove_dir_all(path)
+    } else if kind.is_symlink_dir() {
+        // A link to a folder, or a junction, is removed as a folder.
+        std::fs::remove_dir(path)
     } else {
         std::fs::remove_file(path)
     }
+}
+
+/// [`remove_on_one_volume`] for an item that was looked at before, on
+/// `volume`: the removal takes only what is on that volume. A disk
+/// mounted since then at `path`, or at a folder above it, puts an item
+/// of the disk at the path, and the removal stops at it with
+/// [`OnAnotherVolume`] and takes nothing.
+pub fn remove_on_volume(path: &Path, volume: &VolumeId) -> io::Result<()> {
+    remove_on_volume_impl(path, volume)
+}
+
+#[cfg(unix)]
+fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
+    let VolumeIdInner::Device(device) = volume.0;
+    one_volume::remove_on_device(path, device as libc::dev_t)
+}
+
+#[cfg(windows)]
+fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
+    if volume_of_existing(path)? != *volume {
+        return Err(on_another_volume(path));
+    }
+    remove_on_one_volume_impl(path)
+}
+
+/// Copies `source`, a file or a folder with everything in it, to
+/// `destination`, and nothing that is not on `volume`: an entry on
+/// another volume stops the copy with [`OnAnotherVolume`]. Each folder
+/// is read through the folder that holds it, so a disk mounted at a
+/// folder of the tree while the copy runs is never read. A link and a
+/// special file carry no content and are passed over. A walk of the
+/// tree: run it on a worker.
+pub fn copy_on_volume(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
+    copy_on_volume_impl(source, destination, volume)
+}
+
+#[cfg(unix)]
+fn copy_on_volume_impl(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
+    let VolumeIdInner::Device(device) = volume.0;
+    one_volume::copy_on_device(source, destination, device as libc::dev_t)
+}
+
+/// Windows reports no mount yet (`mounts::NativeMountTable`): the tree
+/// is copied by its paths.
+#[cfg(windows)]
+fn copy_on_volume_impl(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
+    fn copy_by_path(source: &Path, destination: &Path) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(source)?;
+        if metadata.is_dir() {
+            std::fs::create_dir_all(destination)?;
+            for entry in std::fs::read_dir(source)? {
+                let entry = entry?;
+                copy_by_path(&entry.path(), &destination.join(entry.file_name()))?;
+            }
+            Ok(())
+        } else if metadata.is_file() {
+            std::fs::copy(source, destination).map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+    if volume_of_existing(source)? != *volume {
+        return Err(on_another_volume(source));
+    }
+    copy_by_path(source, destination)
 }
 
 /// A folder under a root, made where it is missing and then held open.
@@ -701,6 +771,8 @@ impl FolderOnOneVolume {
     }
 
     /// Creates the file `name` in the folder, or empties the one there.
+    /// `name` is the name of one entry, and a link at it is not
+    /// followed.
     pub fn create_file(&self, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
         self.0.create_file(name)
     }
@@ -711,7 +783,8 @@ impl FolderOnOneVolume {
     }
 
     /// Removes the folders that [`Self::open_or_make`] made, the deepest
-    /// first, while each is empty. Stops at the first one that stays.
+    /// first, while each is empty. Stops at the first one that stays; a
+    /// later call goes on from there.
     pub fn remove_made_folders(&mut self) -> io::Result<()> {
         self.0.remove_made()
     }
@@ -731,13 +804,27 @@ mod by_path {
 
     impl Folder {
         pub(super) fn open_or_make(root: &Path, relative: &Path) -> io::Result<Self> {
+            if !std::fs::metadata(root)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is no folder", root.display()),
+                ));
+            }
             let mut folder = Self {
                 path: root.to_path_buf(),
                 made: Vec::new(),
             };
             for component in relative.components() {
-                let Component::Normal(name) = component else {
-                    continue;
+                let name = match component {
+                    Component::Normal(name) => name,
+                    Component::CurDir => continue,
+                    _ => {
+                        let _ = folder.remove_made();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{} is no path inside a folder", relative.display()),
+                        ));
+                    }
                 };
                 folder.path.push(name);
                 match std::fs::create_dir(&folder.path) {
@@ -755,19 +842,37 @@ mod by_path {
         }
 
         pub(super) fn create_file(&self, name: &std::ffi::OsStr) -> io::Result<std::fs::File> {
-            std::fs::File::create(self.path.join(name))
+            std::fs::File::create(self.path.join(entry_name(name)?))
         }
 
         pub(super) fn remove_file(&self, name: &std::ffi::OsStr) -> io::Result<()> {
-            std::fs::remove_file(self.path.join(name))
+            std::fs::remove_file(self.path.join(entry_name(name)?))
         }
 
         pub(super) fn remove_made(&mut self) -> io::Result<()> {
             while let Some(made) = self.made.last() {
-                std::fs::remove_dir(made)?;
+                match std::fs::remove_dir(made) {
+                    // Removed by another writer: the folder above may be
+                    // empty now.
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
                 self.made.pop();
             }
             Ok(())
+        }
+    }
+
+    /// `name` as the name of one entry of a folder.
+    fn entry_name(name: &std::ffi::OsStr) -> io::Result<&std::ffi::OsStr> {
+        let mut components = Path::new(name).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(one)), None) if one == name => Ok(name),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} names no entry of a folder", name.to_string_lossy()),
+            )),
         }
     }
 }
@@ -932,6 +1037,176 @@ mod volume_tests {
         assert!(is_on_another_volume(&error), "{error}");
         assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
         assert!(tree.join("sub/kept.txt").is_file(), "nothing is removed");
+    }
+
+    /// The device of `/dev` stands for another volume than the one of
+    /// the tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_on_a_volume_takes_nothing_of_another_one() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("sub")).expect("folders");
+        std::fs::write(tree.join("sub/kept.txt"), b"kept").expect("file");
+        let other = volume_of(Path::new("/dev")).expect("/dev");
+        assert_ne!(other, volume_of(&tree).expect("tree"));
+
+        let error = remove_on_volume(&tree, &other).expect_err("another volume");
+        assert!(is_on_another_volume(&error), "{error}");
+        assert!(tree.join("sub/kept.txt").is_file(), "nothing is removed");
+
+        remove_on_volume(&tree, &volume_of(&tree).expect("tree")).expect("its own volume");
+        assert!(!tree.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_on_a_volume_takes_the_content_and_passes_a_link_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().expect("temp");
+        let tree = temp.path().join("tree");
+        std::fs::create_dir_all(tree.join("a/b")).expect("folders");
+        std::fs::write(tree.join("top.txt"), b"top").expect("file");
+        std::fs::write(tree.join("a/b/deep.sh"), b"deep").expect("file");
+        std::fs::set_permissions(
+            tree.join("a/b/deep.sh"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .expect("mode");
+        let written = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        std::fs::File::options()
+            .write(true)
+            .open(tree.join("top.txt"))
+            .and_then(|file| file.set_modified(written))
+            .expect("time");
+        std::os::unix::fs::symlink(temp.path(), tree.join("a/link")).expect("link");
+        let volume = volume_of(&tree).expect("tree");
+
+        let copy = temp.path().join("copy");
+        copy_on_volume(&tree, &copy, &volume).expect("copied");
+        assert_eq!(std::fs::read(copy.join("top.txt")).expect("top"), b"top");
+        assert_eq!(
+            std::fs::read(copy.join("a/b/deep.sh")).expect("deep"),
+            b"deep"
+        );
+        assert_eq!(
+            std::fs::metadata(copy.join("a/b/deep.sh"))
+                .expect("deep")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(copy.join("top.txt"))
+                .and_then(|metadata| metadata.modified())
+                .expect("time"),
+            written
+        );
+        assert!(
+            std::fs::symlink_metadata(copy.join("a/link")).is_err(),
+            "a link carries no content"
+        );
+
+        let other = volume_of(Path::new("/dev")).expect("/dev");
+        let error = copy_on_volume(&tree, &temp.path().join("refused"), &other)
+            .expect_err("another volume");
+        assert!(is_on_another_volume(&error), "{error}");
+        assert!(!temp.path().join("refused").exists(), "nothing is copied");
+    }
+
+    #[test]
+    fn a_folder_on_one_volume_takes_the_name_of_one_entry_only() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+        let folder = FolderOnOneVolume::open_or_make(root, Path::new("inner")).expect("opened");
+        for name in ["", ".", "..", "../escaped", "a/b"] {
+            let error = folder
+                .create_file(std::ffi::OsStr::new(name))
+                .err()
+                .unwrap_or_else(|| panic!("{name:?} is refused"));
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+            assert_eq!(
+                folder
+                    .remove_file(std::ffi::OsStr::new(name))
+                    .expect_err("refused")
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{name:?}"
+            );
+        }
+        assert!(!root.join("escaped").exists());
+        assert!(
+            FolderOnOneVolume::open_or_make(root, Path::new("../outside")).is_err(),
+            "a path that leaves the root is refused"
+        );
+        assert!(!root.with_file_name("outside").exists());
+    }
+
+    /// A link at the name of the file to create is not followed: the
+    /// file it points to stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_one_volume_creates_no_file_through_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).expect("root");
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").expect("file");
+        std::os::unix::fs::symlink(&outside, root.join("staged")).expect("link");
+        let folder = FolderOnOneVolume::open_or_make(&root, Path::new("")).expect("opened");
+        folder
+            .create_file(std::ffi::OsStr::new("staged"))
+            .expect_err("a link at the name");
+        assert_eq!(std::fs::read(&outside).expect("outside"), b"outside");
+    }
+
+    #[test]
+    fn a_folder_on_one_volume_takes_back_what_is_left_of_its_folders() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let root = temp.path();
+
+        // Another writer removed the deepest folder made: the ones above
+        // it go all the same.
+        let mut folder =
+            FolderOnOneVolume::open_or_make(root, Path::new("a/b/c")).expect("the folders");
+        std::fs::remove_dir(root.join("a/b/c")).expect("removed by another writer");
+        folder.remove_made_folders().expect("the rest goes");
+        assert!(!root.join("a").exists());
+
+        // A first call stops at a folder that holds a file; a second
+        // call takes it once the file is gone.
+        let mut folder =
+            FolderOnOneVolume::open_or_make(root, Path::new("a/b")).expect("the folders");
+        std::fs::write(root.join("a/other.txt"), b"other").expect("another file");
+        folder
+            .remove_made_folders()
+            .expect_err("the folder is not empty");
+        assert!(!root.join("a/b").exists());
+        std::fs::remove_file(root.join("a/other.txt")).expect("the file goes");
+        folder.remove_made_folders().expect("the second call");
+        assert!(!root.join("a").exists());
+    }
+
+    /// A link to a folder is removed as a link, and what it points to
+    /// stays. Making a link needs a privilege that a Windows account may
+    /// not hold; then there is nothing to test.
+    #[cfg(windows)]
+    #[test]
+    fn a_removal_on_one_volume_takes_a_link_to_a_folder_as_a_link() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).expect("target");
+        std::fs::write(target.join("kept.txt"), b"kept").expect("file");
+        let link = temp.path().join("link");
+        if let Err(error) = std::os::windows::fs::symlink_dir(&target, &link) {
+            // ERROR_PRIVILEGE_NOT_HELD
+            assert_eq!(error.raw_os_error(), Some(1314), "{error}");
+            return;
+        }
+        remove_on_one_volume(&link).expect("the link goes");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.join("kept.txt").is_file());
     }
 
     #[test]

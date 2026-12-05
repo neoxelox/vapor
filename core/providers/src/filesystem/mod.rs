@@ -362,6 +362,14 @@ impl VolumeEdge {
         self.mounts.read.then_some(&self.mounts.inside)
     }
 
+    /// The cloud path of `point`, a mount point inside the cloud root.
+    /// The list of the mounts can spell the root in another way than
+    /// the root is spelled here.
+    pub(crate) fn remote_path_of_mount(&self, point: &Path) -> Option<RemotePath> {
+        let below = mounts::path_under(point, &self.root, self.mounts.names)?;
+        RemotePath::from_local(&self.root, &self.root.join(below))
+    }
+
     /// Whether the volume of the cloud root takes two spellings of a
     /// name for one name.
     pub(crate) fn folds_names(&self) -> bool {
@@ -2041,12 +2049,14 @@ fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error)
 }
 
 impl FilesystemUploadSession {
-    /// Removes the temp file and ends the session. A second call, and a
-    /// call after `finished` is set, removes nothing: after the commit
-    /// the temp name can hold the file of another writer. The file goes
-    /// through the folder that was opened when it was made, so a disk
-    /// that was mounted on the way to it since neither hides the file
-    /// nor loses one of its own, which a removal by path does.
+    /// Removes the temp file and the folders that were made for it, and
+    /// ends the session. A folder that holds anything else stays. A
+    /// second call, and a call after `finished` is set, removes nothing:
+    /// after the commit the temp name can hold the file of another
+    /// writer. Everything goes through the folders that were opened when
+    /// the file was made, so a disk that was mounted on the way to it
+    /// since neither hides what the upload left nor loses a file of its
+    /// own, which a removal by path does.
     fn remove_staged_file(&mut self) {
         self.temp.take();
         if self.finished {
@@ -2056,6 +2066,7 @@ impl FilesystemUploadSession {
         if let Some(name) = self.temp_path.file_name() {
             let _ = self.staging.remove_file(name);
         }
+        let _ = self.staging.remove_made_folders();
     }
 
     fn finalize(&mut self) -> Result<TransferOutcome, ProviderError> {
@@ -2073,7 +2084,6 @@ impl FilesystemUploadSession {
         // tried again. The next plan finds its path out of sync.
         if self.edge.path_is_beyond_now(&self.target) {
             self.remove_staged_file();
-            let _ = self.staging.remove_made_folders();
             return Err(ProviderError::transient(format!(
                 "a disk was mounted over the folder of {} while it was sent; \
                  it does not sync while the disk is there",
@@ -5001,6 +5011,44 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("kept.txt")]);
+    }
+
+    /// An upload that lands nothing leaves nothing: no temp file, and
+    /// no folder that it made and that holds nothing else.
+    #[test]
+    fn an_upload_that_ends_before_its_commit_takes_back_the_folders_it_made() {
+        let (dir, cloud, provider, _mounts) = provider_with_mounts();
+        let source = dir.path().join("new.txt");
+        fs::write(&source, b"new").expect("source");
+        let begin = |path: &str| {
+            provider
+                .begin_upload(UploadRequest {
+                    local_source: source.clone(),
+                    remote_path: remote(path),
+                    op_id: "op-upload".to_string(),
+                    precondition: RemotePrecondition::Absent,
+                })
+                .expect("the upload begins")
+        };
+
+        let mut session = begin("docs/new/deeper/new.txt");
+        assert!(cloud.join("docs/new/deeper").is_dir());
+        session.abort();
+        drop(session);
+        assert!(!cloud.join("docs/new").exists(), "aborted");
+
+        let session = begin("docs/new/deeper/new.txt");
+        drop(session);
+        assert!(!cloud.join("docs/new").exists(), "dropped");
+
+        // Another writer put a file in a folder that the upload made:
+        // that folder stays, and only the one below it goes.
+        let session = begin("docs/new/deeper/new.txt");
+        fs::write(cloud.join("docs/new/other.txt"), b"other").expect("another file");
+        drop(session);
+        assert!(!cloud.join("docs/new/deeper").exists());
+        assert!(cloud.join("docs/new/other.txt").is_file());
+        assert!(cloud.join("docs/kept.txt").is_file());
     }
 
     #[test]

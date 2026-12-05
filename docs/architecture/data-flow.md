@@ -488,21 +488,32 @@ spends no attempt, and the daemon log names it one time.
 
 The trash takes nothing of another volume (`core/daemon/src/trash.rs`).
 An item on another volume than the root stays where it is, and a
-folder goes to the trash on a worker only. The mounts are read before
-the move and again after it: a disk that was mounted in the folder
-between the look and the move went with the folder, and the folder
-goes back to its place by a rename. When that rename fails (another
-folder took the place), the item stays listed with the disk in it,
-and can be restored when the disk left. A folder that a trash on
-another volume takes as a copy is looked at again before it is
-removed, and a disk that came meanwhile keeps the folder and removes
-the copy. Every removal of a tree, by the purge, by a trash that is
-off, or after a copy, goes through open folders and never enters
-another device (`fs_ops::remove_on_one_volume`): it stops at a disk,
-and the item that holds the disk stays listed until the disk left. On a host
-where a volume can sit in a folder with no mount point of its own (a
-btrfs subvolume on Linux), the planner still looks at the device of
-each folder under it, as before (`docs/tasks/core.md`). A
+folder goes to the trash on a worker only. Each step after the look
+works on the volume of the item as it was looked at, and not on a new
+reading of the path: a disk mounted since at the path, or at a folder
+above it, puts an item of the disk there, and that item stays. The
+mounts are read before the move and again after it: a disk that was
+mounted in the folder between the look and the move went with the
+folder, and the folder goes back to its place by a rename. When that
+rename fails (another folder took the place), the item stays listed
+with the disk in it, and can be restored when the disk left. Such an
+item in the trash of the user moves on to the managed trash, whose
+purge never enters the disk. A folder that a trash on another volume
+takes as a copy is read through open folders
+(`fs_ops::copy_on_volume`), so a disk mounted during the copy is
+never read. The folder is looked at again before it is removed, and a
+disk that came meanwhile keeps the folder and removes the copy. Every
+removal of a tree, by the purge, by a trash that is off, or after a
+copy, goes through open folders and never enters another device
+(`fs_ops::remove_on_one_volume`): it stops at a disk, and the item
+that holds the disk stays listed until the disk left. A trash that is
+off removes no part of a folder that holds a disk. A discard on a
+worker that a disk stops says so in its answer, and the removal waits
+for the disk with no attempt spent. On a host where a volume can sit
+in a folder with no mount point of its own (a btrfs subvolume on
+Linux), the planner still looks at the device of each folder under
+it, as before, and the trash looks the same way on its worker
+(`docs/tasks/core.md`). A
 name or a place that the cloud changed is not one rename on this
 device when the old or the new path is on another volume: the entry
 is handled file by file, and each of those files ends with no action.
@@ -605,7 +616,9 @@ never left to tell the two apart from a name that is missing.
   under the mount is out of sight, which is no conflict, and nothing
   is written on the disk. The staged file and the folders made for it
   go through the open folders, under the disk, so nothing of the
-  upload is there when the disk leaves. The trash of a
+  upload is there when the disk leaves. An upload that ends before
+  its commit for another reason takes them back the same way; a
+  folder that holds anything else stays. The trash of a
   cloud folder takes a file by a rename only: a file on another volume
   is never copied into it.
 
@@ -618,7 +631,9 @@ that is left out from the walk, for either side, and the daemon log
 names it one time. The feed of the cloud folder compares the mount
 points inside it at each poll with those of the poll before, and
 reports a disk that left as a change of the folder at its mount point
-(`FolderMoved`): the engine walks the folder that held it, with no
+(`FolderMoved`), one time for disks stacked there, whatever spelling
+of the root the list of the mounts holds: the engine walks the folder
+that held it, with no
 wait for the scan of everything. A reading of the mounts that failed
 changes nothing. On this device, the watcher of macOS reports the
 mount point when the disk leaves, and the daemon takes it for a folder

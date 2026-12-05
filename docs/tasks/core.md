@@ -263,7 +263,9 @@ a task costs a user.
       mount table of Linux says that it does not cover every volume
       (`MountTable::covers_every_volume`), and the volume boundary
       then compares the device of each subfolder, as before
-      2026-11-29. macOS reads no folder. The same subvolume inside a
+      2026-11-29. The trash makes the same look again on its worker,
+      before and after the move, and a disk that it finds makes the
+      mirror wait. macOS reads no folder. The same subvolume inside a
       cloud folder on a disk is left out of the listings by its
       device, but the provider does not name it for the planner
       (`leaves_out`, `leaves_out_under` read the mounts): an intent
@@ -274,8 +276,9 @@ a task costs a user.
       folder also passes over a subfolder that it cannot read. To
       close them: a way
       to find a subvolume with no walk (`STATX_MNT_ID` does not find
-      one either, PL-11), or the look on a worker. Not checked on a
-      real btrfs volume.
+      one either, PL-11), or no walk in the planner, which the look of
+      the trash makes safe for a mirror. Not checked on a real btrfs
+      volume.
 - [ ] E-74 On Linux, nothing may ask for a walk when a disk that was
       mounted inside a folder of this device leaves. On macOS the
       watcher reports the mount point at the unmount, and the daemon

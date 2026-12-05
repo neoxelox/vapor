@@ -16508,6 +16508,98 @@ mod tests {
         assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
     }
 
+    /// The disk goes back with the folder on each try, and is listed
+    /// under the old path no more: what says that the removal waits is
+    /// the answer of the worker, not a later look at the folder.
+    #[test]
+    fn a_folder_that_goes_back_with_a_disk_on_each_try_spends_no_attempt() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        fixture.tick(6_000); // baseline
+        let cloud_file = fixture.cloud_root.join("parent/plain.txt");
+        std::fs::create_dir_all(cloud_file.parent().expect("parent")).expect("cloud folder");
+        std::fs::write(&cloud_file, b"plain").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(cloud_file.clone(), timestamp_ms(fixture.now_ms));
+        fixture.converge(24);
+        let parent = vapor_shared::paths::canonicalize(&fixture.watch_root.join("parent"))
+            .expect("mirrored");
+        std::fs::create_dir(parent.join("disk")).expect("a folder for the disk");
+
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let boundary = fixture
+            .runtime
+            .volumes
+            .take()
+            .expect("a boundary for the local root")
+            .with_mounts(mounts.clone());
+        fixture.runtime.volumes = Some(boundary);
+        let trash_root = fixture.watch_root.parent().expect("temp").join("trash");
+        let mut trash = crate::trash::LocalTrash::new(
+            "default",
+            trash_root.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        )
+        .with_sync_root(Some(fixture.watch_root.clone()))
+        .with_mounts(mounts.clone());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen, hook_root, hook_armed, hook_tries) = (
+            mounts.clone(),
+            trash_root.clone(),
+            armed.clone(),
+            tries.clone(),
+        );
+        trash.after_move = Some(Arc::new(move || {
+            if !hook_armed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            hook_tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entry = std::fs::read_dir(&hook_root)
+                .expect("the trash")
+                .flatten()
+                .next()
+                .expect("an entry");
+            seen.mount(
+                vapor_shared::paths::canonicalize(&entry.path().join("parent"))
+                    .expect("landed")
+                    .join("disk"),
+            );
+        }));
+        fixture.runtime.attach_trash(trash);
+
+        std::fs::remove_dir_all(fixture.cloud_root.join("parent")).expect("removed in the cloud");
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join("parent"),
+            timestamp_ms(fixture.now_ms),
+        );
+        for _ in 0..12 {
+            fixture.tick(6_000);
+        }
+        assert!(tries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(parent.join("plain.txt").is_file(), "the folder is back");
+        let waiting = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("read the queue")
+            .into_iter()
+            .find(|intent| intent.path == parent)
+            .expect("the removal waits in the queue");
+        assert_eq!(waiting.attempt_count, 0, "a wait is no failure");
+        assert!(waiting.wait_count >= 2);
+
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..40 {
+            fixture.tick(6_000);
+        }
+        assert!(!parent.exists());
+        assert_eq!(fixture.runtime.trash().expect("a trash").list().len(), 1);
+    }
+
     #[test]
     fn a_folder_removed_here_takes_no_cloud_file_that_was_out_of_sight_with_it() {
         let mut fixture = BidirectionalFixture::new();

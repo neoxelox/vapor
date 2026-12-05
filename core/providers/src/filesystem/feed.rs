@@ -289,24 +289,25 @@ impl FeedRing {
         }
     }
 
-    /// A poll with no cursor: the engine scans everything after it, so
-    /// what waits now is a change from before.
     /// Reports each disk that left since the last poll. What the disk
     /// hid is in sight again, and no event says so: the watcher reports
     /// the mount point, which is a folder before and after. The change
     /// asks the engine to walk the folder that holds the mount point,
-    /// which compares what the disk hid with this device.
-    fn note_mount_points(&mut self, root: &Path, edge: &VolumeEdge, now: SystemTime) {
+    /// which compares what the disk hid with this device. Disks stacked
+    /// at one folder that leave together are one change.
+    fn note_mount_points(&mut self, edge: &VolumeEdge, now: SystemTime) {
         let Some(read) = edge.mount_points_read() else {
             return;
         };
         let Some(before) = self.mount_points.replace(read.to_vec()) else {
             return;
         };
-        for left in before.iter().filter(|point| !read.contains(point)) {
-            let Some(path) = RemotePath::from_local(root, left) else {
-                continue;
-            };
+        let left: BTreeSet<RemotePath> = before
+            .iter()
+            .filter(|point| !read.contains(point))
+            .filter_map(|point| edge.remote_path_of_mount(point))
+            .collect();
+        for path in left {
             logging::info(
                 "A disk mounted inside the cloud folder left; the folder that held it is walked again",
                 &[("path", path.as_str().to_string())],
@@ -324,6 +325,8 @@ impl FeedRing {
         }
     }
 
+    /// A poll with no cursor: the engine scans everything after it, so
+    /// what waits now is a change from before.
     fn mark_baseline(&mut self) {
         for waiting in self.settling.values_mut() {
             waiting.before_baseline = true;
@@ -710,7 +713,7 @@ impl ChangesFeed {
         if let Some(now) = now {
             ring.release_settled(root, tags, edge, now);
         }
-        ring.note_mount_points(root, edge, now.unwrap_or_else(SystemTime::now));
+        ring.note_mount_points(edge, now.unwrap_or_else(SystemTime::now));
     }
 }
 
@@ -1577,6 +1580,67 @@ mod tests {
             [],
             "one change for each time a disk leaves"
         );
+        // Two disks stacked at one folder that leave together.
+        assert_eq!(
+            poll(VolumeEdge::with_mounts_at(root, &[docs.clone(), docs])),
+            []
+        );
+        assert_eq!(
+            poll(VolumeEdge::with_mounts_at(root, &[])),
+            [("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        );
+    }
+
+    /// The list of the mounts can spell the folders of the root in
+    /// another way than the root is spelled: another case on a volume
+    /// that folds names, the short spelling of the data volume of a Mac.
+    #[test]
+    fn a_disk_that_left_is_found_in_another_spelling_of_the_root() {
+        let (dir, feed, _handle, tags) = feed_fixture();
+        let root = dir.path();
+        let shelf = PathBuf::from(root.to_string_lossy().to_uppercase()).join("Shelf");
+        let mut spellings = vec![(root.to_path_buf(), shelf, "Shelf")];
+        #[cfg(target_os = "macos")]
+        {
+            let canonical = vapor_shared::paths::canonicalize(root).expect("root");
+            let long = Path::new("/System/Volumes/Data")
+                .join(canonical.strip_prefix("/").expect("absolute"));
+            spellings.push((long, canonical.join("drawer"), "drawer"));
+        }
+        for (edge_root, point, expected) in spellings {
+            let cursor = expect_page(
+                feed.poll_within(
+                    root,
+                    &tags,
+                    &VolumeEdge::with_mounts_at(&edge_root, std::slice::from_ref(&point))
+                        .folding_names(),
+                    None,
+                    100,
+                )
+                .expect("baseline"),
+            )
+            .next_cursor;
+            let page = expect_page(
+                feed.poll_within(
+                    root,
+                    &tags,
+                    &VolumeEdge::with_mounts_at(&edge_root, &[]).folding_names(),
+                    Some(&cursor),
+                    100,
+                )
+                .expect("poll"),
+            );
+            let changes: Vec<_> = page
+                .changes
+                .into_iter()
+                .map(|change| (change.path.as_str().to_string(), change.kind))
+                .collect();
+            assert_eq!(
+                changes,
+                [(expected.to_string(), RemoteChangeKind::FolderMoved)],
+                "{point:?} under {edge_root:?}"
+            );
+        }
     }
 
     #[test]

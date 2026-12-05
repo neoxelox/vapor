@@ -26,12 +26,21 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
     remove_entry(&parent, &name, device, path)
 }
 
-/// [`remove`] with the device that counts as the volume of the tree
-/// given, for a test that has no second volume.
-#[cfg(test)]
+/// [`super::remove_on_volume`]: [`remove`] with the device of the tree
+/// given.
 pub(super) fn remove_on_device(path: &Path, device: libc::dev_t) -> io::Result<()> {
     let (parent, name) = parent_and_name(path)?;
     remove_entry(&parent, &name, device, path)
+}
+
+/// [`super::copy_on_volume`].
+pub(super) fn copy_on_device(
+    source: &Path,
+    destination: &Path,
+    device: libc::dev_t,
+) -> io::Result<()> {
+    let (parent, name) = parent_and_name(source)?;
+    copy_entry(&parent, &name, device, destination, source)
 }
 
 #[cfg(test)]
@@ -86,6 +95,66 @@ fn remove_entry(
     unlink_at(folder, name, libc::AT_REMOVEDIR)
 }
 
+/// Copies `name` in `folder` to `destination`, and for a folder
+/// everything in it, as long as each entry is on `device`. Each entry
+/// is read through the folder that was opened for it, so a disk
+/// mounted at a folder of the tree while the copy runs is never read:
+/// a folder opened before it came is the folder of the tree, and one
+/// opened after is on another device and stops the copy.
+fn copy_entry(
+    folder: &OwnedFd,
+    name: &CStr,
+    device: libc::dev_t,
+    destination: &Path,
+    shown: &Path,
+) -> io::Result<()> {
+    let found = stat_at(folder, name)?;
+    if found.st_dev != device {
+        return Err(on_another_volume(shown));
+    }
+    match found.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => {
+            let inner = open_dir_at(folder, name)?;
+            if device_of(&inner)? != device {
+                return Err(on_another_volume(shown));
+            }
+            std::fs::create_dir_all(destination)?;
+            for child in names_in(&inner)? {
+                let child_name = OsStr::from_bytes(child.to_bytes());
+                copy_entry(
+                    &inner,
+                    &child,
+                    device,
+                    &destination.join(child_name),
+                    &shown.join(child_name),
+                )?;
+            }
+            Ok(())
+        }
+        libc::S_IFREG => {
+            let mut source = std::fs::File::from(open_file_at(folder, name)?);
+            let opened = stat_of(&source)?;
+            if opened.st_dev != device {
+                return Err(on_another_volume(shown));
+            }
+            if opened.st_mode & libc::S_IFMT != libc::S_IFREG {
+                // Replaced by something with no content since the look.
+                return Ok(());
+            }
+            let mut target = std::fs::File::create(destination)?;
+            io::copy(&mut source, &mut target)?;
+            let metadata = source.metadata()?;
+            target.set_permissions(metadata.permissions())?;
+            if let Ok(modified) = metadata.modified() {
+                target.set_modified(modified)?;
+            }
+            Ok(())
+        }
+        // A link or a special file carries no content.
+        _ => Ok(()),
+    }
+}
+
 /// [`super::FolderOnOneVolume`]: the folders from the one that holds
 /// the first folder made, or from the folder itself when none was made,
 /// down to the folder. Each is open, with its name in the one before
@@ -97,7 +166,17 @@ pub(super) struct Folder {
 struct Level {
     fd: OwnedFd,
     name: CString,
-    made: bool,
+    state: LevelState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LevelState {
+    /// The folder was there.
+    Found,
+    /// The folder was made, and is still at its name.
+    Made,
+    /// The folder was made and is gone again.
+    Gone,
 }
 
 /// [`open_or_make`] with the device that counts as the volume of the
@@ -121,7 +200,7 @@ fn open_or_make_on(
         levels: vec![Level {
             fd: root_fd,
             name: CString::default(),
-            made: false,
+            state: LevelState::Found,
         }],
     };
     let mut shown = root.to_path_buf();
@@ -146,7 +225,7 @@ fn open_or_make_on(
     let keep_from = folder
         .levels
         .iter()
-        .position(|level| level.made)
+        .position(|level| level.state == LevelState::Made)
         .map_or(folder.levels.len() - 1, |first| first - 1);
     folder.levels.drain(..keep_from);
     Ok(folder)
@@ -207,12 +286,19 @@ impl Folder {
             }
             return Err(on_another_volume(shown));
         }
-        self.levels.push(Level { fd, name, made });
+        let state = if made {
+            LevelState::Made
+        } else {
+            LevelState::Found
+        };
+        self.levels.push(Level { fd, name, state });
         Ok(())
     }
 
+    /// Creates the file `name` in the folder, or empties the one
+    /// there. A link at the name is not followed.
     pub(super) fn create_file(&self, name: &OsStr) -> io::Result<std::fs::File> {
-        let name = c_name(name)?;
+        let name = entry_name(name)?;
         // SAFETY: the folder is an open descriptor and `name` a
         // NUL-terminated buffer, both alive for the call; `openat`
         // returns a new descriptor or -1.
@@ -220,7 +306,7 @@ impl Folder {
             libc::openat(
                 self.deepest().as_raw_fd(),
                 name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o666 as libc::c_uint,
             )
         };
@@ -228,20 +314,30 @@ impl Folder {
     }
 
     pub(super) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        unlink_at(self.deepest(), &c_name(name)?, 0)
+        unlink_at(self.deepest(), &entry_name(name)?, 0)
     }
 
     /// Removes the folders that were made, the deepest first, each
-    /// while it is the folder that was made and is empty. The open
+    /// while it is the folder that was made and is empty. A folder made
+    /// that another writer removed counts as removed. The open
     /// descriptors stay: a folder that is gone takes no new file.
     pub(super) fn remove_made(&mut self) -> io::Result<()> {
         for index in (1..self.levels.len()).rev() {
-            if !self.levels[index].made {
-                break;
+            match self.levels[index].state {
+                LevelState::Gone => continue,
+                LevelState::Found => break,
+                LevelState::Made => {}
             }
             let (above, level) = self.levels.split_at(index);
             let parent = &above[index - 1].fd;
-            let at_the_name = stat_at(parent, &level[0].name)?;
+            let at_the_name = match stat_at(parent, &level[0].name) {
+                Ok(found) => found,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.levels[index].state = LevelState::Gone;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let made = stat_of(&level[0].fd)?;
             if (at_the_name.st_dev, at_the_name.st_ino) != (made.st_dev, made.st_ino) {
                 // Another folder has the name now, or a disk is
@@ -252,7 +348,7 @@ impl Folder {
                 ));
             }
             unlink_at(parent, &level[0].name, libc::AT_REMOVEDIR)?;
-            self.levels[index].made = false;
+            self.levels[index].state = LevelState::Gone;
         }
         Ok(())
     }
@@ -261,6 +357,19 @@ impl Folder {
 pub(super) fn c_name(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holds a NUL byte"))
+}
+
+/// `name` as the name of one entry of a folder: no `/`, and not `.` or
+/// `..`, which name no entry of it.
+fn entry_name(name: &OsStr) -> io::Result<CString> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} names no entry of a folder", name.to_string_lossy()),
+        ));
+    }
+    c_name(name)
 }
 
 pub(super) fn open_dir(path: &Path) -> io::Result<OwnedFd> {
@@ -307,6 +416,22 @@ fn open_dir_following(folder: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
     owned(fd)
 }
 
+/// Opens the file `name` in `folder` to read it. A link is not
+/// followed, and a pipe that took the name does not hold the call.
+fn open_file_at(folder: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: `folder` is an open descriptor and `name` a NUL-terminated
+    // buffer, both alive for the call; `openat` returns a new
+    // descriptor or -1.
+    let fd = unsafe {
+        libc::openat(
+            folder.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    owned(fd)
+}
+
 fn mkdir_at(folder: &OwnedFd, name: &CStr) -> io::Result<()> {
     // SAFETY: `folder` is an open descriptor and `name` a NUL-terminated
     // buffer, both alive for the call.
@@ -330,7 +455,7 @@ pub(super) fn device_of(folder: &OwnedFd) -> io::Result<libc::dev_t> {
     stat_of(folder).map(|found| found.st_dev)
 }
 
-fn stat_of(open: &OwnedFd) -> io::Result<libc::stat> {
+fn stat_of(open: &impl AsRawFd) -> io::Result<libc::stat> {
     let mut found = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `open` is an open descriptor, and `found` has room for
     // the `stat` that the call writes.
@@ -405,8 +530,10 @@ fn names_in(folder: &OwnedFd) -> io::Result<Vec<CString>> {
             };
         }
         // SAFETY: `readdir` returned an entry whose name is a
-        // NUL-terminated string that lives until the next call.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        // NUL-terminated string that lives until the next call. The
+        // entry can be shorter than `dirent`, so the name is reached by
+        // its address and never through a reference to the whole array.
+        let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) };
         if name.to_bytes() != b"." && name.to_bytes() != b".." {
             names.push(name.to_owned());
         }

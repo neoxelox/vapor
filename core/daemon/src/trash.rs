@@ -243,8 +243,11 @@ impl LocalTrash {
     /// `path` is on its volume, else the location on `path`'s volume,
     /// created on first use. A volume that refuses the directory (read
     /// only) falls back to the home location, which then costs a copy.
+    /// The volume is the one of the sync root when it is known, which
+    /// every item that goes is on: a disk mounted at a folder above the
+    /// item since it was looked at gets no trash folder.
     fn location_for(&self, path: &Path) -> PathBuf {
-        match self.volume_location_for(path) {
+        match self.volume_location_for(self.sync_root.as_deref().unwrap_or(path)) {
             Some(volume) => match vapor_shared::runtime_paths::ensure_private_directory(&volume) {
                 Ok(()) => volume,
                 Err(error) => {
@@ -299,10 +302,13 @@ impl LocalTrash {
     ///
     /// Nothing of another volume goes. An item on another volume than
     /// the sync root, and a folder that a disk is mounted in, fail
-    /// with [`fs_ops::OnAnotherVolume`] and stay where they are. The
-    /// mounts are read again after the move: a disk that was mounted
-    /// in the folder meanwhile went with it, and the folder is put
-    /// back. Runs on a worker: a folder is walked.
+    /// with [`fs_ops::OnAnotherVolume`] and stay where they are. Every
+    /// step after the look works on the volume of the item as it was
+    /// looked at: a disk mounted since at the path, or at a folder
+    /// above it, puts an item of the disk at the path, and that item
+    /// stays. The mounts are read again after the move: a disk that
+    /// was mounted in the folder meanwhile went with it, and the folder
+    /// is put back. Runs on a worker: a folder is walked.
     pub fn discard(&self, path: &Path, reason: &str, now: SystemTime) -> io::Result<Disposition> {
         self.discard_as(path, reason, now, true)
     }
@@ -330,33 +336,49 @@ impl LocalTrash {
         on_worker: bool,
     ) -> io::Result<Disposition> {
         let metadata = fs::symlink_metadata(path)?;
-        self.refuse_another_volume(path, &metadata)?;
+        let volume = self.volume_of_the_item(path, &metadata)?;
         if metadata.is_dir() && !on_worker {
             return Err(io::Error::new(
                 io::ErrorKind::CrossesDevices,
                 "a folder goes to the trash on a worker",
             ));
         }
-        if !self.settings.enabled {
-            fs_ops::remove_on_one_volume(path)?;
-            return Ok(Disposition::Removed);
-        }
         // The folder in the spelling of the mounts, read before it
-        // moves: after the move its path names nothing.
+        // moves: after the move its path names nothing. A folder that
+        // holds a disk stays whole, also when the trash is off.
         let folder = if metadata.is_dir() {
             Some(self.look_before_the_move(path)?)
         } else {
             None
         };
+        if !self.settings.enabled {
+            fs_ops::remove_on_volume(path, &volume)?;
+            return Ok(Disposition::Removed);
+        }
+        let size_bytes = if metadata.is_dir() {
+            tree_size(path)
+        } else {
+            metadata.len()
+        };
         if self.settings.use_system {
             self.run_before_move();
             match self.system.trash(path) {
                 Ok(landed) => {
-                    return match self.look_after_the_move(path, folder.as_deref(), &landed) {
-                        AfterTheMove::Clear | AfterTheMove::StaysWithTheDisk => {
-                            Ok(Disposition::System(landed))
-                        }
+                    return match self.look_after_the_move(path, &volume, folder.as_deref(), &landed)
+                    {
+                        AfterTheMove::Clear => Ok(Disposition::System(landed)),
                         AfterTheMove::PutBack => Err(fs_ops::on_another_volume(path)),
+                        // The trash of the user guards no disk: the
+                        // item moves on to an entry of this trash,
+                        // whose purge never enters one.
+                        AfterTheMove::StaysWithTheDisk => Ok(self.take_from_the_user_trash(
+                            path,
+                            metadata.is_dir(),
+                            size_bytes,
+                            reason,
+                            now,
+                            landed,
+                        )),
                     };
                 }
                 Err(error) => crate::logging::debug(
@@ -368,59 +390,23 @@ impl LocalTrash {
                 ),
             }
         }
-        let file_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".to_string());
-        let (id, entry_dir) = self.new_entry_dir(&self.location_for(path), now)?;
-        // The metadata goes in first. An entry cut off after this step
-        // is listed by nothing and purged like any other; the reverse
-        // order would leave a payload that nothing names.
-        let entry = TrashEntry {
-            id: id.clone(),
-            profile_id: self.profile_id.clone(),
-            original_path: path.to_path_buf(),
-            file_name: file_name.clone(),
-            kind: if metadata.is_dir() {
-                "directory".to_string()
-            } else {
-                "file".to_string()
-            },
-            reason: reason.to_string(),
-            discarded_at_ms: millis(now),
-            size_bytes: if metadata.is_dir() {
-                tree_size(path)
-            } else {
-                metadata.len()
-            },
-        };
-        let destination = payload_path(&entry_dir, &file_name);
-        let moved = serde_json::to_vec_pretty(&entry)
-            .map_err(io::Error::other)
-            .and_then(|meta| {
-                fs::write(
-                    entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
-                    meta,
-                )
-            })
-            .map_err(MoveError::NothingMoved)
-            .and_then(|()| {
-                self.run_before_move();
-                match self.rename_into_entry(path, &destination) {
-                    Ok(()) => {
-                        match self.look_after_the_move(path, folder.as_deref(), &destination) {
-                            AfterTheMove::Clear | AfterTheMove::StaysWithTheDisk => Ok(()),
-                            AfterTheMove::PutBack => {
-                                Err(MoveError::NothingMoved(fs_ops::on_another_volume(path)))
-                            }
-                        }
+        let (id, entry_dir, destination) =
+            self.new_entry(path, metadata.is_dir(), size_bytes, reason, now)?;
+        self.run_before_move();
+        let moved = match self.rename_into_entry(path, &destination) {
+            Ok(()) => {
+                match self.look_after_the_move(path, &volume, folder.as_deref(), &destination) {
+                    AfterTheMove::Clear | AfterTheMove::StaysWithTheDisk => Ok(()),
+                    AfterTheMove::PutBack => {
+                        Err(MoveError::NothingMoved(fs_ops::on_another_volume(path)))
                     }
-                    Err(error) if error.kind() == io::ErrorKind::CrossesDevices && on_worker => {
-                        self.copy_then_remove(path, &destination, folder.as_deref())
-                    }
-                    Err(error) => Err(MoveError::NothingMoved(error)),
                 }
-            });
+            }
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices && on_worker => {
+                self.copy_then_remove(path, &destination, &volume, folder.as_deref())
+            }
+            Err(error) => Err(MoveError::NothingMoved(error)),
+        };
         match moved {
             Ok(()) => Ok(Disposition::Managed(id)),
             Err(MoveError::NothingMoved(error)) => {
@@ -448,20 +434,108 @@ impl LocalTrash {
         }
     }
 
-    /// Refuses an item on another volume than the sync root: a file or
-    /// a folder of a disk mounted inside the root.
-    fn refuse_another_volume(&self, path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
-        let Some(root) = self
+    /// A new entry for the item at `path`, with its metadata in it.
+    /// Returns its id, its directory, and where the item goes. The
+    /// metadata goes in first: an entry cut off after this step is
+    /// listed by nothing and purged like any other, and the reverse
+    /// order would leave an item that nothing names.
+    fn new_entry(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        size_bytes: u64,
+        reason: &str,
+        now: SystemTime,
+    ) -> io::Result<(String, PathBuf, PathBuf)> {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".to_string());
+        let (id, entry_dir) = self.new_entry_dir(&self.location_for(path), now)?;
+        let entry = TrashEntry {
+            id: id.clone(),
+            profile_id: self.profile_id.clone(),
+            original_path: path.to_path_buf(),
+            file_name: file_name.clone(),
+            kind: if is_dir { "directory" } else { "file" }.to_string(),
+            reason: reason.to_string(),
+            discarded_at_ms: millis(now),
+            size_bytes,
+        };
+        let written = serde_json::to_vec_pretty(&entry)
+            .map_err(io::Error::other)
+            .and_then(|meta| {
+                fs::write(
+                    entry_dir.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+                    meta,
+                )
+            });
+        if let Err(error) = written {
+            let _ = fs_ops::remove_on_one_volume(&entry_dir);
+            return Err(error);
+        }
+        let destination = payload_path(&entry_dir, &file_name);
+        Ok((id, entry_dir, destination))
+    }
+
+    /// Moves an item that went to the trash of the user with a disk in
+    /// it, and could not go back, on to an entry of this trash. When
+    /// that fails too, it stays in the trash of the user.
+    fn take_from_the_user_trash(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        size_bytes: u64,
+        reason: &str,
+        now: SystemTime,
+        landed: PathBuf,
+    ) -> Disposition {
+        let taken = self
+            .new_entry(path, is_dir, size_bytes, reason, now)
+            .and_then(|(id, entry_dir, destination)| {
+                fs::rename(&landed, &destination)
+                    .map(|()| id)
+                    .inspect_err(|_| {
+                        let _ = fs_ops::remove_on_one_volume(&entry_dir);
+                    })
+            });
+        match taken {
+            Ok(id) => Disposition::Managed(id),
+            Err(error) => {
+                crate::logging::warning(
+                    "An item with a disk in it stays in the trash of the user; remove the disk before that trash is emptied",
+                    &[
+                        ("path", path.display().to_string()),
+                        ("landed", landed.display().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                Disposition::System(landed)
+            }
+        }
+    }
+
+    /// The volume that the discard of `path` works on: the one of the
+    /// item, which must be the one of the sync root. An item on another
+    /// volume (a file or a folder of a disk mounted inside the root) is
+    /// refused.
+    fn volume_of_the_item(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> io::Result<fs_ops::VolumeId> {
+        let item = match fs_ops::volume_of_metadata(metadata) {
+            Some(volume) => volume,
+            None => fs_ops::volume_of(path)?,
+        };
+        let root = self
             .sync_root
             .as_ref()
             .and_then(|root| fs::metadata(root).ok())
-            .and_then(|root| fs_ops::volume_of_metadata(&root))
-        else {
-            return Ok(());
-        };
-        match fs_ops::volume_of_metadata(metadata) {
-            Some(volume) if volume != root => Err(fs_ops::on_another_volume(path)),
-            _ => Ok(()),
+            .and_then(|root| fs_ops::volume_of_metadata(&root));
+        match root {
+            Some(root) if root != item => Err(fs_ops::on_another_volume(path)),
+            _ => Ok(item),
         }
     }
 
@@ -470,20 +544,40 @@ impl LocalTrash {
     fn look_before_the_move(&self, path: &Path) -> io::Result<PathBuf> {
         let folder = vapor_shared::paths::canonicalize(path)?;
         let points = self.mounts.mount_points()?;
-        if mounts::holds_a_mount(&points, &folder, names_at(&folder)) {
+        if self.holds_a_disk(&points, &folder) {
             return Err(fs_ops::on_another_volume(path));
         }
         Ok(folder)
     }
 
-    /// Looks at the mounts again after `path` moved to `landed`. A disk
-    /// that was mounted in the folder between the look before and the
-    /// move went with it: the folder is put back, with the disk. When
-    /// another folder took the old path meanwhile, the folder stays in
-    /// the trash with the disk, which no removal of the trash enters.
+    /// Whether a disk is mounted at `folder` or in it, at any depth, by
+    /// the list of the mounts `points`: no folder is read. A host whose
+    /// list misses volumes (a btrfs subvolume on Linux has no mount
+    /// point) also gets a walk of the folder.
+    fn holds_a_disk(&self, points: &[PathBuf], folder: &Path) -> bool {
+        mounts::holds_a_mount(points, folder, names_at(folder))
+            || (!self.mounts.covers_every_volume() && holds_another_device(folder))
+    }
+
+    /// [`Self::holds_a_disk`] with the mounts of this moment. A list that
+    /// cannot be read says nothing, and the answer is yes.
+    fn holds_a_disk_now(&self, folder: &Path) -> bool {
+        self.mounts
+            .mount_points()
+            .map_or(true, |points| self.holds_a_disk(&points, folder))
+    }
+
+    /// Looks again after the item at `path` moved to `landed`. An item
+    /// of another volume than `volume` moved: a disk was mounted at the
+    /// path, or at a folder above it, since the look. A disk was mounted
+    /// in the folder between the look before and the move, and went
+    /// with it. Either way the item is put back. When another item took
+    /// the old path meanwhile, the item stays in the trash with the
+    /// disk, which no removal of the trash enters.
     fn look_after_the_move(
         &self,
         path: &Path,
+        volume: &fs_ops::VolumeId,
         folder: Option<&Path>,
         landed: &Path,
     ) -> AfterTheMove {
@@ -491,17 +585,18 @@ impl LocalTrash {
         if let Some(hook) = &self.after_move {
             hook();
         }
-        if folder.is_none() {
-            return AfterTheMove::Clear;
-        }
+        let of_another_volume = fs::symlink_metadata(landed)
+            .ok()
+            .and_then(|metadata| fs_ops::volume_of_metadata(&metadata))
+            .is_some_and(|landed| landed != *volume);
         // The mounts follow a folder that moves: a disk in it is listed
         // under the new path.
-        let landed_folder =
-            vapor_shared::paths::canonicalize(landed).unwrap_or_else(|_| landed.to_path_buf());
-        // A list that cannot be read says nothing: the folder goes back.
-        let held = self.mounts.mount_points().map_or(true, |points| {
-            mounts::holds_a_mount(&points, &landed_folder, names_at(&landed_folder))
-        });
+        let held = of_another_volume
+            || folder.is_some() && {
+                let landed_folder = vapor_shared::paths::canonicalize(landed)
+                    .unwrap_or_else(|_| landed.to_path_buf());
+                self.holds_a_disk_now(&landed_folder)
+            };
         if !held {
             return AfterTheMove::Clear;
         }
@@ -509,7 +604,7 @@ impl LocalTrash {
             Ok(()) => AfterTheMove::PutBack,
             Err(error) => {
                 crate::logging::warning(
-                    "A disk was mounted inside a folder while the folder went to the trash, and the folder could not go back; the disk stays in the trash, and no purge removes a file of it",
+                    "A disk was mounted at or inside an item while the item went to the trash, and the item could not go back; the disk stays in the trash, and no purge removes a file of it",
                     &[
                         ("path", path.display().to_string()),
                         ("landed", landed.display().to_string()),
@@ -534,17 +629,14 @@ impl LocalTrash {
         &self,
         path: &Path,
         destination: &Path,
+        volume: &fs_ops::VolumeId,
         folder: Option<&Path>,
     ) -> Result<(), MoveError> {
-        copy_then_remove(path, destination, || {
-            // A disk mounted in the folder while it was copied: its
-            // files can be in the copy. The copy goes, and the folder
-            // stays.
-            folder.is_some_and(|folder| {
-                self.mounts.mount_points().map_or(true, |points| {
-                    mounts::holds_a_mount(&points, folder, names_at(folder))
-                })
-            })
+        copy_then_remove(path, destination, volume, || {
+            // A disk mounted in the folder while it was copied: the
+            // copy did not read it, and the removal would stop at it.
+            // The copy goes, and the folder stays whole.
+            folder.is_some_and(|folder| self.holds_a_disk_now(folder))
         })
     }
 
@@ -660,7 +752,9 @@ impl LocalTrash {
         match fs::rename(&payload, &target) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                copy_then_remove(&payload, &target, || false).map_err(MoveError::into_error)?;
+                let volume = fs_ops::volume_of(&payload)?;
+                copy_then_remove(&payload, &target, &volume, || false)
+                    .map_err(MoveError::into_error)?;
             }
             Err(error) => return Err(error),
         }
@@ -771,27 +865,54 @@ impl MoveError {
 }
 
 /// Moves `path` to `destination` on another volume: a copy, then the
-/// removal of the original. A copy that fails leaves the original
-/// untouched, and so does a copy after which `holds_a_disk` says yes:
-/// a disk was mounted in the folder while it was copied. The copy
-/// takes nothing of a volume other than the one of `path`, and the
-/// removal enters none.
+/// removal of the original. Both take only what is on `volume`, the
+/// volume of `path` as it was looked at. A copy that fails leaves the
+/// original untouched, and so does a copy after which `holds_a_disk`
+/// says yes: a disk was mounted in the folder while it was copied.
 fn copy_then_remove(
     path: &Path,
     destination: &Path,
+    volume: &fs_ops::VolumeId,
     holds_a_disk: impl FnOnce() -> bool,
 ) -> Result<(), MoveError> {
-    let volume = fs::symlink_metadata(path).map_err(MoveError::NothingMoved)?;
-    copy_any(
-        path,
-        destination,
-        fs_ops::volume_of_metadata(&volume).as_ref(),
-    )
-    .map_err(MoveError::NothingMoved)?;
+    fs_ops::copy_on_volume(path, destination, volume).map_err(MoveError::NothingMoved)?;
     if holds_a_disk() {
         return Err(MoveError::NothingMoved(fs_ops::on_another_volume(path)));
     }
-    fs_ops::remove_on_one_volume(path).map_err(MoveError::CopiedNotRemoved)
+    fs_ops::remove_on_volume(path, volume).map_err(MoveError::CopiedNotRemoved)
+}
+
+/// Whether a folder under `folder`, at any depth, is on another device
+/// than `folder`: one `readdir` for each folder. A folder that cannot be
+/// read is passed over.
+fn holds_another_device(folder: &Path) -> bool {
+    let Some(device) = fs::symlink_metadata(folder)
+        .ok()
+        .and_then(|metadata| fs_ops::volume_of_metadata(&metadata))
+    else {
+        return false;
+    };
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // A link is no folder of the tree.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if fs_ops::volume_of_metadata(&metadata).as_ref() != Some(&device) {
+                return true;
+            }
+            pending.push(path);
+        }
+    }
+    false
 }
 
 /// Removes what has expired in one trash location. An entry expires by
@@ -863,42 +984,13 @@ fn remove_entry_dir(entry_dir: &Path) -> io::Result<()> {
     fs_ops::remove_on_one_volume(entry_dir)
 }
 
-/// Copies `source` to `destination`. An entry on another volume than
-/// `volume` stops the copy: it is no content of the item.
-fn copy_any(
-    source: &Path,
-    destination: &Path,
-    volume: Option<&fs_ops::VolumeId>,
-) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(source)?;
-    if let (Some(volume), Some(found)) = (volume, fs_ops::volume_of_metadata(&metadata))
-        && found != *volume
-    {
-        return Err(fs_ops::on_another_volume(source));
-    }
-    if metadata.is_dir() {
-        fs::create_dir_all(destination)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            copy_any(&entry.path(), &destination.join(entry.file_name()), volume)?;
-        }
-        Ok(())
-    } else if metadata.is_file() {
-        fs::copy(source, destination).map(|_| ())
-    } else {
-        // A symlink or special file is outside the sync contract and
-        // carries no payload worth keeping.
-        Ok(())
-    }
-}
-
-/// How the look at the mounts after the move of a folder ended.
+/// How the look after the move of an item ended.
 enum AfterTheMove {
-    /// No disk went with the folder.
+    /// No disk went with the item.
     Clear,
-    /// A disk went with the folder, and the folder is back at its path.
+    /// A disk went with the item, and the item is back at its path.
     PutBack,
-    /// A disk went with the folder, and the folder could not go back.
+    /// A disk went with the item, and the item could not go back.
     StaysWithTheDisk,
 }
 
@@ -1120,7 +1212,8 @@ mod tests {
         let destination = temp.path().join("entry/album");
         fs::create_dir_all(destination.parent().unwrap()).expect("entry");
 
-        let moved = copy_then_remove(&folder, &destination, || false);
+        let volume = fs_ops::volume_of(&folder).expect("volume");
+        let moved = copy_then_remove(&folder, &destination, &volume, || false);
         fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).ok();
         if moved.is_ok() {
             // Running as a user that permissions do not stop.
@@ -1507,6 +1600,87 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_trash_takes_no_part_of_a_folder_that_holds_a_disk() {
+        let temp = TempDir::new().expect("temp");
+        let (mut trash, root, mounts) = guarded(&temp);
+        fs::write(root.join("folder/a.txt"), b"a").expect("a file beside the disk");
+        mounts.mount(root.join("folder/sub"));
+        trash.configure(TrashSettings {
+            enabled: false,
+            ..TrashSettings::default()
+        });
+        let error = trash
+            .discard(&root.join("folder"), "test", at(100))
+            .expect_err("a disk is inside");
+        assert!(fs_ops::is_on_another_volume(&error), "{error}");
+        assert!(
+            root.join("folder/a.txt").is_file(),
+            "the folder stays whole"
+        );
+        assert!(root.join("folder/sub/synced.txt").is_file());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_go_back_from_the_user_trash_moves_to_this_one() {
+        let temp = TempDir::new().expect("temp");
+        let (_unused, root, mounts) = guarded(&temp);
+        let bin = temp.path().join("bin");
+        let mut trash = LocalTrash::new(
+            "default",
+            temp.path().join("trash/default"),
+            TrashSettings {
+                enabled: true,
+                retention: Duration::from_secs(3_600),
+                use_system: true,
+            },
+            Arc::new(vapor_platform::InMemoryTrashBin::new(bin.clone())),
+        )
+        .with_sync_root(Some(root.clone()))
+        .with_mounts(mounts.clone());
+        let (seen, taken) = (mounts.clone(), root.join("folder"));
+        // As the folder moves to the user trash, a disk is mounted in
+        // it, and another folder takes its old path.
+        trash.after_move = Some(Arc::new(move || {
+            let landed = vapor_shared::paths::canonicalize(&bin.join("folder")).expect("landed");
+            seen.mount(landed.join("sub"));
+            fs::create_dir(&taken).expect("another folder");
+            fs::write(taken.join("new.txt"), b"new").expect("its file");
+        }));
+        let Disposition::Managed(id) = trash
+            .discard(
+                &root.join("folder"),
+                constants::trash::REASON_MIRROR_DELETE,
+                at(100),
+            )
+            .expect("the folder moved, with the disk")
+        else {
+            panic!("the trash that guards a disk holds it");
+        };
+        assert!(!temp.path().join("bin/folder").exists());
+        let entry = trash.entry(&id).expect("the item is listed");
+        assert_eq!(entry.original_path, root.join("folder"));
+        assert!(
+            landed_folder(&trash).join("sub/synced.txt").is_file(),
+            "the folder is whole in this trash"
+        );
+        assert_eq!(fs::read(root.join("folder/new.txt")).expect("kept"), b"new");
+    }
+
+    /// A host whose list of the mounts misses volumes gets a walk of the
+    /// folder, which finds no other volume in a plain folder.
+    #[test]
+    fn a_list_that_misses_volumes_moves_a_plain_folder() {
+        let temp = TempDir::new().expect("temp");
+        let (trash, root, mounts) = guarded(&temp);
+        mounts.set_misses_volumes(true);
+        assert!(matches!(
+            trash.discard(&root.join("folder"), "test", at(100)),
+            Ok(Disposition::Managed(_))
+        ));
+        assert!(!root.join("folder").exists());
+    }
+
+    #[test]
     fn a_folder_goes_to_the_trash_on_a_worker_only() {
         let temp = TempDir::new().expect("temp");
         let (mut trash, root, _mounts) = guarded(&temp);
@@ -1744,6 +1918,73 @@ mod tests {
 
             disk.lock().expect("disk").detach();
             assert!(root.join("folder/sub/synced.txt").is_file());
+        }
+
+        /// A disk that comes at the folder above an item, between the
+        /// look at the item and its move, holds an item of the same
+        /// name. That item is not the one that was looked at, and stays.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_disk_mounted_above_an_item_as_it_goes_keeps_its_own_item() {
+            let temp = TempDir::new().expect("temp");
+            let root = root_in(&temp);
+            let item = root.join("folder/sub/synced.txt");
+            let disk = Arc::new(Mutex::new(RealDisk::made(&temp.path().join("disk.dmg"))));
+            let mut trash = managed(&temp).with_sync_root(Some(root.clone()));
+            let (hooked, above) = (disk.clone(), root.join("folder/sub"));
+            trash.before_move = Some(Arc::new(move || {
+                let mut disk = hooked.lock().expect("disk");
+                if disk.device.is_none() {
+                    disk.attach_at(&above);
+                    fs::write(above.join("synced.txt"), b"of the disk").expect("its item");
+                }
+            }));
+
+            let error = trash
+                .discard(&item, constants::trash::REASON_MIRROR_DELETE, at(100))
+                .expect_err("the item of the disk stays");
+            assert!(fs_ops::is_on_another_volume(&error), "{error}");
+            assert_eq!(
+                fs::read(&item).expect("the item of the disk"),
+                b"of the disk"
+            );
+            assert!(trash.list().is_empty());
+            assert_eq!(fs::read_dir(trash.root()).expect("the trash").count(), 0);
+            assert!(
+                !root.join("folder/sub/.vapor").exists(),
+                "no trash folder on the disk"
+            );
+
+            disk.lock().expect("disk").detach();
+            assert_eq!(fs::read(&item).expect("the item"), b"synced");
+        }
+
+        /// A host whose list of the mounts misses a volume: the walk of
+        /// the folder finds the disk.
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_disk_that_the_list_misses_is_found_in_the_folder() {
+            let temp = TempDir::new().expect("temp");
+            let root = root_in(&temp);
+            let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([]));
+            mounts.set_misses_volumes(true);
+            let trash = managed(&temp)
+                .with_sync_root(Some(root.clone()))
+                .with_mounts(mounts);
+            let mut disk = RealDisk::made(&temp.path().join("disk.dmg"));
+            disk.attach_at(&root.join("folder/sub"));
+
+            let error = trash
+                .discard(&root.join("folder"), "test", at(100))
+                .expect_err("a disk is in the folder");
+            assert!(fs_ops::is_on_another_volume(&error), "{error}");
+            assert!(root.join("folder/sub/of-the-disk.txt").is_file());
+
+            disk.detach();
+            assert!(matches!(
+                trash.discard(&root.join("folder"), "test", at(100)),
+                Ok(Disposition::Managed(_))
+            ));
         }
 
         #[test]
