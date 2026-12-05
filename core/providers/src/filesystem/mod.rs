@@ -3602,6 +3602,41 @@ mod tests {
     }
 
     #[test]
+    fn a_page_cut_at_its_limit_says_that_more_changes_follow() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let (provider, feed) = FilesystemProvider::with_manual_feed(
+            &cloud,
+            Arc::new(NativeFilesystemCapabilities::for_current_host()),
+        )
+        .expect("provider");
+        let cloud = vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud");
+        feed.set_poll_time(poll_time(0));
+        let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
+        else {
+            panic!("a baseline is a page");
+        };
+        assert!(!baseline.has_more);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let path = cloud.join(name);
+            fs::write(&path, name).expect("a file");
+            feed.emit_created(&path, poll_time(0));
+        }
+        let (_, cursor) = changes_at(&provider, &feed, &baseline.next_cursor, poll_time(0));
+        feed.set_poll_time(poll_time(1_000));
+        let page = |cursor: &str| match provider.poll_changes(Some(cursor), 2).expect("poll") {
+            ChangesPoll::Page(page) => page,
+            ChangesPoll::CursorExpired => panic!("the cursor expired"),
+        };
+
+        let first = page(&cursor);
+        assert_eq!((first.changes.len(), first.has_more), (2, true));
+        let last = page(&first.next_cursor);
+        assert_eq!((last.changes.len(), last.has_more), (1, false));
+    }
+
+    #[test]
     fn a_download_that_found_its_file_changed_waits_for_the_report_of_the_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let cloud = dir.path().join("cloud");

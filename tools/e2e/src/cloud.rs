@@ -214,6 +214,15 @@ impl CloudSide {
         )
     }
 
+    /// Has the provider take the folder at `cloud_root` as its root
+    /// again, after the folder that it worked in went to the trash and
+    /// another one took its path. Makes the folder when none is there.
+    pub fn take_the_root(&self, cloud_root: &str) -> Result<(), Failure> {
+        self.patiently(&format!("take {cloud_root} in the cloud"), |_| {
+            self.provider.ensure_cloud_root(cloud_root)
+        })
+    }
+
     /// What the cloud has at `path`: a file, a folder, or nothing.
     pub fn entry(&self, path: &str) -> Result<Option<RemoteEntry>, Failure> {
         let remote_path = Self::path(path)?;

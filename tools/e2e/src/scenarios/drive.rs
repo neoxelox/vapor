@@ -156,6 +156,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_case_rename_during_an_upload(ctx)),
         },
+        Scenario {
+            id: "S148",
+            name: "drive-idle-profile-checks-its-root-through-the-feed",
+            proves: "with Google Drive, an idle profile sends no request about its cloud folder between two polls of the changes feed, and the feed polls each 5 s",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(idle_profile_checks_its_root_through_the_feed(ctx)),
+        },
+        Scenario {
+            id: "S149",
+            name: "drive-cloud-folder-moved-holds-the-profile",
+            proves: "with Google Drive, a cloud folder that gets another name, another place, or goes to the trash holds the profile behind a root-missing question at the report of the changes feed, the device keeps its files, a folder that is put back lifts the hold, and recreate makes a new folder with the files of the device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_folder_moved_holds_the_profile(ctx)),
+        },
     ]
 }
 
@@ -1030,6 +1046,185 @@ fn refused_access_token_is_refreshed(ctx: &mut Ctx) -> Result<(), Failure> {
         .sign_in()?
         .with_an_access_token_the_cloud_refuses();
     syncs_after_a_refresh(ctx, &stored, "a new file after Drive refused the token")
+}
+
+/// How long S148 watches an idle profile: eight checks of the root on
+/// the short timer, and less than the long one.
+const IDLE_WINDOW: Duration = Duration::from_secs(120);
+const _: () =
+    assert!(IDLE_WINDOW.as_secs() * 2 < constants::engine::CLOUD_ROOT_CHECK_FALLBACK_SECONDS);
+
+fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, _, _) = signed_in_device(ctx)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    // The check of the root at the start comes before the cursor of the
+    // feed; the feed vouches for the root after the check that follows.
+    std::thread::sleep(Duration::from_secs(
+        constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 5,
+    ));
+    let log = home.daemon_log();
+    let before = requests_to_drive(&log)?.len();
+    std::thread::sleep(IDLE_WINDOW);
+    let requests = requests_to_drive(&log)?.split_off(before);
+    let polls = requests
+        .iter()
+        .filter(|request| request.as_str() == "GET drive/v3/changes")
+        .count();
+    let files: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.ends_with(" drive/v3/files"))
+        .collect();
+    ctx.note(format!(
+        "measured: an idle profile in {}s: {} requests, {polls} polls of the feed, {} for files: {requests:?}",
+        IDLE_WINDOW.as_secs(),
+        requests.len(),
+        files.len()
+    ));
+    ensure!(
+        files.is_empty(),
+        "an idle profile looked up files in Google Drive: {files:?}"
+    );
+    let least = IDLE_WINDOW.as_secs() / constants::engine::REMOTE_POLL_IDLE_SECONDS / 2;
+    ensure!(
+        polls as u64 >= least,
+        "the feed was polled {polls} times in {}s",
+        IDLE_WINDOW.as_secs()
+    );
+    Ok(())
+}
+
+/// How many times the daemon checked its cloud root because the
+/// changes feed reported a change of it, from its log.
+fn root_reports(log: &Path) -> Result<usize, Failure> {
+    Ok(fs::read_to_string(log)?
+        .lines()
+        .filter(|line| line.contains("The changes feed reported a change of the cloud root"))
+        .count())
+}
+
+/// The method and the endpoint of each request that the daemon sent
+/// to Google Drive, in order, from its log.
+fn requests_to_drive(log: &Path) -> Result<Vec<String>, Failure> {
+    Ok(fs::read_to_string(log)?
+        .lines()
+        .filter(|line| line.contains("Sending a request to Google Drive"))
+        .filter_map(|line| {
+            let field = |key: &str| line.split(' ').find_map(|word| word.strip_prefix(key));
+            Some(format!("{} {}", field("method=")?, field("endpoint=")?))
+        })
+        .collect())
+}
+
+fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+    use crate::scenarios::resilience::wait_open_decision;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), document("kept"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "kept.txt",
+        Some(&document("kept")),
+        "a new file",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // The other device acts on the folder of the run, which holds the
+    // cloud folder of this profile.
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let run_folder = drive.cloud_side(
+        &format!("/{}", drive.folder()),
+        &ctx.sandbox.root.join("run-folder-side"),
+    )?;
+    let elsewhere = format!("{root}-elsewhere");
+    drive.cloud_side(
+        &format!("/{}/{elsewhere}", drive.folder()),
+        &ctx.sandbox.root.join("elsewhere-side"),
+    )?;
+    let cli = ctx.cli_for(&home);
+    let log = home.daemon_log();
+    let keeps_its_file = |what: &str| {
+        ensure!(
+            home.local.join("kept.txt").is_file(),
+            "{what}: a file left this device"
+        );
+        Ok::<(), Failure>(())
+    };
+    // The check of the root after a start or a hold has the feed vouch
+    // for the root. From then on the feed alone finds a change of the
+    // root before the long timer.
+    let feed_vouches = || {
+        std::thread::sleep(Duration::from_secs(
+            2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS,
+        ));
+        root_reports(&log)
+    };
+    let reported = |what: &str, before: usize| {
+        ensure!(
+            root_reports(&log)? > before,
+            "{what}: the hold came from the check on its timer, and not from the changes feed"
+        );
+        Ok::<(), Failure>(())
+    };
+
+    for (what, away) in [
+        ("a rename", format!("{root}-renamed")),
+        ("a move", format!("{elsewhere}/{root}")),
+    ] {
+        let reports = feed_vouches()?;
+        let started = Instant::now();
+        run_folder.rename(&root, &away)?;
+        wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
+        measured(
+            ctx,
+            &format!("{what} of the cloud folder, to the hold"),
+            started,
+        );
+        reported(what, reports)?;
+        keeps_its_file(what)?;
+
+        // The folder is put back: the hold and the question go.
+        run_folder.rename(&away, &root)?;
+        cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+        let open = open_decisions(&cli)?;
+        ensure!(
+            open.is_empty(),
+            "{what}: the question stays once the folder is back: {open:?}"
+        );
+        keeps_its_file(what)?;
+    }
+
+    let reports = feed_vouches()?;
+    let started = Instant::now();
+    run_folder.remove(&root)?;
+    let decision = wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
+    measured(ctx, "the cloud folder in the trash, to the hold", started);
+    reported("the trash", reports)?;
+    keeps_its_file("the trash")?;
+
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+    // The other device works in the new folder from now on, and so does
+    // the comparison at the end.
+    cloud.take_the_root(&cloud_root)?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "kept.txt in the new cloud folder", || {
+        Ok(cloud.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
 }
 
 #[cfg(test)]

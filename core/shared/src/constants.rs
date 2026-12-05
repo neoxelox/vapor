@@ -1313,6 +1313,11 @@ pub mod engine {
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
+    /// How often the cloud root is checked while the changes feed of
+    /// its provider reports each change that can move the root and
+    /// polls with no gap. The feed asks for a check when the root
+    /// changes; this one is for a report that never came.
+    pub const CLOUD_ROOT_CHECK_FALLBACK_SECONDS: u64 = 600;
     /// An upload that the cloud had no room for is tried again after
     /// this long. Freeing space takes a person, so a faster retry only
     /// spends requests.

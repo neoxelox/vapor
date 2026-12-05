@@ -78,6 +78,7 @@ in its pull request and in the documents under `docs/`.
 - On macOS no sign-in waits on a keychain dialog. With no login keychain or a locked one, it says what to do before the browser opens and keeps the sign-in you had, and the status of a daemon that waits for a locked keychain says how to unlock it.
 - A profile that waits for a Google Drive sign-in keeps waiting while the keychain is locked, and its status says to unlock the keychain. Before, it said that a sign-in was stored.
 - In `push-only`, a name that the cloud respells gets this device's spelling back.
+- An idle Google Drive profile no longer asks Drive about its cloud folder every 15 seconds. The changes feed reports a cloud folder that moved, got another name, or went to the trash, and Vapor checks the folder then, and every 10 minutes.
 - A file that left both folders while Vapor was not running, and that you put back later, is no longer moved to the trash.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
