@@ -159,6 +159,31 @@ pub fn stored_spelling(path: &Path) -> StoredSpelling {
     }
 }
 
+/// Whether a link on the way takes `path` out of `root`. Links are no
+/// part of a sync: with a link at `root/a`, the path `root/a/x` names
+/// an item of another folder. The nearest folder above the path that
+/// exists decides, as a folder that is missing is no link. A link that
+/// leads nowhere takes the path out too. A root that cannot be read is
+/// an error.
+pub fn leaves_through_a_link(root: &Path, path: &Path) -> io::Result<bool> {
+    let root = canonicalize(root)?;
+    for folder in path.ancestors().skip(1) {
+        match fs::symlink_metadata(folder) {
+            Ok(_) => {
+                return match canonicalize(folder) {
+                    Ok(real) => Ok(!real.starts_with(&root)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+                    Err(error) => Err(error),
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Nothing above the path exists: it is a path of no folder.
+    Ok(true)
+}
+
 /// The canonical form `path` has when it comes to exist: the deepest
 /// folder on the way that exists, canonical, with the rest of the path
 /// joined on. For a path that exists this is [`canonicalize`]. A surface

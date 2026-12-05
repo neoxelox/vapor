@@ -3778,7 +3778,8 @@ mod tests {
             &self,
             _path: &vapor_providers::RemotePath,
             _op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
             panic!("provider bug: delete exploded")
         }
         fn poll_changes(
@@ -3854,7 +3855,8 @@ mod tests {
             &self,
             path: &vapor_providers::RemotePath,
             _op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
             Err(vapor_providers::ProviderError::not_found(format!(
                 "no object at {path}"
             )))

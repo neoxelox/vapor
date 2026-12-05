@@ -323,11 +323,21 @@ gate print when the sign-in ends and the command that renews it. On
 day 7 Google refuses the sign-in, and the same step stops with that
 answer and the same command.
 
-`./scripts/e2e.sh --drive-check` says in about 15 seconds whether the
+`./scripts/e2e.sh --drive-check` says in about 40 seconds whether the
 mode can run. It asks Google whether the sign-in is good, makes a
 folder of its own, makes, edits, renames, moves, and removes a file and
 a folder in it through the provider crate, and moves the folder to the
-trash of the account. It starts no daemon and costs about 50 requests.
+trash of the account. It also checks the deletion of an object that
+was compared: a file that changed after the look stays, a folder that
+got a file after the look stays and brings back no file that was
+removed before, and a file and an empty folder that are as the look
+showed them go. Its last check is of Drive itself, with requests of
+its own: a file that comes into a folder in the trash, and that Drive
+then marks as in the trash too, moves out to another folder with one
+request and is live there, the folder stays in the trash, and a file
+that was removed before stays removed. The merge of two folders of one
+name rests on that (`data-flow.md` §Conflict handling). It
+starts no daemon and costs about 125 requests.
 `./scripts/release.sh` runs it first, so a sign-in that is missing or
 over stops the gate at its start.
 
@@ -494,10 +504,20 @@ device makes its request (1 to 2 seconds), Google reports the change in
 its feed after some seconds, the daemon reads the feed each 5 seconds,
 and one download follows.
 
+A deletion in the cloud waits for a quiet cloud since 2026-12-05
+(`docs/architecture/data-flow.md` §Remote to local): 3 seconds with no
+removal in the feed, and one more read of the feed. Four runs on that
+day gave 6.0, 6.5, 11.4, and 11.6 seconds for it, where the row above
+has 2.4 to 8.8. The slowest sample of its kind of wait is still 16.8,
+so the budget stays. S139 notes two waits of its own: a deletion on
+this device to its wait behind an upload (1.9 seconds in three runs),
+and the rest of a 24 MiB upload when the link is free again (5.2 to
+7.5 seconds).
+
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
-(`--only S100 --jobs 1`). A run of the whole mode takes about 90
-seconds. The harness sends about 130 requests itself. The daemons
+(`--only S100 --jobs 1`). A run of the whole mode takes about 2
+minutes. The harness sends about 150 requests itself. The daemons
 under test send their own, which nothing counts; from what a daemon
 does, that is a few hundred more for a run.
 
@@ -652,6 +672,9 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S135 | the files that a disk hid in a folder of this device are in sync again when it leaves, with no `vapor reconcile`, after a scan that ran while the disk was there: an edit made in the cloud meanwhile comes down, nothing lands on the disk, and a file that the user removes after the disk left leaves the cloud and stays gone (needs a disk image) |
 | S136 | a disk that leaves a folder of the cloud folder asks for a walk of that folder: an edit made on this device while the disk hid the cloud copy reaches the cloud with no `vapor reconcile`, and nothing lands on the disk (needs a disk image) |
 | S137 | an upload whose cloud folder gets a disk mounted over it while the bytes are sent writes nothing on the disk and leaves no staged file behind when the disk leaves; the file lands after that (needs a disk image) |
+| S138 | a cloud root that is removed file by file, its marker and the folder last, removes nothing on this device: each deletion waits for the cloud to stop removing, the root counts as missing first, and the trash stays empty |
+| S139 | with Google Drive, a file that is deleted on this device, and that another device writes again while the deletion waits for a place to run, stays in the cloud with the content of the other device and comes back to this device: the deletion removes only the object that it compared |
+| S140 | a folder that left this device and the cloud leaves no index row under it: a file that comes back in it with the content it had is sent to the cloud, and does not go to the trash as a file that the cloud deleted |
 | S141 | a disk mounted inside the local folder or inside the cloud folder is counted and named by `vapor status`, the one in the cloud folder by its path there, and listed by `vapor ignored` with its cause and no rule; with no daemon `vapor ignored` lists the one of this device and says that the cloud ones need the daemon; a disk mounted in the local folder while the daemon runs is counted with no scan asked for, and when the disks leave while it runs the count is zero with no scan asked for (needs a disk image) |
 | S142 | a file whose writes never pause, on this device or in the cloud folder, is counted by `vapor status` as waiting for its writer and is not sent; when its writes stop it syncs whole and the count is zero |
 | S143 | while the daemon holds a throttle state after its cause ended, `vapor status` gives the reason for which the state was entered and says that it is held, never the reason of the state that comes next |

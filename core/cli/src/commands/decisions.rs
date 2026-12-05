@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 use vapor_daemon::conflict::{self, Conflict};
 use vapor_daemon::profiles::resolve_profiles;
+use vapor_daemon::root_identity::{AdoptedLocalRoot, LOCAL_ROOT_NOT_ADOPTED};
 use vapor_daemon::state_db::{DecisionRecord, DurableStateDb};
 use vapor_daemon::trash::{LocalTrash, TrashSettings};
 use vapor_shared::config::VaporConfig;
@@ -203,6 +204,18 @@ fn resolve_conflict(
         .into_iter()
         .find(|profile| profile.id == profile_id)
         .and_then(|profile| profile.scope.local_root);
+    let adopted = match sync_root.as_deref() {
+        Some(root) => AdoptedLocalRoot::recorded(db, root).map_err(|error| error.to_string())?,
+        None => None,
+    };
+    // A marker that cannot be read is no folder of another profile:
+    // the user reads what stops the answer.
+    if let Some(reason) = adopted.as_ref().and_then(AdoptedLocalRoot::unreadable) {
+        return Err(format!(
+            "{reason}; nothing moved, and the question stays open"
+        ));
+    }
+    let root_is_there = || adopted.as_ref().is_none_or(AdoptedLocalRoot::is_there);
     let trash = LocalTrash::new(
         profile_id,
         vapor_shared::runtime_paths::profile_trash_directory(profile_id),
@@ -210,7 +223,7 @@ fn resolve_conflict(
         Arc::new(vapor_platform::NativeTrashBin::for_current_host()),
     )
     .with_sync_root(sync_root);
-    answer_conflict(db, current, choice, &device_id, &trash, now)
+    answer_conflict(db, current, choice, &device_id, &trash, &root_is_there, now)
 }
 
 /// Keeps the chosen version of a conflicted file and sends the others
@@ -219,16 +232,28 @@ fn resolve_conflict(
 /// reaches a version the user did not see. The answer is claimed only
 /// while the question is still open; when applying it fails part way,
 /// the question opens again with the versions there are then.
+///
+/// `root_is_there` says whether the local folder is the one that the
+/// profile adopted. The answer moves files by path, and with another
+/// folder at the path of the local folder (a disk that left, another
+/// one in its place) the paths name files of that folder: nothing
+/// moves there, and the question stays open.
 pub(crate) fn answer_conflict(
     db: &mut DurableStateDb,
     current: &DecisionRecord,
     choice: &str,
     device_id: &str,
     trash: &LocalTrash,
+    root_is_there: &dyn Fn() -> bool,
     now: SystemTime,
 ) -> Result<(), String> {
     let id = current.id;
     let original = current.path.clone().unwrap_or_default();
+    if !root_is_there() {
+        return Err(format!(
+            "{LOCAL_ROOT_NOT_ADOPTED}; nothing moved, and the question stays open"
+        ));
+    }
     let found = Conflict::find(&original).map_err(|error| {
         format!(
             "cannot list the folder of {}: {error}; the question stays open",
@@ -264,7 +289,7 @@ pub(crate) fn answer_conflict(
         .map_err(|error| error.to_string())?;
     let kept = conflict::keep(&found, choice, |path| {
         trash
-            .discard(path, constants::trash::REASON_CONFLICT, now)
+            .discard(path, constants::trash::REASON_CONFLICT, now, root_is_there)
             .map(|_| ())
     });
     if let Err(error) = kept {
@@ -495,8 +520,33 @@ mod tests {
                 choice,
                 "this-mac",
                 &setup.trash,
+                &|| true,
                 SystemTime::now(),
             )
+        }
+
+        #[test]
+        fn an_answer_moves_nothing_when_the_local_folder_is_another_one() {
+            let mut setup = setup();
+            let current = record(&setup);
+            let error = answer_conflict(
+                &mut setup.db,
+                &current,
+                THEIRS,
+                "this-mac",
+                &setup.trash,
+                &|| false,
+                SystemTime::now(),
+            )
+            .expect_err("another folder is at the path");
+            assert!(error.contains("the question stays open"), "{error}");
+            assert_eq!(
+                fs::read(&setup.original).expect("read"),
+                b"the cloud's version"
+            );
+            assert!(setup.original.with_file_name(THEIRS).exists());
+            assert!(setup.trash.list().is_empty());
+            assert!(record(&setup).is_open());
         }
 
         #[test]
@@ -552,6 +602,7 @@ mod tests {
                 "report.md",
                 "this-mac",
                 &setup.trash,
+                &|| true,
                 SystemTime::now(),
             )
             .expect_err("lost the claim");

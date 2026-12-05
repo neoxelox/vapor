@@ -119,14 +119,6 @@ this device changed). What that change found and did not build:
       for as long as an upload that could be its new name is in work.
       Read from the code; a Tier 1 run with a clock that jumps showed
       it for a folder of 20 files.
-- [ ] E-67 The deletion of a folder whose cloud folder is gone already
-      leaves the index rows under it. The planner forgets the row of
-      the path of the deletion, and a folder has its rows under the
-      path. They stay until a scan removes the rows of names that
-      neither side holds. In that time a file that comes back under
-      such a path with the content of its row reads as a file that
-      the cloud deleted, and goes to the trash of this device. Read
-      from the code; no run showed it.
 - [ ] E-68 A pair of folders whose move was given up is not tried
       again until the daemon starts again. A move is given up when
       the cloud refuses it, when an upload is on its way to the new
@@ -136,20 +128,6 @@ this device changed). What that change found and did not build:
       memory holds 1 024 pairs and starts again when it is full. A
       second rename of the same folder to the same name in one run of
       the daemon goes file by file.
-- [ ] E-87 The removal of a local folder that the cloud deleted acts on
-      an answer of the cloud that can be out of date. The planner asks
-      the cloud whether the folder is gone, and a later tick removes
-      the local folder on that answer: each file in it that is exactly
-      what its index row holds goes to the trash. Content that reaches
-      the folder in the cloud between the answer and the removal (an
-      upload of this device that completes, a file that is moved in)
-      has an index row by then, so it goes to the trash too, while the
-      cloud holds it. The next scan fetches it again. The move of a
-      whole folder waits for such a removal since 2026-11-29; an
-      upload and the move of a single file do not. A second look at
-      the cloud right before the removal would close it. Found by the
-      review of the folder move, 2026-11-29. Read from the code; no
-      run showed it.
 - [ ] E-88 On a volume that folds case, a rename that both sides made
       can pair a copy of the folder. The look for the entry that this
       device renamed takes a folder as gone when it is stored under
@@ -340,18 +318,6 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
-- [ ] E-122 A discard on a worker does not look at the local root
-      again. The tick compares the marker of the root with the last
-      reading before it starts work (`local_root_is_adopted`), but a
-      discard that is already on a worker when another disk comes at
-      the path of the root takes an item of that disk: the trash takes
-      the new disk for the volume of the root, and the item goes to a
-      trash on that disk. A device number cannot tell the two disks
-      apart, because the disk that comes can get the number of the one
-      that left. To close it: the worker compares the marker of the
-      root with the reading of the tick right before the move, as the
-      planner does before a cloud deletion (`executor.rs`). Found by
-      the review of the pull request, 2026-12-05.
 - [ ] E-70 A cloud folder path that is another spelling of the adopted
       one reads as another place. The engine compares the path as
       text, because only the provider knows what a path means. On a
@@ -412,28 +378,6 @@ a task costs a user.
          close it: a try that ends with the folder at the place
          renews the record, and the record counts until the next try
          ends, not for a fixed time.
-- [ ] E-111 A cloud root that is removed with everything in it can
-      change this device before the root counts as missing. The
-      removal reaches the changes feed of the `filesystem` provider
-      one file at a time. The deletion of a file can arrive in a poll
-      before the deletion of the root's own mark. The daemon then
-      applies that deletion on this device, and the file goes to the
-      trash. It sees the root as missing only at a later poll. A
-      missing root is never mirrored as deletions (`AGENTS.md` §1).
-      The trash keeps the file, so nothing is lost, but the device is
-      changed. Seen on 2026-11-30 in CI, on Linux, in scenario S45
-      (`cloud-root-deleted-recreate`), "this device is untouched":
-      https://github.com/neoxelox/vapor/actions/runs/46383184980/job/141726944251.
-      The daemon log of the scenario says, at 1796027934157, "Moved a
-      file Vapor removed on this device to the trash ...
-      reason=cloud-delete" for `kept.txt`, and at 1796027936413 "Cloud
-      root became unavailable". `main` passed S45 in its last five
-      runs, so the race does not show each time. A large folder makes
-      the window longer on every OS: the removal of a large tree
-      takes seconds, and the feed is polled each second. A proposal,
-      not a decision: before the daemon applies a deletion that came
-      from the cloud, it checks that the cloud root still carries its
-      identity, and it holds the profile when it does not.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
@@ -451,27 +395,6 @@ a task costs a user.
       `vapor reconcile` was tried. Find out whether the wait ends by
       itself and when, and whether a new version of the file should
       end it at once.
-
-### Left open by one writer with no conflict copy (2026-11-29)
-
-The engine records each upload of a path before it goes out, and a
-save that follows an upload with no recorded outcome goes over it
-(`docs/architecture/data-flow.md` §Conflict handling). A `push-only`
-mirror sends only what the cloud does not hold. What that change found
-and did not build:
-
-- [ ] E-119 Delete in the cloud only the object that the probe saw. A
-      deletion reads the cloud object, decides on what it read, and
-      the delete job runs later. A writer that replaces the object in
-      that time loses its version to the deletion, and only the trash
-      of the provider keeps it. This holds for every deletion of the
-      engine. To close it: the request that removes an object answers
-      with the object as it went, and an object that is not what the
-      probe showed comes back, as the check after a Google Drive
-      create does for a twin (`take_out` and `put_back` in
-      `core/providers/src/gdrive/twins.rs`). On a cloud folder on a
-      disk, the same check runs after the move into the trash. Found
-      by the review of the pull request, 2026-12-05.
 
 ### Found by the latency suite of the perf gate (2026-11-29)
 
@@ -761,6 +684,42 @@ provider, and `two-way`, on an idle device.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
+- [ ] P-52 Bring back a cloud object that a compared deletion took out
+      and did not put back. A deletion takes the object out of its
+      name first (Google Drive moves it to its trash, a cloud folder
+      on a disk to the trash of the cloud root), compares it with what
+      the engine saw, and puts back an object that is another one or
+      holds other content. When the request that puts it back fails,
+      or the daemon stops between the two steps, the version of the
+      other writer stays in that trash. The next try of the deletion
+      finds no object at the path and reads the deletion as done, so
+      nothing brings the version back. Drive keeps it for 30 days, and
+      a user can restore it by hand. It takes another writer and a
+      fault in the same moment. The fix: a follow-up record that
+      outlives the daemon, as the check after a create has
+      (`take_follow_up_changes`, `resume_follow_ups`), written before
+      the object leaves its name and ended when the comparison is
+      done. Found by the review of the pull request for removals on a
+      look of that moment, 2026-12-05.
+- [ ] P-54 A folder that a user deletes on the device takes to the
+      trash of Google Drive what the device never showed. A Google
+      Doc, Sheet, or Slide, a shortcut, and a file with `/` in its
+      name are no entries for the engine: no listing gives them to it,
+      and the device has no file for them. When the user deletes the
+      folder on the device, Vapor removes the folder in the cloud, and
+      they go to the trash of Drive with it. The user never saw them
+      on the device, and Vapor compared none of them (`AGENTS.md` §4).
+      The owner decided what Vapor does: D24 of
+      `docs/specs/2026-11-29-core-cli-round-four.md`. To build: the
+      removal of a cloud folder keeps the folder when a listing shows
+      such a file, and the files that sync go to the trash as they do
+      today. Vapor asks one question about the folder, with two
+      answers: remove these files too, or keep them. Until the user
+      answers, the folder is back on the device, empty. The test that
+      states what the provider does today
+      (`a_folder_goes_with_what_no_listing_shows_the_engine`) changes
+      with it. Found by the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 
 ## Platform layer
 
@@ -983,6 +942,9 @@ runners. What remains before Linux ships a surface:
       rounds on `main`, on a runner of the class `github-macos-arm64`
       (3 CPUs), after the change to when a deletion in the cloud folder
       is applied, which moves `delete-down` and its neighbours again.
+      That change is in since 2026-12-05: a deletion that the cloud
+      made waits until the cloud removed nothing for three seconds, so
+      the measurement can run.
       Then adopt the run and run the gate once. The procedure is in
       `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 
@@ -1081,6 +1043,12 @@ is not counted as open work (`README.md`).
       runtime directory was copied to another device and gives the
       copy a new device id. Found by the review of the pull request,
       2026-11-29.
+- [ ] P-55 List a Google Drive folder that went to the trash more
+      than one time. The provider lists it one time after the request
+      and moves the late entries out, so an entry that another writer
+      adds after that listing stays in the trash of Drive with the
+      folder. Idea from the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 - [ ] P-48 Check the new Google Drive objects whose record a kill
       lost and that no check reaches: a folder, and three kinds of
       file.

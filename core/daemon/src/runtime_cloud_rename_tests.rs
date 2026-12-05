@@ -166,6 +166,12 @@ impl IdCloud {
 
     /// Another device removes the file at `path`. The feed says so.
     fn remove(&self, path: &str) {
+        self.remove_seen_at(path, SystemTime::UNIX_EPOCH);
+    }
+
+    /// [`Self::remove`], with the time at which the provider saw the
+    /// removal: the time of its poll.
+    fn remove_seen_at(&self, path: &str, seen_at: SystemTime) {
         std::fs::remove_file(self.root.join(path)).expect("cloud delete");
         let mut book = self.book();
         let id = (!book.without_ids).then(|| book.id_of(path));
@@ -173,7 +179,7 @@ impl IdCloud {
         book.feed.push(RemoteChange {
             path: RemotePath::new(path).expect("path"),
             kind: RemoteChangeKind::Removed,
-            observed_at: SystemTime::UNIX_EPOCH,
+            observed_at: seen_at,
             op_id: None,
             content_hash: None,
             size_bytes: None,
@@ -334,12 +340,19 @@ impl Provider for IdProvider {
             path,
         }))
     }
-    fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError> {
-        self.inner.delete(path, op_id)?;
-        let mut book = self.cloud.book();
-        book.forget(path.as_str());
-        book.deletes += 1;
-        Ok(())
+    fn delete(
+        &self,
+        path: &RemotePath,
+        op_id: &str,
+        seen: Option<&vapor_providers::RemoteEntry>,
+    ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+        let outcome = self.inner.delete(path, op_id, seen)?;
+        if outcome == vapor_providers::DeleteOutcome::Removed {
+            let mut book = self.cloud.book();
+            book.forget(path.as_str());
+            book.deletes += 1;
+        }
+        Ok(outcome)
     }
     fn move_object(
         &self,
@@ -837,6 +850,44 @@ fn a_file_removed_in_the_cloud_before_its_folder_got_another_name_leaves_this_de
         "no request for the rename or the removal"
     );
     assert!(device.has_row("Pictures/a.jpg") && !device.has_row("Pictures/2026/b.jpg"));
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["Pictures/a.jpg", "report.txt"]
+    );
+}
+
+#[test]
+fn a_file_removed_in_the_cloud_after_its_folder_got_another_name_leaves_this_device() {
+    let mut device = device_with_photos(SyncMode::TwoWay);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // One page of the feed holds both, the folder first: the removal
+    // names the file by the new name of its folder. The provider saw
+    // both at its poll, which is before the tick that works the page.
+    device.cloud.rename("Photos", "Pictures");
+    let seen_at = timestamp_ms(device.now_ms);
+    device.cloud.remove_seen_at("Pictures/2026/b.jpg", seen_at);
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec![
+            "Pictures/.DS_Store",
+            "Pictures/a.jpg",
+            "Pictures/node_modules/pkg/index.js",
+            "report.txt",
+        ],
+        "the folder has its new name, and the removed file is gone from it"
+    );
+    assert_eq!(
+        device.cloud.traffic(),
+        before,
+        "no request for the rename or the removal"
+    );
+    assert!(device.has_row("Pictures/a.jpg") && !device.has_row("Pictures/2026/b.jpg"));
+    assert!(!device.trash_is_empty(), "the removed file is in the trash");
     assert_eq!(
         files_under(&device.cloud.root),
         vec!["Pictures/a.jpg", "report.txt"]

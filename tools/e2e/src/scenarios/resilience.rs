@@ -159,6 +159,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: cloud_root_deleted_recreate,
         },
         Scenario {
+            id: "S138",
+            name: "cloud-root-removed-file-by-file",
+            proves: "a cloud root that is removed file by file, its marker and the folder last, removes nothing on this device: each deletion waits for the cloud to stop removing, the root counts as missing first, and the trash stays empty",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_root_removed_file_by_file,
+        },
+        Scenario {
             id: "S98",
             name: "scan-after-a-new-cloud-root",
             proves: "after recreate for the cloud root, a scan that runs while the uploads still wait for room in the cloud moves no file of this device to the trash: the sync index of the folder before is no evidence of a deletion in the new one",
@@ -1344,6 +1352,84 @@ fn cloud_root_deleted_recreate(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         home.cloud.join(".vapor-root").is_file(),
         "the re-created root is adopted afresh"
+    );
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn cloud_root_removed_file_by_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Shorter than the quiet that a cloud deletion waits for, with
+    // room for a slow host, and longer than the feed needs to report
+    // one removal before the next one.
+    const BETWEEN_TWO_REMOVALS: Duration = Duration::from_millis(500);
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let names: Vec<String> = (0..12)
+        .map(|index| format!("album/photo-{index:02}.jpg"))
+        .collect();
+    let mark = ctx.mark();
+    for name in &names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // What a removal of the whole folder looks like to a device that
+    // watches it: the files go one after the other, then the marker,
+    // then the folder.
+    let all_here = || names.iter().all(|name| home.local.join(name).is_file());
+    for name in &names {
+        fs::remove_file(home.cloud.join(name))?;
+        wait::hold_for(
+            BETWEEN_TWO_REMOVALS,
+            "every file stays on this device while the cloud folder loses its files",
+            all_here,
+        )?;
+    }
+    fs::remove_file(home.cloud.join(".vapor-root"))?;
+    wait::hold_for(
+        BETWEEN_TWO_REMOVALS,
+        "every file stays on this device after the cloud folder lost its marker",
+        all_here,
+    )?;
+    fs::remove_dir_all(&home.cloud)?;
+
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+    cli.wait_run_state("error", Duration::from_secs(30))?;
+    // Longer than the quiet: a deletion that only waited would go on
+    // in this time.
+    wait::hold_for(
+        Duration::from_secs(5),
+        "every file stays on this device while the cloud root is missing",
+        all_here,
+    )?;
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "the removal of the cloud root put files of this device in the trash: {trash}"
+    );
+
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), Duration::from_secs(60))?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        all_here(),
+        "the answer to the question removed files of this device"
     );
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
