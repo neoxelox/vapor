@@ -1,0 +1,1292 @@
+{
+  "schema_version": 1,
+  "rule": {
+    "margin_percent": 25.0,
+    "noisy_factor": 1.8,
+    "floors": {
+      "%": 0.5,
+      "KiB/s": 16.0,
+      "MiB": 8.0,
+      "ms": 1.0,
+      "s": 0.25,
+      "x": 0.1
+    }
+  },
+  "targets": {
+    "cell-cpu-p95": 12.0,
+    "idle-10k-cpu-avg": 1.0,
+    "idle-10k-cpu-p95": 3.0,
+    "idle-10k-disk-p95": 1536.0,
+    "idle-suspended": 1.0,
+    "queued-p95": 2.0,
+    "quiet-cpu-avg": 1.0,
+    "quiet-cpu-p95": 3.0,
+    "quiet-disk-p95": 1536.0,
+    "replay-95": 300.0,
+    "replay-begins": 30.0,
+    "storm-drained": 900.0,
+    "sync-10k-rss": 350.0
+  },
+  "host_classes": [
+    {
+      "id": "github-macos-arm64",
+      "host": "GitHub-hosted macos-latest runner: the macOS 26 image, Apple silicon, 3 CPUs",
+      "cpus": 3,
+      "runs": [
+        {
+          "id": "46298965804",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/46298965804",
+          "date": "2026-11-29",
+          "commit": "cc5064a",
+          "rounds": 3,
+          "note": "Nine figures are left out. The suite measured eight of them in another way then (the placement of a large file in the cloud folder, one sample for the replay, three sizes for the scaling), and a rename from the cloud folder works another way on main since this run. The seven figures of the bulk group have two values: that group failed in round 2. cell-cpu-p95, quiet-cpu-avg, quiet-cpu-p95, quiet-disk-p95 left the file: their cases changed after the review of 2026-11-30. idle-10k-cpu-avg, idle-10k-cpu-p95, idle-suspended left the file: the idle window grew from 90 seconds to ten minutes. new-file-down, edit-down, delete-down, in-use-new-file-down, catch-up-pause left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+        },
+        {
+          "id": "46305861176",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/46305861176",
+          "date": "2026-11-29",
+          "commit": "9a21517",
+          "rounds": 3,
+          "note": "One figure is left out: a rename from the cloud folder works another way on main since this run. remote-apply-8k, remote-apply-growth, replay-begins, replay-95, sync-10k, sync-10k-rss, cell-cpu-p95, quiet-cpu-avg, quiet-cpu-p95, quiet-disk-p95 left the file: their cases changed after the review of 2026-11-30. idle-10k-cpu-avg, idle-10k-cpu-p95, idle-suspended left the file: the idle window grew from 90 seconds to ten minutes. new-file-down, edit-down, file-5mb-down, delete-down, in-use-new-file-down, catch-up-pause, large-file-down left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+        },
+        {
+          "id": "46314548513",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/46314548513",
+          "date": "2026-11-29",
+          "commit": "ebbd1d7",
+          "rounds": 3,
+          "note": "remote-apply-8k, remote-apply-growth, replay-begins, replay-95, sync-10k, sync-10k-rss, cell-cpu-p95, quiet-cpu-avg, quiet-cpu-p95, quiet-disk-p95 left the file: their cases changed after the review of 2026-11-30. idle-10k-cpu-avg, idle-10k-cpu-p95, idle-suspended left the file: the idle window grew from 90 seconds to ten minutes. new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, large-file-down left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+        },
+        {
+          "id": "46386631597",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/46386631597",
+          "date": "2026-11-30",
+          "commit": "126b6fa",
+          "rounds": 3,
+          "note": "The three idle figures are left out: this run read an idle window of 90 seconds. new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+        },
+        {
+          "id": "47513924146",
+          "url": "https://github.com/neoxelox/vapor/actions/runs/47513924146",
+          "date": "2026-12-05",
+          "commit": "e546d61",
+          "rounds": 3,
+          "note": "new-file-down, edit-down, file-5mb-down, rename-down, delete-down, in-use-new-file-down, catch-up-pause, remote-apply-8k, large-file-down, large-file-down-ratio left the file: the changes feed of a cloud folder on a disk reports a file when it stays the same since 2026-12-05, about one second later."
+        }
+      ],
+      "figures": {
+        "adapter-overhead": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.136,
+              1.116,
+              1.056
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.165,
+              1.115,
+              1.044
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.281,
+              1.15,
+              1.141
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.246,
+              1.279,
+              1.465
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.236,
+              1.463,
+              1.337
+            ]
+          }
+        ],
+        "adapter-upload": [
+          {
+            "run": "46298965804",
+            "values": [
+              0.909,
+              1.327,
+              1.198
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.619,
+              0.788,
+              1.189
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.313,
+              1.012,
+              0.772
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.235,
+              1.695,
+              1.571
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.876,
+              2.149,
+              1.706
+            ]
+          }
+        ],
+        "burst-first": [
+          {
+            "run": "46298965804",
+            "values": [
+              2.094,
+              1.878
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              2.031,
+              2.222,
+              2.08
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              2.172,
+              2.08,
+              2.176
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              2.005,
+              1.928,
+              2.039
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              2.147,
+              2.042,
+              2.106
+            ]
+          }
+        ],
+        "burst-last": [
+          {
+            "run": "46298965804",
+            "values": [
+              3.025,
+              3.148
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              2.81,
+              3.099,
+              3.112
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              3.152,
+              2.895,
+              3.06
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              3.058,
+              2.715,
+              3.276
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              3.772,
+              3.505,
+              3.102
+            ]
+          }
+        ],
+        "busy-neighbour-first": [
+          {
+            "run": "46298965804",
+            "values": [
+              25.574,
+              25.52
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              25.528,
+              25.324,
+              25.525
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              25.743,
+              25.178,
+              25.868
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              25.457,
+              25.489,
+              25.546
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              25.238,
+              25.636,
+              25.347
+            ]
+          }
+        ],
+        "busy-neighbour-save": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.604,
+              1.488
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.546,
+              1.432,
+              1.601
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.385,
+              1.417,
+              1.56
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.487,
+              1.551,
+              1.444
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.553,
+              1.401,
+              1.365
+            ]
+          }
+        ],
+        "catch-up-stop": [
+          {
+            "run": "46298965804",
+            "values": [
+              2.391,
+              2.368,
+              2.357
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              2.277,
+              2.325,
+              2.264
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              2.357,
+              2.371,
+              2.28
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              2.363,
+              2.307,
+              2.237
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              2.338,
+              2.346,
+              2.343
+            ]
+          }
+        ],
+        "cell-cpu-p95": [
+          {
+            "run": "46386631597",
+            "values": [
+              3.593,
+              3.989,
+              4.144
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              3.713,
+              3.742,
+              3.348
+            ]
+          }
+        ],
+        "delete-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.349,
+              1.478,
+              1.489
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.411,
+              1.542,
+              1.521
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.528,
+              1.518,
+              1.496
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.441,
+              1.423,
+              1.384
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.524,
+              1.493,
+              1.42
+            ]
+          }
+        ],
+        "edit-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.442,
+              1.33,
+              1.422
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.542,
+              1.42,
+              1.445
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.431,
+              1.47,
+              1.451
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.427,
+              1.401,
+              1.498
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.446,
+              1.366,
+              1.542
+            ]
+          }
+        ],
+        "file-5mb-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.415,
+              1.331,
+              1.391
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.381,
+              1.27,
+              1.282
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.354,
+              1.194,
+              1.31
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.317,
+              1.334,
+              1.35
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.311,
+              1.197,
+              1.254
+            ]
+          }
+        ],
+        "host-disk-write": [
+          {
+            "run": "47513924146",
+            "values": [
+              1081.277,
+              568.194,
+              726.856
+            ]
+          }
+        ],
+        "host-file-create": [
+          {
+            "run": "47513924146",
+            "values": [
+              4341.342,
+              7226.637,
+              11471.573
+            ]
+          }
+        ],
+        "host-fsync": [
+          {
+            "run": "46298965804",
+            "values": [
+              3.226,
+              2.95,
+              3.256
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              2.742,
+              2.84,
+              2.771
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              3.167,
+              2.97,
+              2.681
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              2.995,
+              2.915,
+              3.032
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              3.031,
+              3.138,
+              2.94
+            ]
+          }
+        ],
+        "host-timer-delay": [
+          {
+            "run": "46298965804",
+            "values": [
+              153.855,
+              153.01,
+              153.836
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              151.746,
+              152.224,
+              152.328
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              153.12,
+              153.06,
+              153.517
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              153.756,
+              154.025,
+              153.204
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              152.401,
+              153.077,
+              153.491
+            ]
+          }
+        ],
+        "idle-10k-cpu-avg": [
+          {
+            "run": "47513924146",
+            "values": [
+              0.17,
+              0.169,
+              0.164
+            ]
+          }
+        ],
+        "idle-10k-cpu-p95": [
+          {
+            "run": "47513924146",
+            "values": [
+              0.317,
+              0.312,
+              0.307
+            ]
+          }
+        ],
+        "idle-10k-disk-p95": [
+          {
+            "run": "47513924146",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        "idle-suspended": [
+          {
+            "run": "47513924146",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        "in-use-new-file-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.367,
+              1.456,
+              1.398
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.378,
+              1.446,
+              1.564
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.444,
+              1.451,
+              1.55
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.485,
+              1.496,
+              1.455
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.435,
+              1.441,
+              1.454
+            ]
+          }
+        ],
+        "large-file-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              77.859,
+              76.766
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              83.158,
+              80.661,
+              82.539
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              67.542,
+              65.064,
+              77.124
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              79.237,
+              85.619,
+              76.152
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              72.198,
+              61.168,
+              79.996
+            ]
+          }
+        ],
+        "new-file-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.379,
+              1.465,
+              1.531
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.413,
+              1.331,
+              1.529
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.377,
+              1.462,
+              1.581
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.46,
+              1.406,
+              1.38
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.394,
+              1.57,
+              1.37
+            ]
+          }
+        ],
+        "question-cpu": [
+          {
+            "run": "46298965804",
+            "values": [
+              0.233,
+              0.194,
+              0.19
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              0.142,
+              0.166,
+              0.187
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              0.151,
+              0.156,
+              0.147
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              0.179,
+              0.227,
+              0.204
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.179,
+              0.23,
+              0.15
+            ]
+          }
+        ],
+        "question-rss-growth": [
+          {
+            "run": "46298965804",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              0.016,
+              0.016,
+              0.0
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              0.016,
+              0.016,
+              0.016
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.016,
+              0.016,
+              0.016
+            ]
+          }
+        ],
+        "queued-p95": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.607,
+              1.649,
+              1.698
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.629,
+              1.622,
+              1.622
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.68,
+              1.64,
+              1.625
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.657,
+              1.629,
+              1.638
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.635,
+              1.707,
+              1.663
+            ]
+          }
+        ],
+        "quiet-cpu-avg": [
+          {
+            "run": "46386631597",
+            "values": [
+              0.24,
+              0.23,
+              0.253
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.172,
+              0.259,
+              0.231
+            ]
+          }
+        ],
+        "quiet-cpu-p95": [
+          {
+            "run": "46386631597",
+            "values": [
+              0.528,
+              0.796,
+              0.659
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.383,
+              0.593,
+              0.73
+            ]
+          }
+        ],
+        "quiet-disk-p95": [
+          {
+            "run": "46386631597",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          }
+        ],
+        "remote-apply-growth": [
+          {
+            "run": "46386631597",
+            "values": [
+              1.11,
+              0.955,
+              0.825
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.903,
+              1.376,
+              0.94
+            ]
+          }
+        ],
+        "rename-up": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.439,
+              1.43,
+              1.477
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.468,
+              1.473,
+              1.456
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.512,
+              1.448,
+              1.53
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.423,
+              1.347,
+              1.43
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.483,
+              1.518,
+              1.489
+            ]
+          }
+        ],
+        "replay-95": [
+          {
+            "run": "46386631597",
+            "values": [
+              12.85,
+              11.73,
+              11.377
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              10.653,
+              12.356,
+              8.682
+            ]
+          }
+        ],
+        "replay-begins": [
+          {
+            "run": "46386631597",
+            "values": [
+              1.477,
+              1.341,
+              0.722
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.676,
+              0.656,
+              0.646
+            ]
+          }
+        ],
+        "restart-first-sync": [
+          {
+            "run": "46298965804",
+            "values": [
+              1.592,
+              1.494,
+              1.474
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1.54,
+              1.515,
+              1.49
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              1.55,
+              1.544,
+              1.569
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              1.554,
+              1.555,
+              1.509
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              1.534,
+              1.582,
+              1.515
+            ]
+          }
+        ],
+        "restart-running": [
+          {
+            "run": "46298965804",
+            "values": [
+              0.157,
+              0.06,
+              0.078
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              0.12,
+              0.153,
+              0.194
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              0.148,
+              0.147,
+              0.192
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              0.125,
+              0.167,
+              0.096
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              0.143,
+              0.119,
+              0.063
+            ]
+          }
+        ],
+        "small-files-rate": [
+          {
+            "run": "46298965804",
+            "values": [
+              997.148,
+              910.757
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              1030.022,
+              819.263,
+              893.352
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              645.14,
+              967.653,
+              939.785
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              824.159,
+              965.768,
+              665.379
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              693.36,
+              585.061,
+              968.522
+            ]
+          }
+        ],
+        "small-files-ratio": [
+          {
+            "run": "47513924146",
+            "values": [
+              0.146,
+              0.088,
+              0.084
+            ]
+          }
+        ],
+        "storm-drained": [
+          {
+            "run": "46298965804",
+            "values": [
+              6.018,
+              6.588
+            ]
+          },
+          {
+            "run": "46305861176",
+            "values": [
+              5.826,
+              7.325,
+              6.717
+            ]
+          },
+          {
+            "run": "46314548513",
+            "values": [
+              9.302,
+              6.201,
+              6.385
+            ]
+          },
+          {
+            "run": "46386631597",
+            "values": [
+              7.281,
+              6.214,
+              9.019
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              8.655,
+              10.257,
+              6.196
+            ]
+          }
+        ],
+        "storm-drained-ratio": [
+          {
+            "run": "47513924146",
+            "values": [
+              6.84,
+              11.307,
+              11.846
+            ]
+          }
+        ],
+        "supervisor-restart": [
+          {
+            "run": "47513924146",
+            "values": [
+              27.108,
+              26.97,
+              27.1
+            ]
+          }
+        ],
+        "sync-10k": [
+          {
+            "run": "46386631597",
+            "values": [
+              13.496,
+              12.216,
+              11.91
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              11.002,
+              12.978,
+              9.164
+            ]
+          }
+        ],
+        "sync-10k-rss": [
+          {
+            "run": "46386631597",
+            "values": [
+              38.75,
+              38.891,
+              38.734
+            ]
+          },
+          {
+            "run": "47513924146",
+            "values": [
+              39.656,
+              37.906,
+              39.828
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

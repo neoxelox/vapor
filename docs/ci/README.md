@@ -44,9 +44,11 @@ Testing runs in five tiers. Authoritative definition:
   budget, split slow tests out to Tier 2 or make them faster.
 - **Tier 2**: `perf.yml` (release gate, invoked by `release.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). The property
-  tests at 4 000 cases each, then one soak cell against the release
-  profile with the SLO checks on its report. Fuzz targets are open
-  work and join this tier when they exist. **Not a PR gate.**
+  tests at 4 000 cases each, one soak cell against the release
+  profile with the SLO checks on its report, and the latency suite
+  with each figure against the budget of the runner's class. Fuzz
+  targets are open work and join this tier when they exist. **Not a
+  PR gate.**
 - **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Five soak cells
   across sync modes, loads, faults, and throttle walks, on macOS and
@@ -87,8 +89,8 @@ machine never fails the suite.
 `ubuntu-latest`, and `windows-latest`. Swift runs only on the macOS leg
 because Swift code is macOS-only by policy (`AGENTS.md §8`); the other
 legs verify the Rust workspace. `soak.yml` fans out over `macos-latest`
-and `ubuntu-latest`; `perf.yml` over `macos-latest`, where its budgets
-are measured. Windows joins both once its native watcher ships: the
+and `ubuntu-latest`; `perf.yml` over `macos-latest`, the one class of
+runner with measured budgets. Windows joins both once its native watcher ships: the
 driver skips a cell by name on a host that cannot run it. The release
 pipeline's `package` job is a matrix too, one entry per shipping
 platform, each under its own protected GitHub Environment

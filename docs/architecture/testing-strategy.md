@@ -323,9 +323,28 @@ ordering to explore there.
 
 ### Performance regression tests (Tier 2; release gate)
 
-The SLO checks in `docs/performance/acceptance-budgets-and-benchmark-harness.md`
-are asserted on the report of one soak cell that `scripts/perf.sh`
-runs against the release profile. Release gate only; not a PR gate.
+`scripts/perf.sh` runs three parts against the release profile. The
+property tests run at 4 000 cases each. One soak cell runs, and the
+SLO checks in `docs/performance/acceptance-budgets-and-benchmark-harness.md`
+are asserted on its report. Then the latency suite (`vapor-soak perf`,
+`tools/soak/src/perf/`) measures what a user waits for through the
+real `vapor` and `vapord`: one change at a time in both directions,
+bursts, large files, the catch-up after a pause and after a stop, a
+restart after a kill, a daemon with open questions, a fixture of
+10 000 files with ten minutes idle after it, the scaling of changes
+that arrive from the cloud folder, the provider against plain writes,
+and, on a GitHub-hosted runner only, a crashed daemon that the
+supervisor of an install starts again. Most cases run seven
+times, or three times when they are heavy, and the median is their
+figure; the budgets document names the few figures that are a
+percentile, a maximum, or a window. Nothing runs a second time.
+
+Each figure is checked against a budget, and a budget is data: the
+figures that runs on one class of host measured, in
+`tools/soak/src/perf/budgets.json`, and a rule that makes the limit
+from them. The code holds no limit. A host with no measured budgets
+prints its figures and gates nothing. The same document lists the
+cases, the rule, and the budgets. Release gate only; not a PR gate.
 
 Tier 1 keeps a small number of cheap **guard-rail** timing tests,
 every one named `timing_guardrail_*` (the callback burst and deep-path
@@ -510,9 +529,10 @@ value", the test is not worth writing.
   itself. The script builds the tests first and times only the run, so
   a cold cache cannot fail the budget and a warm one cannot hide a slow
   test.
-- **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each
-  and one soak cell with the SLO checks (`scripts/perf.sh`). Fuzz
-  targets join it when they exist. A release gate (`release.yml` calls
+- **Tier 2**: `perf.yml`. Runs the property tests at 4 000 cases each,
+  one soak cell with the SLO checks, and the latency suite with the
+  budgets of the runner's class (`scripts/perf.sh`). Fuzz targets join
+  it when they exist. A release gate (`release.yml` calls
   it) and on demand, never a PR gate.
 - **Tier S**: `soak.yml`, a release gate (`release.yml` calls it)
   and on demand, never a PR gate. Long soak cells across modes, loads,

@@ -1481,6 +1481,7 @@ dependencies = [
  "tempfile",
  "vapor-e2e",
  "vapor-ipc",
+ "vapor-providers",
  "vapor-shared",
 ]
 

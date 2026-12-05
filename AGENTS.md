@@ -737,7 +737,9 @@ If a test's failure mode is "I typo'd a default value", skip it.
   demand.
   The property tests at 4 000 cases each, then one bounded soak cell
   against the release profile with the SLO checks asserted on its
-  report; fuzz corpora as they land. Not a PR gate.
+  report, then the latency suite: what a user waits for, each figure
+  against the budget that runs on the same class of host measured;
+  fuzz corpora as they land. Not a PR gate.
 - **Tier S**: `./scripts/soak.sh` (the `tools/soak` driver), a
   release gate in `soak.yml` and on demand. Hours of seeded file churn on
   both sides of a real daemon, fault injection, and a model-checked

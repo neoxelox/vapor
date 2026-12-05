@@ -137,8 +137,17 @@ names the source.
 ## Health and SLOs
 
 Every ten seconds the driver samples the daemon's resident memory, CPU
-utilisation since the previous sample, thread count, and (every sixth
-sample) open descriptors, through `ps` and `lsof`. The report carries
+utilisation since the previous sample, the bytes it read from and
+wrote to storage in that time, thread count, and (every sixth sample)
+open descriptors. CPU time and disk bytes come from the kernel's
+accounting of the process, which is exact where `ps` counts in
+hundredths of a second; `ps` and `lsof` give the rest. The first
+reading of a daemon has no reading before it, so it carries no rate
+and counts in no average. In a `quiet` phase the driver also reads
+each second, and the report holds the health of the quiet phases alone
+(`quiet_health`): what the daemon costs a device with nothing to
+sync. The latency suite of the Tier 2 gate checks those figures
+against their budgets. The report carries
 the maximum and the 95th percentile of each, and the checks from
 `docs/performance/acceptance-budgets-and-benchmark-harness.md`: RSS
 p95 under the storm budget, CPU average under the active budget, every
@@ -169,7 +178,7 @@ that matter live in the sandbox:
 | File | Rewritten | Holds |
 |---|---|---|
 | `soak-status.json` | every five seconds | run state (`running`, `frozen`, `finished`, `failed`), phase, counts, latest and summary health, the last verdict, the daemon pid |
-| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, the SLO checks, the daemon's error lines |
+| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, the SLO checks, the health of the quiet phases, the daemon's error lines |
 | `ops.jsonl` | continuously | one line per operation, fault, and note, with the version and hash written |
 | `model.json` | after every phase | the model, for `--verify` |
 | `home/logs/vapord.log` | by the daemon | the daemon log |
@@ -180,7 +189,9 @@ freezes the run: the workload stops, the daemon stays up, the cloud
 volume stays mounted, the report is written, and the exit code is 1.
 `--continue-on-violation` records violations and keeps going instead,
 for a run meant to collect. `./scripts/clean.sh` stops the daemon,
-detaches the volume, and removes everything.
+detaches the volume, and removes everything. A signal that ends the
+driver (an interrupt, a termination, a hang-up) ends the daemons it
+started too, so a run that is stopped leaves none behind.
 
 ## Reading a violation
 
@@ -220,7 +231,11 @@ open work), 45 minutes each, as a gate of the release pipeline:
 ships only after every cell passed on every runner. It also runs by
 hand through `workflow_dispatch`, with a duration and a seed; it never
 runs on a schedule. `scripts/perf.sh` runs one bounded cell in the
-same pipeline and asserts the SLO checks on its report. Windows joins
+same pipeline, asserts the SLO checks on its report, and then runs
+the latency suite, which shares the driver's crate and none of its
+workload
+(`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
+Windows joins
 the matrix when the daemon's native watcher ships there.
 
 A host that cannot run a cell does not fail it. Before provisioning,

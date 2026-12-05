@@ -157,10 +157,11 @@ to scripts.
     `apps/macos/scripts/verify-package.sh --install`
 - Perf workflow (`.github/workflows/perf.yml`)
   - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
-  - runner matrix: `macos-latest` (platforms join as their budgets are calibrated)
+  - runner matrix: `macos-latest` with the host class `github-macos-arm64` (a platform joins when its class has measured budgets)
   - cell shape via env: `VAPOR_PERF_SOAK_DURATION` (default `12m`), `VAPOR_PERF_SOAK_SEED` (default `11`)
   - cases for each property via env: `VAPOR_PERF_PROPERTY_CASES` (default `4000`)
-  - `./scripts/perf.sh`
+  - input `rounds` (default `1`): more than one measures budgets and gates no latency figure
+  - `./scripts/perf.sh --budgets <host class> --rounds <rounds>`, with `--supervisor` from the macOS entry of the matrix (the supervisor case installs a real service, which only a GitHub-hosted runner may do)
 - Soak workflow (`.github/workflows/soak.yml`)
   - triggers: `workflow_call` from `.github/workflows/release.yml`, `workflow_dispatch`
   - runner matrix: `macos-latest` × five cells, `ubuntu-latest` × four (no disk image on Linux)

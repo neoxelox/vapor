@@ -25,6 +25,7 @@ use crate::Failure;
 use crate::faults::{FaultKind, FaultPlan};
 use crate::health::HealthMonitor;
 use crate::model::{Expected, Model, SyncMode, Violation};
+use crate::reaper::Reaped;
 use crate::report::{
     FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, unix_now, write_json,
 };
@@ -126,12 +127,15 @@ pub struct Driver {
     paths: RunPaths,
     sandbox: Sandbox,
     home: Home,
-    daemon: Option<Daemon>,
+    daemon: Option<Reaped>,
     /// The one-way mode of this run was confirmed to the daemon.
     one_way_confirmed: bool,
     cli: Cli,
     db: StateDb,
     health: HealthMonitor,
+    /// The readings of the `quiet` phases alone, a second apart: what
+    /// the daemon costs a device with nothing to sync.
+    quiet_health: HealthMonitor,
     throttle: Option<ThrottleScript>,
     image: Option<DiskImage>,
     started: Instant,
@@ -280,6 +284,7 @@ impl Driver {
             cli,
             db,
             health: HealthMonitor::new(),
+            quiet_health: HealthMonitor::new(),
             throttle,
             image,
             started: now,
@@ -332,7 +337,7 @@ impl Driver {
             &self.home,
             &self.sandbox.root,
         )?;
-        self.daemon = Some(daemon);
+        self.daemon = Some(Reaped::new(daemon));
         self.health.reset_process();
         self.confirm_one_way_mode()?;
         self.wait_started(STARTUP_TIMEOUT)
@@ -437,6 +442,22 @@ impl Driver {
         daemon.is_alive().then(|| daemon.pid())
     }
 
+    /// Keeps the daemon of a frozen run up after the driver ends, for
+    /// triage against it. Its pid goes to `daemon.pid` in the sandbox,
+    /// where `./scripts/clean.sh` finds it.
+    fn leave_daemon_running(&mut self) -> bool {
+        let Some(pid) = self.daemon_pid() else {
+            return false;
+        };
+        if fs::write(self.sandbox.root.join("daemon.pid"), pid.to_string()).is_err() {
+            return false;
+        }
+        if let Some(daemon) = self.daemon.take() {
+            daemon.leave_running();
+        }
+        true
+    }
+
     fn stop_daemon(&mut self) -> Result<(), Failure> {
         if let Some(mut daemon) = self.daemon.take() {
             daemon.terminate(SHUTDOWN_GRACE)?;
@@ -519,6 +540,7 @@ impl Driver {
             phases: self.phases.clone(),
             faults: self.faults.clone(),
             violations: self.violations.clone(),
+            quiet_health: self.quiet_health.summary(),
             slo: SloChecks {
                 rss_p95_within_budget: health.rss_p95_bytes <= RSS_BUDGET_BYTES,
                 rss_budget_bytes: RSS_BUDGET_BYTES,
@@ -600,11 +622,12 @@ impl Driver {
             self.image.take();
             let _ = vapor_e2e::sandbox::remove_tree(&self.sandbox.root);
         } else {
+            let running = self.state == RunState::Frozen && self.leave_daemon_running();
             println!(
                 "[soak] sandbox preserved at {} (daemon {})",
                 self.sandbox.root.display(),
-                if self.state == RunState::Frozen {
-                    "still running"
+                if running {
+                    "still running; ./scripts/clean.sh stops it"
                 } else {
                     "stopped"
                 }
@@ -714,10 +737,16 @@ impl Driver {
             }
             PhaseKind::Conflicts => self.conflicts(ops)?,
             PhaseKind::Quiet => {
+                // Each window starts from a reading of its own, so what
+                // the daemon did before the window is in no rate.
+                self.quiet_health.reset_process();
                 let until = Instant::now() + Duration::from_secs(20);
                 while Instant::now() < until {
+                    if let Some(pid) = self.daemon_pid() {
+                        self.quiet_health.sample(pid, false);
+                    }
                     self.write_status(false)?;
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
         }
