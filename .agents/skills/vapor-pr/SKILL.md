@@ -103,6 +103,14 @@ the branch.
 - No marker may remain:
   `grep -n '^<<<<<<<\|^=======\|^>>>>>>>' <files>`.
 
+**A rebase that changes no code of the branch.** When the `comm`
+output above lists documents only (`CHANGELOG.md`, a task list), the
+rebase keeps the code of the last green run. Resolve the conflict, run
+`./scripts/lint.sh` (it compiles the rebased tree, as CI does), and
+push. CI gives `test` and `build` the mode `passed`, and the PR is
+ready when the nine checks are green, a few minutes later (owner,
+2026-12-05).
+
 ## 3. Validate, push, open
 
 1. Run the `vapor-validate` ladder on the rebased tree. Stage each fix
@@ -198,7 +206,10 @@ git fetch origin main && git merge-base --is-ancestor origin/main HEAD; echo "up
 **CI.** Nine checks must pass: `lint`, `test`, and `build`, each on
 macOS, Ubuntu, and Windows. A job runs only what the change touches,
 so a check of a job with nothing to do is green in seconds
-(`scripts/scope.sh`). Right after a push the list can be empty
+(`scripts/scope.sh`). A push that keeps the code of a green run, such
+as a rebase over a `main` that moved in other files, gives `test` and
+`build` the mode `passed`: the summary of the job names the earlier
+run. Right after a push the list can be empty
 or partial; that is not green. On a failure, read the log first. It
 is readable when the run has finished, and so is the rerun
 (`gh run view <run-id> --log-failed | tail -200`):

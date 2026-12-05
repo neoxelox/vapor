@@ -64,7 +64,9 @@ reads the changed files and prints one mode for the job:
 
 - `full` runs every step. `docs` runs the text checks of lint
   (`./scripts/lint.sh docs`: the locale catalogs parse, and no tracked
-  file holds an em dash). `skip` runs nothing.
+  file holds an em dash). `skip` runs nothing. `passed` is for a push
+  that keeps the code of an earlier green run ("A push with the same
+  code", below).
 - A job always starts and always reports. The ruleset of `main`
   requires the nine checks by name, and a check that does not report
   blocks the merge. So the gate is a condition on each step. Never give
@@ -96,6 +98,77 @@ reads the changed files and prints one mode for the job:
 - A new top-level path is `core` until `scripts/scope.sh` names it.
   `scripts/tests/scope.sh` holds the cases, and Tier 1 runs it.
 
+## A push with the same code
+
+After a merge, the ruleset puts every other open pull request behind
+`main`. Each one needs a rebase and a push, and that push often changes
+no code of the pull request: a rebase over a `main` that moved in other
+files, the fix of a conflict in `CHANGELOG.md` or a task list, a
+change to a document. `test` and `build` then do not repeat a pass of
+the same code on the same system (owner, 2026-12-05).
+
+**The code of a pull request.** `scripts/scope.sh` hashes the lines of
+`git diff --raw --no-abbrev --no-renames` between the merge that the
+job checks out and its base, for each file that is not of the class
+`docs`, and the workflow file of the job. Each line holds the path, the
+modes, and the blob ids before and after: the content of the file on
+the current base and in the merge. So the code is the same only when
+the pull request changes the same files of code to the same bytes, and
+`main` changed none of them between the two bases. A change of one
+space or of a file mode is another code. A document is not in the
+hash, so it cannot make a job skip.
+
+**The record of a pass.** A `test` or `build` job that ran in full and
+is green uploads an artifact as its last step:
+`vapor-<job>-passed-<system>-<code>`. A later run of the same pull
+request lists the artifacts of that name (`gh api`, which needs
+`actions: read`). It counts a record only when it has not expired and
+its run is of this repository, not a fork, on the head branch of the
+pull request. The record lives seven days: GitHub renews its runner
+images about once a week, and a pass on an older image says less about
+the runner of today. A pull request that stays open longer runs in
+full again. The Actions cache is no place for a record: the Rust
+caches fill it past its limit, and GitHub evicts an entry within
+hours.
+
+**The mode `passed`.** With a record, the job gets `passed`, and its
+summary names the run and the head of the pass, with a link.
+
+| Job on a push with the same code | Runs | Time |
+|---|---|---|
+| `lint`, each system | every step, as for any change of code: clippy compiles every target of the rebased tree, tests included | 0.5 to 5 min |
+| `test (macos-latest)` | compiles the Swift tests and the Tier VM driver, and runs none: no other job compiles them | about 2 min |
+| `test` on Linux and Windows | nothing | seconds |
+| `build`, each system | nothing | seconds |
+
+The same push today took 13 to 14 minutes for `test (macos-latest)`
+and 7.5 to 9 for `build (macos-latest)`.
+
+- What a rebase adds under a pull request is a file that only `main`
+  changed, and the hash does not hold it. The pull request compiles
+  that tree, and does not test it. Its tests, the link of the release
+  binaries, and the build of the installer run on `main`, at the merge
+  of the pull request, so `main` is the net for a break that only two
+  pull requests together cause.
+- A new test script, scenario, or check that lands on `main` reaches
+  an open pull request at its next change of code, and at the merge.
+  A change of the workflow file of a job on `main` changes the code of
+  that job, so the job runs in full again after the rebase.
+- Whenever a pass is not known, the job runs in full and says why in
+  its log: no pull request, a checkout that is no merge, a change with
+  no file of code, no `gh`, an API that does not answer, no record, an
+  expired record, a record from a fork or from another branch.
+- A release, a push to `main`, and a tag never look for a record, and
+  run every step.
+- To get a wrong `passed`, an author must make a run of the pull
+  request upload a record for code that it did not test: a change to
+  a workflow or a script, in a head of the pull request. That change
+  is in the diff and the history of the pull request, and it gains
+  nothing: the same author can edit `test.yml` itself, and `lint`,
+  `main`, and the release still run.
+- `release.yml` calls `test.yml`, so it gives that job `actions: read`
+  too. A called workflow cannot ask for more than its caller gives.
+
 ## Toolchain defaults in CI
 
 - Runners: `macos-latest` (full Rust + Swift), `ubuntu-latest` (Rust only),
@@ -123,7 +196,8 @@ and the repository enforces `sha_pinning_required`:
   `apps/macos/Package.swift`. The `package` job of `release.yml` has
   no build cache: a job that signs builds from a clean tree.
 - `actions/upload-artifact` v4.6.2 for the Tier E2E report, the soak
-  and perf reports, and the release packages
+  and perf reports, the release packages, and the record of a pass of
+  `test` and `build`
 - `actions/download-artifact` v8.0.1 for the release packages in the
   `publish` job
 
