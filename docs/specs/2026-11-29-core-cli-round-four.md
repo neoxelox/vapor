@@ -134,6 +134,12 @@ a default, not a ban.
 
 | D18 | The daemon takes an external secret command on macOS too: `VAPOR_SECRETS_COMMAND` names a program that keeps the secrets, as it does on Linux today. With no such variable, macOS keeps the login keychain. The daemon logs at each start which store it uses, and `vapor doctor` shows it, so a store that somebody set is never hidden. The e2e runner uses the command to give each sandbox a store of its own in memory: a keychain on the host cannot be made silent, because a write to a locked keychain asks the user (owner, 2026-11-29). D18 widens the rule of `AGENTS.md` §6 for macOS. |
 
+### Round 5, 2026-11-29
+
+| # | Decision |
+|---|---|
+| D19 | In `push-only`, the question about a device folder that is missing does not offer `recreate`. Vapor waits for the folder, and the user can put it back or change the path or the mode. An empty device folder would be the source of truth there, and the mirror would remove every file of the cloud folder (owner, 2026-11-29). D19 is the rule of D17 for the other side. |
+
 ### Round 6, 2026-12-05
 
 | # | Decision |
@@ -185,6 +191,28 @@ the environment of an installed job back from its file
   tiers.
 - D8: a pair needs the inode and the content to agree, so a reused
   inode number pairs nothing.
+- D17: one table by side and mode gives the options of a `root-missing`
+  question. The cloud row of `pull-only` has none, and a `recreate`
+  that still reaches the daemon is refused and opens the question
+  again.
+- D19: the local row of `push-only` in the same table has no option,
+  for a profile that runs and for one that a start parks.
+- The answers of D1 and D11 in a one-way mode. The build of D17 and
+  D19 found that a `reattach` in a one-way mode let the mirror run over
+  the new folder with no question. An empty source emptied the other
+  side into a trash, and a target with files of its own lost them, and
+  its other version of a synced file was overwritten. The merge with
+  no deletion that an answer asks for is a rule of `two-way`, and a
+  mirror ignores it. The confirmation of a one-way mode is for that
+  profile, that mode, and that pair of roots (owner, 2026-11-14,
+  `AGENTS.md` §4), and a folder with another identity is another root.
+  So every answer that adopts a folder ends the confirmation in the
+  write that records the new identity, with the question about the
+  pair before and an answer to it that is not applied yet, and the
+  profile holds behind a new one-way question until the user confirms
+  again. A cloud folder of another provider at the same path ends it
+  too, since the confirmation names the paths and not the provider.
+  This applies the rule of 2026-11-14; it is no new decision.
 
 ## Verification
 

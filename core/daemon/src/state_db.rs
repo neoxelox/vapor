@@ -201,6 +201,11 @@ pub struct DurableStateDb {
     /// A batch is open ([`Self::begin_batch`]): every write since then
     /// is part of one transaction, which [`Self::commit_batch`] ends.
     batch_open: bool,
+    /// What the commit hook of the connection reads: a batch is open, so
+    /// a commit before its own means that an error ended its
+    /// transaction. Such a commit is refused, so no later write of the
+    /// batch lands on its own.
+    batch_guard: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A part of the open batch failed and could not be taken back
     /// alone ([`Self::in_one_write`]): the commit of the batch refuses,
     /// so nothing of it lands.
@@ -351,12 +356,14 @@ impl DurableStateDb {
         runtime_paths::ensure_private_file(&path)?;
         configure_connection(&mut connection)?;
         ensure_schema(&mut connection)?;
+        let batch_guard = guard_the_batch(&mut connection)?;
 
         Ok(Self {
             path,
             connection,
             one_spelling: Default::default(),
             batch_open: false,
+            batch_guard,
             batch_poisoned: false,
         })
     }
@@ -367,11 +374,13 @@ impl DurableStateDb {
         let mut connection = Connection::open_in_memory()?;
         configure_connection(&mut connection)?;
         ensure_schema(&mut connection)?;
+        let batch_guard = guard_the_batch(&mut connection)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
             connection,
             one_spelling: Default::default(),
             batch_open: false,
+            batch_guard,
             batch_poisoned: false,
         })
     }
@@ -390,7 +399,7 @@ impl DurableStateDb {
     pub fn begin_batch(&mut self) -> Result<(), StateDbError> {
         if !self.batch_open {
             self.connection.execute_batch("BEGIN IMMEDIATE")?;
-            self.batch_open = true;
+            self.set_batch_open(true);
         }
         Ok(())
     }
@@ -400,7 +409,7 @@ impl DurableStateDb {
     /// and the error says that the writes of the batch are gone.
     pub fn commit_batch(&mut self) -> Result<(), StateDbError> {
         if self.batch_open {
-            self.batch_open = false;
+            self.set_batch_open(false);
             if std::mem::take(&mut self.batch_poisoned) {
                 let _ = self.connection.execute_batch("ROLLBACK");
                 self.one_spelling.get_mut().clear();
@@ -421,6 +430,12 @@ impl DurableStateDb {
         Ok(())
     }
 
+    fn set_batch_open(&mut self, open: bool) {
+        self.batch_open = open;
+        self.batch_guard
+            .store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Runs `writes` as one write: all of them land, or none. Inside the
     /// batch that is open it is a part of that batch that can be taken
     /// back alone. With no batch open it is a transaction of its own.
@@ -436,12 +451,15 @@ impl DurableStateDb {
         })?;
         // The writes inside take the open transaction for a batch, so
         // none of them starts one of its own.
-        self.batch_open = true;
+        self.set_batch_open(true);
         // A panic in the writes must not leave half of them behind: the
         // tick that catches it commits its batch.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writes(self)));
-        self.batch_open = in_batch;
-        let landed = matches!(outcome, Ok(Ok(_)));
+        self.set_batch_open(in_batch);
+        // A write inside that could not be taken back alone marks the
+        // batch. With no batch open, this write is the batch.
+        let poisoned = !in_batch && std::mem::take(&mut self.batch_poisoned);
+        let landed = matches!(outcome, Ok(Ok(_))) && !poisoned;
         let end = match (landed, in_batch) {
             (true, true) => "RELEASE one_write",
             (true, false) => "COMMIT",
@@ -458,6 +476,14 @@ impl DurableStateDb {
                 // The writes could not be taken back alone, so the
                 // batch must not land with them: its commit fails.
                 self.batch_poisoned = true;
+                // An error that ended the transaction of the batch (a
+                // full drive) leaves the connection in autocommit, and
+                // the later writes of the batch would land one by one.
+                // They go into a new transaction, which the commit of
+                // the batch takes back.
+                if self.connection.is_autocommit() {
+                    let _ = self.connection.execute_batch("BEGIN IMMEDIATE");
+                }
             } else if !self.connection.is_autocommit() {
                 let _ = self.connection.execute_batch("ROLLBACK");
             }
@@ -465,6 +491,10 @@ impl DurableStateDb {
         match outcome {
             Err(panic) => std::panic::resume_unwind(panic),
             Ok(outcome) => match ended {
+                Ok(()) if poisoned => outcome.and(Err(StateDbError::InvalidStateValue(
+                    "a part of the write could not be taken back alone, so none of it was saved"
+                        .to_string(),
+                ))),
                 Ok(()) => outcome,
                 Err(error) => outcome.and(Err(error.into())),
             },
@@ -486,6 +516,61 @@ impl DurableStateDb {
                  INSERT INTO commit_fault_child (parent) VALUES (1);",
             )
             .expect("a row that fails the commit");
+    }
+
+    /// Makes each `event` (`INSERT` or `UPDATE`) on `table` that meets
+    /// `condition` fail, as a full drive fails one write, until
+    /// [`Self::clear_write_faults`]. `condition` is SQL on the row, as
+    /// `NEW.key = 'x'`.
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&mut self, event: &str, table: &str, condition: &str) {
+        self.add_write_fault(event, table, condition, "ABORT");
+    }
+
+    /// [`Self::fail_writes`], with a failure that also ends the open
+    /// transaction, as SQLite does for a full drive.
+    #[cfg(test)]
+    pub(crate) fn fail_writes_and_end_the_transaction(
+        &mut self,
+        event: &str,
+        table: &str,
+        condition: &str,
+    ) {
+        self.add_write_fault(event, table, condition, "ROLLBACK");
+    }
+
+    #[cfg(test)]
+    fn add_write_fault(&mut self, event: &str, table: &str, condition: &str, raise: &str) {
+        let name = format!(
+            "test_fault_{}_{table}_{}",
+            event.to_lowercase(),
+            raise.to_lowercase()
+        );
+        self.connection
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER {name} BEFORE {event} ON main.{table}
+                 WHEN {condition}
+                 BEGIN SELECT RAISE({raise}, 'a write that the test makes fail'); END;"
+            ))
+            .expect("a trigger that fails the write");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_write_faults(&mut self) {
+        let names: Vec<String> = self
+            .connection
+            .prepare("SELECT name FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE 'test_fault_%'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .expect("the faults");
+        for name in names {
+            self.connection
+                .execute_batch(&format!("DROP TRIGGER temp.{name}"))
+                .expect("drop a fault");
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -584,8 +669,7 @@ impl DurableStateDb {
         }
         // LIKE would treat `_` and `%` in the prefix as wildcards; a
         // range comparison on the text column is exact.
-        let mut upper = prefix.clone();
-        upper.push(char::MAX);
+        let upper = after_every_path_under(&prefix);
         let count = self.connection.query_row(
             "SELECT COUNT(*) FROM queue_intents
              WHERE path_text > ? AND path_text < ? AND id != ?",
@@ -2494,24 +2578,46 @@ impl DurableStateDb {
         &mut self,
         now: SystemTime,
     ) -> Result<(usize, usize), StateDbError> {
-        let now_ms = system_time_to_millis(now)?;
         self.in_one_write(|state_db| {
             let rows = state_db.forget_the_sync_index()?;
             let intents = state_db
                 .connection
                 .execute("DELETE FROM queue_intents", [])?;
-            // An answer that was given and not applied yet names such
-            // a path too: it counts as applied.
-            state_db.connection.execute(
-                "UPDATE pending_decisions
-                 SET applied_at_ms = ?1,
-                     choice = CASE WHEN resolved_at_ms IS NULL THEN 'withdrawn' ELSE choice END,
-                     resolved_at_ms = COALESCE(resolved_at_ms, ?1)
-                 WHERE scope = ?2 AND applied_at_ms IS NULL",
-                params![now_ms, constants::decision::SCOPE_PATH],
-            )?;
+            state_db.withdraw_path_questions(now)?;
             Ok((rows, intents))
         })
+    }
+
+    /// Closes every question about a path, and every answer to one that
+    /// was given and not applied yet, as withdrawn: the history says
+    /// that nothing of it was applied. For a folder that the profile no
+    /// longer syncs. Returns how many.
+    pub fn withdraw_path_questions(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
+        Ok(self.connection.execute(
+            "UPDATE pending_decisions
+             SET applied_at_ms = ?1,
+                 choice = 'withdrawn',
+                 resolved_at_ms = COALESCE(resolved_at_ms, ?1)
+             WHERE scope = ?2 AND applied_at_ms IS NULL",
+            params![system_time_to_millis(now)?, constants::decision::SCOPE_PATH],
+        )?)
+    }
+
+    /// The same for every question of `kind`, and every answer to one
+    /// that was not applied yet. Returns how many.
+    pub fn withdraw_questions_of_kind(
+        &mut self,
+        kind: &str,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        Ok(self.connection.execute(
+            "UPDATE pending_decisions
+             SET applied_at_ms = ?1,
+                 choice = 'withdrawn',
+                 resolved_at_ms = COALESCE(resolved_at_ms, ?1)
+             WHERE kind = ?2 AND applied_at_ms IS NULL",
+            params![system_time_to_millis(now)?, kind],
+        )?)
     }
 
     /// Every id that the index holds, as (synced path, id, is a
@@ -2880,6 +2986,11 @@ impl DecisionRecord {
     pub fn is_open(&self) -> bool {
         self.resolved_at.is_none()
     }
+
+    /// Answered, and not applied, closed, or withdrawn yet.
+    pub fn waits_to_be_applied(&self) -> bool {
+        self.resolved_at.is_some() && self.applied_at.is_none()
+    }
 }
 
 impl DurableStateDb {
@@ -3121,9 +3232,11 @@ impl DurableStateDb {
         path: &Path,
         since: SystemTime,
     ) -> Result<bool, StateDbError> {
+        // A question that was withdrawn had no answer to land.
         let count = self.connection.query_row(
             "SELECT COUNT(*) FROM pending_decisions
-             WHERE kind = ? AND path_text = ? AND applied_at_ms >= ?",
+             WHERE kind = ? AND path_text = ? AND applied_at_ms >= ?
+               AND choice != 'withdrawn'",
             params![kind, path_to_text(path)?, system_time_to_millis(since)?],
             |row| row.get::<_, i64>(0),
         )?;
@@ -3245,8 +3358,7 @@ impl DurableStateDb {
         if !under.ends_with(std::path::MAIN_SEPARATOR) {
             under.push(std::path::MAIN_SEPARATOR);
         }
-        let mut after = under.clone();
-        after.push(char::MAX);
+        let after = after_every_path_under(&under);
         let changed = self.connection.execute(
             "DELETE FROM queue_intents
              WHERE path_text != ?1 AND NOT (path_text > ?2 AND path_text < ?3)",
@@ -3449,7 +3561,35 @@ fn is_corruption_error(error: &rusqlite::Error) -> bool {
     )
 }
 
+/// Registers the commit hook that refuses a commit while a batch is
+/// open: one that comes before the batch's own is the commit of a
+/// write that runs on its own, because an error (a full disk, an I/O
+/// error) ended the transaction of the batch. Refused, such a write
+/// fails and lands nothing, and the commit of the batch reports the
+/// batch as not saved. A read commits nothing, so reads go on.
+fn guard_the_batch(
+    connection: &mut Connection,
+) -> Result<std::sync::Arc<std::sync::atomic::AtomicBool>, StateDbError> {
+    let guard = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open = guard.clone();
+    connection.commit_hook(Some(move || open.load(std::sync::atomic::Ordering::SeqCst)))?;
+    Ok(guard)
+}
+
 fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
+    connection.busy_handler(Some(wait_for_the_lock))?;
+    // Two connections that make a new file a WAL file at the same moment
+    // (the daemon and a command at a first start) both read it first.
+    // SQLite refuses the second one at once instead of waiting, since it
+    // waits on a lock that the first one can never get. It tries again.
+    let mut tries = 0;
+    while let Err(error) = connection.execute_batch("PRAGMA journal_mode = WAL;") {
+        let busy = error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy);
+        if !busy || !wait_for_the_lock(tries) {
+            return Err(error.into());
+        }
+        tries += 1;
+    }
     // `synchronous = NORMAL` is the documented durability point for WAL
     // mode: the database can never corrupt, and at most the final
     // transaction(s) before an OS crash / power loss are rolled back.
@@ -3457,11 +3597,9 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     // reconcile already reconstruct anything lost that way, so paying
     // `FULL`'s per-commit fsync bought nothing the design needs.
     connection.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;",
     )?;
-    connection.busy_handler(Some(wait_for_the_lock))?;
     Ok(())
 }
 
@@ -3894,6 +4032,18 @@ fn rows_under_bounds(directory: &Path) -> Result<(String, String), StateDbError>
     Ok((format!("{base}{separator}"), format!("{base}{after}")))
 }
 
+/// The text that every path under `prefix` sorts before, for a prefix
+/// that ends in a separator: the prefix with the separator's successor
+/// in its place. The highest character as a bound would leave out a
+/// name that starts with it.
+fn after_every_path_under(prefix: &str) -> String {
+    let separator = std::path::MAIN_SEPARATOR;
+    let after = char::from_u32(separator as u32 + 1).unwrap_or(separator);
+    let mut bound = prefix.strip_suffix(separator).unwrap_or(prefix).to_string();
+    bound.push(after);
+    bound
+}
+
 fn path_from_text(text: String) -> PathBuf {
     PathBuf::from(text)
 }
@@ -4166,6 +4316,31 @@ mod tests {
     }
 
     #[test]
+    fn two_connections_that_open_a_new_database_at_once_both_open() {
+        // The daemon at a first start, and a command that reads the
+        // decisions at the same moment. Without the wait, about one
+        // round in three refused one of the two.
+        for _ in 0..40 {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let database_path = temp_dir.path().join("state/vapor.sqlite");
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let start = start.clone();
+                    let database_path = database_path.clone();
+                    std::thread::spawn(move || {
+                        start.wait();
+                        DurableStateDb::open(&database_path).map(|_| ())
+                    })
+                })
+                .collect();
+            for open in opens {
+                open.join().expect("join").expect("both open");
+            }
+        }
+    }
+
+    #[test]
     fn enqueue_and_complete_intent_round_trip() {
         let temp_dir = TempDir::new().expect("temp dir");
         let database_path = temp_dir.path().join("state/vapor.sqlite");
@@ -4386,6 +4561,247 @@ mod tests {
         state_db.begin_batch().expect("begin");
         state_db.set_state("next", "1", at).expect("write");
         state_db.commit_batch().expect("commit");
+        assert!(state_db.state("next").expect("read").is_some());
+    }
+
+    #[test]
+    fn a_part_that_ends_the_transaction_of_the_batch_takes_the_rest_of_the_batch_with_it() {
+        // A full drive ends the whole transaction, not one statement.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        state_db.fail_writes_and_end_the_transaction(
+            "INSERT",
+            "state_entries",
+            "NEW.key = 'faulty'",
+        );
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("before", "1", at).expect("write");
+        let failed =
+            state_db.in_one_write(|state_db| state_db.set_state("faulty", "1", at).map(|_| ()));
+        assert!(failed.is_err());
+        // The tick goes on. Its later writes do not land one by one
+        // while the batch reports that none of it was saved.
+        state_db.set_state("after", "1", at).expect("write");
+        assert!(state_db.commit_batch().is_err());
+        for key in ["before", "faulty", "after"] {
+            assert!(state_db.state(key).expect("read").is_none(), "{key} landed");
+        }
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("next", "1", at).expect("write");
+        state_db.commit_batch().expect("commit");
+        assert!(state_db.state("next").expect("read").is_some());
+    }
+
+    #[test]
+    fn a_write_that_ends_the_transaction_of_the_batch_lets_no_later_write_land() {
+        // Outside a part: a plain write of the tick ends the transaction
+        // (a full disk), and the tick goes on writing.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        state_db.fail_writes_and_end_the_transaction(
+            "INSERT",
+            "state_entries",
+            "NEW.key = 'faulty'",
+        );
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("before", "1", at).expect("write");
+        assert!(state_db.set_state("faulty", "1", at).is_err());
+        assert!(
+            state_db.set_state("after", "1", at).is_err(),
+            "a later write of the batch is refused, not saved on its own"
+        );
+        // A read commits nothing, and goes on.
+        assert!(state_db.state("before").expect("read").is_none());
+        assert!(state_db.commit_batch().is_err());
+        for key in ["before", "faulty", "after"] {
+            assert!(state_db.state(key).expect("read").is_none(), "{key} landed");
+        }
+        // Outside a batch, writes land as before, and the next batch
+        // saves.
+        state_db.set_state("alone", "1", at).expect("write");
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("next", "1", at).expect("write");
+        state_db.commit_batch().expect("commit");
+        for key in ["alone", "next"] {
+            assert!(state_db.state(key).expect("read").is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_write_with_a_part_that_cannot_be_taken_back_alone_lands_nothing() {
+        // With no batch open, a write is the batch of the parts inside
+        // it, and a part that cannot be taken back alone takes it all.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        state_db.fail_writes_and_end_the_transaction(
+            "INSERT",
+            "state_entries",
+            "NEW.key = 'faulty'",
+        );
+        let failed = state_db.in_one_write(|state_db| {
+            state_db.set_state("one", "1", at)?;
+            let _ignored =
+                state_db.in_one_write(|state_db| state_db.set_state("faulty", "1", at).map(|_| ()));
+            state_db.set_state("two", "1", at)?;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        for key in ["one", "faulty", "two"] {
+            assert!(state_db.state(key).expect("read").is_none(), "{key} landed");
+        }
+        // The mark went with that write: the next batch saves.
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("next", "1", at).expect("write");
+        state_db.commit_batch().expect("commit");
+        assert!(state_db.state("next").expect("read").is_some());
+    }
+
+    #[test]
+    fn a_queued_path_under_the_root_stays_whatever_its_first_character() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = UNIX_EPOCH + Duration::from_secs(1);
+        let separator = std::path::MAIN_SEPARATOR_STR;
+        let root = PathBuf::from(format!("{separator}home{separator}Docs"));
+        let inside = [root.join("\u{10FFFF}"), root.join("\u{10FFFF}a.txt")];
+        // The first text after every path under the root, and a path
+        // under it: both are outside.
+        let after = char::from_u32(std::path::MAIN_SEPARATOR as u32 + 1).expect("a character");
+        let next_to_it = PathBuf::from(format!("{separator}home{separator}Docs{after}"));
+        let under_next_to_it = next_to_it.join("x");
+        for path in inside.iter().chain([&next_to_it, &under_next_to_it]) {
+            state_db
+                .enqueue_intent(path, PendingIntentKind::Upload, at)
+                .expect("intent");
+        }
+        assert_eq!(state_db.intents_under(&root, -1).expect("count"), 2);
+        assert_eq!(state_db.discard_queued_outside(&root).expect("discard"), 2);
+        for path in &inside {
+            assert_eq!(
+                state_db.queued_kinds_at(path).expect("queue").len(),
+                1,
+                "{} went",
+                path.display()
+            );
+        }
+        for path in [&next_to_it, &under_next_to_it] {
+            assert!(state_db.queued_kinds_at(path).expect("queue").is_empty());
+        }
+    }
+
+    #[test]
+    fn an_answer_that_a_new_local_folder_drops_goes_as_withdrawn() {
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = UNIX_EPOCH + Duration::from_secs(10);
+        let path = PathBuf::from("/watch/a");
+        let options = [DecisionOption {
+            key: "keep-both".to_string(),
+            label: "Keep both".to_string(),
+        }];
+        let ask = |state_db: &mut DurableStateDb| {
+            state_db
+                .create_decision(
+                    constants::decision::KIND_TYPE_MISMATCH,
+                    DecisionScope::Path,
+                    Some(&path),
+                    "?",
+                    &options,
+                    &serde_json::json!({}),
+                    at,
+                )
+                .expect("ask")
+        };
+        let answered = ask(&mut state_db);
+        state_db
+            .resolve_decision(answered, "keep-both", at)
+            .expect("answer");
+        let open = ask(&mut state_db);
+        state_db.forget_the_local_folder(at).expect("forget");
+        // Neither was applied: the history says so, and the walk may ask
+        // about the path again at once.
+        for id in [answered, open] {
+            let decision = state_db.decision(id).expect("read").expect("kept");
+            assert_eq!(decision.choice.as_deref(), Some("withdrawn"), "{id}");
+            assert!(decision.applied_at.is_some());
+        }
+        assert!(
+            !state_db
+                .decision_applied_since(constants::decision::KIND_TYPE_MISMATCH, &path, UNIX_EPOCH)
+                .expect("read")
+        );
+    }
+
+    #[test]
+    fn a_full_database_inside_a_part_of_the_batch_lets_nothing_of_the_tick_land() {
+        // A full drive in earnest, on a file database in WAL: SQLite ends
+        // the transaction of the batch, and not the part alone.
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = DurableStateDb::open(temp.path().join("vapor.sqlite")).expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("before", "1", at).expect("write");
+        let pages: i64 = state_db
+            .connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("pages");
+        state_db
+            .connection
+            .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))
+            .expect("limit");
+        let big = "x".repeat(4000);
+        let failed: Result<(), _> = state_db.in_one_write(|state_db| {
+            for n in 0..400 {
+                state_db.set_state(&format!("big-{n}"), &big, at)?;
+            }
+            Ok(())
+        });
+        assert!(failed.is_err(), "the database is full");
+        state_db
+            .connection
+            .execute_batch("PRAGMA max_page_count = 1073741823")
+            .expect("room again");
+        // A later write of the same tick, as the tick goes on after an
+        // answer that it could not apply.
+        let _ignored = state_db.set_state("after", "1", at);
+        assert!(state_db.commit_batch().is_err());
+        assert!(state_db.state("before").expect("read").is_none());
+        assert!(
+            state_db.state("after").expect("read").is_none(),
+            "a write after the failure landed on its own"
+        );
+    }
+
+    #[test]
+    fn a_nested_part_that_cannot_be_taken_back_alone_fails_its_own_transaction() {
+        // The transaction outlives the part here, unlike a full drive:
+        // the part ends its own savepoint and then fails.
+        let mut state_db = DurableStateDb::open_in_memory().expect("open");
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let half_a_part = |state_db: &mut DurableStateDb| -> Result<(), StateDbError> {
+            state_db.in_one_write(|state_db| {
+                state_db.set_state("half", "1", at)?;
+                state_db.connection.execute_batch("RELEASE one_write")?;
+                Err(StateDbError::InvalidStateValue("refused".to_string()))
+            })
+        };
+        // The outer write has no batch around it, and goes on after the
+        // error of the inner one.
+        let outer: Result<(), _> = state_db.in_one_write(|state_db| {
+            assert!(half_a_part(state_db).is_err());
+            state_db.set_state("outer", "1", at).map(|_| ())
+        });
+        assert!(
+            outer.is_err(),
+            "the outer write would land half of the part"
+        );
+        assert!(state_db.state("half").expect("read").is_none());
+        assert!(state_db.state("outer").expect("read").is_none());
+        // An outer write that passes the error up takes the mark with
+        // it, and the next batch lands.
+        let outer: Result<(), _> = state_db.in_one_write(half_a_part);
+        assert!(outer.is_err());
+        state_db.begin_batch().expect("begin");
+        state_db.set_state("next", "1", at).expect("write");
+        state_db.commit_batch().expect("the next batch lands");
         assert!(state_db.state("next").expect("read").is_some());
     }
 

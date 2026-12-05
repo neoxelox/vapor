@@ -168,6 +168,10 @@ pub fn resolve_decision(
         .decision(id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no decision {id} in profile {profile_id}"))?;
+    if current.is_open() && current.options.is_empty() {
+        let shown = to_json(&profile_id, current);
+        return Err(no_answer_lines(&shown).join("\n"));
+    }
     if current.kind == constants::decision::KIND_CONFLICT && current.is_open() {
         resolve_conflict(config, &profile_id, &mut db, &current, choice, now)?;
         let record = db
@@ -326,12 +330,41 @@ pub fn render_list(report: &DecisionListReport) -> String {
             for option in option_lines(&decision.options) {
                 lines.push(format!("    {option}"));
             }
+            if decision.options.is_empty() {
+                for line in no_answer_lines(decision) {
+                    lines.push(format!("    {line}"));
+                }
+            }
         }
     }
     for profile in &report.skipped_profiles {
         lines.push(format!("(profile {profile}: state database unreadable)"));
     }
     lines.join("\n")
+}
+
+/// What the user can do about an open question that offers no answer:
+/// a missing sync root that the mode of the profile makes no folder
+/// for. Vapor waits for it. The question goes by itself when the folder
+/// is back, or when the profile gets another folder or another mode.
+fn no_answer_lines(decision: &DecisionJson) -> Vec<String> {
+    if decision.kind != constants::decision::KIND_ROOT_MISSING {
+        return vec![
+            "No answer to choose: the question closes by itself when what it is about changes."
+                .to_string(),
+        ];
+    }
+    let flag = match decision.evidence["side"].as_str() {
+        Some("local") => "--local",
+        _ => "--cloud",
+    };
+    let profile = &decision.profile_id;
+    vec![
+        "No answer to choose: Vapor waits for the folder.".to_string(),
+        "Put the folder back, and the profile goes on.".to_string(),
+        format!("Or give the profile another folder: vapor profiles set {profile} {flag} <PATH>"),
+        format!("Or another mode: vapor profiles set {profile} --mode two-way"),
+    ]
 }
 
 /// `--choose <key>  <label>`, keys padded to the longest so the labels
@@ -360,9 +393,13 @@ pub fn render_show(decision: &DecisionJson) -> String {
         lines.push(format!("Path: {}", path.display()));
     }
     lines.push(format!("Question: {}", decision.question));
-    lines.push("Options:".to_string());
-    for option in option_lines(&decision.options) {
-        lines.push(format!("  {option}"));
+    if decision.options.is_empty() && decision.choice.is_none() {
+        lines.extend(no_answer_lines(decision));
+    } else {
+        lines.push("Options:".to_string());
+        for option in option_lines(&decision.options) {
+            lines.push(format!("  {option}"));
+        }
     }
     match (&decision.choice, decision.applied_at_ms) {
         (None, _) => lines.push("Status: open".to_string()),
@@ -649,5 +686,43 @@ mod tests {
             skipped_profiles: vec![],
         });
         assert!(answered.contains("answered keep-both, waiting for the daemon"));
+    }
+
+    #[test]
+    fn a_question_with_no_answer_says_what_the_user_can_do() {
+        let decision = |side: &str| DecisionJson {
+            profile_id: "work".into(),
+            id: 3,
+            kind: constants::decision::KIND_ROOT_MISSING.into(),
+            scope: "profile".into(),
+            path: None,
+            question: "The root is missing.".into(),
+            options: vec![],
+            evidence: serde_json::json!({ "side": side }),
+            created_at_ms: 1,
+            resolved_at_ms: None,
+            choice: None,
+            applied_at_ms: None,
+        };
+        for (side, flag) in [("cloud", "--cloud"), ("local", "--local")] {
+            let listed = render_list(&DecisionListReport {
+                decisions: vec![decision(side)],
+                skipped_profiles: vec![],
+            });
+            let shown = render_show(&decision(side));
+            for text in [&listed, &shown] {
+                assert!(text.contains("Vapor waits for the folder"), "{text}");
+                assert!(
+                    text.contains(&format!("vapor profiles set work {flag} <PATH>")),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("vapor profiles set work --mode two-way"),
+                    "{text}"
+                );
+                assert!(!text.contains("--choose"), "{text}");
+            }
+            assert!(!shown.contains("Options:"), "{shown}");
+        }
     }
 }

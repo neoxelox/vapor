@@ -189,8 +189,9 @@ pub struct AdoptedCloudRoot {
     /// another path, or another provider. The user set it. A root that
     /// is missing there is not the adopted root gone away.
     pub elsewhere: bool,
-    /// The profile found no folder at that place a short time ago and
-    /// recorded that it makes one.
+    /// The profile recorded a short time ago that it makes a folder at
+    /// that place: a place that the user set and that held none, or the
+    /// answer `recreate`.
     pub creation_recorded: bool,
 }
 
@@ -212,12 +213,11 @@ pub fn adopted_cloud_root(
         now.duration_since(written)
             .is_ok_and(|age| age.as_secs() <= constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS)
     };
-    let creation_recorded = elsewhere
-        && state_db
-            .state(constants::state::CLOUD_ROOT_PENDING_KEY)?
-            .is_some_and(|entry| {
-                is_cloud_place(&entry.value, provider, cloud_root) && recent(entry.updated_at)
-            });
+    let creation_recorded = state_db
+        .state(constants::state::CLOUD_ROOT_PENDING_KEY)?
+        .is_some_and(|entry| {
+            is_cloud_place(&entry.value, provider, cloud_root) && recent(entry.updated_at)
+        });
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
@@ -226,7 +226,8 @@ pub fn adopted_cloud_root(
 }
 
 /// Records that the profile makes the folder at this place, before it
-/// is made. A daemon that stops after the folder is there and before
+/// is made: at a place that the user set, or for the answer
+/// `recreate`. A daemon that stops after the folder is there and before
 /// its adoption is recorded finds a folder with an identity that it
 /// does not know. With this record, the next start takes that folder
 /// as its own and does not ask about it.
@@ -260,7 +261,10 @@ pub fn forget_cloud_creation(state_db: &mut DurableStateDb) -> Result<(), StateD
 /// scan merges the two sides. The rows describe the objects of the
 /// folder before, and read against this one each of them is a file
 /// that the cloud deleted. With no row, nothing is deleted on either
-/// side. Returns whether the profile had another folder before.
+/// side. A folder of another provider ends the acknowledgement of a
+/// one-way mode in the same write: the acknowledgement names the two
+/// paths and not the provider, and another provider is another pair of
+/// roots. Returns whether the profile had another folder before.
 pub fn adopt_cloud(
     state_db: &mut DurableStateDb,
     provider: &str,
@@ -270,6 +274,14 @@ pub fn adopt_cloud(
 ) -> Result<bool, StateDbError> {
     state_db.in_one_write(|state_db| {
         let another_folder = recorded_identity(state_db, RootSide::Cloud)?.is_some();
+        let another_provider = recorded_place(state_db, RootSide::Cloud)?.is_some_and(|place| {
+            place
+                .split_once('\n')
+                .is_some_and(|(recorded, _)| recorded != provider)
+        });
+        if another_provider {
+            crate::one_way::end_acknowledgement(state_db, now)?;
+        }
         if another_folder {
             let rows = state_db.forget_the_sync_index()?;
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
@@ -315,120 +327,414 @@ pub fn note_cloud_place(
     Ok(())
 }
 
-/// Checks the local root and adopts it when the profile has no
-/// recorded identity yet (creating the directory then, and only then).
+/// What a worker read of the marker of the local root: the identity in
+/// it, and the size and the modification time of the file at that
+/// read. The tick compares them with what the file has now, so the
+/// tick thread never reads the marker itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerSeen {
+    pub root_id: String,
+    pub size: u64,
+    pub modified_ns: u128,
+}
+
+impl MarkerSeen {
+    /// The reading as the state database keeps it.
+    fn stamp(&self) -> String {
+        format!("{} {}", self.size, self.modified_ns)
+    }
+}
+
+/// The size and the modification time of a file, as the state database
+/// keeps them. `None` for a file with no modification time.
+fn file_stamp(metadata: &std::fs::Metadata) -> Option<(u64, u128)> {
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((metadata.len(), modified))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The reads and writes of a marker's content on this thread: a test
+    /// that ticks asserts that its own thread made none.
+    pub(crate) static MARKER_CONTENT_IO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs once right after a worker adopts a marker, before it reads
+    /// the marker back: another writer at that moment.
+    static AFTER_ADOPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Every read and write of the content of a local marker goes through
+/// here, and runs on a worker.
+fn marker_content_io<T>(io: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    MARKER_CONTENT_IO.with(|count| count.set(count.get() + 1));
+    io()
+}
+
+/// The marker of `root` with the stamp of its file, `Ok(None)` for no
+/// marker (or a file of that name that is no marker). A file that
+/// changes while it is read gives no reading: what was read may not be
+/// what the stamp describes.
+fn read_marker_seen(root: &Path) -> Result<Option<MarkerSeen>, String> {
+    let path = root_marker::marker_path(root);
+    // A permission is what the user can change: the reason says where.
+    let cannot_read = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "cannot read {}: permission denied; {}",
+                root.display(),
+                constants::FOLDER_ACCESS_HINT
+            )
+        } else {
+            format!("cannot read {}: {error}", path.display())
+        }
+    };
+    let stamp = || match std::fs::metadata(&path) {
+        Ok(metadata) => Ok(Some(file_stamp(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(cannot_read(error)),
+    };
+    let before = stamp()?;
+    let marker = marker_content_io(|| root_marker::read_marker(root)).map_err(cannot_read)?;
+    let after = stamp()?;
+    if before != after {
+        return Err(format!("{} changed while it was read", path.display()));
+    }
+    match (marker, after) {
+        (Some(marker), Some(Some((size, modified_ns)))) => Ok(Some(MarkerSeen {
+            root_id: marker.root_id,
+            size,
+            modified_ns,
+        })),
+        (Some(_), Some(None)) => Err(format!("{} has no modification time", path.display())),
+        _ => Ok(None),
+    }
+}
+
+/// What a worker does with the local root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalRootTask {
+    /// Read the marker. With no identity recorded yet, the first
+    /// contact: make the folder when it is missing, and adopt it.
+    Check { first_contact: bool },
+    /// Carry out an answer. `recreate` makes a folder that is missing,
+    /// and adopts it; a folder that is there now was not made by the
+    /// answer, and is only read. `reattach` adopts the folder that is
+    /// there. Either one adopts with the marker that the folder carries
+    /// by then, or a fresh one.
+    Answer { recreate: bool },
+}
+
+/// What a worker found at the local root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalRootLook {
+    Missing,
+    /// The folder is there, with this marker, with none, or with one
+    /// that cannot be read.
+    Present(Result<Option<MarkerSeen>, String>),
+    /// The folder is adopted: the marker that it carries, or `Err` when
+    /// it can hold none (read-only, an exotic filesystem).
+    Adopted(Result<MarkerSeen, String>),
+    /// The folder could not be made.
+    CannotMake(String),
+}
+
+/// Reads, makes, and adopts the local root, on a worker: every read and
+/// write of its marker's content is here. Writes nothing to the state
+/// database; the tick records what this found.
+pub fn look_at_local_root(
+    root: &Path,
+    task: LocalRootTask,
+    device_id: &str,
+    now: SystemTime,
+) -> LocalRootLook {
+    // Through a symbolic link: a root that is a link to a folder is
+    // that folder.
+    let present = || std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
+    let make = || match std::fs::create_dir_all(root) {
+        Ok(()) => {
+            crate::logging::info(
+                "Created missing local root",
+                &[("path", root.display().to_string())],
+            );
+            Ok(())
+        }
+        Err(error) => Err(LocalRootLook::CannotMake(error.to_string())),
+    };
+    // Adopts the folder with the marker that it carries, or a fresh one
+    // that the first of two adopters publishes. Only a marker that
+    // cannot be written leaves the folder with no identity. A read after
+    // it that does not find the same marker (another writer, another
+    // folder at the path) adopts nothing: the tick holds or looks again.
+    let adopt = || -> LocalRootLook {
+        let marker = match marker_content_io(|| root_marker::adopt(root, device_id, now)) {
+            Ok(marker) => marker,
+            Err(error) => return LocalRootLook::Adopted(Err(error.to_string())),
+        };
+        #[cfg(test)]
+        AFTER_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        match read_marker_seen(root) {
+            Ok(Some(seen)) if seen.root_id == marker.root_id => LocalRootLook::Adopted(Ok(seen)),
+            found => LocalRootLook::Present(found),
+        }
+    };
+    match task {
+        LocalRootTask::Check {
+            first_contact: false,
+        } if !present() => LocalRootLook::Missing,
+        LocalRootTask::Check {
+            first_contact: false,
+        } => LocalRootLook::Present(read_marker_seen(root)),
+        LocalRootTask::Check {
+            first_contact: true,
+        } => {
+            if !present()
+                && let Err(cannot) = make()
+            {
+                return cannot;
+            }
+            adopt()
+        }
+        LocalRootTask::Answer { recreate } => {
+            if !present() {
+                if !recreate {
+                    return LocalRootLook::Missing;
+                }
+                if let Err(cannot) = make() {
+                    return cannot;
+                }
+                return adopt();
+            }
+            match read_marker_seen(root) {
+                found if recreate => LocalRootLook::Present(found),
+                Ok(Some(seen)) => LocalRootLook::Adopted(Ok(seen)),
+                Ok(None) => adopt(),
+                // A marker that cannot be read says nothing about which
+                // folder this is: the answer waits.
+                Err(error) => LocalRootLook::Present(Err(error)),
+            }
+        }
+    }
+}
+
+/// The size and the modification time of the marker file of `root`
+/// now, from its metadata: no content is read. `None` with no marker
+/// file.
+pub fn marker_stamp(root: &Path) -> Option<(u64, u128)> {
+    std::fs::metadata(root_marker::marker_path(root))
+        .ok()
+        .and_then(|metadata| file_stamp(&metadata))
+}
+
+/// Records the reading of a marker that carries the adopted identity:
+/// the guards compare the marker file with it.
+fn record_marker_seen(
+    state_db: &mut DurableStateDb,
+    seen: Option<&MarkerSeen>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let key = constants::state::LOCAL_ROOT_MARKER_KEY;
+    match seen {
+        Some(seen) => {
+            let stamp = seen.stamp();
+            if state_db
+                .state(key)?
+                .is_none_or(|entry| entry.value != stamp)
+            {
+                state_db.set_state(key, &stamp, now)?;
+            }
+        }
+        None => {
+            state_db.delete_state(key)?;
+        }
+    }
+    Ok(())
+}
+
+/// The identity of an adopted local root, from what a worker adopted:
+/// the identity of its marker, or none for a folder that can hold no
+/// marker. Such a root is still usable; it just cannot be told apart
+/// from a replacement later.
+fn adopted_identity(root: &Path, adopted: &Result<MarkerSeen, String>) -> String {
+    match adopted {
+        Ok(seen) => seen.root_id.clone(),
+        Err(error) => {
+            crate::logging::warning(
+                "Cannot write the root marker into the local root; replacement detection is off for it",
+                &[
+                    ("path", root.display().to_string()),
+                    ("error", error.clone()),
+                ],
+            );
+            String::new()
+        }
+    }
+}
+
+/// What the tick makes of a worker's look at the local root, against the
+/// identity that the profile recorded. A first adoption is recorded
+/// here, and so is the reading of a marker that carries the adopted
+/// identity.
+pub fn settle_local_look(
+    state_db: &mut DurableStateDb,
+    root: &Path,
+    look: LocalRootLook,
+    now: SystemTime,
+) -> Result<RootStatus, StateDbError> {
+    let recorded = recorded_identity(state_db, RootSide::Local)?;
+    match (recorded, look) {
+        (_, LocalRootLook::CannotMake(error)) => {
+            crate::logging::error(
+                "Failed to create missing local root",
+                &[("path", root.display().to_string()), ("error", error)],
+            );
+            Ok(RootStatus::Missing)
+        }
+        (_, LocalRootLook::Missing) => Ok(RootStatus::Missing),
+        (None, LocalRootLook::Adopted(adopted)) => {
+            let identity = adopted_identity(root, &adopted);
+            state_db.in_one_write(|state_db| {
+                record_identity(state_db, RootSide::Local, &identity, now)?;
+                record_marker_seen(state_db, adopted.as_ref().ok(), now)
+            })?;
+            if !identity.is_empty() {
+                crate::logging::info(
+                    "Adopted the local root",
+                    &[("path", root.display().to_string()), ("root_id", identity)],
+                );
+            }
+            Ok(RootStatus::Ready)
+        }
+        // Adopted with no identity (the folder could hold no marker):
+        // there is nothing to compare, and the folder is there.
+        (Some(expected), LocalRootLook::Present(_)) if expected.is_empty() => Ok(RootStatus::Ready),
+        // A marker that cannot be read (a privacy permission the user
+        // refused, an I/O error) says nothing about which folder this
+        // is. It is not a replacement.
+        (Some(_), LocalRootLook::Present(Err(error))) => Ok(RootStatus::Unreachable(error)),
+        (Some(expected), LocalRootLook::Present(Ok(Some(seen)))) if seen.root_id == expected => {
+            record_marker_seen(state_db, Some(&seen), now)?;
+            Ok(RootStatus::Ready)
+        }
+        (Some(expected), LocalRootLook::Present(Ok(found))) => Ok(RootStatus::Replaced {
+            expected,
+            found: found.map(|seen| seen.root_id),
+        }),
+        // The identity changed while the worker looked (an answer): the
+        // next check reads the root again.
+        (None, LocalRootLook::Present(_)) | (Some(_), LocalRootLook::Adopted(_)) => {
+            Ok(RootStatus::Unreachable(
+                "the identity of the local root changed while it was read".to_string(),
+            ))
+        }
+    }
+}
+
+/// The local root at the start of a profile of the daemon, as far as the
+/// tick can tell without reading a file. `Ready`: the marker file still
+/// has the size and the modification time that a worker read it with.
+/// The reading is in the state database, so it outlives a restart.
+/// `Missing`: the adopted folder is not there. `None`: a worker reads
+/// the root first. A first contact makes the folder here, so that a
+/// watcher can start on it, and the worker adopts it.
+pub fn local_root_at_start(
+    state_db: &DurableStateDb,
+    root: &Path,
+) -> Result<Option<RootStatus>, StateDbError> {
+    let present = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
+    match recorded_identity(state_db, RootSide::Local)? {
+        None => {
+            if !present {
+                if let Err(error) = std::fs::create_dir_all(root) {
+                    crate::logging::error(
+                        "Failed to create missing local root",
+                        &[
+                            ("path", root.display().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                    return Ok(Some(RootStatus::Missing));
+                }
+                crate::logging::info(
+                    "Created missing local root",
+                    &[("path", root.display().to_string())],
+                );
+            }
+            Ok(None)
+        }
+        Some(_) if !present => Ok(Some(RootStatus::Missing)),
+        Some(_) if local_root_is_adopted(state_db, root) => Ok(Some(RootStatus::Ready)),
+        Some(_) => Ok(None),
+    }
+}
+
+/// Whether two spellings of a local root name one folder, also when
+/// the folder is missing: `/tmp/sync` and `/private/tmp/sync` on macOS,
+/// or a parent reached through a link. The parents are resolved and
+/// the names compared.
+pub fn same_local_folder(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    let resolved = |path: &Path| -> Option<std::path::PathBuf> {
+        let parent = vapor_shared::paths::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    };
+    resolved(left).is_some_and(|left| Some(left) == resolved(right))
+}
+
+/// Checks the local root and adopts it when the profile has no recorded
+/// identity yet (creating the directory then, and only then), on the
+/// thread that calls it: a runtime that is built on its own, before it
+/// ticks. A profile of the daemon has a worker look at its root.
 pub fn check_local_root(
     state_db: &mut DurableStateDb,
     root: &Path,
     device_id: &str,
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
-    let recorded = recorded_identity(state_db, RootSide::Local)?;
-    // Through a symbolic link: a root that is a link to a folder is
-    // that folder.
-    let present = std::fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
-    match (recorded, present) {
-        (None, false) => {
-            if let Err(error) = std::fs::create_dir_all(root) {
-                crate::logging::error(
-                    "Failed to create missing local root",
-                    &[
-                        ("path", root.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
-                return Ok(RootStatus::Missing);
-            }
-            crate::logging::info(
-                "Created missing local root",
-                &[("path", root.display().to_string())],
-            );
-            adopt_local(state_db, root, device_id, now)
-        }
-        (None, true) => adopt_local(state_db, root, device_id, now),
-        (Some(_), false) => Ok(RootStatus::Missing),
-        // Adopted with no identity (the folder could hold no marker):
-        // there is nothing to compare, and the folder is there.
-        (Some(expected), true) if expected.is_empty() => Ok(RootStatus::Ready),
-        (Some(expected), true) => {
-            // A marker that cannot be read (a privacy permission the
-            // user refused, an I/O error) says nothing about which
-            // folder this is. It is not a replacement.
-            let found = match root_marker::read_marker(root) {
-                Ok(marker) => marker.map(|marker| marker.root_id),
-                Err(error) => {
-                    return Ok(RootStatus::Unreachable(format!(
-                        "cannot read {}: {error}",
-                        root.display()
-                    )));
-                }
-            };
-            if found.as_deref() == Some(expected.as_str()) {
-                Ok(RootStatus::Ready)
-            } else {
-                Ok(RootStatus::Replaced { expected, found })
-            }
-        }
-    }
+    let first_contact = recorded_identity(state_db, RootSide::Local)?.is_none();
+    let look = look_at_local_root(root, LocalRootTask::Check { first_contact }, device_id, now);
+    settle_local_look(state_db, root, look, now)
 }
 
-/// Whether the folder at `root` is the one this profile adopted, read
-/// now. The daemon asks right before it acts on what it found there. A
-/// file is "gone" from a root that was swapped (a volume unmounted, a
-/// folder put in its place), and the user deleted nothing: the
-/// periodic check has not seen the swap yet. A profile that has adopted
-/// no root, or adopted one that could hold no marker, has nothing to
-/// compare, and a marker that cannot be read vouches for nothing.
+/// Whether the folder at `root` is the one this profile adopted, as far
+/// as the tick can tell without reading a file. The daemon asks right
+/// before it acts on what it found there. A file is "gone" from a root
+/// that was swapped (a volume unmounted, a folder put in its place),
+/// and the user deleted nothing: the periodic check has not seen the
+/// swap yet. A worker read the marker and the state database holds the
+/// size and the modification time of its file at that read: a marker
+/// file that still has both carries what the worker read. The reading
+/// is kept in the state database, so a reading from a run before this
+/// one counts the same way while the file is unchanged. Any other
+/// answer (no reading yet, no file, another size or time) vouches for
+/// nothing, and the caller holds and asks for a new read. A profile that
+/// has adopted no root, or adopted one that could hold no marker, has
+/// nothing to compare.
 pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
     match recorded_identity(state_db, RootSide::Local) {
         Ok(None) => true,
         Ok(Some(expected)) if expected.is_empty() => true,
-        Ok(Some(expected)) => root_marker::read_marker(root)
-            .ok()
-            .flatten()
-            .is_some_and(|marker| marker.root_id == expected),
+        Ok(Some(_)) => {
+            let Ok(Some(reading)) = state_db.state(constants::state::LOCAL_ROOT_MARKER_KEY) else {
+                return false;
+            };
+            marker_stamp(root)
+                .is_some_and(|(size, modified_ns)| reading.value == format!("{size} {modified_ns}"))
+        }
         Err(_) => false,
     }
 }
 
-fn adopt_local(
-    state_db: &mut DurableStateDb,
-    root: &Path,
-    device_id: &str,
-    now: SystemTime,
-) -> Result<RootStatus, StateDbError> {
-    match root_marker::adopt(root, device_id, now) {
-        Ok(marker) => {
-            record_identity(state_db, RootSide::Local, &marker.root_id, now)?;
-            crate::logging::info(
-                "Adopted the local root",
-                &[
-                    ("path", root.display().to_string()),
-                    ("root_id", marker.root_id),
-                ],
-            );
-            Ok(RootStatus::Ready)
-        }
-        Err(error) => {
-            // A root that cannot hold a marker (read-only, an exotic
-            // filesystem) is still usable; it just cannot be told apart
-            // from a replacement later. Recorded as identity-less.
-            crate::logging::warning(
-                "Cannot write the root marker into the local root; replacement detection is off for it",
-                &[
-                    ("path", root.display().to_string()),
-                    ("error", error.to_string()),
-                ],
-            );
-            record_identity(state_db, RootSide::Local, "", now)?;
-            Ok(RootStatus::Ready)
-        }
-    }
-}
-
 /// Re-adopts the local root after a `reattach` or a `recreate` answer:
-/// the current folder becomes the profile's root, whatever marker it
-/// carried.
+/// the folder that a worker adopted ([`LocalRootTask::Answer`]) becomes
+/// the profile's root, whatever marker it carried.
 ///
 /// The sync index goes in the same write. It describes the folder that
 /// the profile had, and read against this one each row is a file that
@@ -439,30 +745,16 @@ fn adopt_local(
 pub fn reattach_local(
     state_db: &mut DurableStateDb,
     root: &Path,
-    device_id: &str,
+    adopted: &Result<MarkerSeen, String>,
     now: SystemTime,
 ) -> Result<bool, StateDbError> {
-    let identity = match root_marker::read_marker(root).ok().flatten() {
-        Some(marker) => marker.root_id,
-        None => match root_marker::write_marker(root, device_id, now) {
-            Ok(marker) => marker.root_id,
-            Err(error) => {
-                crate::logging::warning(
-                    "Cannot write the root marker into the reattached local root",
-                    &[
-                        ("path", root.display().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
-                String::new()
-            }
-        },
-    };
+    let identity = adopted_identity(root, adopted);
     // A folder whose path cannot be resolved has no place to compare:
     // it keeps the queue, as a folder at the adopted path does.
     let resolved = vapor_shared::paths::canonicalize(root).ok();
     state_db.in_one_write(|state_db| {
         record_identity(state_db, RootSide::Local, &identity, now)?;
+        record_marker_seen(state_db, adopted.as_ref().ok(), now)?;
         let moved = match &resolved {
             Some(resolved) => settle_local_path(state_db, resolved, now)?,
             None => false,
@@ -482,24 +774,31 @@ pub fn reattach_local(
 }
 
 /// The writes that every answer about a root makes next to its new
-/// identity: the flag for a merge with no deletion, and the end of the
-/// deletions that the queue holds. A root that goes away looks like
-/// deletions to a watcher, and those describe the outage, not the
-/// user. Part of the one write of the answer, so no start finds the
-/// new identity without them.
+/// identity: the flag for a merge with no deletion, the end of the
+/// deletions that the queue holds, the end of the questions about the
+/// paths of the folder before, and the end of the acknowledgement of a
+/// one-way mode. A root that goes away looks like deletions to a
+/// watcher, and those describe the outage, not the user. A question
+/// about a path names a file of the folder before, and an answer to it
+/// would act on the new one. A mirror ignores the merge, so it asks
+/// again before it runs over the new folder. Part of the one write of
+/// the answer, so no start finds the new identity without them. Returns
+/// how many questions went.
 pub fn merge_after_an_answer(
     state_db: &mut DurableStateDb,
     now: SystemTime,
-) -> Result<(), StateDbError> {
+) -> Result<usize, StateDbError> {
     use crate::event_intents::PendingIntentKind;
     state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
+    let paths = state_db.withdraw_path_questions(now)?;
+    let mirror = crate::one_way::end_acknowledgement(state_db, now)?;
     for kind in [
         PendingIntentKind::Delete,
         PendingIntentKind::ApplyRemoteDelete,
     ] {
         state_db.discard_queued_of_kind(kind)?;
     }
-    Ok(())
+    Ok(paths + mirror)
 }
 
 /// Withdraws every open question about the root of `side`, and says
@@ -559,9 +858,51 @@ pub use vapor_shared::constants::decision::{
     OPTION_REATTACH, OPTION_RECREATE,
 };
 
-/// The question a missing root asks.
-pub fn missing_question(side: RootSide, root: &str) -> String {
-    match side {
+/// Whether the question about a missing root offers to make the folder
+/// again, by side and mode. A folder that is made again is empty. Where
+/// it is the source of truth of a mirror, the mirror then removes every
+/// file on the other side, so the question offers nothing there.
+pub fn offers_recreate(side: RootSide, sync_mode: vapor_shared::SyncMode) -> bool {
+    use vapor_shared::SyncMode::{PullOnly, PushOnly, TwoWay};
+    match (side, sync_mode) {
+        (RootSide::Local, TwoWay) => true,
+        (RootSide::Local, PullOnly) => true,
+        (RootSide::Local, PushOnly) => false,
+        (RootSide::Cloud, TwoWay) => true,
+        (RootSide::Cloud, PullOnly) => false,
+        (RootSide::Cloud, PushOnly) => true,
+    }
+}
+
+/// The question a missing root asks, in words that are true for the
+/// mode of the profile.
+pub fn missing_question(side: RootSide, root: &str, sync_mode: vapor_shared::SyncMode) -> String {
+    if !offers_recreate(side, sync_mode) {
+        let (cause, this, other, put_back) = match side {
+            RootSide::Local => (
+                "a volume unplugged, a folder moved or deleted",
+                "folder on this device",
+                "cloud folder",
+                "Put it back",
+            ),
+            RootSide::Cloud => (
+                "deleted, moved, or on a volume that is not mounted",
+                "cloud folder",
+                "folder on this device",
+                "Restore it",
+            ),
+        };
+        return format!(
+            "The {} root {root} is missing ({cause}). This profile is {}, so the {this} is the \
+             source of truth, and an empty one would empty the {other}. Vapor waits for it and \
+             makes no folder there, so nothing gets deleted anywhere. {put_back} and Vapor \
+             resumes on its own, or give the profile another {} folder or another sync mode.",
+            side.label(),
+            sync_mode.as_config_value(),
+            side.label(),
+        );
+    }
+    let question = match side {
         RootSide::Local => format!(
             "The local root {root} is missing (a volume unplugged, a folder moved or \
              deleted). Vapor is waiting for it and will not create a folder there on its own, \
@@ -574,29 +915,125 @@ pub fn missing_question(side: RootSide, root: &str) -> String {
              gets deleted anywhere. Restore it and Vapor resumes on its own, or re-create it \
              empty and let this device fill it: nothing is deleted on either side."
         ),
+    };
+    match sync_mode {
+        vapor_shared::SyncMode::TwoWay => question,
+        mode => format!(
+            "{question} This profile is {}, so Vapor asks you to confirm {} for the new \
+             folder before it fills it.",
+            mode.as_config_value(),
+            mode.as_config_value()
+        ),
     }
 }
 
+/// What the question about a missing root offers ([`offers_recreate`]).
+/// Where it offers nothing, the profile waits for the folder, and the
+/// user can put it back or change the path or the mode.
+pub fn missing_options(
+    side: RootSide,
+    sync_mode: vapor_shared::SyncMode,
+) -> Vec<crate::state_db::DecisionOption> {
+    if !offers_recreate(side, sync_mode) {
+        return Vec::new();
+    }
+    vec![crate::state_db::DecisionOption {
+        key: OPTION_RECREATE.to_string(),
+        label: format!(
+            "Re-create the folder empty and let the {} fill it",
+            match side {
+                RootSide::Local => "cloud",
+                RootSide::Cloud => "device",
+            }
+        ),
+    }]
+}
+
+/// Refuses a `recreate` answer where the mode offers none
+/// ([`offers_recreate`]): such an answer reaches the daemon only from a
+/// question that offered it before (another mode, an older build). The
+/// question opens again, in the words and with the options of the mode,
+/// and nothing else changes. Returns why, for the log and the timeline.
+pub fn refuse_recreate(
+    state_db: &mut DurableStateDb,
+    decision: &crate::state_db::DecisionRecord,
+    side: RootSide,
+    root: &str,
+    sync_mode: vapor_shared::SyncMode,
+) -> Result<String, StateDbError> {
+    let question = missing_question(side, root, sync_mode);
+    let options = missing_options(side, sync_mode);
+    state_db.in_one_write(|state_db| {
+        state_db.reopen_decision(decision.id)?;
+        state_db.update_open_decision(decision.id, &question, &options, &decision.evidence)
+    })?;
+    let reason = format!(
+        "a {} profile makes no empty {} folder: the mirror would empty the other side",
+        sync_mode.as_config_value(),
+        side.label()
+    );
+    crate::logging::warning(
+        "Refused an answer to make a sync root again; the question is open again",
+        &[
+            ("decision_id", decision.id.to_string()),
+            ("side", side.label().to_string()),
+            ("sync_mode", sync_mode.as_config_value().to_string()),
+            ("reason", reason.clone()),
+        ],
+    );
+    Ok(reason)
+}
+
 /// The question a replaced root asks.
-pub fn question(side: RootSide, root: &str, found: Option<&str>) -> String {
+pub fn question(
+    side: RootSide,
+    root: &str,
+    found: Option<&str>,
+    sync_mode: vapor_shared::SyncMode,
+) -> String {
+    use vapor_shared::SyncMode;
     let what = match found {
         Some(_) => "a different sync folder",
         None => "a folder that Vapor never adopted",
     };
-    match side {
-        RootSide::Local => format!(
-            "The local root {root} now holds {what}. Vapor is not syncing it, so \
-             nothing gets deleted anywhere. Put the original folder back and Vapor resumes on \
-             its own, or reattach this folder: its files and the cloud's are merged and nothing \
-             is deleted on either side."
+    let (back, other) = match side {
+        RootSide::Local => ("Put the original folder back", "the cloud's"),
+        RootSide::Cloud => ("Restore the original folder", "this device's"),
+    };
+    let reattach = match sync_mode {
+        SyncMode::TwoWay => format!(
+            "reattach this folder: its files and {other} are merged and nothing is deleted on \
+             either side."
         ),
-        RootSide::Cloud => format!(
-            "The cloud root {root} now holds {what}. Vapor is not syncing it, so \
-             nothing gets deleted anywhere. Restore the original folder and Vapor resumes on \
-             its own, or reattach this folder: its files and this device's are merged and \
-             nothing is deleted on either side."
-        ),
-    }
+        // A mirror is no merge: the reattached folder is a new pair of
+        // roots, and the mode is confirmed again before it runs.
+        mode => {
+            let (copy, source, place) = match mode {
+                SyncMode::PullOnly => (
+                    "the folder on this device",
+                    "the cloud folder",
+                    "on this device",
+                ),
+                _ => (
+                    "the cloud folder",
+                    "the folder on this device",
+                    "in the cloud",
+                ),
+            };
+            format!(
+                "reattach this folder. This profile is {mode}, so Vapor then asks you to \
+                 confirm {mode} again, and nothing is synced before you do. After that it \
+                 makes {copy} an exact copy of {source}: it overwrites each file that differs \
+                 {place}, and it removes each file that is only {place}.",
+                mode = mode.as_config_value()
+            )
+        }
+    };
+    format!(
+        "The {} root {root} now holds {what}. Vapor is not syncing it, so nothing gets \
+         deleted anywhere. {back} and Vapor resumes on its own, or {reattach}",
+        side.label()
+    )
 }
 
 #[cfg(test)]
@@ -610,6 +1047,101 @@ mod tests {
 
     fn at(seconds: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+    }
+
+    /// A `reattach` answer for the folder at `root`, as a worker carries
+    /// it out and the tick records it.
+    fn reattach_here(
+        state_db: &mut DurableStateDb,
+        root: &Path,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        match look_at_local_root(root, LocalRootTask::Answer { recreate: false }, "dev", now) {
+            LocalRootLook::Adopted(adopted) => reattach_local(state_db, root, &adopted, now),
+            look => panic!("nothing to reattach: {look:?}"),
+        }
+    }
+
+    #[test]
+    fn a_marker_that_another_writer_replaces_at_once_is_never_adopted_as_no_identity() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("Shared");
+        let another_writer = |root: &Path| {
+            let root = root.to_path_buf();
+            AFTER_ADOPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    root_marker::write_marker(&root, "other", at(3)).expect("the other writer");
+                }))
+            });
+        };
+
+        // A first contact: nothing is adopted this time, and the next look
+        // adopts the marker that is there.
+        let mut state_db = db(&temp);
+        another_writer(&root);
+        let look = look_at_local_root(
+            &root,
+            LocalRootTask::Check {
+                first_contact: true,
+            },
+            "dev",
+            at(2),
+        );
+        assert!(
+            matches!(look, LocalRootLook::Present(Ok(Some(_)))),
+            "{look:?}"
+        );
+        assert!(matches!(
+            settle_local_look(&mut state_db, &root, look, at(2)).expect("settle"),
+            RootStatus::Unreachable(_)
+        ));
+        assert_eq!(
+            recorded_identity(&state_db, RootSide::Local).expect("read"),
+            None
+        );
+        let there = root_marker::read_marker(&root)
+            .expect("read")
+            .expect("marker")
+            .root_id;
+        let look = look_at_local_root(
+            &root,
+            LocalRootTask::Check {
+                first_contact: true,
+            },
+            "dev",
+            at(4),
+        );
+        assert_eq!(
+            settle_local_look(&mut state_db, &root, look, at(4)).expect("settle"),
+            RootStatus::Ready
+        );
+        assert_eq!(
+            recorded_identity(&state_db, RootSide::Local)
+                .expect("read")
+                .as_deref(),
+            Some(there.as_str())
+        );
+
+        // A `recreate`: the answer adopts nothing, and the identity that
+        // the profile had stays, so the check of the root stays on.
+        std::fs::remove_dir_all(&root).expect("gone");
+        another_writer(&root);
+        let look = look_at_local_root(
+            &root,
+            LocalRootTask::Answer { recreate: true },
+            "dev",
+            at(5),
+        );
+        assert!(
+            matches!(look, LocalRootLook::Present(Ok(Some(_)))),
+            "{look:?}"
+        );
+        assert_eq!(
+            recorded_identity(&state_db, RootSide::Local)
+                .expect("read")
+                .as_deref(),
+            Some(there.as_str())
+        );
     }
 
     #[test]
@@ -737,7 +1269,7 @@ mod tests {
         );
 
         // Reattaching adopts what is there now.
-        reattach_local(&mut state_db, &root, "dev", at(4)).expect("reattach");
+        reattach_here(&mut state_db, &root, at(4)).expect("reattach");
         assert_eq!(
             check_local_root(&mut state_db, &root, "dev", at(5)).expect("check"),
             RootStatus::Ready
@@ -882,7 +1414,7 @@ mod tests {
         // the folder before held, so it goes.
         std::fs::remove_dir_all(&root).expect("remove");
         std::fs::create_dir_all(&root).expect("another folder");
-        assert!(!reattach_local(&mut state_db, &root, "dev", at(2)).expect("reattach"));
+        assert!(!reattach_here(&mut state_db, &root, at(2)).expect("reattach"));
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 1);
 
@@ -890,7 +1422,7 @@ mod tests {
         seed_index_and_queue(&mut state_db, &resolved.join("b.txt"));
         let elsewhere = temp.path().join("Elsewhere");
         std::fs::create_dir_all(&elsewhere).expect("elsewhere");
-        assert!(reattach_local(&mut state_db, &elsewhere, "dev", at(3)).expect("reattach"));
+        assert!(reattach_here(&mut state_db, &elsewhere, at(3)).expect("reattach"));
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 0);
         assert_eq!(

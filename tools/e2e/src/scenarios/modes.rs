@@ -1219,9 +1219,16 @@ fn profiles_set_changes_one_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The open questions of the primary profile.
-fn open_decisions(cli: &crate::cli::Cli) -> Result<Vec<serde_json::Value>, Failure> {
+/// The open questions of the primary profile. A state database that the
+/// command could not read is an error: its questions are unknown, not
+/// gone.
+pub(crate) fn open_decisions(cli: &crate::cli::Cli) -> Result<Vec<serde_json::Value>, Failure> {
     let report = cli.json(&["decisions", "list", "--json"])?;
+    let skipped = &report["skippedProfiles"];
+    ensure!(
+        skipped.as_array().is_some_and(Vec::is_empty),
+        "vapor decisions could not read the profiles {skipped}"
+    );
     Ok(report["decisions"]
         .as_array()
         .into_iter()
@@ -1367,15 +1374,19 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     // What the state database holds for the folder that the profile
     // has now: the names of its index rows and of its queued intents.
     let database = ctx.db();
+    // The state database spells a path with the separator of the
+    // system.
+    let separator = std::path::MAIN_SEPARATOR;
     let rows_named = |table: &str, name: &str| {
         database.scalar_i64(&format!(
-            "SELECT COUNT(*) FROM {table} WHERE path_text LIKE '%/{name}';"
+            "SELECT COUNT(*) FROM {table} WHERE path_text LIKE '%{separator}{name}';"
         ))
     };
     // A change that the profile has not sent when its folder changes:
     // a paused daemon records it in the queue and sends nothing.
     let queue_a_change = |ctx: &Ctx, name: &str| -> Result<(), Failure> {
         cli.pause()?;
+        cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
         write_file(&home.local.join(name), "not sent yet\n")?;
         ctx.wait_until(CONVERGE_TIMEOUT, "the change to be in the queue", || {
             rows_named("queue_intents", name).is_some_and(|rows| rows > 0)
@@ -1388,7 +1399,7 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         .replace('\'', "''");
     let rows_of_the_first_folder = |table: &str| {
         database.scalar_i64(&format!(
-            "SELECT COUNT(*) FROM {table} WHERE instr(path_text, '{first_folder}/') > 0;"
+            "SELECT COUNT(*) FROM {table} WHERE instr(path_text, '{first_folder}{separator}') > 0;"
         ))
     };
     let moved = ctx.sandbox.root.join("moved-local");
@@ -1414,18 +1425,22 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     // queued again gets a new id, and a row that is written again gets
     // a new time, so both tell "kept" from "dropped and built again".
     let the_intent = database
-        .scalar_i64("SELECT id FROM queue_intents WHERE path_text LIKE '%/first-change.txt';")
+        .scalar_i64(&format!(
+            "SELECT id FROM queue_intents WHERE path_text LIKE '%{separator}first-change.txt';"
+        ))
         .ok_or_else(|| Failure::new("the queued change has no row"))?;
     let the_row_time = database
-        .scalar_i64("SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';")
+        .scalar_i64(&format!(
+            "SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%{separator}kept.txt';"
+        ))
         .ok_or_else(|| Failure::new("the synced file has no index row"))?;
     let kept_as_they_were = || {
         database.scalar_i64(&format!(
             "SELECT COUNT(*) FROM queue_intents WHERE id = {the_intent};"
         )) == Some(1)
-            && database.scalar_i64(
-                "SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%/kept.txt';",
-            ) == Some(the_row_time)
+            && database.scalar_i64(&format!(
+                "SELECT updated_at_ms FROM sync_index WHERE path_text LIKE '%{separator}kept.txt';"
+            )) == Some(the_row_time)
     };
     set_local(&moved)?;
     let question =
@@ -1447,6 +1462,7 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     // profile sends what is in it: the question goes, and the intent
     // and the index row are the ones from before.
     cli.pause()?;
+    cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
     set_local(&home.local)?;
     ctx.wait_until(CONVERGE_TIMEOUT, "the question to be withdrawn", || {
         open_decisions(&cli).is_ok_and(|open| open.is_empty())
@@ -1481,14 +1497,14 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
             "{table} holds {rows:?} rows of the first folder before the answer"
         );
     }
-    cli.resume()?;
+    // The daemon stays paused while it applies the answer, so nothing
+    // of the queue runs before it is counted.
     let id = question["id"].as_i64().unwrap_or_default().to_string();
     cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
-    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&home.cloud.join("other.txt"), CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&moved.join("kept.txt"), CONVERGE_TIMEOUT)?;
-    ctx.wait_exists(&moved.join("first-change.txt"), CONVERGE_TIMEOUT)?;
-    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the answer to be applied", || {
+        cli.json(&["decisions", "show", &id, "--json"])
+            .is_ok_and(|decision| !decision["appliedAtMs"].is_null())
+    })?;
     for table in ["sync_index", "queue_intents"] {
         let left = rows_of_the_first_folder(table);
         ensure!(
@@ -1496,6 +1512,19 @@ fn changed_local_folder(ctx: &mut Ctx) -> Result<(), Failure> {
             "{table} still holds {left:?} rows of the folder before"
         );
     }
+    cli.resume()?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("other.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&moved.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&moved.join("first-change.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    // An intent of the folder before that the answer kept would fail for
+    // good when it ran.
+    let failed = rows_of_the_first_folder("failed_intents");
+    ensure!(
+        failed == Some(0),
+        "failed_intents holds {failed:?} rows of the folder before"
+    );
     ensure!(
         !home.cloud.join("second-change.txt").exists(),
         "an intent of the folder before was run after the answer"

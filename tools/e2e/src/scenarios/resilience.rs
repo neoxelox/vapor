@@ -151,6 +151,38 @@ pub fn scenarios() -> Vec<Scenario> {
             run: scan_after_a_new_cloud_root,
         },
         Scenario {
+            id: "S119",
+            name: "pull-only-cloud-root-missing-waits",
+            proves: "in pull-only, a cloud folder that goes missing holds the profile behind a root-missing question with no answer to choose: vapor decisions says that Vapor waits and how to change the path or the mode, a recreate answer is refused and makes no folder, the device keeps every file, and the folder that is put back lifts the hold and the question",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: pull_only_cloud_root_missing_waits,
+        },
+        Scenario {
+            id: "S120",
+            name: "replaced-cloud-root-set-back",
+            proves: "another folder at the path of the cloud root holds the profile behind a root-replaced question and deletes nothing; when the adopted folder is put back the hold lifts with no answer, the question goes, and the profile syncs again",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: replaced_cloud_root_set_back,
+        },
+        Scenario {
+            id: "S121",
+            name: "push-only-local-root-missing-waits",
+            proves: "in push-only, a device folder that goes missing holds the profile behind a root-missing question with no answer to choose: a recreate answer is refused and makes no folder, the cloud folder keeps every file, and the folder that is put back lifts the hold and the question",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: push_only_local_root_missing_waits,
+        },
+        Scenario {
+            id: "S131",
+            name: "one-way-reattach-asks-again",
+            proves: "in pull-only, reattach of an empty folder at the path of the cloud root holds the profile behind the one-way question, also after a restart, and removes nothing on this device; the mirror runs over the new folder only after the user confirms pull-only again",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: one_way_reattach_asks_again,
+        },
+        Scenario {
             id: "S35",
             name: "vapord-binary",
             proves: "the shipped vapord binary starts, syncs, and shuts down cleanly like vapor run",
@@ -931,6 +963,81 @@ fn local_root_replaced(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+fn one_way_reattach_asks_again(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.local)?;
+    write_file(&home.cloud.join("kept.txt"), "kept\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    let first = ctx.start_daemon_confirming_one_way()?;
+    ctx.wait_exists(&home.local.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // An empty folder takes the place of the cloud folder, the source
+    // of truth of pull-only.
+    let parked = ctx.sandbox.root.join("parked-cloud");
+    fs::rename(&home.cloud, &parked)?;
+    fs::create_dir_all(&home.cloud)?;
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-replaced", Duration::from_secs(60))?;
+    let question = decision["question"].as_str().unwrap_or_default();
+    ensure!(
+        question.contains("confirm pull-only again"),
+        "the question must say that pull-only is confirmed again: {question}"
+    );
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
+
+    // The answer adopts another folder: the mirror asks again, and the
+    // device keeps its files until the user confirms, across a restart.
+    let held = |ctx: &Ctx| {
+        let cli = ctx.cli();
+        ctx.wait_until(
+            CONVERGE_TIMEOUT,
+            "status to say that pull-only needs its confirmation again",
+            || {
+                cli.status().is_some_and(|status| {
+                    status.run.state == "error"
+                        && status
+                            .run
+                            .reason
+                            .contains("pull-only needs your confirmation")
+                })
+            },
+        )?;
+        // Long enough for a scan and a mirror removal, if anything let
+        // them run.
+        std::thread::sleep(Duration::from_secs(6));
+        ensure!(
+            home.local.join("kept.txt").is_file(),
+            "a reattach emptied this device with no confirmation"
+        );
+        let trash = cli.json(&["trash", "list", "--json"])?;
+        ensure!(
+            trash["entries"].as_array().is_some_and(Vec::is_empty),
+            "a reattach put files in the trash with no confirmation: {trash}"
+        );
+        Ok::<(), Failure>(())
+    };
+    held(ctx)?;
+    ctx.stop_daemon(first)?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+    held(ctx)?;
+
+    // The user confirms: the device becomes a copy of the new folder.
+    ctx.confirm_one_way(&home)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.local.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        parked.join("kept.txt").is_file(),
+        "the parked cloud folder is untouched"
+    );
+    ctx.allow_warning("Sync root replaced");
+    Ok(())
+}
+
 fn swapped_cloud_root_removes_nothing(ctx: &mut Ctx) -> Result<(), Failure> {
     let home = ctx.primary.clone();
     start_primary(ctx)?;
@@ -1043,10 +1150,10 @@ fn local_root_missing_at_start(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.converge_from(&mark, 1, Duration::from_secs(60))?;
     ctx.wait_exists(&home.cloud.join("after.txt"), Duration::from_secs(60))?;
     ctx.settle(CONVERGE_TIMEOUT)?;
-    let open = cli.json(&["decisions", "list", "--json"])?;
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
     ensure!(
-        open["decisions"].as_array().is_some_and(Vec::is_empty),
-        "the question is withdrawn once the root is back: {open}"
+        open.is_empty(),
+        "the question is withdrawn once the root is back: {open:?}"
     );
     ctx.allow_warning("Local root is missing");
     Ok(())
@@ -1127,6 +1234,7 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
     // A paused daemon applies the answer and starts no transfer. The
     // folder is there before the volume fills up.
     cli.pause()?;
+    cli.wait_run_state("paused", CONVERGE_TIMEOUT)?;
     let id = decision["id"].as_i64().unwrap_or_default().to_string();
     cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
     ctx.wait_exists(&home.cloud.join(".vapor-root"), CONVERGE_TIMEOUT)?;
@@ -1176,12 +1284,24 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
     for _ in 0..2 {
         // The hold starts when the scan has ended: the scan is what
         // queues a deletion, and the window is for what follows it.
-        let queued_before = database.enqueue_high_water();
+        // A read that finds the database busy gives no value, and no
+        // value is no baseline.
+        let mut queued_before = None;
+        ctx.wait_until(CONVERGE_TIMEOUT, "a read of the queue", || {
+            queued_before = database.enqueue_high_water();
+            queued_before.is_some()
+        })?;
+        let queued_before = queued_before.unwrap_or_default();
         cli.reconcile()?;
         ctx.wait_until(
             CONVERGE_TIMEOUT,
             "the scan that was asked for to end",
-            || database.enqueue_high_water() > queued_before && scans_in_the_queue() == Some(0),
+            || {
+                database
+                    .enqueue_high_water()
+                    .is_some_and(|queued| queued > queued_before)
+                    && scans_in_the_queue() == Some(0)
+            },
         )?;
         wait::hold_for(
             Duration::from_secs(15),
@@ -1210,6 +1330,186 @@ fn scan_after_a_new_cloud_root(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+/// The root-missing question of a mode that makes no empty folder on
+/// `side`: it offers no answer, `vapor decisions` says what the user can
+/// do, and an answer is refused with the same words. Returns its id.
+fn question_with_no_answer(ctx: &Ctx, side: &str) -> Result<String, Failure> {
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == side,
+        "wrong side: {decision}"
+    );
+    ensure!(
+        decision["options"].as_array().is_some_and(Vec::is_empty),
+        "the question offers an answer: {decision}"
+    );
+    let listed = cli.ok(&["decisions", "list"])?;
+    let flag = if side == "local" {
+        "--local"
+    } else {
+        "--cloud"
+    };
+    ensure!(
+        listed.contains("Vapor waits for the folder")
+            && listed.contains(&format!("vapor profiles set default {flag} <PATH>"))
+            && listed.contains("--mode two-way")
+            && !listed.contains("--choose"),
+        "vapor decisions list does not say what to do: {listed}"
+    );
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    let answer = cli.run(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    ensure!(
+        !answer.success() && answer.combined().contains("Vapor waits for the folder"),
+        "recreate was not refused with what to do: {}",
+        answer.combined()
+    );
+    let shown = cli.json(&["decisions", "show", &id, "--json"])?;
+    ensure!(
+        shown["choice"].is_null(),
+        "the refused answer changed the question: {shown}"
+    );
+    Ok(id)
+}
+
+fn pull_only_cloud_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    write_file(&home.cloud.join("kept.txt"), "kept\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    ctx.wait_exists(&home.local.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The cloud folder goes away (moved, deleted, a volume unplugged).
+    let parked = ctx.sandbox.root.join("parked-cloud");
+    fs::rename(&home.cloud, &parked)?;
+    question_with_no_answer(ctx, "cloud")?;
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(
+        !home.cloud.exists(),
+        "a pull-only profile made a cloud folder"
+    );
+    ensure!(
+        home.local.join("kept.txt").is_file(),
+        "a file left this device while its source of truth was missing"
+    );
+
+    // The folder is put back: the profile goes on, and the question goes.
+    fs::rename(&parked, &home.cloud)?;
+    let cli = ctx.cli();
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "the question stays once the folder is back: {open:?}"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn replaced_cloud_root_set_back(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let names: Vec<String> = (0..3).map(|index| format!("kept-{index}.txt")).collect();
+    let mark = ctx.mark();
+    for name in &names {
+        write_file(&home.local.join(name), format!("kept: {name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // Another folder takes the place of the cloud root.
+    let parked = ctx.sandbox.root.join("parked-cloud");
+    fs::rename(&home.cloud, &parked)?;
+    fs::create_dir_all(&home.cloud)?;
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-replaced", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    for name in &names {
+        ensure!(
+            home.local.join(name).is_file(),
+            "{name} left this device because its cloud folder was replaced"
+        );
+    }
+
+    // The adopted folder is put back. No answer is needed.
+    fs::remove_dir(&home.cloud)?;
+    fs::rename(&parked, &home.cloud)?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "the question stays once the adopted folder is back: {open:?}"
+    );
+    let mark = ctx.mark();
+    write_file(&home.local.join("after.txt"), "after the folder is back\n")?;
+    ctx.converge_from(&mark, 1, Duration::from_secs(60))?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), Duration::from_secs(60))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    for name in &names {
+        ensure!(
+            home.local.join(name).is_file() && home.cloud.join(name).is_file(),
+            "{name} is gone from one side"
+        );
+    }
+    ctx.allow_warning("Sync root replaced");
+    Ok(())
+}
+
+fn push_only_local_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "push-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder on this device goes away (a volume unplugged).
+    let parked = ctx.sandbox.root.join("parked-local");
+    fs::rename(&home.local, &parked)?;
+    question_with_no_answer(ctx, "local")?;
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(
+        !home.local.exists(),
+        "a push-only profile made a device folder"
+    );
+    ensure!(
+        home.cloud.join("kept.txt").is_file(),
+        "a file left the cloud folder while its source of truth was missing"
+    );
+
+    // The folder is put back: the profile goes on, and the question goes.
+    fs::rename(&parked, &home.local)?;
+    let cli = ctx.cli();
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "the question stays once the folder is back: {open:?}"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("Local root is missing");
+    ctx.allow_warning("local root");
     Ok(())
 }
 
