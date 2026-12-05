@@ -1008,7 +1008,8 @@ say which reading is right. The rules:
   to a conflict name and the cloud side comes down under the original
   name), `prefer-local` (the cloud side is removed, guarded, and the
   local side goes up), and `prefer-cloud` (the local side goes to the
-  trash and the cloud side comes down). Both sides stay untouched while
+  trash and the cloud side comes down; a local folder moves on a
+  worker, and the answer is applied on the tick after the move lands). Both sides stay untouched while
   it is open, the question is asked once, and an applied answer gets
   `DECISION_APPLY_GRACE_SECONDS` to land before the walk may ask about
   the path again. `one-way-mode` (profile scope, option `enable`): the data-loss
