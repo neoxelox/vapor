@@ -143,6 +143,8 @@ fn copy_entry(
             }
             let mut target = std::fs::File::create(destination)?;
             io::copy(&mut source, &mut target)?;
+            #[cfg(target_os = "macos")]
+            copy_extended_attributes(&source, &target)?;
             let metadata = source.metadata()?;
             target.set_permissions(metadata.permissions())?;
             if let Ok(modified) = metadata.modified() {
@@ -152,6 +154,28 @@ fn copy_entry(
         }
         // A link or a special file carries no content.
         _ => Ok(()),
+    }
+}
+
+/// Copies the extended attributes of a file (Finder tags, where a
+/// download came from) from one open file to the other, as the copy of
+/// a file by macOS does.
+#[cfg(target_os = "macos")]
+fn copy_extended_attributes(source: &std::fs::File, target: &std::fs::File) -> io::Result<()> {
+    // SAFETY: both descriptors stay open for the call, and `fcopyfile`
+    // takes a null state.
+    let copied = unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_XATTR,
+        )
+    };
+    if copied == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

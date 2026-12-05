@@ -148,6 +148,9 @@ decides the order; this is the order by what a user loses.
   app).
 - Left by the slow writer into a cloud folder (2026-11-30): `core.md`
   E-108 (nothing says that a file waits for its writer).
+- Left by the review of a disk that comes or goes inside a sync folder
+  (2026-12-05): `core.md` E-122 (a discard already on a worker when
+  another disk comes at the path of the root).
 
 ### Before the next wave: findings of the perf gate, 2026-11-29
 

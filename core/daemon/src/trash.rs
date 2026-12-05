@@ -308,7 +308,9 @@ impl LocalTrash {
     /// above it, puts an item of the disk at the path, and that item
     /// stays. The mounts are read again after the move: a disk that
     /// was mounted in the folder meanwhile went with it, and the folder
-    /// is put back. Runs on a worker: a folder is walked.
+    /// is put back. A path that a link on the way takes out of the sync
+    /// root names no item of the root, and fails with `NotFound`. Runs
+    /// on a worker: a folder is walked.
     pub fn discard(&self, path: &Path, reason: &str, now: SystemTime) -> io::Result<Disposition> {
         self.discard_as(path, reason, now, true)
     }
@@ -336,6 +338,9 @@ impl LocalTrash {
         on_worker: bool,
     ) -> io::Result<Disposition> {
         let metadata = fs::symlink_metadata(path)?;
+        if self.leaves_the_root(path)? {
+            return Err(through_a_link(path));
+        }
         let volume = self.volume_of_the_item(path, &metadata)?;
         if metadata.is_dir() && !on_worker {
             return Err(io::Error::new(
@@ -537,6 +542,55 @@ impl LocalTrash {
             Some(root) if root != item => Err(fs_ops::on_another_volume(path)),
             _ => Ok(item),
         }
+    }
+
+    /// Whether a link on the way takes `path` out of the sync root.
+    /// Links are no part of the sync: with a link at `root/a`, the path
+    /// `root/a/x` names an item of another folder, which no discard and
+    /// no restore reaches. The nearest folder above the path that
+    /// exists decides, as a folder that is missing is no link. A trash
+    /// with no sync root, and a path that is not written in the root,
+    /// take the path as it is.
+    fn leaves_the_root(&self, path: &Path) -> io::Result<bool> {
+        let Some(root) = self
+            .sync_root
+            .as_ref()
+            .filter(|root| path.starts_with(root))
+        else {
+            return Ok(false);
+        };
+        let root = vapor_shared::paths::canonicalize(root)?;
+        let Some(folder) = path
+            .ancestors()
+            .skip(1)
+            .find(|folder| fs::symlink_metadata(folder).is_ok())
+        else {
+            return Ok(false);
+        };
+        Ok(!vapor_shared::paths::canonicalize(folder)?.starts_with(&root))
+    }
+
+    /// Makes the folder that a restored item goes in. In the sync root,
+    /// a link on the way out of the root is refused, and so is a folder
+    /// on the way that is on another volume than the root: an item put
+    /// on a disk mounted under the root syncs in no direction and
+    /// leaves with the disk. A root that is missing (a drive that is
+    /// not plugged in) is not made again.
+    fn make_the_folder_of(&self, target: &Path) -> io::Result<()> {
+        let Some(parent) = target.parent() else {
+            return Ok(());
+        };
+        let Some((root, relative)) = self
+            .sync_root
+            .as_deref()
+            .and_then(|root| Some((root, parent.strip_prefix(root).ok()?)))
+        else {
+            return fs::create_dir_all(parent);
+        };
+        if self.leaves_the_root(target)? {
+            return Err(through_a_link(target));
+        }
+        fs_ops::FolderOnOneVolume::open_or_make(root, relative).map(drop)
     }
 
     /// The folder `path` in the spelling of the mounts, when no disk is
@@ -746,9 +800,7 @@ impl LocalTrash {
         if fs::symlink_metadata(&target).is_ok() {
             target = restored_beside(&entry.original_path, &entry.id);
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        self.make_the_folder_of(&target)?;
         match fs::rename(&payload, &target) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
@@ -918,7 +970,10 @@ fn holds_another_device(folder: &Path) -> bool {
 /// Removes what has expired in one trash location. An entry expires by
 /// the time in its `meta.json`. A directory with no readable metadata
 /// expires by its own modification time, so it does not stay for ever.
-/// An entry that never got its payload goes after a short wait.
+/// An entry that never got its payload goes after a short wait. Only a
+/// folder with the name of an entry is one: a folder with another name
+/// (one of a disk mounted at the location, or one that someone put
+/// there) stays.
 fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usize {
     let Ok(entries) = fs::read_dir(location) else {
         return 0;
@@ -927,6 +982,9 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
     let without_payload = Duration::from_secs(constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS);
     let mut purged = 0;
     for entry_dir in entries.flatten().map(|entry| entry.path()) {
+        if !entry_dir.file_name().is_some_and(is_an_entry_id) {
+            continue;
+        }
         let Ok(metadata) = fs::symlink_metadata(&entry_dir) else {
             continue;
         };
@@ -945,6 +1003,25 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
         }
     }
     purged
+}
+
+/// Whether `name` is the name that [`LocalTrash::new_entry_dir`] gives
+/// an entry: the time in milliseconds, a dash, and a counter of four
+/// digits.
+fn is_an_entry_id(name: &std::ffi::OsStr) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    name.to_str()
+        .and_then(|name| name.split_once('-'))
+        .is_some_and(|(time, counter)| digits(time) && counter.len() == 4 && digits(counter))
+}
+
+/// The answer for a path that a link takes out of the sync root: it
+/// names no item of the tree, so it reads as an item that is gone.
+fn through_a_link(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{} leaves the sync root through a link", path.display()),
+    )
 }
 
 fn restored_beside(original: &Path, id: &str) -> PathBuf {
@@ -1093,6 +1170,100 @@ mod tests {
         assert_eq!(landed, file);
         assert_eq!(fs::read(&file).expect("restored"), b"keep me");
         assert!(trash.list().is_empty(), "a restored entry leaves the trash");
+    }
+
+    /// A link at a folder of the root (one that the user made, or one
+    /// on a disk mounted in the root) puts the paths under it in
+    /// another folder. No item there goes to the trash, and no restore
+    /// writes there.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_out_of_the_root_is_neither_discarded_nor_restored_to() {
+        let temp = TempDir::new().expect("temp");
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("folder")).expect("outside");
+        fs::write(outside.join("notes.txt"), b"not synced").expect("outside");
+        fs::create_dir_all(root.join("kept")).expect("root");
+        fs::write(root.join("kept/notes.txt"), b"synced").expect("root");
+        std::os::unix::fs::symlink(&outside, root.join("link")).expect("link");
+        let trash = managed(&temp).with_sync_root(Some(root.clone()));
+
+        for path in [root.join("link/notes.txt"), root.join("link/folder")] {
+            for on_worker in [false, true] {
+                let error = trash
+                    .discard_as(&path, "cloud-delete", at(100), on_worker)
+                    .expect_err("an item outside the root");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            }
+        }
+        assert_eq!(
+            fs::read(outside.join("notes.txt")).expect("stays"),
+            b"not synced"
+        );
+        assert!(outside.join("folder").is_dir());
+        assert!(trash.list().is_empty());
+
+        // The folder of an entry is now a link out of the root.
+        let Disposition::Managed(id) = trash
+            .discard(&root.join("kept/notes.txt"), "cloud-delete", at(100))
+            .expect("a file of the root")
+        else {
+            panic!("managed");
+        };
+        fs::remove_dir(root.join("kept")).expect("the folder goes");
+        std::os::unix::fs::symlink(&outside, root.join("kept")).expect("link");
+        let error = trash.restore(&id).expect_err("a folder out of the root");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(
+            fs::read_dir(&outside).expect("outside").count(),
+            2,
+            "nothing is written outside the root"
+        );
+        assert_eq!(
+            fs::read(outside.join("notes.txt")).expect("stays"),
+            b"not synced"
+        );
+        assert!(trash.entry(&id).is_some(), "the entry stays");
+
+        // A root that is missing is not made again.
+        let moved = temp.path().join("unplugged");
+        fs::rename(&root, &moved).expect("the root leaves");
+        trash.restore(&id).expect_err("no root");
+        assert!(!root.exists());
+
+        fs::rename(&moved, &root).expect("the root is back");
+        fs::remove_file(root.join("kept")).expect("the link goes");
+        assert_eq!(
+            trash.restore(&id).expect("restored"),
+            root.join("kept/notes.txt")
+        );
+        assert_eq!(
+            fs::read(root.join("kept/notes.txt")).expect("back"),
+            b"synced"
+        );
+    }
+
+    /// The purge takes the folders that the trash made, and nothing
+    /// else that is in a location: a disk mounted there keeps its
+    /// folders.
+    #[test]
+    fn the_purge_removes_only_folders_with_the_name_of_an_entry() {
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let cut_off = trash.root().join("1700000000000-0001");
+        let foreign = trash.root().join("Photos");
+        fs::create_dir_all(&cut_off).expect("an entry with no metadata");
+        fs::create_dir_all(&foreign).expect("a folder of something else");
+        fs::write(foreign.join("photo.jpg"), b"photo").expect("photo");
+
+        let later = SystemTime::now() + Duration::from_secs(2 * 3_600);
+        assert_eq!(trash.purge_expired(later), 1);
+        assert!(!cut_off.exists());
+        assert_eq!(
+            fs::read(foreign.join("photo.jpg")).expect("stays"),
+            b"photo"
+        );
     }
 
     #[test]
@@ -1985,6 +2156,41 @@ mod tests {
                 trash.discard(&root.join("folder"), "test", at(100)),
                 Ok(Disposition::Managed(_))
             ));
+        }
+
+        #[test]
+        #[ignore = "attaches disk images: run it in a Tier VM guest (tools/vm/workloads/disks.sh)"]
+        fn a_restore_writes_nothing_on_a_disk_mounted_under_the_root() {
+            let temp = TempDir::new().expect("temp");
+            let root = root_in(&temp);
+            let item = root.join("folder/sub/synced.txt");
+            let trash = managed(&temp).with_sync_root(Some(root.clone()));
+            let Disposition::Managed(id) = trash
+                .discard(&item, constants::trash::REASON_CLOUD_DELETE, at(100))
+                .expect("the file goes")
+            else {
+                panic!("managed");
+            };
+            let mut disk = RealDisk::made(&temp.path().join("disk.dmg"));
+            disk.attach_at(&root.join("folder/sub"));
+
+            let error = trash.restore(&id).expect_err("the folder is on a disk");
+            assert!(fs_ops::is_on_another_volume(&error), "{error}");
+            assert_eq!(
+                fs::read_dir(root.join("folder/sub"))
+                    .expect("the disk")
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .filter(|name| !name.to_string_lossy().starts_with('.'))
+                    .collect::<Vec<_>>(),
+                ["of-the-disk.txt"],
+                "nothing is written on the disk"
+            );
+            assert!(trash.entry(&id).is_some(), "the entry stays");
+
+            disk.detach();
+            assert_eq!(trash.restore(&id).expect("restored"), item);
+            assert_eq!(fs::read(&item).expect("back"), b"synced");
         }
 
         #[test]

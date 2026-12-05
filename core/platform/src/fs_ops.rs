@@ -712,9 +712,10 @@ fn remove_on_volume_impl(path: &Path, volume: &VolumeId) -> io::Result<()> {
 /// `destination`, and nothing that is not on `volume`: an entry on
 /// another volume stops the copy with [`OnAnotherVolume`]. Each folder
 /// is read through the folder that holds it, so a disk mounted at a
-/// folder of the tree while the copy runs is never read. A link and a
-/// special file carry no content and are passed over. A walk of the
-/// tree: run it on a worker.
+/// folder of the tree while the copy runs is never read. A file keeps
+/// its content, its mode, its modification time, and on macOS its
+/// extended attributes. A link and a special file carry no content and
+/// are passed over. A walk of the tree: run it on a worker.
 pub fn copy_on_volume(source: &Path, destination: &Path, volume: &VolumeId) -> io::Result<()> {
     copy_on_volume_impl(source, destination, volume)
 }
@@ -1113,6 +1114,43 @@ mod volume_tests {
             .expect_err("another volume");
         assert!(is_on_another_volume(&error), "{error}");
         assert!(!temp.path().join("refused").exists(), "nothing is copied");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copy_on_a_volume_keeps_the_extended_attributes_of_a_file() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let source = temp.path().join("tagged.txt");
+        std::fs::write(&source, b"tagged").expect("file");
+        let xattr = |args: &[&std::ffi::OsStr]| {
+            let output = std::process::Command::new("xattr")
+                .args(args)
+                .output()
+                .expect("xattr");
+            assert!(
+                output.status.success(),
+                "xattr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        xattr(&[
+            "-w".as_ref(),
+            "sh.arn.vapor.test".as_ref(),
+            "kept".as_ref(),
+            source.as_os_str(),
+        ]);
+
+        let copy = temp.path().join("copy.txt");
+        copy_on_volume(&source, &copy, &volume_of(&source).expect("volume")).expect("copied");
+        assert_eq!(
+            xattr(&[
+                "-p".as_ref(),
+                "sh.arn.vapor.test".as_ref(),
+                copy.as_os_str()
+            ]),
+            b"kept\n"
+        );
     }
 
     #[test]

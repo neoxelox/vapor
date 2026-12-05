@@ -291,6 +291,18 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
+- [ ] E-122 A discard on a worker does not look at the local root
+      again. The tick compares the marker of the root with the last
+      reading before it starts work (`local_root_is_adopted`), but a
+      discard that is already on a worker when another disk comes at
+      the path of the root takes an item of that disk: the trash takes
+      the new disk for the volume of the root, and the item goes to a
+      trash on that disk. A device number cannot tell the two disks
+      apart, because the disk that comes can get the number of the one
+      that left. To close it: the worker compares the marker of the
+      root with the reading of the tick right before the move, as the
+      planner does before a cloud deletion (`executor.rs`). Found by
+      the review of the pull request, 2026-12-05.
 - [ ] E-70 A cloud folder path that is another spelling of the adopted
       one reads as another place. The engine compares the path as
       text, because only the provider knows what a path means. On a
@@ -961,7 +973,11 @@ runners. What remains before Linux ships a surface:
       its absence after an unmount reads as deletions. A btrfs
       subvolume inside the root has a device of its own and is left
       out, though it is no disk that can go away. The mount id of
-      `statx` (`STATX_MNT_ID`) tells a mount from a subvolume.
+      `statx` (`STATX_MNT_ID`) tells a mount from a subvolume. The
+      trash compares devices too (`core/daemon/src/trash.rs`), so a
+      bind mount at a folder above an item, made between the look at
+      the item and its move, puts an item of another folder in the
+      trash.
 - The `vapor service` round-trip against a real `systemctl --user`
   session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
 

@@ -444,7 +444,9 @@ as invisible while its scope enforcement rejects any path that resolves
 through a symlink to *outside* the configured root (classic
 path-traversal risk). Event paths are symlink-resolved per component on
 the runtime thread, and events that resolve outside the watch root are
-dropped with a logged warning. This is deliberate: following symlinks
+dropped with a logged warning. The trash refuses a path in the root
+that a link on the way takes out of it: the path names no item of the
+root. A discard reads it as gone, and a restore writes nothing there. This is deliberate: following symlinks
 would let one link pull an arbitrary external tree (or a cycle) into
 sync scope, cloud providers have no faithful symlink representation, and
 Windows symlink creation requires elevated privileges, so the safe,
@@ -501,12 +503,19 @@ item in the trash of the user moves on to the managed trash, whose
 purge never enters the disk. A folder that a trash on another volume
 takes as a copy is read through open folders
 (`fs_ops::copy_on_volume`), so a disk mounted during the copy is
-never read. The folder is looked at again before it is removed, and a
+never read. A copied file keeps its content, its mode, its time, and
+on macOS its extended attributes (Finder tags, where a download came
+from). The folder is looked at again before it is removed, and a
 disk that came meanwhile keeps the folder and removes the copy. Every
 removal of a tree, by the purge, by a trash that is off, or after a
 copy, goes through open folders and never enters another device
 (`fs_ops::remove_on_one_volume`): it stops at a disk, and the item
-that holds the disk stays listed until the disk left. A trash that is
+that holds the disk stays listed until the disk left. The purge takes
+only the folders that have the name of an entry, so a disk mounted at
+a trash location keeps its folders. A restore makes the folders on the
+way from the root through open folders (`fs_ops::FolderOnOneVolume`):
+a folder on a disk stops it, and the item stays in the trash until the
+disk left. A restore makes no root that is missing. A trash that is
 off removes no part of a folder that holds a disk. A discard on a
 worker that a disk stops says so in its answer, and the removal waits
 for the disk with no attempt spent. On a host where a volume can sit
