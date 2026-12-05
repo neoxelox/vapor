@@ -5064,6 +5064,7 @@ mod tests {
         );
         let refusal = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
                 op_id: "op-upload".to_string(),
@@ -5090,6 +5091,7 @@ mod tests {
         fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
                 op_id: "op-upload".to_string(),
@@ -5136,6 +5138,7 @@ mod tests {
         let begin = |path: &str| {
             provider
                 .begin_upload(UploadRequest {
+                    planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: remote(path),
                     op_id: "op-upload".to_string(),
