@@ -414,7 +414,7 @@ fn slow_write_into_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn same_bytes_from_another_device_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
-    // The overwrite is on its way for about 12 seconds at the rate
+    // The overwrite is on its way for about 10 seconds at the rate
     // that a sandbox pins: its guard reads the old object, then the
     // new bytes go.
     const BYTES: usize = 16 * 1024 * 1024;
@@ -428,9 +428,13 @@ fn same_bytes_from_another_device_during_an_upload(ctx: &mut Ctx) -> Result<(), 
     ctx.wait_same_content(&file, &object, SETTLES_WITHIN)?;
     ctx.settle(SETTLES_WITHIN)?;
 
-    // The same edit on two devices. This device saves it and starts to
-    // send it.
+    // The same edit on two devices. The file of the other device is
+    // written first, outside the two folders, so that only its rename
+    // is in the seconds of the upload.
     let edit: Vec<u8> = (0..BYTES).map(|index| (index % 251) as u8).collect();
+    let from_the_other_device = home.dir.join("big-from-another-device.bin");
+    fs::write(&from_the_other_device, &edit)?;
+    // This device saves the edit and starts to send it.
     write_file(&file, &edit)?;
     wait::wait_until(
         Duration::from_secs(60),
@@ -439,8 +443,6 @@ fn same_bytes_from_another_device_during_an_upload(ctx: &mut Ctx) -> Result<(), 
     )?;
     // The other device lands it first, in one step, as a provider puts
     // a file in place.
-    let from_the_other_device = home.dir.join("big-from-another-device.bin");
-    fs::write(&from_the_other_device, &edit)?;
     fs::rename(&from_the_other_device, &object)?;
     let landed = fs::metadata(&object)?.modified()?;
     ctx.settle(SETTLES_WITHIN)?;

@@ -414,7 +414,9 @@ struct TransferPlan {
     /// conflict.
     verify_remote_before_upload: bool,
     /// The content hash the sync index recorded at the last transfer,
-    /// when the path has one.
+    /// when the path has one. After a guard of this upload failed, the
+    /// hash that the upload was to replace: the one base that the
+    /// second look of the upload gate compares both sides with.
     last_synced_hash: Option<String>,
     /// The planner found no remote object where the index says one was
     /// synced. A local copy still equal to `last_synced_hash` then
@@ -1481,6 +1483,25 @@ impl StagedExecutor {
 
             ActiveStage::UploadPreflight { permit, plan } => match outcome {
                 ProviderJobOutcome::Probe(probe) => {
+                    if let Some(Ok(Some(entry))) = &probe.stat
+                        && entry.kind == vapor_providers::RemoteEntryKind::Directory
+                    {
+                        // A folder took the place of the object since
+                        // the plan, or while the upload was on its way.
+                        // A folder has no hash to judge, and the
+                        // planner has the rule for a file against a
+                        // folder.
+                        app.release_work(permit);
+                        let outcome = compare_folder_of_a_type_clash(
+                            state_db,
+                            &plan.local_path,
+                            now,
+                            "the cloud holds a folder under this name; its folder is compared",
+                        );
+                        return self.apply_plan_outcome(
+                            app, state_db, env, intent, outcome, now, now_inst, report,
+                        );
+                    }
                     let cloud_op_id = probe
                         .stat
                         .as_ref()
@@ -1533,11 +1554,18 @@ impl StagedExecutor {
                                 &plan,
                                 remote_entry.map(|entry| entry.op_id.as_deref()),
                             );
+                            // The row takes the size of the object, which
+                            // holds the bytes of the hash. The local file
+                            // can be another size by now: a save since
+                            // the hash was read.
                             record_upload_index(
                                 state_db,
                                 &plan,
                                 &remote_hash,
-                                local_size(&plan.local_path),
+                                remote_entry.map_or_else(
+                                    || local_size(&plan.local_path),
+                                    |entry| entry.size_bytes,
+                                ),
                                 remote_entry.map(|entry| entry.modified_at),
                                 &op_id,
                                 now,
@@ -1604,6 +1632,9 @@ impl StagedExecutor {
                         {
                             // The remote is exactly what was last synced, so
                             // the change is local-only: a guarded overwrite.
+                            // After a guard that failed, the remote is what
+                            // that upload was to replace: the guard holds
+                            // again, and the upload goes one more time.
                             let mut plan = plan;
                             plan.precondition = RemotePrecondition::HashEquals(remote_hash);
                             self.dispatch_upload(
@@ -2103,9 +2134,12 @@ impl StagedExecutor {
                         // the object holds now, and it can hold the
                         // bytes of this upload: another device sent the
                         // same edit. One look at the object, on a
-                        // worker, and the upload gate judges it as it
-                        // judges a first look. What the planner knew of
-                        // the object is out of date.
+                        // worker, and the upload gate judges it. What
+                        // the planner knew of the object is out of
+                        // date. The one base that is left is what this
+                        // upload was to replace. The index row is not
+                        // that base when the upload went over an upload
+                        // that no row recorded.
                         crate::logging::info(
                             "The cloud object changed while this device sent its version; reading what it holds now",
                             &[("path", plan.local_path.display().to_string())],
@@ -2113,6 +2147,10 @@ impl StagedExecutor {
                         let mut plan = plan;
                         plan.a_guard_failed = true;
                         plan.remote_unchanged_since_sync = false;
+                        plan.last_synced_hash = match &plan.precondition {
+                            RemotePrecondition::HashEquals(replaced) => Some(replaced.clone()),
+                            _ => None,
+                        };
                         return Ok(Some(self.dispatch_upload_preflight(
                             app, env, intent, permit, plan, now_inst,
                         )));
@@ -14117,6 +14155,194 @@ mod tests {
         assert_eq!(
             std::fs::read(fixture.cloud_root.join("doc.txt")).expect("cloud"),
             b"the file of another device"
+        );
+    }
+
+    #[test]
+    fn a_guard_that_fails_over_an_unrecorded_upload_keeps_both_versions() {
+        // The index holds "base". The cloud holds "our edit", an upload
+        // of this install that no row recorded, and the newer save of
+        // this device goes over it. Another device writes while that
+        // upload is on its way. The index row is no base for the two
+        // versions: not when the user put "base" back on this device,
+        // and not when the other device put it back in the cloud.
+        for (saved, their_write) in [
+            (&b"base"[..], &b"their edit"[..]),
+            (&b"a later edit"[..], &b"base"[..]),
+        ] {
+            let (mut fixture, _, local) = fixture_with_another_device_during_the_upload(
+                Some(b"base"),
+                saved,
+                move |upload, object| {
+                    if upload == 1 {
+                        std::fs::write(object, their_write).expect("the other device writes");
+                    }
+                },
+            );
+            let object = fixture.cloud_root.join("doc.txt");
+            std::fs::write(&object, b"our edit").expect("the upload that landed");
+            fixture
+                .tags
+                .write_op_id(&object, &lost_op_id())
+                .expect("tag");
+            record_the_upload(
+                &mut fixture,
+                &local,
+                &lost_op_id(),
+                b"our edit",
+                timestamp_ms(1),
+            );
+
+            run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Upload);
+
+            let case = format!("this device saved {:?}", String::from_utf8_lossy(saved));
+            let mut both = vec![saved.to_vec(), their_write.to_vec()];
+            both.sort();
+            assert_eq!(
+                versions_on_the_device(&fixture, &local),
+                both,
+                "{case}: both versions are kept"
+            );
+            assert_eq!(
+                std::fs::read(&object).expect("the object"),
+                their_write,
+                "{case}: what the other device wrote is not replaced"
+            );
+        }
+    }
+
+    #[test]
+    fn a_guard_that_fails_over_what_the_upload_replaces_sends_the_upload_again() {
+        // A program writes the synced bytes into the object again while
+        // the upload is on its way: another time, the same content. The
+        // guard fails, and the object still holds what the upload was
+        // to replace. That is no second version.
+        let edit = b"the edit of this device";
+        let (mut fixture, begins, local) = fixture_with_another_device_during_the_upload(
+            Some(b"the synced version"),
+            edit,
+            |upload, object| {
+                if upload == 1 {
+                    std::fs::write(object, b"the synced version").expect("the program writes");
+                    std::fs::File::options()
+                        .write(true)
+                        .open(object)
+                        .expect("the object")
+                        .set_modified(timestamp_ms(86_400_000))
+                        .expect("another time");
+                }
+            },
+        );
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(
+            fixture.conflict_copies_of("doc"),
+            Vec::<PathBuf>::new(),
+            "one writer of new bytes is no conflict"
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("cloud"),
+            edit
+        );
+        assert_eq!(
+            begins.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the upload is sent again one time"
+        );
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert_eq!(row.content_hash, hash_hex_of_bytes(edit));
+        assert_eq!(
+            fixture.state_db.list_queue_intents(100).expect("queue"),
+            vec![],
+            "nothing is left to do for the file"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_takes_the_place_of_the_object_during_the_upload_gets_its_folder_compared() {
+        // The file goes to another name first: a volume can keep the
+        // name of a removed file while the upload has it open.
+        let (mut fixture, begins, local) = fixture_with_another_device_during_the_upload(
+            Some(b"the synced version"),
+            b"the edit of this device",
+            |_, object| {
+                let aside = object.with_file_name("doc-of-before.txt");
+                std::fs::rename(object, &aside).expect("the other device moves the file");
+                std::fs::create_dir(object).expect("the other device makes a folder");
+            },
+        );
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fixture.conflict_copies_of("doc"), Vec::<PathBuf>::new());
+        assert_eq!(
+            std::fs::read(&local).expect("local"),
+            b"the edit of this device"
+        );
+        assert!(fixture.cloud_root.join("doc.txt").is_dir());
+        let queue: Vec<(PathBuf, PendingIntentKind)> = fixture
+            .state_db
+            .list_queue_intents(100)
+            .expect("queue")
+            .into_iter()
+            .map(|row| (row.path, row.kind))
+            .collect();
+        assert_eq!(
+            queue,
+            vec![(
+                fixture.local_root.clone(),
+                PendingIntentKind::ReconcileSubtree
+            )],
+            "the walk of the folder decides between the file and the folder"
+        );
+    }
+
+    #[test]
+    fn the_row_for_the_same_bytes_takes_the_size_of_the_object_after_a_local_save() {
+        // Another device lands the edit of this device first, and the
+        // user saves the file again while the upload is on its way.
+        let edit = b"the same edit on two devices";
+        let (mut fixture, begins) = fixture_with_a_writer_that(|upload, source, object| {
+            use std::io::Write;
+            if upload == 1 {
+                std::fs::write(object, b"the same edit on two devices")
+                    .expect("the other device writes");
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(source)
+                    .expect("the program opens its file")
+                    .write_all(b", and one more line")
+                    .expect("the user saves again");
+            }
+        });
+        let local = fixture.local_root.join("doc.txt");
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"the synced version").expect("cloud");
+        seed_synced_index(&mut fixture, &local, b"the synced version");
+        std::fs::write(&local, edit).expect("local");
+
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+
+        assert_eq!(begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let row = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("read")
+            .expect("a row");
+        assert_eq!(row.content_hash, hash_hex_of_bytes(edit));
+        assert!(
+            row.matches_remote(edit.len() as u64, time_of_the_object(&fixture, "doc.txt")),
+            "the row holds the object as it is: its event starts no download"
+        );
+        let saved = std::fs::metadata(&local).expect("local");
+        assert!(
+            !row.matches_local(saved.len(), saved.modified().ok()),
+            "the later save is not what the row holds: the next look reads the file"
         );
     }
 }
