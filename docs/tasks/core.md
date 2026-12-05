@@ -772,19 +772,21 @@ and did not build:
       upload, and the proof of an upload whose outcome a stop left
       unrecorded needs the cloud object to hold those bytes. A
       provider sends the file as it is when the upload reads it. A
-      file that changes after the hash lands other bytes: the
-      `filesystem` provider commits what it read, and Google Drive
-      lands a mix of two versions and reports the MD5 of that mix. A
-      check of the size and the time during the upload does not see a
-      change made before the upload began. The record then proves
-      nothing: one writer gets a conflict copy after a stop, and a
-      deletion of the file after the stop brings it back. To
-      close it, `UploadRequest` carries the planned hash, and no
-      provider commits other bytes: the upload fails as one to try
-      again, and the next plan reads the file again. An executor test
-      that writes the file between the hash and the upload, and loses
-      the answer of that upload, fails today (`one writer gets no
-      copy`). Found by the review of the pull request, 2026-11-30.
+      file that changes after the hash lands other bytes. The
+      `filesystem` provider commits the version that it found when the
+      upload began: its check of the size and the time stops a change
+      made during the read, and does not see one made before the
+      upload began. Google Drive lands the bytes that it read, a mix
+      of two versions when the file changed during the read, and
+      reports the MD5 of that mix. The record then proves nothing: one
+      writer gets a conflict copy after a stop, and a deletion of the
+      file after the stop brings it back. To close it, `UploadRequest`
+      carries the planned hash, and no provider commits other bytes:
+      the upload fails with `SourceChanged`, and the next plan reads
+      the file again. An executor test that writes the file between
+      the hash and the upload, and loses the answer of that upload,
+      fails today (`one writer gets no copy`). Found by the review of
+      the pull request, 2026-11-30.
 
 ## Platform layer
 
@@ -1089,3 +1091,29 @@ is not counted as open work (`README.md`).
       --json`. With it, the token refresh scenario of the Drive leg
       (S106) can prove that the refresh comes before the first
       request. Idea from the Google Drive e2e work, 2026-11-30.
+- [ ] E-120 Read the hash of a cloud object with no tag one time in
+      `two-way`. When the planner prepares an upload over a cloud
+      object that carries no tag (a file that came from the cloud, or
+      that another program wrote there), it reads the hash of that
+      object, and it does so for each upload of the path until an
+      upload of this device tags the object. On Google Drive the stat
+      carries the hash, so there is no cost. On a cloud folder on a
+      disk, each such upload costs one read of the object. `push-only`
+      has the other half already: a row that recorded no tag stands
+      for an object with no tag, so the quick check of the row
+      decides, and the hash is read one time. Found while the mirror
+      comparison was built, 2026-12-05.
+- [ ] E-121 Give a copied runtime directory a new device id. A
+      restored backup or a migrated Mac copies `~/.vapor`, and then
+      two installs have one device id. What was checked: the echo
+      check of the changes feed compares exact op-ids, and an op-id
+      holds the intent id and the time in milliseconds, so one install
+      does not take a write of the other for its own echo. The record
+      of an upload is in the state database of each install, so no
+      install proves an object by the record of the other. Only the
+      call that tells the Google Drive check of a write with no record
+      trusts the device part of a tag, and no run showed a wrong copy
+      or a lost version from it. The idea: Vapor notices that its
+      runtime directory was copied to another device and gives the
+      copy a new device id. Found by the review of the pull request,
+      2026-11-29.
