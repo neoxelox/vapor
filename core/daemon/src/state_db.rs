@@ -1383,6 +1383,41 @@ impl DurableStateDb {
         Ok(true)
     }
 
+    /// Removes the upload `op_id` from the record of `path`: a try that
+    /// landed nothing proves nothing. The other uploads of the record
+    /// and its time stay, and a record with no upload left goes.
+    pub fn forget_upload_of_record(
+        &mut self,
+        path: &Path,
+        op_id: &str,
+    ) -> Result<(), StateDbError> {
+        let Some(record) = upload_record_of(&self.connection, &path_to_text(path)?)? else {
+            return Ok(());
+        };
+        let Some((_, uploads)) = constants::state::parse_upload_record(&record.value) else {
+            return Ok(());
+        };
+        let kept: Vec<(String, String)> = uploads
+            .iter()
+            .filter(|(recorded, _)| *recorded != op_id)
+            .map(|(recorded, hash)| (recorded.to_string(), hash.to_string()))
+            .collect();
+        if kept.len() == uploads.len() {
+            return Ok(());
+        }
+        if kept.is_empty() {
+            return delete_upload_records(&self.connection, std::slice::from_ref(&record));
+        }
+        self.connection.execute(
+            "UPDATE state_entries SET value = ?1 WHERE key = ?2",
+            params![
+                constants::state::upload_record_value(&record.path, &kept),
+                record.key
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Removes the record of `path`.
     pub fn forget_upload_record(&mut self, path: &Path) -> Result<(), StateDbError> {
         let record = upload_record_of(&self.connection, &path_to_text(path)?)?;
@@ -5619,6 +5654,43 @@ mod tests {
             Some((vec!["op-out".to_string()], timestamp_ms(2)))
         );
         assert!(recorded(&database, &sibling).is_some(), "the other folder");
+    }
+
+    #[test]
+    fn a_try_that_landed_nothing_leaves_the_rest_of_the_record_as_it_was() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/doc.txt");
+        let uploads =
+            ["op-c", "op-b", "op-a"].map(|op_id| (op_id.to_string(), format!("hash-{op_id}")));
+        assert!(
+            database
+                .set_upload_record(&path, &uploads, timestamp_ms(4))
+                .expect("record")
+        );
+        database
+            .forget_upload_of_record(&path, "op-b")
+            .expect("forget");
+        assert_eq!(
+            recorded(&database, &path),
+            Some((
+                vec!["op-c".to_string(), "op-a".to_string()],
+                timestamp_ms(4)
+            ))
+        );
+        // An op-id that the record does not hold changes nothing.
+        database
+            .forget_upload_of_record(&path, "op-other")
+            .expect("forget");
+        assert_eq!(
+            recorded(&database, &path).map(|(ids, _)| ids.len()),
+            Some(2)
+        );
+        for op_id in ["op-c", "op-a"] {
+            database
+                .forget_upload_of_record(&path, op_id)
+                .expect("forget");
+        }
+        assert_eq!(recorded(&database, &path), None, "no upload left");
     }
 
     #[test]
