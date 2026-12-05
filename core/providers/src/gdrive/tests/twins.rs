@@ -3105,6 +3105,162 @@ fn a_folder_inside_the_later_folder_stops_when_the_outer_first_folder_leaves() {
     assert!(stored_after(&provider, stored).is_empty());
 }
 
+fn own_deep(token: &str) -> String {
+    folder("dx", "deep", "sx", token, &LATER)
+}
+
+fn their_deep() -> String {
+    folder("dy", "deep", "sy", "token-dy", &FIRST)
+}
+
+/// The folder `deep` that stays, as a read of it by its id shows it:
+/// in the folder `sub` that stays.
+fn first_deep() -> String {
+    r#"{"id":"dy","name":"deep","mimeType":"application/vnd.google-apps.folder","parents":["sy"]}"#
+        .to_string()
+}
+
+#[test]
+fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
+    // This device made `docs` (`fx`), `docs/sub` (`sx`), and
+    // `docs/sub/deep` (`dx`), and put `docs/sub/deep/a.txt` (`xa`) into
+    // it. The other device made the same three folders and the same
+    // file first. Each merge waits while a folder in it is merged, so
+    // the poll budget goes to the innermost one, and every folder ends.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = checking_provider(&transport);
+    let before = transport.recorded_requests().len();
+    make_file(
+        &provider,
+        &transport,
+        "docs/sub/deep/a.txt",
+        b"content of a",
+        "dev-x-op1",
+        "xa",
+        &[
+            nothing_listed(),
+            nothing_listed(),
+            r#"{"id":"fx"}"#.to_string(),
+            nothing_listed(),
+            r#"{"id":"sx"}"#.to_string(),
+            nothing_listed(),
+            r#"{"id":"dx"}"#.to_string(),
+        ],
+    );
+    let sent = requests_from(&transport, before);
+    let token_of = |request: &HttpRequest| {
+        body_of(request)["appProperties"]["vaporMade"]
+            .as_str()
+            .expect("a token")
+            .to_string()
+    };
+    let (docs_token, sub_token, deep_token) =
+        (token_of(&sent[2]), token_of(&sent[4]), token_of(&sent[6]));
+    let stored = stored_after(&provider, Vec::new());
+    assert_eq!(stored.len(), 4);
+
+    let own_a = file("xa", "a.txt", "dx", b"content of a", "dev-x-op1", &LATER);
+    let their_a = file("ya", "a.txt", "dy", b"content of a", "dev-y-op1", &FIRST);
+    let the_path_of_sub = || vec![ok(first_sub()), ok(first_folder())];
+    let the_path_of_deep = || vec![ok(first_deep()), ok(first_sub()), ok(first_folder())];
+    // First poll: `docs` is the later of two. Its merge finds `sub`, and
+    // the merge of `sub` finds `deep`. The budget ends at the first read
+    // of `deep`.
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(two_folders(&docs_token))],
+            a_pass(&docs_token),
+            vec![
+                ok(listed(&[own_sub(&sub_token)])),
+                ok(listed(&[their_sub()])),
+                ok(own_sub(&sub_token)),
+            ],
+            the_path_of_sub(),
+            vec![
+                ok(listed(&[own_deep(&deep_token)])),
+                ok(listed(&[their_deep()])),
+                ok(own_deep(&deep_token)),
+            ],
+            the_path_of_deep(),
+        ]),
+        "",
+        &[],
+    );
+    assert!(changes.is_empty(), "nothing is settled yet: {changes:?}");
+    // Second poll: `deep` works first, and the two merges around it
+    // spend nothing until it ended. Its file goes, then the folder.
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            vec![ok(own_deep(&deep_token))],
+            the_path_of_deep(),
+            vec![
+                ok(listed(std::slice::from_ref(&own_a))),
+                ok(listed(std::slice::from_ref(&their_a))),
+                ok(file_in_the_trash(
+                    "xa",
+                    "a.txt",
+                    "dx",
+                    b"content of a",
+                    "dev-x-op1",
+                    "ya",
+                )),
+                ok(listed(&[their_a])),
+            ],
+            the_path_of_deep(),
+            vec![ok(nothing_listed())],
+            the_path_of_deep(),
+            vec![
+                ok(trashed_folder("dx", "deep", "sx", &deep_token, "dy")),
+                ok(held(&[("xa", true)])),
+            ],
+            the_path_of_deep(),
+            // `deep` ended, so the merge of `sub` goes on: it is empty
+            // now, and goes too.
+            vec![ok(own_sub(&sub_token))],
+            the_path_of_sub(),
+            vec![ok(nothing_listed())],
+            the_path_of_sub(),
+            vec![
+                ok(trashed_folder("sx", "sub", "fx", &sub_token, "sy")),
+                ok(held(&[("dx", true)])),
+            ],
+            the_path_of_sub(),
+            // The merge of `docs` starts its pass, and the budget ends.
+            a_pass(&docs_token),
+        ]),
+        "",
+        &[],
+    );
+    assert!(changes.is_empty(), "`docs` is not settled yet: {changes:?}");
+    // Third poll: `docs` is empty and goes.
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            a_pass(&docs_token),
+            vec![ok(nothing_listed())],
+            vec![
+                ok(first_folder()),
+                ok(trashed_folder("fx", "docs", ROOT, &docs_token, "fy")),
+                ok(held(&[("sx", true)])),
+                ok(first_folder()),
+            ],
+        ]),
+        "",
+        &[],
+    );
+    assert_eq!(
+        changes,
+        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        "one walk covers the three folders"
+    );
+    assert!(stored_after(&provider, stored).is_empty());
+}
+
 #[test]
 fn a_merge_that_a_stopped_daemon_left_goes_on_after_the_start() {
     let transport = Arc::new(ScriptedHttpTransport::new());
