@@ -548,7 +548,9 @@ With the permission:
    `main`, so call the next worker for its last rebase only after the
    merge. Then each PR is rebased one time. A worker that is ready
    before its turn says "ready except the last rebase" and waits for
-   the call.
+   the call. A rebase that changes no code of the PR does not repeat
+   `test` and `build` (`docs/ci/overview.md`), so its checks are green
+   in a few minutes.
 5. Do the three steps of "After a merge", and name each merge in the
    next owner message.
 

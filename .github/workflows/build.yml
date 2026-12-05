@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: read
+  # scripts/scope.sh lists the artifacts of earlier runs: the record
+  # that the same code passed this job.
+  actions: read
 
 # Inside a reusable-workflow call the `github` context is the caller's,
 # so the group carries this workflow's own name to stay distinct from the
@@ -49,11 +52,18 @@ jobs:
       # A job runs only what the change touches (scripts/scope.sh). It
       # always starts and reports, because the ruleset of main requires
       # this check by name; with nothing to run it passes in seconds.
+      # A push to a pull request with the same code as a green run of
+      # this job on this system gives `passed`, and runs nothing: clippy
+      # in `lint` compiles every Rust target of the tree that a rebase
+      # made, the macOS `test` job compiles the Swift app and its
+      # tests, and `main` builds and packages the tree at the merge.
       - name: Decide what this job runs
         id: scope
         shell: bash
         env:
           VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
+          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh build "${{ matrix.os }}" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode
@@ -107,3 +117,27 @@ jobs:
         if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
         shell: bash
         run: apps/macos/scripts/verify-package.sh --install
+
+      # The record that this code passed this job in full on this
+      # system (scripts/scope.sh). It is the last step, so only a run
+      # where every step passed writes it. Seven days, as in
+      # `test.yml`: a pass on a runner image of last week says less
+      # about the runner of today.
+      - name: Write the record of this pass
+        if: steps.scope.outputs.mode == 'full' && steps.scope.outputs.record != ''
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p .vapor/ci
+          echo "$HEAD_SHA" > .vapor/ci/passed
+
+      - name: Upload the record of this pass
+        if: steps.scope.outputs.mode == 'full' && steps.scope.outputs.record != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.scope.outputs.record }}
+          path: .vapor/ci/passed
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
