@@ -684,6 +684,39 @@ provider, and `two-way`, on an idle device.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
+- [ ] P-52 Bring back a cloud object that a compared deletion took out
+      and did not put back. A deletion takes the object out of its
+      name first (Google Drive moves it to its trash, a cloud folder
+      on a disk to the trash of the cloud root), compares it with what
+      the engine saw, and puts back an object that is another one or
+      holds other content. When the request that puts it back fails,
+      or the daemon stops between the two steps, the version of the
+      other writer stays in that trash. The next try of the deletion
+      finds no object at the path and reads the deletion as done, so
+      nothing brings the version back. Drive keeps it for 30 days, and
+      a user can restore it by hand. It takes another writer and a
+      fault in the same moment. The fix: a follow-up record that
+      outlives the daemon, as the check after a create has
+      (`take_follow_up_changes`, `resume_follow_ups`), written before
+      the object leaves its name and ended when the comparison is
+      done. Found by the review of the pull request for removals on a
+      look of that moment, 2026-12-05.
+- [ ] P-54 A folder that a user deletes on the device takes to the
+      trash of Google Drive what the device never showed. A Google
+      Doc, a shortcut, and a file with `/` in its name are no entries
+      for the engine: no listing gives them to it, and the device has
+      no file for them. When the user deletes the folder on the
+      device, Vapor removes the folder in the cloud, and they go to
+      the trash of Drive with it. The user never saw them on the
+      device, and Vapor compared none of them (`AGENTS.md` §4). Drive
+      keeps its trash for 30 days. The other answer has a cost too: a
+      folder that stays in the cloud for them comes back on the device
+      after each deletion. The fix waits for a decision of the owner.
+      Today the provider keeps a folder that holds an entry that
+      syncs, and a test states what it does with the others
+      (`a_folder_goes_with_what_no_listing_shows_the_engine`). Found
+      by the review of the pull request for removals on a look of that
+      moment, 2026-12-05.
 
 ## Platform layer
 
@@ -1007,6 +1040,12 @@ is not counted as open work (`README.md`).
       runtime directory was copied to another device and gives the
       copy a new device id. Found by the review of the pull request,
       2026-11-29.
+- [ ] P-55 List a Google Drive folder that went to the trash more
+      than one time. The provider lists it one time after the request
+      and moves the late entries out, so an entry that another writer
+      adds after that listing stays in the trash of Drive with the
+      folder. Idea from the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 - [ ] P-48 Check the new Google Drive objects whose record a kill
       lost and that no check reaches: a folder, and three kinds of
       file.
