@@ -1126,3 +1126,21 @@ is not counted as open work (`README.md`).
       its own: a plain comparison with the file would then ask for a
       restart at every poll. Found while the first poll of the
       reloader was fixed, 2026-12-05.
+- [ ] PT-9 Match a watcher event only against the ignore rules of the
+      folders above its path. The callback matches each event against
+      every glob set of the tree (sets of 4 096 globs), so a tree with
+      1 000 ignore files costs 119 µs for each event. Measured on
+      2026-12-05 with a release build and the common Node `.gitignore`
+      in each folder:
+
+      | Folders | Rules | Globs | Sets | Build | Match |
+      |---|---|---|---|---|---|
+      | 80 | 4 795 | 18 216 | 5 | 239 ms | 9.5 µs |
+      | 160 | 9 515 | 36 136 | 9 | 475 ms | 18.6 µs |
+      | 1 000 | 59 075 | 224 296 | 55 | 3.13 s | 119 µs |
+
+      One set for the whole tree builds in 252 ms and matches in
+      10.8 µs at 80 folders, and takes 12.75 s to build at 1 000. The
+      idea: keep the sets of each folder apart, and match a path only
+      against the sets of the folders above it, so the cost follows
+      the depth of the path and not the size of the tree.

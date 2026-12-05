@@ -497,7 +497,7 @@ returns is a pass. The same functions run in three places:
 
 - **Tier 1**: `tools/fuzz/tests/replay.rs` runs every file of
   `tools/fuzz/corpus/<target>/` through its target, on stable, in
-  well under a second. It also holds each corpus to 64 inputs, each no
+  under a second. It also holds each corpus to 64 inputs, each no
   longer than the `max_len` of its target in `scripts/fuzz.sh`, and
   checks that the crate, the corpus, the cargo-fuzz crate, and the
   script name the same targets.

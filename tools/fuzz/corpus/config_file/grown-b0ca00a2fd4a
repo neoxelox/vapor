@@ -1,0 +1,15 @@
+{
+  "aceLimits": {
+    "cpuPercent": 20,
+    "memoryPeconcurrentTransfers": 2
+  },
+  "idleBoost": {
+    "enabled": true,
+    "minIdleSeconds":2e-679 },
+  "trash": {
+    "enabled": true,
+    "retentionDays": 65,
+    "ueSystem": false
+  },
+  "userActivity": "auto"
+}

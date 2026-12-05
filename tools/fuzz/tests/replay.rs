@@ -12,7 +12,7 @@ use vapor_fuzz::{LargestAllocation, TARGETS, Target, corpus_directory};
 use vapor_ipc::{Response, ResponseBody, Service, StatusResponse, read_frame, serve_connection};
 
 /// The most inputs that the corpus of a target holds in the tree. The
-/// replay of every corpus stays well under a second.
+/// replay of every corpus stays under a second.
 const MAX_INPUTS: usize = 64;
 
 #[global_allocator]

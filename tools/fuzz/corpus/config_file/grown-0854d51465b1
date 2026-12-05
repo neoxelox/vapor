@@ -1,0 +1,17 @@
+{"provider": "gdrive", "profiles": [{"id": "work", "nudRo*ot": "/Work", "syncMode": "push-only", "e": false,
+  "lolRoot": "~/Sync",
+  "cloudRoot": "/Volumeud/Sync",
+  "preIgnosh": {
+    "enabled": true,
+    "rent": 10,
+    "concurrentTransfers": 1
+  },
+  "idleBoost": {
+    "enabled": true,
+    "minIdleSeconds": 120
+  },
+  "trareRules": [
+  "  node_moduleoe"
+  ],
+  "language": "en",
+  "timedialRoot": "~/Pictures", "cloudRoot": "/V/olumes/Disk/Pic", "syncMode": "pull-only"}, {"id": "Bad I/!"}, {"id": "work"}]}
