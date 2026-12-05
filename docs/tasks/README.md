@@ -307,6 +307,10 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   locked keyring.
 - `core.md` PL-11: a mount that the device number does not show (a
   bind mount), and a btrfs subvolume that it takes for one.
+- `core.md` PL-12: one message when the host has no inotify watch
+  left, in place of a warning at each poll.
+- `core.md` PL-13: the watches of a tree that arrives with a folder
+  that may not be read in it.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
 - `core.md` E-74: a disk that leaves a folder of this device may ask

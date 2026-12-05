@@ -10,19 +10,31 @@
 //! which the engine answers with a whole-scope reconcile. A watch that
 //! cannot be added because the host's inotify watch limit is reached
 //! fails the start with a message naming the sysctl to raise.
+//!
+//! inotify refuses a watch on a folder that the user may not read. That
+//! folder is left out, and the rest of the tree is watched. The scans
+//! of the engine read the tree on their own, and they tell the user
+//! about a folder that they cannot read. When the folder can be read
+//! again, the attribute event of the change gives it its watch.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
-use notify::event::{CreateKind, ModifyKind, RenameMode};
+use notify::event::{CreateKind, MetadataKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use vapor_shared::constants;
+use vapor_shared::logging::GlobalComponentLogger;
 
 use super::{FsWatcher, FsWatcherError, WatchErrorHandler, WatchEvent, WatchEventKind};
 
+static LOGGER: GlobalComponentLogger =
+    GlobalComponentLogger::new("platform", constants::runtime::DAEMON_LOG_FILE_NAME);
+
 pub struct NativeFsWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: Arc<Mutex<RecommendedWatcher>>,
     watch_root: PathBuf,
 }
 
@@ -47,21 +59,198 @@ impl NativeFsWatcher {
         let watch_root = canonical_watch_root(watch_root)?;
         let callback_sender = sender;
         let callback_root: Arc<Path> = Arc::from(watch_root.as_path());
+        let left_out: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
+        let callback_left_out = Arc::clone(&left_out);
+        let (readable_again, readable_again_rx) = std::sync::mpsc::channel();
+        let helper_on_error = on_error.clone();
 
         let mut watcher = notify::recommended_watcher(move |result| {
+            note_a_left_out_folder_that_changed(&callback_left_out, &readable_again, &result);
             forward_event(&callback_sender, &callback_root, on_error.as_ref(), result);
         })
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))?;
 
-        watcher
-            .watch(&watch_root, RecursiveMode::Recursive)
-            .map_err(|error| watch_failure(error, &watch_root))?;
+        let mut refused = Vec::new();
+        if let Err(error) = watcher.watch(&watch_root, RecursiveMode::Recursive) {
+            match refused_or_gone(&error) {
+                Some(Refusal { folder, .. })
+                    if !folder.as_os_str().is_empty() && folder != watch_root =>
+                {
+                    watch_below(&mut watcher, &watch_root, &mut refused)
+                        .map_err(|error| watch_failure(error, &watch_root))?;
+                }
+                _ => return Err(watch_failure(error, &watch_root)),
+            }
+        }
+        let watcher = Arc::new(Mutex::new(watcher));
+        if let Some(first) = refused.first() {
+            LOGGER.info(
+                "The watcher leaves out the folders that it may not read",
+                &[
+                    ("watch_root", watch_root.display().to_string()),
+                    ("folders", refused.len().to_string()),
+                    ("first", first.display().to_string()),
+                ],
+            );
+            left_out
+                .lock()
+                .expect("left-out folders mutex poisoned")
+                .extend(refused);
+            watch_folders_that_can_be_read_again(
+                Arc::downgrade(&watcher),
+                left_out,
+                readable_again_rx,
+                helper_on_error,
+            )?;
+        }
 
         Ok(Self {
             _watcher: watcher,
             watch_root,
         })
     }
+}
+
+/// A folder that inotify refused a watch for, or that went away while
+/// the watches were added.
+struct Refusal {
+    folder: PathBuf,
+    gone: bool,
+}
+
+/// The folder that a failed `watch` call stopped at, when it stopped
+/// because the folder may not be read or is gone. `notify` names the
+/// folder, except for the folder of the call itself when that one is
+/// gone.
+fn refused_or_gone(error: &notify::Error) -> Option<Refusal> {
+    let gone = match &error.kind {
+        notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => false,
+        notify::ErrorKind::PathNotFound => true,
+        _ => return None,
+    };
+    Some(Refusal {
+        folder: error.paths.first().cloned().unwrap_or_default(),
+        gone,
+    })
+}
+
+/// Watches `folder` and every folder under it that inotify accepts.
+/// `notify` walks the tree and stops at the first folder that inotify
+/// refuses; the watches that it added before stay, each one recursive,
+/// so `notify` also watches the folders that are made in them later.
+/// After a refusal below `folder`, the walk goes on one level down. The
+/// refused folders are added to `refused`.
+fn watch_tree(
+    watcher: &mut RecommendedWatcher,
+    folder: &Path,
+    refused: &mut Vec<PathBuf>,
+) -> notify::Result<()> {
+    let Err(error) = watcher.watch(folder, RecursiveMode::Recursive) else {
+        return Ok(());
+    };
+    let Some(refusal) = refused_or_gone(&error) else {
+        return Err(error);
+    };
+    if refusal.folder.as_os_str().is_empty() || refusal.folder == folder {
+        if !refusal.gone {
+            refused.push(folder.to_path_buf());
+        }
+        return Ok(());
+    }
+    watch_below(watcher, folder, refused)
+}
+
+/// Watches the subfolders of `folder`, which has its watch.
+fn watch_below(
+    watcher: &mut RecommendedWatcher,
+    folder: &Path,
+    refused: &mut Vec<PathBuf>,
+) -> notify::Result<()> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        // The folder changed since its watch was added. Its watch
+        // reports what happens in it next.
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            watch_tree(watcher, &entry.path(), refused)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends a left-out folder whose permissions changed to the thread
+/// that tries its watch again. Its parent reports the change.
+fn note_a_left_out_folder_that_changed(
+    left_out: &Mutex<BTreeSet<PathBuf>>,
+    readable_again: &Sender<PathBuf>,
+    result: &Result<Event, notify::Error>,
+) {
+    let Ok(event) = result else {
+        return;
+    };
+    if !matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::Any | MetadataKind::Permissions | MetadataKind::Ownership
+        ))
+    ) {
+        return;
+    }
+    let left_out = left_out.lock().expect("left-out folders mutex poisoned");
+    for path in &event.paths {
+        if left_out.contains(path) {
+            let _ = readable_again.send(path.clone());
+        }
+    }
+}
+
+/// Starts the thread that gives a left-out folder its watch when the
+/// folder can be read again. A `watch` call waits for the thread of
+/// `notify` that runs the callback, so the callback cannot make it. The
+/// thread ends when the watcher is dropped: the callback, which holds
+/// the other end of the channel, goes with it.
+fn watch_folders_that_can_be_read_again(
+    watcher: Weak<Mutex<RecommendedWatcher>>,
+    left_out: Arc<Mutex<BTreeSet<PathBuf>>>,
+    readable_again: std::sync::mpsc::Receiver<PathBuf>,
+    on_error: Option<WatchErrorHandler>,
+) -> Result<(), FsWatcherError> {
+    std::thread::Builder::new()
+        .name("vapor-fswatch-left-out".to_string())
+        .spawn(move || {
+            while let Ok(folder) = readable_again.recv() {
+                let Some(watcher) = watcher.upgrade() else {
+                    return;
+                };
+                let mut refused = Vec::new();
+                let result = watch_tree(
+                    &mut watcher.lock().expect("watcher mutex poisoned"),
+                    &folder,
+                    &mut refused,
+                );
+                if let Err(error) = result {
+                    if let Some(handler) = &on_error {
+                        handler(&error.to_string());
+                    }
+                    continue;
+                }
+                if refused.contains(&folder) {
+                    continue;
+                }
+                let mut left_out = left_out.lock().expect("left-out folders mutex poisoned");
+                left_out.remove(&folder);
+                left_out.extend(refused);
+                if folder.is_dir() {
+                    LOGGER.info(
+                        "A folder that the watcher left out can be read; it is watched",
+                        &[("folder", folder.display().to_string())],
+                    );
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| FsWatcherError::Backend(Box::new(error)))
 }
 
 impl FsWatcher for NativeFsWatcher {
