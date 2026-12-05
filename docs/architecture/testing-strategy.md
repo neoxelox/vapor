@@ -188,14 +188,17 @@ Priority scenarios:
   black-box run cannot reach that moment.
 - A link that is made on the way of a path after its work was
   planned: a download does not land through it, and a rename takes
-  nothing from behind it.
+  nothing from behind it and puts nothing behind it.
 - A removal acts on a look of that moment. A cloud root that goes
   file by file removes nothing on this device, with the feed that
   reports each removal and with a scan that finds a file gone. A
   deletion waits while the cloud removes and goes on when it stops,
   the bound ends the wait of a cloud that never stops, and after a
   start no queued deletion is applied before the feed answered and
-  was quiet. A cloud object that another device wrote after the probe
+  was quiet. A read after the quiet that fails is no answer, and it
+  comes again at the cadence. A file that left the cloud after its
+  folder got another name there leaves this device too. A cloud
+  object that another device wrote after the probe
   of its deletion stays, and so does a folder that got a file after
   its listing. A local folder is not removed on an answer that is
   older than an upload into it. The rows under a folder that left
@@ -235,7 +238,8 @@ sent, so the suite also holds that case: the outcome says what the
 store holds, and the upload completes. On every backend a deletion
 removes only the object that the caller saw: a file that changed
 since stays at its path, a folder that holds an entry stays, and the
-object that was seen goes.
+object that was seen goes. The filesystem provider also keeps a link
+that has the name of the file that the caller saw.
 
 Cloud-provider logic (Google Drive) is tested offline in Tier 1,
 through the injectable `HttpTransport` seam: `ScriptedHttpTransport`

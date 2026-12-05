@@ -5683,11 +5683,16 @@ impl DaemonRuntime {
             // the local root it waits as well, and the roots are checked
             // at once: the hold that follows is what the user reads.
             if decision.scope == crate::state_db::DecisionScope::Path
-                && self.sync_scope.local_root.as_deref().is_some_and(|root| {
-                    !crate::root_identity::local_root_is_adopted(&self.state_db, root)
-                })
+                && let Some(root) = self.sync_scope.local_root.clone()
+                && !crate::root_identity::local_root_is_adopted(&self.state_db, &root)
             {
-                self.last_root_check_inst = None;
+                // A folder that cannot be read is looked at again at
+                // the cadence of the check, not at every tick.
+                let stamp = crate::root_identity::marker_stamp(&root);
+                if self.local_look_asked_for != Some(stamp) {
+                    self.local_look_asked_for = Some(stamp);
+                    self.last_root_check_inst = None;
+                }
                 continue;
             }
             let choice = decision.choice.clone().unwrap_or_default();
@@ -6045,6 +6050,13 @@ impl DaemonRuntime {
             Ok(()) => Ok(true),
             // A try before this one moved it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            // The worker found another folder at the local root, and
+            // moved nothing. The answer waits for the root, as it does
+            // when the look of the tick finds that folder.
+            Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
+                self.last_root_check_inst = None;
+                Ok(false)
+            }
             Err(error) => Err(format!(
                 "cannot move {} to the trash: {error}",
                 path.display()
@@ -18730,6 +18742,73 @@ mod tests {
         assert!(fixture.cloud_root.join("third.txt").is_file());
         assert!(marker_reads_here() > 0, "the first look read the marker");
         assert!(!fixture.runtime.first_local_check_pending);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_answer_asks_for_one_look_at_a_local_root_that_cannot_be_read() {
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.converge(12);
+        let root = fixture.watch_root.clone();
+        let asked = fixture
+            .runtime
+            .state_db_mut()
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&root.join("notes")),
+                "notes is a folder here and a file in the cloud",
+                &[
+                    crate::state_db::DecisionOption {
+                        key: OPTION_PREFER_CLOUD.to_string(),
+                        label: "Keep the cloud side".to_string(),
+                    },
+                    crate::state_db::DecisionOption {
+                        key: OPTION_KEEP_BOTH.to_string(),
+                        label: "Keep both".to_string(),
+                    },
+                ],
+                &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("question");
+        fixture.root_check_just_ran();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read_dir(&root).is_ok() {
+            // Running as a user that permissions do not stop.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).ok();
+            return;
+        }
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(asked, OPTION_KEEP_BOTH, timestamp_ms(fixture.now_ms))
+            .expect("answer about the path");
+
+        // A tick that ends with no time of the last check asked for a
+        // look at the next one.
+        let mut looks_asked = 0;
+        for _ in 0..8 {
+            fixture.tick(250);
+            if fixture.runtime.last_root_check_inst.is_none() {
+                looks_asked += 1;
+            }
+        }
+        let waits = fixture
+            .runtime
+            .state_db()
+            .decision(asked)
+            .expect("read")
+            .is_some_and(|decision| decision.applied_at.is_none());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        assert_eq!(
+            looks_asked, 1,
+            "a folder that cannot be read is looked at once, then at the cadence"
+        );
+        assert!(waits, "the answer did not wait for a root that reads");
     }
 
     #[cfg(unix)]

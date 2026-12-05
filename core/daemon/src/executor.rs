@@ -5869,6 +5869,23 @@ fn apply_local_move(
     if local_root_is_in_doubt(env, state_db) {
         return PlanOutcome::LocalRootSuspect;
     }
+    // Links are no part of the sync, and the cloud was asked since the
+    // paths were checked. With a link above the new path the rename
+    // would put the file into another folder: the download is refused,
+    // as the planner refuses it. With a link above the old path the
+    // file is one of another folder: it stays, and the download brings
+    // the object.
+    if let Some(root) = env.local_root {
+        if let Err(reason) = verify_within_local_root(root, &plan.local_path) {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Permanent,
+                message: reason,
+            };
+        }
+        if verify_within_local_root(root, &source.path).is_err() {
+            return PlanOutcome::Download(plan);
+        }
+    }
     if let Some(parent) = plan.local_path.parent()
         && fs::create_dir_all(parent).is_err()
     {
@@ -9659,7 +9676,7 @@ mod tests {
             Box::new(MeddlingProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                 at: MeddleAt::DownloadBegun,
-                meddle: Box::new(move || {
+                meddle: Arc::new(move || {
                     let Some(root) = seen.lock().expect("root").clone() else {
                         return;
                     };
@@ -10990,6 +11007,11 @@ mod tests {
         CloudAsked,
         /// When a download has its staging file, before the first byte.
         DownloadBegun,
+        /// When a download moved its last byte, before the tick thread
+        /// lands it. The session of the provider is gone by then, with
+        /// its staging file closed: Windows renames no folder that
+        /// holds an open file.
+        DownloadEnded,
     }
 
     /// Wraps the filesystem provider and runs `meddle` in the call that
@@ -10997,7 +11019,7 @@ mod tests {
     struct MeddlingProvider {
         inner: FilesystemProvider,
         at: MeddleAt,
-        meddle: Box<dyn Fn() + Send + Sync>,
+        meddle: Arc<dyn Fn() + Send + Sync>,
         /// When set, the read of the cloud root's identity fails so.
         identity_refusal: Arc<std::sync::Mutex<Option<ProviderError>>>,
     }
@@ -11073,6 +11095,12 @@ mod tests {
             if self.at == MeddleAt::DownloadBegun {
                 (self.meddle)();
             }
+            if self.at == MeddleAt::DownloadEnded {
+                return Ok(Box::new(MeddledAtItsEnd {
+                    inner: Some(session),
+                    meddle: self.meddle.clone(),
+                }));
+            }
             Ok(session)
         }
         fn delete(
@@ -11089,6 +11117,46 @@ mod tests {
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
             self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    /// A download that runs `meddle` when its last step ended and the
+    /// session of the provider is dropped.
+    struct MeddledAtItsEnd {
+        inner: Option<Box<dyn vapor_providers::TransferSession>>,
+        meddle: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl vapor_providers::TransferSession for MeddledAtItsEnd {
+        fn step(
+            &mut self,
+            max_bytes: u64,
+        ) -> Result<vapor_providers::TransferStep, vapor_providers::ProviderError> {
+            let step = self
+                .inner
+                .as_mut()
+                .expect("a step after the last one")
+                .step(max_bytes)?;
+            if matches!(step, vapor_providers::TransferStep::Completed(_)) {
+                self.inner = None;
+                (self.meddle)();
+            }
+            Ok(step)
+        }
+        fn step_bytes(&self) -> u64 {
+            self.inner
+                .as_ref()
+                .map_or(0, |session| session.step_bytes())
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            self.inner
+                .as_ref()
+                .and_then(|session| session.remaining_bytes())
+        }
+        fn abort(&mut self) {
+            if let Some(session) = self.inner.as_mut() {
+                session.abort();
+            }
         }
     }
 
@@ -11139,7 +11207,7 @@ mod tests {
             Box::new(MeddlingProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                 at,
-                meddle: Box::new(move || {
+                meddle: Arc::new(move || {
                     if let Some(root) = seen.lock().expect("root").as_ref() {
                         swap_the_local_root(root, copies);
                     }
@@ -11337,7 +11405,7 @@ mod tests {
             vapor_shared::SyncMode::TwoWay,
             vapor_shared::SyncMode::PullOnly,
         ] {
-            let mut fixture = fixture_whose_local_root_is_swapped(MeddleAt::DownloadBegun, &[]);
+            let mut fixture = fixture_whose_local_root_is_swapped(MeddleAt::DownloadEnded, &[]);
             fixture.sync_mode = mode;
             std::fs::create_dir_all(fixture.cloud_root.join("sub")).expect("cloud folder");
             std::fs::write(fixture.cloud_root.join("sub/new.txt"), b"from the cloud")
@@ -11454,7 +11522,7 @@ mod tests {
             Box::new(MeddlingProvider {
                 inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                 at: MeddleAt::Hash,
-                meddle: Box::new(move || {
+                meddle: Arc::new(move || {
                     if let Some(root) = seen.lock().expect("root").as_ref() {
                         std::fs::write(root.join(name), bytes).expect("user write");
                     }
@@ -11464,6 +11532,139 @@ mod tests {
         });
         *local_root.lock().expect("root") = Some(fixture.local_root.clone());
         fixture
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_move_takes_no_file_from_behind_a_link() {
+        let mut fixture = Fixture::new();
+        let body = b"the synced body of the file";
+        let source = fixture.local_root.join("Albums/old-name.txt");
+        std::fs::create_dir_all(fixture.local_root.join("Albums")).expect("folder");
+        std::fs::write(&source, body).expect("seed local");
+        let cloud_object = fixture.cloud_root.join("new-name.txt");
+        std::fs::write(&cloud_object, body).expect("seed cloud");
+        let modified_at = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        fixture
+            .state_db
+            .set_sync_index(
+                &source,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                modified_at(&source),
+                modified_at(&cloud_object),
+                "op-past",
+                timestamp_ms(0),
+            )
+            .expect("seed sync index");
+        // The user moved the folder out of the root, and left a link
+        // to it. The index row names the file through the link.
+        let outside = fixture.local_root.with_file_name("moved-out");
+        std::fs::rename(fixture.local_root.join("Albums"), &outside).expect("out of the root");
+        std::os::unix::fs::symlink(&outside, fixture.local_root.join("Albums"))
+            .expect("a link in its place");
+        let target = fixture.local_root.join("new-name.txt");
+        let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+
+        let report = fixture.run_to_quiescence(24);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert!(
+            outside.join("old-name.txt").is_file(),
+            "a file of a folder outside the sync root was moved into it"
+        );
+        assert_eq!(std::fs::read(&target).expect("the download"), body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_move_puts_no_file_behind_a_link_that_was_made_while_the_cloud_was_asked() {
+        // The folder of the new name is a folder when the download is
+        // planned. While the hash of the cloud object is read, the user
+        // moves the folder out of the root and leaves a link to it.
+        let local_root: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
+        let seen = local_root.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(MeddlingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                at: MeddleAt::Hash,
+                meddle: Arc::new(move || {
+                    let Some(root) = seen.lock().expect("root").clone() else {
+                        return;
+                    };
+                    let moved = root.with_file_name("moved-out");
+                    if moved.exists() {
+                        return;
+                    }
+                    std::fs::rename(root.join("Pictures"), &moved)
+                        .expect("the folder leaves the root");
+                    std::os::unix::fs::symlink(&moved, root.join("Pictures"))
+                        .expect("a link in its place");
+                }),
+                identity_refusal: Arc::default(),
+            })
+        });
+        *local_root.lock().expect("root") = Some(fixture.local_root.clone());
+        let body = b"the synced body of the file";
+        let source = fixture.local_root.join("old-name.txt");
+        std::fs::write(&source, body).expect("seed local");
+        std::fs::create_dir_all(fixture.local_root.join("Pictures")).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("Pictures")).expect("cloud folder");
+        let cloud_object = fixture.cloud_root.join("Pictures/new-name.txt");
+        std::fs::write(&cloud_object, body).expect("seed cloud");
+        let modified_at = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        };
+        fixture
+            .state_db
+            .set_sync_index(
+                &source,
+                &hash_hex_of_bytes(body),
+                body.len() as u64,
+                modified_at(&source),
+                modified_at(&cloud_object),
+                "op-past",
+                timestamp_ms(0),
+            )
+            .expect("seed sync index");
+        let target = fixture.local_root.join("Pictures/new-name.txt");
+        let intent = fixture.enqueue_and_lease(&target, PendingIntentKind::Download);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+
+        let report = fixture.run_to_quiescence(24);
+
+        let moved = fixture.local_root.with_file_name("moved-out");
+        assert!(
+            moved.is_dir(),
+            "the link was made while the cloud was asked"
+        );
+        assert!(
+            source.is_file(),
+            "the synced file left the sync root through the link"
+        );
+        assert_eq!(
+            std::fs::read_dir(&moved).expect("the folder").count(),
+            0,
+            "something was put into a folder outside the sync root"
+        );
+        assert_eq!((report.completed, report.failed), (0, 1));
     }
 
     #[test]
@@ -11611,7 +11812,7 @@ mod tests {
                     Box::new(MeddlingProvider {
                         inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
                         at: MeddleAt::Hash,
-                        meddle: Box::new(|| {}),
+                        meddle: Arc::new(|| {}),
                         identity_refusal: refusal,
                     })
                 });

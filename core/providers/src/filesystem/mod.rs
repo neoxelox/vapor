@@ -1576,10 +1576,13 @@ impl Provider for FilesystemProvider {
             .expect("filesystem provider retention mutex poisoned");
         let metadata = fs::symlink_metadata(&resolved);
         if let (Some(seen), Ok(metadata)) = (seen, &metadata)
-            && metadata.is_dir() != (seen.kind == RemoteEntryKind::Directory)
+            && (metadata.is_dir() != (seen.kind == RemoteEntryKind::Directory)
+                || !(metadata.is_dir() || metadata.is_file()))
         {
             // A folder has the name of the file that the caller saw,
-            // or a file the name of the folder.
+            // or a file the name of the folder. Or the name is a link
+            // or a special file now: no listing shows one, so it is
+            // nothing that the caller saw.
             return Ok(DeleteOutcome::NotAsSeen);
         }
         let is_file = metadata.is_ok_and(|metadata| metadata.is_file());
@@ -4443,6 +4446,35 @@ mod tests {
             fs::read(cloud.join("thing")).expect("kept"),
             b"a file again"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_keeps_a_link_that_has_the_name_of_the_file_the_caller_saw() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let path = RemotePath::new("thing").expect("path");
+        fs::write(cloud.join("thing"), b"a file").expect("seed");
+        let seen_file = seen_at(&provider, &path);
+        // A link that leads out of the cloud folder is refused before
+        // this point. This one leads to a file in the folder.
+        let other = cloud.join("other.txt");
+        fs::write(&other, b"another file of the folder").expect("target");
+        fs::remove_file(cloud.join("thing")).expect("gone");
+        std::os::unix::fs::symlink(&other, cloud.join("thing")).expect("a link has the name");
+
+        assert_eq!(
+            provider
+                .delete(&path, "op-1", Some(&seen_file))
+                .expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert!(
+            fs::symlink_metadata(cloud.join("thing")).is_ok_and(|link| link.is_symlink()),
+            "a link that no deletion compared was removed"
+        );
+        assert!(other.is_file());
     }
 
     #[test]

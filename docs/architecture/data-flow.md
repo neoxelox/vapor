@@ -147,7 +147,9 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    best, and a quiet of 3 seconds by itself would be no read at all.
    After a removal the engine therefore reads such a feed one more
    time when the quiet is over, ahead of its cadence, and the
-   deletion waits for that answer. The read is timed from the removal
+   deletion waits for that answer. A read that fails is no answer: the
+   deletion waits for the next read, which comes at the cadence. The
+   read is timed from the removal
    and not from the cadence, so the rule gives the same with polls
    that are 15 or 60 seconds apart. It costs one request for each
    burst of removals, and one after the first poll of a start. A
@@ -550,8 +552,12 @@ check for all of them: when its work is planned, and again right
 before the step that a link made since then would take out of the
 root. A download that ran for minutes is checked before it lands, and
 the rename that carries a cloud rename checks its old path and its new
-path. A download that a link stops fails, and nothing lands; its
-staging file can stay where the link leads. This is deliberate: following symlinks
+path. So does the rename that takes the place of a download, when a
+file of this device holds the content that the cloud has under another
+name: a new path behind a link is refused, and a file behind a link
+stays where it is and the object downloads. A download that a link
+stops fails, and nothing lands; its staging file can stay where the
+link leads. This is deliberate: following symlinks
 would let one link pull an arbitrary external tree (or a cycle) into
 sync scope, cloud providers have no faithful symlink representation, and
 Windows symlink creation requires elevated privileges, so the safe,

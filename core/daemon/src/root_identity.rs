@@ -770,6 +770,14 @@ impl AdoptedLocalRoot {
             Ok(Some(seen)) if seen.root_id == self.identity
         )
     }
+
+    /// Why the marker cannot be read, when it cannot. That says
+    /// nothing about which folder is at the path, and the reason names
+    /// what the user can change. `None` for a marker that reads, and
+    /// for a folder with none.
+    pub fn unreadable(&self) -> Option<String> {
+        read_marker_seen(&self.root).err()
+    }
 }
 
 /// Why an intent waits when the folder at the local root is not known
@@ -1257,6 +1265,45 @@ mod tests {
             AdoptedLocalRoot::recorded(&state_db, &root).expect("read"),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_read_is_told_from_a_folder_with_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Disk");
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt"),
+            RootStatus::Ready
+        );
+        let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("an identity to compare");
+        assert_eq!(adopted.unreadable(), None);
+
+        let marker = root_marker::marker_path(&root);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read(&marker).is_ok() {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let reason = adopted.unreadable();
+        let there = adopted.is_there();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).expect("unlock");
+        assert!(!there, "a marker that cannot be read vouches for nothing");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("permission denied")),
+            "the reason names what the user can change: {reason:?}"
+        );
+
+        // A folder with no marker is another root, and it reads well.
+        std::fs::remove_file(&marker).expect("no marker");
+        assert!(!adopted.is_there());
+        assert_eq!(adopted.unreadable(), None);
     }
 
     #[test]

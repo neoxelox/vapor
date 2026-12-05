@@ -208,6 +208,13 @@ fn resolve_conflict(
         Some(root) => AdoptedLocalRoot::recorded(db, root).map_err(|error| error.to_string())?,
         None => None,
     };
+    // A marker that cannot be read is no folder of another profile:
+    // the user reads what stops the answer.
+    if let Some(reason) = adopted.as_ref().and_then(AdoptedLocalRoot::unreadable) {
+        return Err(format!(
+            "{reason}; nothing moved, and the question stays open"
+        ));
+    }
     let root_is_there = || adopted.as_ref().is_none_or(AdoptedLocalRoot::is_there);
     let trash = LocalTrash::new(
         profile_id,
