@@ -285,24 +285,6 @@ a task costs a user.
       state database, and judge the pair from them before the profile
       is composed. Open point 9 of the spec
       `docs/specs/2026-11-26-core-runtime-round-three.md`.
-- [ ] E-73 A scan of everything fails each second without end when
-      the listing of one cloud folder keeps failing. Seen in a run on
-      2026-11-29, with the `filesystem` provider and a cloud subfolder
-      with mode 000: the listing of that folder fails (`Transient`,
-      "Permission denied"), the walk ends with that error, and the
-      runtime queues the whole scan again after one second
-      (`BLOCKED_INTENT_REQUEUE_DELAY_MILLIS`), with one `WARNING` for
-      each try: 12 tries in 12 seconds, for as long as the folder
-      cannot be read. No other folder of the profile is compared in
-      that time, so a change that only a scan finds waits. The same
-      holds for every listing error of every provider that is not
-      "no such folder", "the cloud root is away", or "sign in": a rate
-      limit of Google Drive too. The retry is in `runtime.rs` (the
-      branch for a walk that failed). To close it: a delay that grows
-      with each failure, and a walk that sets one folder aside when
-      its listing fails for good and goes on with the others, as it
-      does for a folder of this device that it cannot read
-      (`unreadable_dirs`).
 - [ ] E-75 On Linux the look for a disk inside a folder that a
       `pull-only` mirror removes still walks the folders under it on
       the tick thread. A btrfs subvolume that is not mounted on its

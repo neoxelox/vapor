@@ -99,6 +99,7 @@ in its pull request and in the documents under `docs/`.
 - Files that your rules hide no longer sync from a tree with many ignore files, and an ignore file with a byte that is not text, or an editor's mark at its start, still hides what it lists. Names with `\` or `[`, a `vapor.json` saved by Notepad, and a large answer to the CLI work too.
 - On Linux, a folder that you may not read no longer stops the watch of the whole sync folder: Vapor still sees changes in the other folders at once, and in that folder when you can read it again.
 - A folder or a file that gets a name in other capitals while files in it still upload or download keeps one copy of each file under the new name. Before, a file could get a conflict copy of an edit that nobody made.
+- A cloud folder that Vapor cannot list no longer stops every scan: the scan syncs the other folders, tries that folder again with a growing wait, and `vapor status` names it when it keeps failing. A rate limit no longer starts a scan again each second.
 
 ### Docs
 

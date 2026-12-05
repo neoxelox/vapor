@@ -1137,6 +1137,46 @@ path (the cause may be gone; an event within ten seconds of a failed
 try is taken for the trace of that try and is not counted), a
 `vapor reconcile`, and an answer of the user about the path.
 
+### A cloud folder that cannot be listed
+
+A listing of a cloud folder that fails is never read as an empty
+folder. The walk sets the folder aside and goes on with the others, as
+it does with a folder of this device that it cannot read. A folder that
+is set aside is in no comparison, on either side and in every sync
+mode: nothing under it is transferred or deleted, its index rows stay,
+and the open questions about names under it stay open.
+
+The retry class of the failure decides what the walk does:
+
+| Failure of the listing | What the walk does |
+|---|---|
+| No such folder | reads the folder as empty: the cloud removed it |
+| A permanent failure (Google Drive refuses the folder), a folder that changed while it was listed | sets the folder aside and goes on |
+| A transient failure (a network fault, a folder of a cloud folder on a disk that cannot be read) | sets the folder aside and goes on; a second one in a row, with no listing that worked between them, stops the walk |
+| A rate limit | stops the walk at once |
+| A refused sign-in, a cloud root that is away | holds the profile (§What stops a whole profile) |
+| The folder that the walk is about | ends the walk with the failure |
+
+A walk that stops keeps its place. Its scan waits for the retry delay of
+the class (a rate limit also slows the rest of the queue) and goes on
+from the folder where it stopped. The count of failures in a row starts
+again at zero.
+
+Each folder that is set aside gets one scan of its own, one row in the
+durable queue for each folder, so a restart keeps its wait and its
+count of tries. The wait grows with each failure, as for a transfer: 2
+seconds doubled up to 15 minutes for a transient failure, 15 seconds or
+the wait that the provider asks for after a rate limit, and 15 minutes
+each time after a permanent failure
+(`RECONCILE_UNREADABLE_RETRY_SECONDS`). After five failures the folder
+counts as blocked, as a file does: `vapor status` names it in
+`blockedFiles`, with the action `reconcile` and the reason of the last
+try. A folder with a permanent failure therefore shows after about an
+hour. `vapor reconcile` (the app's Sync now) lists every such folder
+again at once. The daemon log has one WARNING when a folder is set
+aside ("Cannot list a cloud folder") and one INFO line when its scan
+ends ("A cloud folder that was set aside can be listed again").
+
 ### A file where the other side has a folder
 
 A name that is a file on one side and a folder on the other is settled

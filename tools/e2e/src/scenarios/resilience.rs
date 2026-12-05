@@ -199,6 +199,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: one_way_reattach_asks_again,
         },
         Scenario {
+            id: "S150",
+            name: "scan-goes-on-past-a-cloud-folder",
+            proves: "a cloud folder that cannot be listed (mode 000) is set aside: the scan of the start syncs the changes in the other folders, nothing in the folder changes, the log names it one time, `vapor status` names it with the reason, and it syncs again once it can be listed",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: scan_goes_on_past_a_cloud_folder,
+        },
+        Scenario {
             id: "S35",
             name: "vapord-binary",
             proves: "the shipped vapord binary starts, syncs, and shuts down cleanly like vapor run",
@@ -1660,6 +1668,113 @@ fn push_only_local_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("Local root is missing");
     ctx.allow_warning("local root");
+    Ok(())
+}
+
+/// A folder with every permission taken off, until the guard goes.
+struct LockedFolder(std::path::PathBuf);
+
+impl Drop for LockedFolder {
+    fn drop(&mut self) {
+        let _ = crate::scenarios::sync::set_mode(&self.0, 0o755);
+    }
+}
+
+const SET_ASIDE_WARNING: &str = "Cannot list a cloud folder";
+
+fn scan_goes_on_past_a_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    // The folder that cannot be listed comes first in the walk.
+    let locked_local = home.local.join("a-locked");
+    let locked_cloud = home.cloud.join("a-locked");
+    let other_local = home.local.join("b-other");
+    let other_cloud = home.cloud.join("b-other");
+    write_file(&locked_local.join("kept.txt"), "kept\n")?;
+    write_file(&other_local.join("before.txt"), "before\n")?;
+    let first = start_primary(ctx)?;
+    ctx.wait_same_content(
+        &locked_local.join("kept.txt"),
+        &locked_cloud.join("kept.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.wait_same_content(
+        &other_local.join("before.txt"),
+        &other_cloud.join("before.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+
+    // While the daemon is stopped: changes on both sides that only the
+    // scan of the start finds, and the cloud folder loses its
+    // permissions.
+    write_file(&other_local.join("up.txt"), "made here\n")?;
+    write_file(&other_cloud.join("down.txt"), "made in the cloud\n")?;
+    write_file(&locked_local.join("here.txt"), "made here, in the folder\n")?;
+    crate::scenarios::sync::set_mode(&locked_cloud, 0o000)?;
+    let lock = LockedFolder(locked_cloud.clone());
+    if fs::read_dir(&locked_cloud).is_ok() {
+        ctx.note("permissions do not stop this user: the folder can be listed");
+        drop(lock);
+        ctx.start_daemon()?;
+        ctx.settle(CONVERGE_TIMEOUT)?;
+        return Ok(());
+    }
+    ctx.allow_warning(SET_ASIDE_WARNING);
+
+    ctx.start_daemon()?;
+    ctx.wait_same_content(
+        &other_local.join("down.txt"),
+        &other_cloud.join("down.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.wait_same_content(
+        &other_local.join("up.txt"),
+        &other_cloud.join("up.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    let cli = ctx.cli();
+    wait::wait_until(
+        Duration::from_secs(90),
+        "`vapor status` to name the folder that cannot be listed",
+        || {
+            cli.status().is_some_and(|status| {
+                status.blocked_files.iter().any(|blocked| {
+                    blocked.path.ends_with("a-locked")
+                        && blocked.reason.contains("Permission denied")
+                })
+            })
+        },
+    )?;
+    ensure!(
+        locked_local.join("kept.txt").is_file() && locked_local.join("here.txt").is_file(),
+        "a file on this device under the folder that cannot be listed changed"
+    );
+    let warnings = fs::read_to_string(home.daemon_log())?
+        .lines()
+        .filter(|line| line.contains(SET_ASIDE_WARNING))
+        .count();
+    ensure!(
+        warnings == 1,
+        "the log names the folder {warnings} times, not one time"
+    );
+
+    // The folder can be listed again: a scan syncs it.
+    drop(lock);
+    cli.reconcile()?;
+    ctx.wait_same_content(
+        &locked_local.join("here.txt"),
+        &locked_cloud.join("here.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        logs::contains(
+            &home.daemon_log(),
+            "A cloud folder that was set aside can be listed again"
+        ),
+        "the log does not say that the folder is back"
+    );
     Ok(())
 }
 
