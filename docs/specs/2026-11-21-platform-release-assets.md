@@ -17,6 +17,9 @@ CLI, and the `vapord` daemon, and it puts `vapor` on the `PATH`. A
 newer file updates all three. On Linux the same file installs on a
 server with no desktop.
 
+Round 4 (2026-12-05) is about how a release reaches `main`: through a
+pull request, as every other commit does.
+
 ## Facts
 
 What was true when the design started (`main` at `9e9d533`, version
@@ -63,7 +66,8 @@ What was true when the design started (`main` at `9e9d533`, version
 
 ## Decisions
 
-Each decision below is the owner's (owner, 2026-11-21).
+The decisions of rounds 1 to 3 are the owner's (owner, 2026-11-21).
+Round 4 says whose each decision is.
 
 ### Round 1, 2026-11-21: what a release holds
 
@@ -89,6 +93,38 @@ Each decision below is the owner's (owner, 2026-11-21).
 | D8 | Signing still follows the tag, for an installer as for the app. A prerelease tag with no signing material ships unsigned installers, which the owner installs past the warning of the system. A stable tag refuses to package without the material. |
 | D9 | The Linux package may ship before the Linux app window exists. It then holds `vapor` and `vapord`. The window joins the same package later, under the same file name. |
 | D10 | Vapor has no automatic update and no update check for now. An update is the install of the newer file. |
+
+### Round 4, 2026-12-05: a release goes through a pull request
+
+The facts at the start of the round (`main` at `2b88301`, version
+`0.2.0-alpha.3`):
+
+- The rule set of `main` asks for a pull request and nine checks. Its
+  one bypass is the repository admin role, mode `always`. Every agent
+  pushes with the owner's account, which is the admin.
+- The bypass did two jobs: it let one maintainer merge a pull request,
+  and it let the release flow push the release-prep commit and its
+  tag straight to `main` (`git push origin main --follow-tags`).
+- On 2026-12-05 a worker pushed a fix straight to `main` by accident,
+  with no pull request, and GitHub did not stop it.
+- The release gate ran before `scripts/version.sh` made the
+  release-prep commit, so it never tested the tree with the new
+  `VERSION`.
+- Release preflight checked that the tag equals `VERSION` and that the
+  tag commit is on `main`. A tag on a later commit of `main` passed
+  too, because `VERSION` is the same there.
+
+D11 is the owner's. The coordinator of the build decided D12 to D16
+under it, and the owner's brief left those choices to the coordinator.
+
+| # | Decision |
+|---|---|
+| D11 | The release-prep commit goes through a pull request, and the tag follows the merge. In the owner's words, answering the coordinator: "okay it makes sense that the release goes through a PR too, so everything is more consistent" (owner, 2026-12-05). After the change that builds this merges, the bypass of the rule set of `main` becomes "pull requests only", so GitHub refuses every direct push to `main`. |
+| D12 | A step of the script makes the tag: `./scripts/version.sh tag`, which a person or an agent runs after the merge. A workflow does not: a tag that the `GITHUB_TOKEN` of a workflow pushes starts no workflow, so it would need a token stored outside the release environments, or another trigger for `release.yml` (coordinator, 2026-12-05). |
+| D13 | The release gate runs on the release commit, on its branch, before the push, so the tree that the gate tests is the tree that merges. The tag step tags the release commit of `origin/main` only when its subject is the release subject, it holds the `VERSION` of the tag, its tree is the tree of the local release branch, and the tag exists on neither side. When the tree differs, the step refuses and says why. The one override is `tag --gated <commit>`, after a run of the gate on a checkout of that commit, and the step checks that the commit is the release commit of `origin/main`. A release starts from a quiet `main`: nothing else merges between the gate and the merge of the release pull request (coordinator, 2026-12-05). |
+| D14 | The release branch is `release/v<version>`, and the title of its pull request is `release: v<version>`. A squash merge adds ` (#N)` to the subject, so the tag step and the preflight take the subject with that suffix or with none (coordinator, 2026-12-05). |
+| D15 | Release preflight also checks the subject of the tag commit (`./scripts/version.sh check-release`), so a tag on a later commit of `main` fails (coordinator, 2026-12-05). |
+| D16 | The release pull request merges as every pull request does: `AGENTS.md` §10 says who merges. No new rule (coordinator, 2026-12-05). |
 
 ## Design
 
@@ -147,6 +183,20 @@ Built on 2026-11-21, for macOS (D1 to D5, D7, D8, D10):
 - Not verified: the install by hand on a Mac, which is the owner's,
   and the signed and notarized path, which waits for the two
   certificates.
+
+Built on 2026-12-05, for round 4 (D11 to D16):
+
+- `scripts/version.sh` commits the release on `release/v<version>`
+  and leaves `main` alone, and its `tag` step tags the merged commit.
+  `scripts/tests/version.sh` runs both against a bare repository that
+  stands in for GitHub, with a squash merge: a prep that leaves `main`
+  unchanged, a refusal before the merge, on a `VERSION` that is not
+  the tag, on a tag that exists, and on a tree that the gate did not
+  test, and the override with the right commit and with another one.
+- `release.yml` preflight runs `./scripts/version.sh check-release` on
+  the tag commit.
+- Not verified: a real release through the new flow, and the change
+  of the rule set, which the coordinator makes after the merge.
 
 D6 and D9, and the Windows installer, are open work:
 `docs/tasks/core.md` C7-10 and C6-11.
