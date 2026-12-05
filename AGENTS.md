@@ -938,9 +938,16 @@ The invariants behind them:
   --force-if-includes`, never a bare `--force` (the exact command is in
   the `vapor-pr` skill).
 - A branch is one commit when its PR opens, and the PR title is that
-  commit's subject. The owner merges, as a squash, the only method the
-  repository allows, so that subject is the commit on `main`. Agents
-  never merge.
+  commit's subject. A PR merges as a squash, the only method the
+  repository allows, so that subject is the commit on `main`. The
+  owner merges.
+- One agent can merge: the coordinator of a project
+  (`vapor-coordinate`). It has the context of the whole project and
+  manages the other agents, so the decision is its own. By default it
+  does not merge. It can ask the owner for the permission, and a
+  permission that the owner gives holds for the rest of that session,
+  or until the owner tells it to stop. No other agent ever merges
+  (owner, 2026-12-05).
 - A PR that changes what a user sees shows it. Its description
   carries the screenshots of the change, from a Tier VM run (§9.9),
   and a video when the change moves on the screen, so the reviewer
@@ -1025,8 +1032,11 @@ for what is already granted nor acts on what is not.
   so Homebrew removes nothing else), pull the guest image
   (`./scripts/vm.sh --setup`), change repository settings, release
   environments, or the action allowlist.
-- Never: merge a PR, push to `main` outside the release flow, launch a
-  packaged app on the host (inside a Tier VM guest is that tier's job),
+- Only with the owner's permission for that session: a coordinator
+  merges a PR that it judges ready (§10; owner, 2026-12-05).
+- Never: merge a PR as any agent but that coordinator, push to `main`
+  outside the release flow, launch a packaged app on the host (inside
+  a Tier VM guest is that tier's job),
   run `./scripts/e2e.sh --full` on a contributor machine,
   write to `~/.vapor` or run a test or a reproduction against it,
   use the network in a test (a Drive check with the dedicated test

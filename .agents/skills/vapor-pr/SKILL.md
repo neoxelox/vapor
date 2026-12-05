@@ -30,8 +30,9 @@ on main", "is it ready"), after confirming the earlier ones still hold.
   a fresh branch can be `main`.
 - When a push is rejected, fetch the branch and read what is there.
   The owner may have pushed. Integrate it; never overwrite it.
-- Never merge. The owner merges, and the repository allows squash
-  merges only.
+- Never merge. The owner merges, or the coordinator of the project
+  with the owner's permission (`AGENTS.md` §10). The repository allows
+  squash merges only.
 - Never weaken a test, loosen an assertion, or add a suppression to
   make an incorrect implementation pass. A command passed only when
   you ran it and saw the result.
@@ -215,8 +216,8 @@ is readable when the run has finished, and so is the rerun
 means `main` moved. Repeat step 2 and force-push with the command in
 step 3: the ruleset wants what lands to be what CI tested.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
-asks for an approval a solo maintainer cannot give, and the owner
-merges through the admin bypass (`docs/ci/required-checks.md`).
+asks for an approval a solo maintainer cannot give, and a merge goes
+through the admin bypass (`docs/ci/required-checks.md`).
 
 ## 5. Adversarial review
 

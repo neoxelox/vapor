@@ -8,9 +8,8 @@ license: GPL-3.0-only
 
 - One commit per cohesive change while you work: small and easy to
   revert. The branch is squashed to one commit when its PR opens
-  (`vapor-pr`), and the owner merges every PR as a squash, so that
-  commit's subject, which is also the PR title, is what lands on
-  `main`.
+  (`vapor-pr`), and every PR merges as a squash, so that commit's
+  subject, which is also the PR title, is what lands on `main`.
 - A PR carries one dominant type: its label, and the type of its
   commit on `main`. Split a mixed change into separate PRs when
   practical.
