@@ -70,7 +70,7 @@ impl NativeFsWatcher {
         })
         .map_err(|error| FsWatcherError::Backend(Box::new(error)))?;
 
-        let mut refused = Vec::new();
+        let mut refused = LeftOut::new(&left_out);
         if let Err(error) = watcher.watch(&watch_root, RecursiveMode::Recursive) {
             match refused_or_gone(&error) {
                 Some(Refusal { folder, .. })
@@ -83,19 +83,15 @@ impl NativeFsWatcher {
             }
         }
         let watcher = Arc::new(Mutex::new(watcher));
-        if let Some(first) = refused.first() {
+        if let Some(first) = refused.added.first() {
             LOGGER.info(
                 "The watcher leaves out the folders that it may not read",
                 &[
                     ("watch_root", watch_root.display().to_string()),
-                    ("folders", refused.len().to_string()),
+                    ("folders", refused.added.len().to_string()),
                     ("first", first.display().to_string()),
                 ],
             );
-            left_out
-                .lock()
-                .expect("left-out folders mutex poisoned")
-                .extend(refused);
             watch_folders_that_can_be_read_again(
                 Arc::downgrade(&watcher),
                 left_out,
@@ -116,6 +112,31 @@ impl NativeFsWatcher {
 struct Refusal {
     folder: PathBuf,
     gone: bool,
+}
+
+/// The folders that the watcher leaves out. A refused folder joins the
+/// set at once, while the walk goes on, so the callback sees a change of
+/// its permissions that comes before the end of the walk.
+struct LeftOut<'a> {
+    set: &'a Mutex<BTreeSet<PathBuf>>,
+    added: Vec<PathBuf>,
+}
+
+impl<'a> LeftOut<'a> {
+    fn new(set: &'a Mutex<BTreeSet<PathBuf>>) -> Self {
+        Self {
+            set,
+            added: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, folder: &Path) {
+        self.set
+            .lock()
+            .expect("left-out folders mutex poisoned")
+            .insert(folder.to_path_buf());
+        self.added.push(folder.to_path_buf());
+    }
 }
 
 /// The folder that a failed `watch` call stopped at, when it stopped
@@ -143,7 +164,7 @@ fn refused_or_gone(error: &notify::Error) -> Option<Refusal> {
 fn watch_tree(
     watcher: &mut RecommendedWatcher,
     folder: &Path,
-    refused: &mut Vec<PathBuf>,
+    refused: &mut LeftOut<'_>,
 ) -> notify::Result<()> {
     let Err(error) = watcher.watch(folder, RecursiveMode::Recursive) else {
         return Ok(());
@@ -153,7 +174,7 @@ fn watch_tree(
     };
     if refusal.folder.as_os_str().is_empty() || refusal.folder == folder {
         if !refusal.gone {
-            refused.push(folder.to_path_buf());
+            refused.add(folder);
         }
         return Ok(());
     }
@@ -164,7 +185,7 @@ fn watch_tree(
 fn watch_below(
     watcher: &mut RecommendedWatcher,
     folder: &Path,
-    refused: &mut Vec<PathBuf>,
+    refused: &mut LeftOut<'_>,
 ) -> notify::Result<()> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         // The folder changed since its watch was added. Its watch
@@ -220,10 +241,18 @@ fn watch_folders_that_can_be_read_again(
         .name("vapor-fswatch-left-out".to_string())
         .spawn(move || {
             while let Ok(folder) = readable_again.recv() {
+                // Two changes in a row send the folder two times.
+                if !left_out
+                    .lock()
+                    .expect("left-out folders mutex poisoned")
+                    .contains(&folder)
+                {
+                    continue;
+                }
                 let Some(watcher) = watcher.upgrade() else {
                     return;
                 };
-                let mut refused = Vec::new();
+                let mut refused = LeftOut::new(&left_out);
                 let result = watch_tree(
                     &mut watcher.lock().expect("watcher mutex poisoned"),
                     &folder,
@@ -235,12 +264,13 @@ fn watch_folders_that_can_be_read_again(
                     }
                     continue;
                 }
-                if refused.contains(&folder) {
+                if refused.added.contains(&folder) {
                     continue;
                 }
-                let mut left_out = left_out.lock().expect("left-out folders mutex poisoned");
-                left_out.remove(&folder);
-                left_out.extend(refused);
+                left_out
+                    .lock()
+                    .expect("left-out folders mutex poisoned")
+                    .remove(&folder);
                 if folder.is_dir() {
                     LOGGER.info(
                         "A folder that the watcher left out can be read; it is watched",
