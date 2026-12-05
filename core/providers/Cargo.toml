@@ -24,5 +24,11 @@ vapor-shared = { path = "../shared" }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[features]
+# The scripted HTTP transport, a test double, for the tests of another
+# crate. A crate turns it on under `[dev-dependencies]` only, so no
+# build that ships has it.
+scripted-transport = []
+
 [lib]
 path = "src/lib.rs"

@@ -25,7 +25,7 @@ use std::time::SystemTime;
 use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
 use vapor_providers::filesystem::hash_hex_of_bytes;
 use vapor_providers::{
-    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder, Provider,
+    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder, PlannedHash, Provider,
     ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity,
     RemoteListing, RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep,
     UploadRequest,
@@ -43,8 +43,16 @@ struct ProviderUnderTest {
     /// Whether this provider gives every file and folder an id
     /// ([`RemoteEntry::id`]).
     has_ids: bool,
+    /// For a backend whose store answers an upload with a checksum of
+    /// its own: the bytes that the store holds after the next upload,
+    /// in place of the bytes that it was sent. The filesystem provider
+    /// writes the bytes itself, so it has no such store.
+    kept_instead: Option<KeptInstead>,
     _sandbox: Option<tempfile::TempDir>,
 }
+
+/// A fault of a store: what it holds after the next upload.
+type KeptInstead = Arc<Mutex<Option<Vec<u8>>>>;
 
 fn providers_under_test() -> Vec<ProviderUnderTest> {
     let mut providers = Vec::new();
@@ -57,6 +65,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(FilesystemProvider::with_root(&cloud).expect("provider")),
         stores_op_ids: true,
         has_ids: false,
+        kept_instead: None,
         _sandbox: Some(sandbox),
     });
 
@@ -76,20 +85,25 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(provider),
         stores_op_ids: true,
         has_ids: false,
+        kept_instead: None,
         _sandbox: Some(sandbox),
     });
 
+    let object_store = MockObjectStoreProvider::new();
     providers.push(ProviderUnderTest {
         name: "object-store-mock",
-        provider: Box::new(MockObjectStoreProvider::new()),
+        kept_instead: Some(Arc::clone(&object_store.kept_instead)),
+        provider: Box::new(object_store),
         stores_op_ids: false,
         has_ids: false,
         _sandbox: None,
     });
 
+    let id_store = MockIdStoreProvider::new();
     providers.push(ProviderUnderTest {
         name: "id-store-mock",
-        provider: Box::new(MockIdStoreProvider::new()),
+        kept_instead: Some(Arc::clone(&id_store.kept_instead)),
+        provider: Box::new(id_store),
         stores_op_ids: true,
         has_ids: true,
         _sandbox: None,
@@ -107,6 +121,25 @@ fn drive(mut session: Box<dyn TransferSession>) -> Result<TransferOutcome, Provi
     }
 }
 
+/// What the engine reads from `source` before it asks for the upload:
+/// the hash of what the file holds at this moment. Every provider of
+/// the suite hashes with SHA-256.
+fn planned_hash(source: &Path) -> PlannedHash {
+    PlannedHash::new(hash_hex_of_bytes(
+        &std::fs::read(source).expect("the upload source"),
+    ))
+    .expect("a hash")
+}
+
+/// The failure of an upload whose bytes are not the planned ones, as
+/// each mock gives it.
+fn not_the_planned_bytes() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::SourceChanged,
+        "the file changed after the upload was planned",
+    )
+}
+
 fn upload(
     provider: &dyn Provider,
     scratch: &Path,
@@ -117,6 +150,7 @@ fn upload(
     let source = scratch.join("upload-source.tmp");
     std::fs::write(&source, content).expect("seed source");
     let session = provider.begin_upload(UploadRequest {
+        planned_hash: planned_hash(&source),
         local_source: source,
         remote_path: RemotePath::new(remote).expect("remote path"),
         op_id: format!("op-{remote}"),
@@ -305,6 +339,7 @@ fn contract_an_upload_lands_its_tag_with_its_content() {
             std::fs::write(&source, content).expect("seed source");
             provider
                 .begin_upload(UploadRequest {
+                    planned_hash: planned_hash(&source),
                     local_source: source,
                     remote_path: path.clone(),
                     op_id: op_id.to_string(),
@@ -344,6 +379,198 @@ fn contract_an_upload_lands_its_tag_with_its_content() {
         drive(begin(&new, "op-new"))
             .unwrap_or_else(|error| panic!("{name}: second upload failed: {error}"));
         assert_eq!(seen(), (tag("op-new"), new), "{name}");
+    }
+}
+
+/// An upload commits the bytes that the engine planned to send, and no
+/// others. A file that was saved again after its hash was read lands
+/// nothing: the path holds what it held, with the tag it had, and the
+/// upload fails as one whose file changed.
+#[test]
+fn contract_an_upload_lands_only_the_bytes_that_were_planned() {
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let source = scratch.path().join("source.bin");
+        // A save of the same size, so the size tells nothing.
+        let (planned, saved_later) = (
+            b"the planned bytes".as_slice(),
+            b"saved again later".as_slice(),
+        );
+        assert_eq!(planned.len(), saved_later.len());
+        let request =
+            |remote: &str, precondition: RemotePrecondition, planned_hash| UploadRequest {
+                local_source: source.clone(),
+                remote_path: RemotePath::new(remote).expect("remote path"),
+                op_id: "op-changed".to_string(),
+                precondition,
+                planned_hash,
+            };
+
+        // A new file: nothing is made.
+        std::fs::write(&source, planned).expect("the planned version");
+        let planned_hash = planned_hash(&source);
+        std::fs::write(&source, saved_later).expect("the later save");
+        let error = provider
+            .begin_upload(request(
+                "docs/new.bin",
+                RemotePrecondition::Absent,
+                planned_hash.clone(),
+            ))
+            .and_then(drive)
+            .expect_err(&format!(
+                "{name}: other bytes than the planned ones land nothing"
+            ));
+        assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{name}");
+        let new = RemotePath::new("docs/new.bin").expect("path");
+        assert_eq!(provider.stat(&new).expect("stat"), None, "{name}");
+        assert!(
+            provider
+                .enumerate(&RemotePath::new("docs").expect("path"))
+                .unwrap_or_default()
+                .is_empty(),
+            "{name}: no file of the refused upload is in a listing"
+        );
+
+        // A file that is there: it keeps its content and its tag.
+        upload(
+            provider,
+            scratch.path(),
+            "docs/kept.bin",
+            b"version one",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: seed failed: {error}"));
+        let kept = RemotePath::new("docs/kept.bin").expect("path");
+        let before = provider.stat(&kept).expect("stat").expect("the seed");
+        for precondition in [
+            RemotePrecondition::None,
+            RemotePrecondition::HashEquals(hash_hex_of_bytes(b"version one")),
+        ] {
+            let error = provider
+                .begin_upload(request("docs/kept.bin", precondition, planned_hash.clone()))
+                .and_then(drive)
+                .expect_err(&format!(
+                    "{name}: other bytes than the planned ones land nothing"
+                ));
+            assert_eq!(error.kind, ProviderErrorKind::SourceChanged, "{name}");
+            assert_eq!(
+                provider.content_hash(&kept).expect("hash"),
+                hash_hex_of_bytes(b"version one"),
+                "{name}: the object holds what it held"
+            );
+            assert_eq!(
+                provider
+                    .stat(&kept)
+                    .expect("stat")
+                    .expect("the object")
+                    .op_id,
+                before.op_id,
+                "{name}: the object keeps its tag"
+            );
+        }
+
+        // The file as it was planned goes up.
+        std::fs::write(&source, planned).expect("the planned version again");
+        provider
+            .begin_upload(request(
+                "docs/kept.bin",
+                RemotePrecondition::HashEquals(hash_hex_of_bytes(b"version one")),
+                planned_hash,
+            ))
+            .and_then(drive)
+            .unwrap_or_else(|error| panic!("{name}: the planned bytes failed to land: {error}"));
+        assert_eq!(
+            provider.content_hash(&kept).expect("hash"),
+            hash_hex_of_bytes(planned),
+            "{name}"
+        );
+    }
+}
+
+/// The hash of a completed upload is the hash of what the backend
+/// holds. The engine compares it with the hash that it planned, because
+/// the engine holds the record of the upload. So a backend does not
+/// answer with the hash that it was asked to send, and it does not fail
+/// an upload whose bytes its store holds in another form.
+#[test]
+fn contract_a_completed_upload_reports_the_hash_of_what_the_backend_holds() {
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let path = RemotePath::new("docs/held.bin").expect("path");
+
+        let outcome = upload(
+            provider,
+            scratch.path(),
+            "docs/held.bin",
+            b"what was sent",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: the upload failed: {error}"));
+        assert_eq!(
+            outcome.content_hash,
+            provider.content_hash(&path).expect("hash"),
+            "{name}: the outcome and the object have one hash"
+        );
+        assert_eq!(
+            outcome.content_hash,
+            hash_hex_of_bytes(b"what was sent"),
+            "{name}"
+        );
+
+        // A store that holds other bytes than it was sent says so in
+        // the outcome, and the upload completes.
+        let Some(kept_instead) = &under_test.kept_instead else {
+            continue;
+        };
+        *kept_instead.lock().expect("store fault mutex") = Some(b"what the store kept".to_vec());
+        let outcome = upload(
+            provider,
+            scratch.path(),
+            "docs/held.bin",
+            b"sent a second time",
+            RemotePrecondition::HashEquals(hash_hex_of_bytes(b"what was sent")),
+        )
+        .unwrap_or_else(|error| panic!("{name}: the backend failed the upload: {error}"));
+        assert_eq!(
+            outcome.content_hash,
+            hash_hex_of_bytes(b"what the store kept"),
+            "{name}: the hash of what the store holds, not of what was sent"
+        );
+        assert_eq!(
+            outcome.bytes_total,
+            b"what the store kept".len() as u64,
+            "{name}"
+        );
+        assert_eq!(
+            outcome.content_hash,
+            provider.content_hash(&path).expect("hash"),
+            "{name}: the outcome and the object have one hash"
+        );
+    }
+}
+
+/// A provider that owes nothing after a create takes the note of a
+/// create with no recorded outcome and starts no work for it.
+#[test]
+fn contract_a_provider_that_owes_no_work_after_a_create_takes_the_note_of_one() {
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let path = RemotePath::new("docs/made.bin").expect("path");
+        provider.note_unrecorded_create(&path, &hash_hex_of_bytes(b"made"), "op-made");
+        assert!(
+            provider.take_follow_up_changes().is_empty(),
+            "{name}: no work is owed for the create"
+        );
+        assert_eq!(
+            provider.stat(&path).expect("stat"),
+            None,
+            "{name}: the note writes nothing"
+        );
     }
 }
 
@@ -650,12 +877,14 @@ fn timing_guardrail_session_overhead_stays_under_budget() {
 
 struct MockObjectStoreProvider {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    kept_instead: KeptInstead,
 }
 
 impl MockObjectStoreProvider {
     fn new() -> Self {
         Self {
             objects: Mutex::new(BTreeMap::new()),
+            kept_instead: KeptInstead::default(),
         }
     }
 
@@ -765,6 +994,16 @@ impl Provider for MockObjectStoreProvider {
                 }
             }
         }
+        if !request.planned_hash.is(&hash_hex_of_bytes(&content)) {
+            return Err(not_the_planned_bytes());
+        }
+        // The outcome carries the checksum of what the store holds.
+        let content = self
+            .kept_instead
+            .lock()
+            .expect("store fault mutex")
+            .take()
+            .unwrap_or(content);
         let hash = hash_hex_of_bytes(&content);
         let bytes = content.len() as u64;
         objects.insert(request.remote_path.as_str().to_string(), content);
@@ -843,6 +1082,7 @@ impl TransferSession for ImmediateSession {
 
 struct MockIdStoreProvider {
     store: Arc<Mutex<IdStore>>,
+    kept_instead: KeptInstead,
 }
 
 #[derive(Default)]
@@ -956,6 +1196,7 @@ impl MockIdStoreProvider {
     fn new() -> Self {
         Self {
             store: Arc::new(Mutex::new(IdStore::default())),
+            kept_instead: KeptInstead::default(),
         }
     }
 
@@ -1021,6 +1262,7 @@ impl Provider for MockIdStoreProvider {
             .check(&request.remote_path, &request.precondition)?;
         Ok(Box::new(IdUploadSession {
             store: Arc::clone(&self.store),
+            kept_instead: Arc::clone(&self.kept_instead),
             request,
             content,
             sent: 0,
@@ -1098,6 +1340,7 @@ impl Provider for MockIdStoreProvider {
 /// precondition again and writes the content with its tag in one go.
 struct IdUploadSession {
     store: Arc<Mutex<IdStore>>,
+    kept_instead: KeptInstead,
     request: UploadRequest,
     content: Vec<u8>,
     sent: u64,
@@ -1106,6 +1349,14 @@ struct IdUploadSession {
 
 impl IdUploadSession {
     fn commit(&mut self) -> Result<TransferOutcome, ProviderError> {
+        if !self
+            .request
+            .planned_hash
+            .is(&hash_hex_of_bytes(&self.content))
+        {
+            self.finished = true;
+            return Err(not_the_planned_bytes());
+        }
         let mut store = self.store.lock().expect("id store mutex");
         let path = &self.request.remote_path;
         store.check(path, &self.request.precondition)?;
@@ -1116,7 +1367,14 @@ impl IdUploadSession {
         };
         store.writes += 1;
         let modified_at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(store.writes);
-        let content = std::mem::take(&mut self.content);
+        // The outcome carries the checksum of what the store holds.
+        let sent = std::mem::take(&mut self.content);
+        let content = self
+            .kept_instead
+            .lock()
+            .expect("store fault mutex")
+            .take()
+            .unwrap_or(sent);
         let outcome = TransferOutcome {
             bytes_total: content.len() as u64,
             content_hash: hash_hex_of_bytes(&content),

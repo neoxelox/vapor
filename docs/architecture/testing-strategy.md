@@ -177,6 +177,21 @@ Priority scenarios:
 - An install with no usable configuration syncs nothing and creates
   no folder.
 - Config reload mid-work does not lose in-flight intents.
+- An upload lands only the bytes that the planner hashed
+  (`core/daemon/src/executor.rs`). A file that is saved between its
+  hash and its upload, with the answer of that upload lost, gives one
+  writer no conflict copy. The engine asks no provider for a file
+  whose size or time changed since its hash. An upload whose stored
+  hash is not the planned one is recorded as the cloud holds it and
+  is sent again. A file that is saved while its cloud object moves
+  after a rename, with the event of that save lost, goes up at the
+  next reconcile.
+- The Google Drive provider under the engine. A daemon test builds
+  the provider on the scripted transport (`drive_fixture` in
+  `core/daemon/src/executor.rs`) and runs an intent through the
+  executor: an upload of a file that was saved after its hash sends
+  no byte of it, and a create whose record a kill lost is told to the
+  provider at the look of the engine and checked at the next poll.
 
 The provider contract suite (`core/providers/tests/provider_contract.rs`)
 runs every case against four backends: the filesystem provider, the
@@ -185,14 +200,23 @@ no tags and no ids, and a mock with ids in the shape of Google Drive.
 On a backend with ids, an id is on every entry, unique, the same in a
 listing, a lookup, and a transfer, kept by a move and an overwrite,
 and new for a name that is free again; on a backend without ids, no
-call reports one.
+call reports one. On every backend, an upload whose file is not what
+the request planned lands nothing and keeps the object and its tag,
+and a completed upload reports the hash of what the backend holds.
+The two mocks have a store that can hold other bytes than it was
+sent, so the suite also holds that case: the outcome says what the
+store holds, and the upload completes.
 
 Cloud-provider logic (Google Drive) is tested offline in Tier 1,
 through the injectable `HttpTransport` seam: `ScriptedHttpTransport`
 scripts exact HTTP responses (including rate limits, 401s,
 resumable-upload `Content-Range` handshakes, and changes-feed pages)
-and records requests for assertion. No Tier 1 test may contact the
-network. The real service is the job of the Google Drive mode of Tier
+and records requests for assertion. The tests of another crate get
+it through the `scripted-transport` feature of the providers crate,
+which the daemon turns on under `[dev-dependencies]`. No build that
+ships has the feature: `scripts/rust/build.sh` reads the features of
+the build that ships and fails when it is there. No Tier 1 test may
+contact the network. The real service is the job of the Google Drive mode of Tier
 E2E (below). The answer to a rate limit is tested here only: Google
 gives one after a flood of requests, and the test account is shared.
 

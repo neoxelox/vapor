@@ -22,6 +22,10 @@ vapor-shared = { path = "../shared" }
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
+# The scripted HTTP transport, so a test here runs the Google Drive
+# provider with no network. A dev-dependency turns the feature on for
+# test builds only.
+vapor-providers = { path = "../providers", features = ["scripted-transport"] }
 
 # Windows has no system `sqlite3.lib` to link against (macOS and Linux ship
 # one), so on Windows build SQLite from source via rusqlite's `bundled`

@@ -131,9 +131,7 @@ decides the order; this is the order by what a user loses.
 - Left by the Drive check for a replaced version (2026-11-29): what
   stays of `core.md` P-12.
 - Left by the Drive check after a create (2026-11-29): `core.md`
-  P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
-  script the Drive provider). P-25 says what the check changed for
-  two cloud root folders.
+  P-25 says what the check changed for two cloud root folders.
 - Real providers in a guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
   `macos.md` MT-9 (work with the lock of the tier that has no time
@@ -214,8 +212,6 @@ the change found and did not build:
   trash of the provider).
 - A count that says too much: `core.md` E-95 (a mirror revert is
   counted for an upload that sends nothing).
-- One writer that still gets a copy: `core.md` P-46 (a file changed
-  after its hash was read).
 
 ### Wave 9: macOS app UX
 

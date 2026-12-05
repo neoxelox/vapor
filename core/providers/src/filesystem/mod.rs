@@ -1386,6 +1386,7 @@ impl Provider for FilesystemProvider {
             hasher: Sha256::new(),
             bytes_total: 0,
             began_with,
+            planned_hash: request.planned_hash,
             finished: false,
         }))
     }
@@ -1994,6 +1995,9 @@ struct FilesystemUploadSession {
     bytes_total: u64,
     /// The source as the upload began: the version it sends.
     began_with: FileVersion,
+    /// What the file held when the engine planned the upload. The
+    /// upload commits only bytes with this hash.
+    planned_hash: crate::PlannedHash,
     finished: bool,
 }
 
@@ -2034,6 +2038,22 @@ fn changed_while_read(path: &str, side: &str) -> ProviderError {
     )
 }
 
+/// The failure of an upload whose bytes are not the bytes that the
+/// engine planned to send: the file was saved again after its hash was
+/// read. It is routine, as a change during the read is.
+fn not_the_planned_bytes(path: &str) -> ProviderError {
+    crate::logging::info(
+        "An upload landed nothing: its file changed after the upload was planned",
+        &[("path", path.to_string())],
+    );
+    ProviderError::new(
+        vapor_shared::ProviderErrorKind::SourceChanged,
+        format!(
+            "{path} changed on this device after its upload was planned; it is sent again when it stays the same"
+        ),
+    )
+}
+
 /// A failed write of an upload's temp file. A volume with no room left
 /// is the cloud being full: the upload waits for space, it does not
 /// burn its retries.
@@ -2069,7 +2089,8 @@ impl FilesystemUploadSession {
         let _ = self.staging.remove_made_folders();
     }
 
-    fn finalize(&mut self) -> Result<TransferOutcome, ProviderError> {
+    /// Commits the staged file, whose bytes have the hash `sent`.
+    fn finalize(&mut self, sent: String) -> Result<TransferOutcome, ProviderError> {
         let temp = self.temp.take().expect("finalize called with live temp");
         vapor_platform::fs_ops::make_durable(&temp)
             .map_err(|error| upload_write_error(&self.remote_path, "sync", &error))?;
@@ -2156,7 +2177,7 @@ impl FilesystemUploadSession {
         self.finished = true;
         Ok(TransferOutcome {
             bytes_total: self.bytes_total,
-            content_hash: hex_encode(&std::mem::take(&mut self.hasher).finalize()),
+            content_hash: sent,
             remote_modified_at: current_size_mtime(&self.target).map(|(_, mtime)| mtime),
             remote_id: None,
         })
@@ -2566,7 +2587,17 @@ impl TransferSession for FilesystemUploadSession {
                 "on this device",
             ));
         }
-        let outcome = self.finalize()?;
+        // The bytes in the staged file are the bytes that were read, one
+        // time. They go into place only when they are what the engine
+        // planned to send: a save between the plan and this read has
+        // the size and the time that the upload began with, and only
+        // its hash tells it apart.
+        let sent = hex_encode(&std::mem::take(&mut self.hasher).finalize());
+        if !self.planned_hash.is(&sent) {
+            self.abort();
+            return Err(not_the_planned_bytes(self.remote_path.as_str()));
+        }
+        let outcome = self.finalize(sent)?;
         Ok(TransferStep::Completed(outcome))
     }
 
@@ -2711,6 +2742,15 @@ mod tests {
         }
     }
 
+    /// What the engine reads from `source` before it asks for the
+    /// upload: the hash of what the file holds at this moment. A file
+    /// that is not there has the hash of nothing; its upload fails
+    /// before any byte is compared.
+    fn planned_hash(source: &Path) -> crate::PlannedHash {
+        crate::PlannedHash::new(hash_hex_of_bytes(&fs::read(source).unwrap_or_default()))
+            .expect("a hash")
+    }
+
     fn provider_at(dir: &Path) -> FilesystemProvider {
         FilesystemProvider::with_root(dir).expect("provider root")
     }
@@ -2732,6 +2772,7 @@ mod tests {
         let remote = RemotePath::new("run.sh").expect("remote path");
         let session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&local_script),
                 local_source: local_script,
                 remote_path: remote.clone(),
                 op_id: "op-mode".to_string(),
@@ -2821,6 +2862,7 @@ mod tests {
 
         let session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("docs/hello.txt").expect("remote path"),
                 op_id: "op-upload-1".to_string(),
@@ -2869,6 +2911,7 @@ mod tests {
         let source = dir.path().join("source.txt");
         fs::write(&source, b"payload").expect("seed source");
         let request = |name: &str| UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source.clone(),
             remote_path: RemotePath::new(name).expect("remote path"),
             op_id: "op-side".to_string(),
@@ -2935,6 +2978,7 @@ mod tests {
         // An Absent guard against an already-present target fails fast at
         // begin_upload (or, if it somehow slipped past, while stepping).
         let error = match provider.begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
             local_source: source,
             remote_path: RemotePath::new("docs/hello.txt").expect("remote path"),
             op_id: "op-upload-2".to_string(),
@@ -2973,6 +3017,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("race.txt").expect("remote path"),
                 op_id: "op-race".to_string(),
@@ -3013,6 +3058,7 @@ mod tests {
         // Guard against the hash of a *different* version: must fail.
         let session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("a.txt").expect("remote path"),
                 op_id: "op-3".to_string(),
@@ -3035,6 +3081,7 @@ mod tests {
         // Guard against the actual current hash: must succeed.
         let session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("a.txt").expect("remote path"),
                 op_id: "op-4".to_string(),
@@ -3060,6 +3107,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
                 op_id: "op-budget".to_string(),
@@ -3101,6 +3149,7 @@ mod tests {
 
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("c.txt").expect("remote path"),
                 op_id: "op-recheck".to_string(),
@@ -3269,6 +3318,7 @@ mod tests {
                     std::thread::spawn(move || {
                         let mut session = provider
                             .begin_upload(UploadRequest {
+                                planned_hash: planned_hash(&source),
                                 local_source: source,
                                 remote_path: RemotePath::new("doc.txt").expect("remote path"),
                                 op_id: format!("op-{writer}"),
@@ -3552,6 +3602,7 @@ mod tests {
         fs::write(&source, b"the edit of this device").expect("local edit");
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: RemotePath::new("shared.bin").expect("path"),
                 op_id: "op-guarded".to_string(),
@@ -3640,6 +3691,7 @@ mod tests {
         fs::write(&source, vec![1_u8; 256 * 1024]).expect("first piece");
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new("big.bin").expect("remote path"),
                 op_id: "op-growing-1".to_string(),
@@ -3674,6 +3726,63 @@ mod tests {
         assert!(
             !cloud.join("big.bin").exists(),
             "no version that the device never held may reach the cloud"
+        );
+    }
+
+    #[test]
+    fn an_upload_whose_file_is_saved_unseen_while_it_is_read_lands_nothing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let source = dir.path().join("big.bin");
+        fs::write(&source, vec![1_u8; 1024 * 1024]).expect("the planned version");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
+                local_source: source.clone(),
+                remote_path: RemotePath::new("big.bin").expect("remote path"),
+                op_id: "op-unseen-1".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("upload session");
+        assert!(matches!(
+            session.step(64 * 1024).expect("the first bytes"),
+            TransferStep::Progressed { .. }
+        ));
+        // A save of a part that is not read yet, with the size and the
+        // time of the file as they were: only the hash can tell.
+        let time = fs::metadata(&source)
+            .and_then(|metadata| metadata.modified())
+            .expect("the time of the file");
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .expect("writer");
+        std::io::Seek::seek(&mut writer, std::io::SeekFrom::Start(512 * 1024)).expect("seek");
+        writer.write_all(&[2_u8; 64]).expect("the later save");
+        writer.set_modified(time).expect("the time as it was");
+        drop(writer);
+
+        let error = loop {
+            match session.step(256 * 1024) {
+                Ok(TransferStep::Progressed { .. }) => {}
+                Ok(TransferStep::Completed(done)) => panic!(
+                    "bytes that were not planned must not land; {} bytes landed",
+                    done.bytes_total
+                ),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::SourceChanged);
+        assert!(
+            !cloud.join("big.bin").exists(),
+            "no version that the engine did not plan may reach the cloud"
+        );
+        assert_eq!(
+            provider
+                .stat(&RemotePath::new("big.bin").expect("remote path"))
+                .expect("stat"),
+            None
         );
     }
 
@@ -4195,6 +4304,7 @@ mod tests {
         fs::write(&source, b"payload").expect("source");
         let upload = |remote: &str| {
             provider.begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source.clone(),
                 remote_path: RemotePath::new(remote).expect("path"),
                 op_id: "op".to_string(),
@@ -4390,6 +4500,7 @@ mod tests {
                 .err(),
             provider
                 .begin_upload(UploadRequest {
+                    planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: new.clone(),
                     op_id: "op-upload".to_string(),
@@ -4865,6 +4976,7 @@ mod tests {
         fs::write(&source, b"the edit of this device").expect("source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/kept.txt"),
                 op_id: "op-upload".to_string(),
@@ -4915,6 +5027,7 @@ mod tests {
         );
         let refusal = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new.txt"),
                 op_id: "op-upload".to_string(),
@@ -4951,6 +5064,7 @@ mod tests {
         );
         let refusal = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
                 op_id: "op-upload".to_string(),
@@ -4977,6 +5091,7 @@ mod tests {
         fs::write(&source, vec![b'x'; 64 * 1024]).expect("source");
         let mut session = provider
             .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
                 local_source: source,
                 remote_path: remote("docs/new/deeper/new.txt"),
                 op_id: "op-upload".to_string(),
@@ -5023,6 +5138,7 @@ mod tests {
         let begin = |path: &str| {
             provider
                 .begin_upload(UploadRequest {
+                    planned_hash: planned_hash(&source),
                     local_source: source.clone(),
                     remote_path: remote(path),
                     op_id: "op-upload".to_string(),

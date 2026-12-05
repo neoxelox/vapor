@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vapor_e2e::wait;
 use vapor_providers::{
-    FilesystemProvider, Provider, RemotePath, RemotePrecondition, TransferStep, UploadRequest,
+    FilesystemProvider, PlannedHash, Provider, RemotePath, RemotePrecondition, TransferStep,
+    UploadRequest,
 };
 use vapor_shared::constants;
 
@@ -801,8 +802,17 @@ pub fn adapter(dir: &Path, round: &mut Round) -> Result<(), Failure> {
     let sources: Vec<_> = (0..FILES)
         .map(|index| scratch.join(format!("source{index}.txt")))
         .collect();
+    // The hash that an upload names, read before the clock starts: the
+    // engine reads it when it plans the upload, on another worker, and
+    // the figure is the cost of the provider alone.
+    let mut planned = Vec::with_capacity(FILES);
     for (index, source) in sources.iter().enumerate() {
         write_file(source, &payload(&format!("adapter {index}"), 1024))?;
+        let hash = vapor_providers::filesystem::hash_hex_of_file(source)?;
+        planned.push(
+            PlannedHash::new(hash)
+                .ok_or_else(|| Failure::new(format!("no hash of {}", source.display())))?,
+        );
     }
     let mut uploads_ms = Vec::new();
     let mut ratios = Vec::new();
@@ -817,6 +827,7 @@ pub fn adapter(dir: &Path, round: &mut Round) -> Result<(), Failure> {
                         .map_err(|error| Failure::new(format!("{remote}: {error}")))?,
                     op_id: format!("perf-{sample}-{index}"),
                     precondition: RemotePrecondition::Absent,
+                    planned_hash: planned[index].clone(),
                 })
                 .map_err(provider_failed)?;
             let step_bytes = session.step_bytes();
