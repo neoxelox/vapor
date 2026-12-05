@@ -3236,7 +3236,7 @@ fn a_store_that_cannot_be_asked_at_the_start_is_tried_again_and_asks_for_no_sign
         .expect_err("no tokens can be read");
     assert_eq!(
         error.kind,
-        ProviderErrorKind::Transient,
+        ProviderErrorKind::StoreUnavailable,
         "a store that cannot be asked is no reason to sign in again: {error}"
     );
     assert!(error.message.contains("the keychain is locked"), "{error}");

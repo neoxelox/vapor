@@ -316,12 +316,13 @@ impl TokenManager {
                 // keyring service that is away). The sign-in may be
                 // there, and a new one would not help: the call is
                 // tried again.
-                vapor_platform::SecretStoreError::Unavailable(reason) => {
-                    ProviderError::transient(format!(
+                vapor_platform::SecretStoreError::Unavailable(reason) => ProviderError::new(
+                    vapor_shared::ProviderErrorKind::StoreUnavailable,
+                    format!(
                         "the sign-in of profile '{}' cannot be read now: {reason}",
                         self.config.profile_id
-                    ))
-                }
+                    ),
+                ),
                 // The store holds something and did not give it: the
                 // keychain would have asked, or it failed. A new
                 // sign-in writes an item this build can read.
@@ -403,7 +404,7 @@ impl TokenManager {
         let current = match (self.read_store(), held) {
             (Ok(stored), _) => stored,
             (Err(error), Some(held))
-                if error.kind == vapor_shared::ProviderErrorKind::Transient =>
+                if error.kind == vapor_shared::ProviderErrorKind::StoreUnavailable =>
             {
                 held
             }
@@ -1534,6 +1535,7 @@ impl GoogleDriveProvider {
                         vapor_shared::ProviderErrorKind::Transient
                             | vapor_shared::ProviderErrorKind::RateLimited { .. }
                             | vapor_shared::ProviderErrorKind::Authentication
+                            | vapor_shared::ProviderErrorKind::StoreUnavailable
                             | vapor_shared::ProviderErrorKind::CloudRootUnavailable
                             | vapor_shared::ProviderErrorKind::StorageFull
                     );
