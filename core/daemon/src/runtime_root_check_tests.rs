@@ -4,12 +4,12 @@
 //! and counts the lookups of a name: a check of the root sends one for
 //! each folder of the path.
 
-use super::tests::timestamp_ms;
 use super::*;
 use crate::clock::Clock;
 use crate::sync_directories::SyncScope;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use tempfile::TempDir;
 use vapor_providers::http::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 use vapor_shared::ThrottleState;
@@ -33,6 +33,10 @@ struct DriveBook {
     /// The status of each next poll of the feed that has a cursor; an
     /// empty list answers with a page.
     feed_statuses: VecDeque<u16>,
+    /// How many of the next pages of the feed other pages follow.
+    more_pages: usize,
+    /// The files, as `(id, name, parent)`.
+    files: Vec<(String, String, String)>,
     pages: u64,
     lookups: usize,
     polls: usize,
@@ -43,6 +47,10 @@ struct DriveBook {
 #[derive(Default)]
 struct DriveStandIn {
     book: Mutex<DriveBook>,
+    /// Closed, a lookup of the name of the root waits until it opens.
+    gate_closed: Mutex<bool>,
+    gate_opened: Condvar,
+    waited_at_the_gate: AtomicBool,
 }
 
 impl DriveStandIn {
@@ -56,6 +64,35 @@ impl DriveStandIn {
 
     fn polls(&self) -> usize {
         self.book().polls
+    }
+
+    /// Makes the file `id` in the folder `parent`, and puts its entry
+    /// in the feed.
+    fn add_file(&self, id: &str, name: &str, parent: &str) {
+        let mut book = self.book();
+        book.files
+            .push((id.to_string(), name.to_string(), parent.to_string()));
+        book.feed.push(format!(
+            r#"{{"fileId":"{id}","file":{}}}"#,
+            file_listed(id, name, parent)
+        ));
+    }
+
+    fn close_the_gate(&self) {
+        *self.gate_closed.lock().expect("the gate") = true;
+    }
+
+    fn open_the_gate(&self) {
+        *self.gate_closed.lock().expect("the gate") = false;
+        self.gate_opened.notify_all();
+    }
+
+    fn wait_at_the_gate(&self) {
+        let mut closed = self.gate_closed.lock().expect("the gate");
+        while *closed {
+            self.waited_at_the_gate.store(true, Ordering::SeqCst);
+            closed = self.gate_opened.wait(closed).expect("the gate");
+        }
     }
 
     /// Changes the folder `id`, and puts its entry in the feed.
@@ -72,6 +109,12 @@ fn folder_entry(id: &str, folder: &Folder) -> String {
     format!(
         r#"{{"fileId":"{id}","file":{{"id":"{id}","name":"{}","mimeType":"{FOLDER_MIME}","parents":["{}"],"trashed":{}}}}}"#,
         folder.name, folder.parent, folder.trashed
+    )
+}
+
+fn file_listed(id: &str, name: &str, parent: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"text/plain","size":"1","md5Checksum":"h1","parents":["{parent}"]}}"#
     )
 }
 
@@ -118,11 +161,30 @@ fn read_query(query: &str) -> (String, Option<String>) {
     (parent, name)
 }
 
+/// The folder and the name of a request for the children of a folder.
+fn read_lookup(query: &str) -> (String, Option<String>) {
+    let q = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("q="))
+        .map(percent_decode)
+        .expect("a query");
+    let (parent, name) = read_query(&q);
+    let parent = if parent == "root" {
+        MY_DRIVE.to_string()
+    } else {
+        parent
+    };
+    (parent, name)
+}
+
 impl HttpTransport for DriveStandIn {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-        let mut book = self.book();
         let (address, query) = request.url.split_once('?').unwrap_or((&request.url, ""));
         let endpoint = address.trim_start_matches("https://www.googleapis.com/drive/v3/");
+        if endpoint == "files" && read_lookup(query).1.as_deref() == Some("Vapor") {
+            self.wait_at_the_gate();
+        }
+        let mut book = self.book();
         let body = match (request.method, endpoint) {
             ("GET", "changes/startPageToken") => r#"{"startPageToken":"page-0"}"#.to_string(),
             ("GET", "changes") => {
@@ -132,23 +194,19 @@ impl HttpTransport for DriveStandIn {
                 }
                 book.pages += 1;
                 let entries = std::mem::take(&mut book.feed).join(",");
+                let token = if book.more_pages > 0 {
+                    book.more_pages -= 1;
+                    "nextPageToken"
+                } else {
+                    "newStartPageToken"
+                };
                 format!(
-                    r#"{{"newStartPageToken":"page-{}","changes":[{entries}]}}"#,
+                    r#"{{"{token}":"page-{}","changes":[{entries}]}}"#,
                     book.pages
                 )
             }
             ("GET", "files") => {
-                let q = query
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("q="))
-                    .map(percent_decode)
-                    .expect("a query");
-                let (parent, name) = read_query(&q);
-                let parent = if parent == "root" {
-                    MY_DRIVE.to_string()
-                } else {
-                    parent
-                };
+                let (parent, name) = read_lookup(query);
                 let Some(name) = name else {
                     // A listing of a folder: the root holds nothing.
                     return Ok(answer(200, r#"{"files":[]}"#.to_string()));
@@ -166,6 +224,12 @@ impl HttpTransport for DriveStandIn {
                             folder.name, folder.parent
                         )
                     })
+                    .chain(
+                        book.files
+                            .iter()
+                            .filter(|(_, file, folder)| *folder == parent && *file == name)
+                            .map(|(id, file, folder)| file_listed(id, file, folder)),
+                    )
                     .collect();
                 format!(r#"{{"files":[{}]}}"#, found.join(","))
             }
@@ -184,7 +248,9 @@ struct DriveProfile {
     drive: Arc<DriveStandIn>,
     runtime: DaemonRuntime,
     clock: Arc<crate::clock::ManualClock>,
-    now_ms: u64,
+    /// The time of the last tick. It starts at the time of the host,
+    /// as the times that the provider gives the changes of the feed.
+    now: SystemTime,
     inputs: ThrottleInputs,
 }
 
@@ -253,7 +319,7 @@ impl DriveProfile {
             drive,
             runtime,
             clock,
-            now_ms: 0,
+            now: SystemTime::now(),
             inputs: ThrottleInputs::default(),
         };
         // The first contact, the scan of the start, the first page of
@@ -272,9 +338,9 @@ impl DriveProfile {
     /// One tick, `seconds` after the one before.
     fn tick(&mut self, seconds: u64) {
         self.clock.advance(Duration::from_secs(seconds));
-        self.now_ms += seconds * 1_000;
+        self.now += Duration::from_secs(seconds);
         self.runtime
-            .tick_with_inputs(timestamp_ms(self.now_ms), self.inputs)
+            .tick_with_inputs(self.now, self.inputs)
             .expect("runtime tick");
     }
 
@@ -457,4 +523,107 @@ fn after_the_feed_lost_its_place_one_check_of_the_root_comes_before_the_feed_vou
 
     let (lookups, _, _) = profile.run_until_the_fallback_is_near(2);
     assert_eq!(lookups, 0, "the feed vouches for the root again");
+}
+
+#[test]
+fn while_pages_of_the_feed_wait_the_check_of_the_root_keeps_its_short_timer() {
+    let interval = constants::engine::ROOT_CHECK_INTERVAL_SECONDS;
+    let mut profile = DriveProfile::started();
+
+    // The pages hold no change of this root, and more pages follow
+    // each one: the change of the root can be in one of them.
+    profile.drive.book().more_pages = 2 * interval as usize;
+    profile.run_to_the_next_poll();
+    let (lookups, polls) = (profile.drive.lookups(), profile.drive.polls());
+    profile.run_for(interval);
+    assert_eq!(
+        profile.drive.polls() - polls,
+        interval as usize,
+        "each next page is read at once"
+    );
+    assert_eq!(
+        profile.drive.lookups() - lookups,
+        1,
+        "the feed does not vouch for the root while pages wait"
+    );
+}
+
+#[test]
+fn a_refused_sign_in_ends_the_vouch_of_the_feed() {
+    let mut profile = DriveProfile::started();
+    profile.switch_to(
+        ThrottleInputs {
+            user_active: true,
+            ..ThrottleInputs::default()
+        },
+        ThrottleState::Throttled,
+    );
+    profile.run_to_the_next_poll();
+
+    // A transfer meets a refused sign-in, and the user signs in again
+    // at once. The hold stops the feed, so the check that ends it comes
+    // on the short timer and not after the feed goes stale.
+    let now = profile.now;
+    profile
+        .runtime
+        .mark_sign_in_required("the token was refused", now);
+    profile.run_for(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+    assert!(
+        !profile.runtime.sign_in_hold,
+        "the next check ends the hold"
+    );
+}
+
+#[test]
+fn no_work_is_leased_while_the_probe_that_a_report_started_is_on_its_way() {
+    let mut profile = DriveProfile::started();
+    // As in the daemon: each call of the provider runs on a worker, and
+    // a later tick takes its answer.
+    profile.runtime.provider_call_mode =
+        crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+    // One page holds a new file in the root, and the rename of the root.
+    profile.drive.add_file("f1", "a.txt", ROOT_ID);
+    profile
+        .drive
+        .change_folder(ROOT_ID, |folder| folder.name = "Vapor old".to_string());
+    profile.drive.close_the_gate();
+
+    let polls = profile.drive.polls();
+    for _ in 0..2 * constants::engine::REMOTE_POLL_THROTTLED_SECONDS {
+        if profile.drive.polls() > polls {
+            break;
+        }
+        profile.tick(1);
+    }
+    // Bounded by the count: the loop ends when the probe waits.
+    for _ in 0..1_000_000 {
+        if profile.drive.waited_at_the_gate.load(Ordering::SeqCst) {
+            break;
+        }
+        profile.tick(0);
+        std::thread::yield_now();
+    }
+    assert!(
+        profile.drive.waited_at_the_gate.load(Ordering::SeqCst),
+        "the report of the page started a probe"
+    );
+
+    // The download of the new file would go to the moved folder.
+    profile.run_for(30);
+    assert_eq!(
+        profile.drive.book().unknown,
+        Vec::<String>::new(),
+        "no work is leased while the root is in question"
+    );
+
+    profile.drive.open_the_gate();
+    for _ in 0..1_000_000 {
+        if profile.holds_the_cloud_root() {
+            break;
+        }
+        profile.tick(0);
+        std::thread::yield_now();
+    }
+    assert!(profile.holds_the_cloud_root(), "the probe holds the root");
+    assert_eq!(profile.drive.book().unknown, Vec::<String>::new());
 }

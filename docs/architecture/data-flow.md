@@ -1235,7 +1235,9 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   by the feed instead. A page with such a change starts a check in
   the tick of the poll, in place of a check on its way that read the
   root before the change, and the check holds the profile as any
-  other. Between two such pages the cloud root is checked every 10
+  other. No new work is leased until a check that started after that
+  page found the root, so no transfer from the page goes to a folder
+  that moved. Between two such pages the cloud root is checked every 10
   minutes (`CLOUD_ROOT_CHECK_FALLBACK_SECONDS`), for a report that
   never came. That holds while the feed vouches for the root: it
   polls in the throttle state (`Throttled` too, each 60 seconds), its
@@ -1243,7 +1245,7 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   since, no page is left to read, and its cursor is older than the
   last check that found the root. Else the cloud root is checked
   every 15 seconds, as under `Suspended`, where the feed is not
-  polled. After a cursor that expired, the first check that runs
+  polled, and under a hold for the sign-in, which stops the feed. After a cursor that expired, the first check that runs
   after the new cursor comes before the feed vouches again: a change
   between the last check and that cursor is in neither. A check of a
   Google Drive root is a request for each folder of its path, so an

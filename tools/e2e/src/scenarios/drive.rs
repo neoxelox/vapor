@@ -167,7 +167,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S149",
             name: "drive-cloud-folder-moved-holds-the-profile",
-            proves: "with Google Drive, a cloud folder that gets another name, another place, or goes to the trash holds the profile behind a root-missing question, the device keeps its files, a folder that is put back lifts the hold, and recreate makes a new folder with the files of the device",
+            proves: "with Google Drive, a cloud folder that gets another name, another place, or goes to the trash holds the profile behind a root-missing question at the report of the changes feed, the device keeps its files, a folder that is put back lifts the hold, and recreate makes a new folder with the files of the device",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_folder_moved_holds_the_profile(ctx)),
@@ -1093,6 +1093,15 @@ fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Fa
     Ok(())
 }
 
+/// How many times the daemon checked its cloud root because the
+/// changes feed reported a change of it, from its log.
+fn root_reports(log: &Path) -> Result<usize, Failure> {
+    Ok(fs::read_to_string(log)?
+        .lines()
+        .filter(|line| line.contains("The changes feed reported a change of the cloud root"))
+        .count())
+}
+
 /// The method and the endpoint of each request that the daemon sent
 /// to Google Drive, in order, from its log.
 fn requests_to_drive(log: &Path) -> Result<Vec<String>, Failure> {
@@ -1142,10 +1151,27 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         &ctx.sandbox.root.join("elsewhere-side"),
     )?;
     let cli = ctx.cli_for(&home);
+    let log = home.daemon_log();
     let keeps_its_file = |what: &str| {
         ensure!(
             home.local.join("kept.txt").is_file(),
             "{what}: a file left this device"
+        );
+        Ok::<(), Failure>(())
+    };
+    // The check of the root after a start or a hold has the feed vouch
+    // for the root. From then on the feed alone finds a change of the
+    // root before the long timer.
+    let feed_vouches = || {
+        std::thread::sleep(Duration::from_secs(
+            2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS,
+        ));
+        root_reports(&log)
+    };
+    let reported = |what: &str, before: usize| {
+        ensure!(
+            root_reports(&log)? > before,
+            "{what}: the hold came from the check on its timer, and not from the changes feed"
         );
         Ok::<(), Failure>(())
     };
@@ -1154,6 +1180,7 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         ("a rename", format!("{root}-renamed")),
         ("a move", format!("{elsewhere}/{root}")),
     ] {
+        let reports = feed_vouches()?;
         let started = Instant::now();
         run_folder.rename(&root, &away)?;
         wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
@@ -1162,6 +1189,7 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
             &format!("{what} of the cloud folder, to the hold"),
             started,
         );
+        reported(what, reports)?;
         keeps_its_file(what)?;
 
         // The folder is put back: the hold and the question go.
@@ -1175,10 +1203,12 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
         keeps_its_file(what)?;
     }
 
+    let reports = feed_vouches()?;
     let started = Instant::now();
     run_folder.remove(&root)?;
     let decision = wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
     measured(ctx, "the cloud folder in the trash, to the hold", started);
+    reported("the trash", reports)?;
     keeps_its_file("the trash")?;
 
     let id = decision["id"].as_i64().unwrap_or_default().to_string();

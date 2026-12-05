@@ -117,8 +117,8 @@ pub struct RemotePoller {
     /// taken, and a change between the two would be in neither. The
     /// wait ends with the answer of that poll, whatever it is.
     awaiting_cursor: bool,
-    /// The last page held as many changes as a page can: more wait.
-    page_was_full: bool,
+    /// The provider said that more changes follow the last page.
+    more_pages: bool,
     /// When a change was last near (`note_activity`).
     last_activity_inst: Option<Instant>,
     /// The cadence that the poll in flight kept.
@@ -155,7 +155,7 @@ impl RemotePoller {
             discard_history: false,
             refused_sign_in: None,
             awaiting_cursor: true,
-            page_was_full: false,
+            more_pages: false,
             last_activity_inst: None,
             in_flight_cadence: None,
             last_page: None,
@@ -194,10 +194,10 @@ impl RemotePoller {
     }
 
     /// Whether the feed has changes it has not handed over yet: a poll
-    /// is in flight, or the last page was full and the next one is
-    /// asked for at once.
+    /// is in flight, or more pages follow the last one and the next one
+    /// is asked for at once.
     pub fn more_changes_expected(&self) -> bool {
-        self.in_flight.is_some() || self.page_was_full
+        self.in_flight.is_some() || self.more_pages
     }
 
     /// Whether the feed vouches for the cloud root at `now_inst`, so
@@ -239,10 +239,10 @@ impl RemotePoller {
             && !self.awaiting_cursor
             && !self.discard_history
             && !self.last_poll_failed
-            && !self.page_was_full
+            && !self.more_pages
             && self
                 .cursor_origin
-                .is_none_or(|origin| origin <= probe_started)
+                .is_none_or(|origin| origin < probe_started)
     }
 
     /// Collisions found since the last call, for the timeline.
@@ -529,12 +529,13 @@ impl RemotePoller {
                     )?;
                 }
                 report.observed_changes = page.changes.len();
-                // A full page means more changes are pending right now.
-                // Keep draining on the next tick (one page per tick stays
-                // interruptible) instead of waiting out the whole cadence,
-                // so a large remote burst enqueues in seconds, not minutes.
-                let page_was_full =
-                    page.changes.len() >= constants::engine::REMOTE_CHANGES_PAGE_MAX;
+                // More pages follow: keep draining on the next tick (one
+                // page per tick stays interruptible) instead of waiting
+                // out the whole cadence, so a large remote burst enqueues
+                // in seconds, not minutes. The provider says so, because
+                // the changes it leaves out (outside the root) do not show
+                // in the length of the page.
+                let more_pages = page.has_more;
                 let mut batch = Vec::new();
                 let mut changes: std::collections::VecDeque<RemoteChange> =
                     std::mem::take(&mut page.changes).into();
@@ -768,8 +769,8 @@ impl RemotePoller {
                     state_db.set_state(&self.cursor_state_key, &page.next_cursor, now)?;
                     self.cursor = Some(page.next_cursor);
                 }
-                self.page_was_full = page_was_full;
-                if page_was_full {
+                self.more_pages = more_pages;
+                if more_pages {
                     // Re-poll immediately on the next tick to continue
                     // draining the known backlog.
                     self.last_poll_inst = None;
@@ -1392,6 +1393,7 @@ mod tests {
                 changes,
                 next_cursor: format!("left-{}", pages.len()),
                 root_changed: false,
+                has_more: false,
             }))
         }
     }
@@ -1625,6 +1627,35 @@ mod tests {
         // It is asked for one time.
         let next = fixture.poll(ts(30));
         assert_eq!(next.enqueued_intents, 0);
+    }
+
+    #[test]
+    fn a_cursor_taken_in_the_tick_of_a_probe_does_not_vouch_for_what_the_probe_found() {
+        use crate::clock::Clock;
+        let capabilities = ProviderCapabilities {
+            changes_feed_reports_the_root: true,
+            ..ProviderCapabilities::FILESYSTEM
+        };
+        let mut fixture = Fixture::new();
+        fixture.poll(ts(0)); // baseline
+        let tick = fixture.clock.now();
+
+        // The probe of a tick starts before its poll: a change between
+        // the two is in neither the probe nor the feed.
+        assert!(!fixture.poller.covers_the_root(
+            capabilities,
+            ThrottleState::Idle,
+            tick,
+            Some(tick)
+        ));
+        fixture.clock.advance(Duration::from_secs(1));
+        let later = fixture.clock.now();
+        assert!(fixture.poller.covers_the_root(
+            capabilities,
+            ThrottleState::Idle,
+            later,
+            Some(later)
+        ));
     }
 
     #[test]

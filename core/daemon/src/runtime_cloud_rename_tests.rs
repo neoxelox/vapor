@@ -381,6 +381,7 @@ impl Provider for IdProvider {
                 changes: Vec::new(),
                 next_cursor: head(&book),
                 root_changed: false,
+                has_more: false,
             }));
         };
         let seen = cursor
@@ -395,6 +396,7 @@ impl Provider for IdProvider {
             changes: book.feed[seen..].to_vec(),
             next_cursor: head(&book),
             root_changed: false,
+            has_more: false,
         }))
     }
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {

@@ -452,6 +452,9 @@ pub struct RemoteChangesPage {
     /// engine probes the root at once. Always `false` from a provider
     /// without that capability.
     pub root_changed: bool,
+    /// The provider holds more changes after `next_cursor` now: the
+    /// engine reads the next page at once and not after its cadence.
+    pub has_more: bool,
 }
 
 /// Outcome of a changes poll.
@@ -1066,6 +1069,7 @@ impl Provider for FilesystemStubProvider {
             changes: Vec::new(),
             next_cursor: "0".to_string(),
             root_changed: false,
+            has_more: false,
         }))
     }
 }

@@ -9,7 +9,7 @@ use vapor_shared::ProviderErrorKind;
 
 mod twins;
 
-fn provider_with(transport: Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
+fn provider_with(transport: Arc<dyn HttpTransport>) -> GoogleDriveProvider {
     let secrets = InMemorySecretStore::new();
     secrets
         .set(
@@ -257,9 +257,87 @@ fn a_root_that_the_first_contact_made_knows_the_id_of_the_top_of_my_drive() {
     transport.push_response(200, r#"{"id":"made-vapor","parents":["my-drive"]}"#);
     let provider = provider_with(transport.clone());
     provider.ensure_cloud_root("/Vapor").expect("ensure");
+    // Drive gives the parents of a folder that it makes only when the
+    // request asks for them.
+    let made = &transport.recorded_requests()[1].url;
+    assert!(made.contains("fields=id,parents"), "{made}");
 
     let twin = folder_entry_made("id-twin", "Vapor", "my-drive", SystemTime::now());
     assert_eq!(root_report(&provider, &transport, &twin), (true, 1));
+}
+
+#[test]
+fn a_page_of_the_feed_says_that_more_follow_when_drive_gives_a_next_page_token() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_root_two_folders_deep(&transport);
+    let page = |cursor: &str, answer: &str| {
+        transport.push_response(200, answer.to_string());
+        match provider.poll_changes(Some(cursor), 100).expect("poll") {
+            ChangesPoll::Page(page) => page,
+            ChangesPoll::CursorExpired => panic!("expected a page"),
+        }
+    };
+
+    // The changes of a page that are outside the root do not reach the
+    // engine, so the length of the page cannot say that more follow.
+    let first = page("page-1", r#"{"nextPageToken":"page-2","changes":[]}"#);
+    assert!(first.has_more);
+    assert_eq!(first.next_cursor, "page-2");
+    let last = page("page-2", r#"{"newStartPageToken":"page-3","changes":[]}"#);
+    assert!(!last.has_more);
+}
+
+/// A transport that runs `hook` before it answers the first request
+/// after the hook is set.
+struct HookedTransport {
+    inner: Arc<ScriptedHttpTransport>,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HttpTransport for HookedTransport {
+    fn execute(
+        &self,
+        request: crate::http::HttpRequest,
+    ) -> Result<crate::http::HttpResponse, crate::http::HttpTransportError> {
+        let hook = self.hook.lock().expect("the hook").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.inner.execute(request)
+    }
+}
+
+#[test]
+fn a_walk_of_the_root_path_that_ends_after_a_later_one_keeps_what_the_later_one_found() {
+    let inner = Arc::new(ScriptedHttpTransport::new());
+    let transport = Arc::new(HookedTransport {
+        inner: inner.clone(),
+        hook: Mutex::new(None),
+    });
+    inner.push_response(200, folder_listed("id-work", "Work", "my-drive"));
+    inner.push_response(200, folder_listed("id-vapor", "Vapor", "id-work"));
+    let provider = Arc::new(provider_with(transport.clone()));
+    provider.ensure_cloud_root("/Work/Vapor").expect("ensure");
+
+    // A walk reads the path before the folder above the root is
+    // replaced, and ends after a walk that started later. The engine
+    // gave up on the first one, and only the later one is right.
+    let later = Arc::downgrade(&provider);
+    *transport.hook.lock().expect("the hook") = Some(Box::new(move || {
+        let provider = later.upgrade().expect("the provider");
+        provider
+            .root_identity("/Work/Vapor")
+            .expect("the later walk");
+    }));
+    inner.push_response(200, folder_listed("id-work-2", "Work", "my-drive"));
+    inner.push_response(200, folder_listed("id-vapor", "Vapor", "id-work-2"));
+    inner.push_response(200, folder_listed("id-work", "Work", "my-drive"));
+    inner.push_response(200, folder_listed("id-vapor", "Vapor", "id-work"));
+    provider
+        .root_identity("/Work/Vapor")
+        .expect("the first walk");
+
+    assert_eq!(provider.root_ancestry(), ["id-work-2", "id-vapor"]);
 }
 
 #[test]

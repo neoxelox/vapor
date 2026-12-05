@@ -34,6 +34,7 @@ mod twins;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1314,13 +1315,24 @@ impl RootFolder {
     }
 }
 
+/// The folders on the way to the cloud root, and the walk that found
+/// them.
+#[derive(Default)]
+struct RootChain {
+    /// The number of that walk: a walk takes the next one at its start.
+    walk: u64,
+    folders: Vec<RootFolder>,
+}
+
 pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
     /// Resolved id of the configured cloud root folder.
     root_id: Mutex<Option<String>>,
     /// Each folder on the way to the cloud root, the root last, as the
-    /// last walk of its path found them.
-    root_chain: Mutex<Vec<RootFolder>>,
+    /// walk of its path that started last found them.
+    root_chain: Mutex<RootChain>,
+    /// How many walks of the root's path have started.
+    root_walks: AtomicU64,
     /// Path → file-id cache; pruned on deletes/renames. A start fills
     /// it with the ids that the engine stored
     /// ([`Provider::restore_remote_ids`]).
@@ -1392,7 +1404,8 @@ impl GoogleDriveProvider {
                 refreshing: Mutex::new(()),
             }),
             root_id: Mutex::new(None),
-            root_chain: Mutex::new(Vec::new()),
+            root_chain: Mutex::new(RootChain::default()),
+            root_walks: AtomicU64::new(0),
             id_by_path: Mutex::new(BTreeMap::new()),
             path_by_id: Mutex::new(BTreeMap::new()),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
@@ -2212,11 +2225,23 @@ impl GoogleDriveProvider {
 
     // -- Path/id resolution --------------------------------------------
 
-    fn remember_root_chain(&self, chain: Vec<RootFolder>) {
-        *self
+    /// The number of a walk of the root's path that starts now.
+    fn start_root_walk(&self) -> u64 {
+        self.root_walks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Keeps what the walk `walk` found, unless a walk that started
+    /// after it was first: a probe that the engine gave up on still
+    /// ends, and it read the path before the change that the later one
+    /// saw.
+    fn remember_root_chain(&self, walk: u64, folders: Vec<RootFolder>) {
+        let mut chain = self
             .root_chain
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = chain;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if walk > chain.walk {
+            *chain = RootChain { walk, folders };
+        }
     }
 
     /// Whether `change` is about a folder on the way to the cloud root,
@@ -2229,7 +2254,11 @@ impl GoogleDriveProvider {
             .root_chain
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(folder) = chain.iter().find(|folder| folder.id == change.file_id) {
+        if let Some(folder) = chain
+            .folders
+            .iter()
+            .find(|folder| folder.id == change.file_id)
+        {
             let still_there = !change.removed
                 && change
                     .file
@@ -2243,7 +2272,10 @@ impl GoogleDriveProvider {
             !change.removed
                 && !file.trashed
                 && !is_google_native_non_folder(&file.mime_type)
-                && chain.iter().any(|folder| folder.place_is_taken_by(file))
+                && chain
+                    .folders
+                    .iter()
+                    .any(|folder| folder.place_is_taken_by(file))
         });
         (false, twin)
     }
@@ -3098,6 +3130,7 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+        let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
         let mut chain = Vec::with_capacity(segments.len());
@@ -3114,7 +3147,7 @@ impl Provider for GoogleDriveProvider {
             chain.push(RootFolder::found(&folder, segment, &parent_id));
             parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         let was = {
             let mut root_id = self
                 .root_id
@@ -3193,6 +3226,7 @@ impl Provider for GoogleDriveProvider {
     fn root_identity(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         // The folder id is the identity: a folder re-created at the
         // same path gets a new id, and a renamed folder keeps its own.
+        let walk = self.start_root_walk();
         let mut parent_id = "root".to_string();
         let mut chain = Vec::new();
         for segment in cloud_root_segments(cloud_root)? {
@@ -3212,7 +3246,7 @@ impl Provider for GoogleDriveProvider {
             chain.push(RootFolder::found(&folder, segment, &parent_id));
             parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         Ok(Some(parent_id))
     }
 
@@ -3220,6 +3254,7 @@ impl Provider for GoogleDriveProvider {
         self.root_chain
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .folders
             .iter()
             .map(|folder| folder.id.clone())
             .collect()
@@ -3831,6 +3866,7 @@ impl Provider for GoogleDriveProvider {
                 changes: Vec::new(),
                 next_cursor: start.start_page_token,
                 root_changed: false,
+                has_more: false,
             }));
         };
 
@@ -4158,6 +4194,7 @@ impl Provider for GoogleDriveProvider {
         // response missing both is not progress: reusing the old cursor
         // would durably re-poll the identical page forever. Surface it as
         // transient so the poll retries instead of wedging.
+        let has_more = list.next_page_token.is_some();
         let Some(next_cursor) = list.next_page_token.or(list.new_start_page_token) else {
             return Err(ProviderError::transient(
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
@@ -4172,6 +4209,7 @@ impl Provider for GoogleDriveProvider {
             changes,
             next_cursor,
             root_changed,
+            has_more,
         }))
     }
 }
