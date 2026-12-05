@@ -131,9 +131,6 @@ decides the order; this is the order by what a user loses.
   one new Google Drive folder at the same moment).
 - Left by the Drive check for a replaced version (2026-11-29): what
   stays of `core.md` P-12.
-- Left by the limit flags of `vapor profiles set` (2026-11-29):
-  `cli.md` L1-14 (no `--json` command gives the limits in effect
-  after the merge with the top-level values).
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-42 (a create whose record a kill lost is never checked), CT-15 (no daemon test can
   script the Drive provider). P-25 says what the check changed for

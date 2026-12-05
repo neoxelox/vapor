@@ -20,9 +20,11 @@
 //! Ceilings are hard caps: they only ever *lower* what the throttle
 //! controller already allows. A `Suspended` decision always wins.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use vapor_shared::config::{IdleBoostConfig, LimitRange, ResourceLimitsConfig, VaporConfig};
+use serde::Serialize;
+use vapor_shared::config::{LimitRange, VaporConfig};
 use vapor_shared::{ThrottleInputs, ThrottleState, constants};
 
 use crate::logging;
@@ -47,274 +49,439 @@ pub struct EffectiveBudgetConfig {
 }
 
 impl EffectiveBudgetConfig {
-    /// Resolves the daemon-wide budget from the configuration: clamp
-    /// every field into its range (`vapor_shared::config::LimitRange`)
-    /// with a warning, MIN-lower profile overrides, clamp boost
-    /// ceilings up to at least their base ceiling, and bound the
-    /// down-ramp by the up-ramp. Runs when the configuration is read,
-    /// at start and at a live change, so each warning is logged once
-    /// for each read.
+    /// Resolves the daemon-wide budget from the configuration
+    /// ([`LimitsInEffect::of`]) and logs each value that the merge
+    /// changed. Runs when the configuration is read, at start and at a
+    /// live change, so each line is logged once for each read.
     pub fn resolve(config: &VaporConfig) -> Self {
-        use constants::{config as keys, idle_boost as boost_keys, resource_limits as limit_keys};
-        const TOP_LEVEL: &str = "top-level";
-        let limit = |field: &str, value: u8, origin: &str| -> u8 {
-            clamped_percent(keys::KEY_RESOURCE_LIMITS, field, value, origin)
-        };
-        let boost_field = |field: &str, value: u8, origin: &str| -> u8 {
-            clamped_percent(keys::KEY_IDLE_BOOST, field, value, origin)
-        };
-        let boost_seconds = |field: &str, value: u64, origin: &str| -> u64 {
-            clamped(keys::KEY_IDLE_BOOST, field, value, origin)
-        };
-        let top_limits = &config.resource_limits;
-        let mut limits = ResourceLimitsConfig {
-            cpu_percent: limit(
-                limit_keys::KEY_CPU_PERCENT,
-                top_limits.cpu_percent,
-                TOP_LEVEL,
-            ),
-            memory_percent: limit(
-                limit_keys::KEY_MEMORY_PERCENT,
-                top_limits.memory_percent,
-                TOP_LEVEL,
-            ),
-            bandwidth_percent: limit(
-                limit_keys::KEY_BANDWIDTH_PERCENT,
-                top_limits.bandwidth_percent,
-                TOP_LEVEL,
-            ),
-            concurrent_transfers: top_limits.concurrent_transfers,
-        };
-        let mut concurrent_transfers =
-            clamped_transfer_ceiling(top_limits.concurrent_transfers, TOP_LEVEL);
-        let top_boost = &config.idle_boost;
-        let mut boost = IdleBoostConfig {
-            enabled: top_boost.enabled,
-            min_idle_seconds: top_boost.min_idle_seconds,
-            cpu_percent: boost_field(
-                boost_keys::KEY_CPU_PERCENT,
-                top_boost.cpu_percent,
-                TOP_LEVEL,
-            ),
-            memory_percent: boost_field(
-                boost_keys::KEY_MEMORY_PERCENT,
-                top_boost.memory_percent,
-                TOP_LEVEL,
-            ),
-            bandwidth_percent: boost_field(
-                boost_keys::KEY_BANDWIDTH_PERCENT,
-                top_boost.bandwidth_percent,
-                TOP_LEVEL,
-            ),
-            headroom_cpu_percent: boost_field(
-                boost_keys::KEY_HEADROOM_CPU_PERCENT,
-                top_boost.headroom_cpu_percent,
-                TOP_LEVEL,
-            ),
-            ramp_up_seconds: boost_seconds(
-                boost_keys::KEY_RAMP_UP_SECONDS,
-                top_boost.ramp_up_seconds,
-                TOP_LEVEL,
-            ),
-            ramp_down_seconds: boost_seconds(
-                boost_keys::KEY_RAMP_DOWN_SECONDS,
-                top_boost.ramp_down_seconds,
-                TOP_LEVEL,
-            ),
-        };
-        let mut boost_enabled = boost.enabled;
+        let limits = LimitsInEffect::of(config);
+        for adjustment in &limits.adjustments {
+            adjustment.log();
+        }
+        Self::from(&limits)
+    }
+}
 
+impl From<&LimitsInEffect> for EffectiveBudgetConfig {
+    fn from(limits: &LimitsInEffect) -> Self {
+        let (base, boost) = (&limits.resource_limits, &limits.idle_boost);
+        Self {
+            cpu_percent: base.cpu_percent.value,
+            memory_percent: base.memory_percent.value,
+            bandwidth_percent: base.bandwidth_percent.value,
+            concurrent_transfers: base.concurrent_transfers.value,
+            boost_enabled: boost.enabled.value,
+            min_idle: Duration::from_secs(boost.min_idle_seconds.value),
+            boost_cpu_percent: boost.cpu_percent.value,
+            boost_memory_percent: boost.memory_percent.value,
+            boost_bandwidth_percent: boost.bandwidth_percent.value,
+            headroom_cpu_percent: boost.headroom_cpu_percent.value,
+            ramp_up: Duration::from_secs(boost.ramp_up_seconds.value),
+            ramp_down: Duration::from_secs(boost.ramp_down_seconds.value),
+        }
+    }
+}
+
+/// One limit as the daemon applies it, and the id of the profile whose
+/// entry gives it. `None` is the top-level group: the global value.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct InEffect<T> {
+    pub value: T,
+    pub profile: Option<String>,
+}
+
+impl<T: Copy + Ord> InEffect<T> {
+    fn global(value: T) -> Self {
+        Self {
+            value,
+            profile: None,
+        }
+    }
+
+    /// Takes `value` of `profile` when it is lower. A tie keeps the
+    /// source that came first: the global value, then the profiles in
+    /// the order of the file.
+    fn lower_to(&mut self, value: T, profile: &str) {
+        if value < self.value {
+            self.take(value, profile);
+        }
+    }
+
+    fn raise_to(&mut self, value: T, profile: &str) {
+        if value > self.value {
+            self.take(value, profile);
+        }
+    }
+
+    fn take(&mut self, value: T, profile: &str) {
+        self.value = value;
+        self.profile = Some(profile.to_string());
+    }
+}
+
+/// `resourceLimits` in effect.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceLimitsInEffect {
+    pub cpu_percent: InEffect<u8>,
+    pub memory_percent: InEffect<u8>,
+    pub bandwidth_percent: InEffect<u8>,
+    /// `None` is automatic: the throttle tier sets the ceiling.
+    pub concurrent_transfers: InEffect<Option<usize>>,
+}
+
+/// `idleBoost` in effect.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleBoostInEffect {
+    pub enabled: InEffect<bool>,
+    pub min_idle_seconds: InEffect<u64>,
+    pub cpu_percent: InEffect<u8>,
+    pub memory_percent: InEffect<u8>,
+    pub bandwidth_percent: InEffect<u8>,
+    pub headroom_cpu_percent: InEffect<u8>,
+    pub ramp_up_seconds: InEffect<u64>,
+    pub ramp_down_seconds: InEffect<u64>,
+}
+
+/// The limits that hold daemon-wide, field by field, and where each one
+/// comes from:
+///
+/// - every value is inside its range (`LimitRange`);
+/// - each value that an enabled profile names merges toward caution:
+///   the ceilings, the headroom, and the down-ramp only go down, the
+///   idle requirement and the up-ramp only go up, and one `enabled:
+///   false` turns boost off daemon-wide. A profile that names one value
+///   leaves the others alone. An entry that the daemon skips, for an id
+///   it cannot use or one that an earlier entry has, names nothing;
+/// - a boost ceiling never goes under its base ceiling, and the
+///   down-ramp is never longer than the up-ramp. Such a value takes
+///   the source of the value that set it.
+///
+/// Logs nothing: [`EffectiveBudgetConfig::resolve`] logs the
+/// adjustments, and a command that only shows the limits reads this.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitsInEffect {
+    pub resource_limits: ResourceLimitsInEffect,
+    pub idle_boost: IdleBoostInEffect,
+    /// What the merge changed in a value as the file holds it, in the
+    /// order it met each one.
+    #[serde(skip)]
+    pub adjustments: Vec<Adjustment>,
+}
+
+/// A value that holds otherwise than the file writes it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Adjustment {
+    /// A value outside its range: the nearest value inside it holds.
+    /// Only an edit by hand writes one, because the commands refuse it.
+    OutOfRange {
+        profile: Option<String>,
+        key: String,
+        configured: u64,
+        effective: u64,
+    },
+    /// A boost ceiling below its base ceiling counts as the base.
+    BoostBelowBase {
+        resource: &'static str,
+        boost: u8,
+        base: u8,
+    },
+    /// A down-ramp longer than the up-ramp counts as the up-ramp, so a
+    /// returning user never waits.
+    RampDownCut {
+        ramp_down_seconds: u64,
+        ramp_up_seconds: u64,
+    },
+}
+
+impl Adjustment {
+    fn log(&self) {
+        match self {
+            Self::OutOfRange {
+                profile,
+                key,
+                configured,
+                effective,
+            } => logging::warning(
+                "A limit in vapor.json is outside its range; using the nearest value inside it",
+                &[
+                    (
+                        "origin",
+                        profile.as_deref().unwrap_or("top-level").to_string(),
+                    ),
+                    ("key", key.clone()),
+                    ("configured", configured.to_string()),
+                    ("effective", effective.to_string()),
+                ],
+            ),
+            // The two rules below are documented, and every command
+            // accepts the values: INFO, the user has nothing to act on.
+            Self::BoostBelowBase {
+                resource,
+                boost,
+                base,
+            } => logging::info(
+                "idleBoost ceiling below its resourceLimits base; using the base",
+                &[
+                    ("resource", resource.to_string()),
+                    ("boost", boost.to_string()),
+                    ("base", base.to_string()),
+                ],
+            ),
+            Self::RampDownCut {
+                ramp_down_seconds,
+                ramp_up_seconds,
+            } => logging::info(
+                "idleBoost.rampDownSeconds exceeds rampUpSeconds; using the up-ramp so a returning user never waits",
+                &[
+                    ("ramp_down_seconds", ramp_down_seconds.to_string()),
+                    ("ramp_up_seconds", ramp_up_seconds.to_string()),
+                ],
+            ),
+        }
+    }
+}
+
+/// Reads the values of the file into their ranges and keeps what it
+/// changed.
+#[derive(Default)]
+struct Reader {
+    adjustments: Vec<Adjustment>,
+}
+
+impl Reader {
+    fn within(&mut self, group: &str, field: &str, value: u64, profile: Option<&str>) -> u64 {
+        let Some(range) = LimitRange::of(group, field) else {
+            return value;
+        };
+        let effective = range.clamp(value);
+        if effective != value {
+            self.adjustments.push(Adjustment::OutOfRange {
+                profile: profile.map(str::to_string),
+                key: format!("{group}.{field}"),
+                configured: value,
+                effective,
+            });
+        }
+        effective
+    }
+
+    fn percent(&mut self, group: &str, field: &str, value: u8, profile: Option<&str>) -> u8 {
+        u8::try_from(self.within(group, field, u64::from(value), profile)).unwrap_or(u8::MAX)
+    }
+
+    /// A transfer-concurrency ceiling inside its range; `None` passes
+    /// through (automatic).
+    fn transfers(&mut self, configured: Option<u8>, profile: Option<&str>) -> Option<usize> {
+        let effective = self.within(
+            constants::config::KEY_RESOURCE_LIMITS,
+            constants::resource_limits::KEY_CONCURRENT_TRANSFERS,
+            u64::from(configured?),
+            profile,
+        );
+        Some(usize::try_from(effective).unwrap_or(usize::MAX))
+    }
+}
+
+impl LimitsInEffect {
+    pub fn of(config: &VaporConfig) -> Self {
+        use constants::config::{KEY_IDLE_BOOST as BOOST, KEY_RESOURCE_LIMITS as LIMITS};
+        use constants::{idle_boost as boost_keys, resource_limits as limit_keys};
+        let mut read = Reader::default();
+        let top = &config.resource_limits;
+        let mut limits = ResourceLimitsInEffect {
+            cpu_percent: InEffect::global(read.percent(
+                LIMITS,
+                limit_keys::KEY_CPU_PERCENT,
+                top.cpu_percent,
+                None,
+            )),
+            memory_percent: InEffect::global(read.percent(
+                LIMITS,
+                limit_keys::KEY_MEMORY_PERCENT,
+                top.memory_percent,
+                None,
+            )),
+            bandwidth_percent: InEffect::global(read.percent(
+                LIMITS,
+                limit_keys::KEY_BANDWIDTH_PERCENT,
+                top.bandwidth_percent,
+                None,
+            )),
+            concurrent_transfers: InEffect {
+                value: read.transfers(top.concurrent_transfers, None),
+                profile: None,
+            },
+        };
+        let top = &config.idle_boost;
+        let mut boost = IdleBoostInEffect {
+            enabled: InEffect::global(top.enabled),
+            min_idle_seconds: InEffect::global(top.min_idle_seconds),
+            cpu_percent: InEffect::global(read.percent(
+                BOOST,
+                boost_keys::KEY_CPU_PERCENT,
+                top.cpu_percent,
+                None,
+            )),
+            memory_percent: InEffect::global(read.percent(
+                BOOST,
+                boost_keys::KEY_MEMORY_PERCENT,
+                top.memory_percent,
+                None,
+            )),
+            bandwidth_percent: InEffect::global(read.percent(
+                BOOST,
+                boost_keys::KEY_BANDWIDTH_PERCENT,
+                top.bandwidth_percent,
+                None,
+            )),
+            headroom_cpu_percent: InEffect::global(read.percent(
+                BOOST,
+                boost_keys::KEY_HEADROOM_CPU_PERCENT,
+                top.headroom_cpu_percent,
+                None,
+            )),
+            ramp_up_seconds: InEffect::global(read.within(
+                BOOST,
+                boost_keys::KEY_RAMP_UP_SECONDS,
+                top.ramp_up_seconds,
+                None,
+            )),
+            ramp_down_seconds: InEffect::global(read.within(
+                BOOST,
+                boost_keys::KEY_RAMP_DOWN_SECONDS,
+                top.ramp_down_seconds,
+                None,
+            )),
+        };
+
+        let mut seen_ids = BTreeSet::new();
         for profile in &config.profiles {
+            let id = profile.id.trim();
+            if !crate::profiles::is_valid_profile_id(id) || !seen_ids.insert(id) {
+                continue;
+            }
             if !profile.enabled.unwrap_or(true) {
                 continue;
             }
-            let origin = profile.id.as_str();
-            // Only the values a profile names take part: a profile that
-            // sets one ceiling must not drag the others down to defaults.
-            if let Some(profile_limits) = &profile.resource_limits {
-                if let Some(cpu) = profile_limits.cpu_percent {
-                    limits.cpu_percent =
-                        limits
-                            .cpu_percent
-                            .min(limit(limit_keys::KEY_CPU_PERCENT, cpu, origin));
+            let origin = Some(id);
+            if let Some(own) = &profile.resource_limits {
+                if let Some(value) = own.cpu_percent {
+                    let value = read.percent(LIMITS, limit_keys::KEY_CPU_PERCENT, value, origin);
+                    limits.cpu_percent.lower_to(value, id);
                 }
-                if let Some(memory) = profile_limits.memory_percent {
-                    limits.memory_percent = limits.memory_percent.min(limit(
-                        limit_keys::KEY_MEMORY_PERCENT,
-                        memory,
-                        origin,
-                    ));
+                if let Some(value) = own.memory_percent {
+                    let value = read.percent(LIMITS, limit_keys::KEY_MEMORY_PERCENT, value, origin);
+                    limits.memory_percent.lower_to(value, id);
                 }
-                if let Some(bandwidth) = profile_limits.bandwidth_percent {
-                    limits.bandwidth_percent = limits.bandwidth_percent.min(limit(
-                        limit_keys::KEY_BANDWIDTH_PERCENT,
-                        bandwidth,
-                        origin,
-                    ));
+                if let Some(value) = own.bandwidth_percent {
+                    let value =
+                        read.percent(LIMITS, limit_keys::KEY_BANDWIDTH_PERCENT, value, origin);
+                    limits.bandwidth_percent.lower_to(value, id);
                 }
-                if let Some(profile_ceiling) =
-                    clamped_transfer_ceiling(profile_limits.concurrent_transfers, origin)
+                // An automatic ceiling counts as no ceiling, so any
+                // number of a profile is lower.
+                if let Some(value) = read.transfers(own.concurrent_transfers, origin)
+                    && limits
+                        .concurrent_transfers
+                        .value
+                        .is_none_or(|current| value < current)
                 {
-                    // Ceilings are MIN-lowered like the percent limits: a
-                    // profile can only tighten the daemon-wide value.
-                    concurrent_transfers = Some(
-                        concurrent_transfers
-                            .map_or(profile_ceiling, |current| current.min(profile_ceiling)),
-                    );
+                    limits.concurrent_transfers = InEffect {
+                        value: Some(value),
+                        profile: Some(id.to_string()),
+                    };
                 }
             }
-            // Each boost field merges toward caution: ceilings, headroom
-            // and the down-ramp can only shrink; the idle requirement and
-            // the up-ramp can only grow.
-            if let Some(profile_boost) = &profile.idle_boost {
-                if profile_boost.enabled == Some(false) {
-                    boost_enabled = false;
+            if let Some(own) = &profile.idle_boost {
+                if let Some(value) = own.enabled {
+                    boost.enabled.lower_to(value, id);
                 }
-                if let Some(value) = profile_boost.cpu_percent {
-                    boost.cpu_percent = boost.cpu_percent.min(boost_field(
-                        boost_keys::KEY_CPU_PERCENT,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.cpu_percent {
+                    let value = read.percent(BOOST, boost_keys::KEY_CPU_PERCENT, value, origin);
+                    boost.cpu_percent.lower_to(value, id);
                 }
-                if let Some(value) = profile_boost.memory_percent {
-                    boost.memory_percent = boost.memory_percent.min(boost_field(
-                        boost_keys::KEY_MEMORY_PERCENT,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.memory_percent {
+                    let value = read.percent(BOOST, boost_keys::KEY_MEMORY_PERCENT, value, origin);
+                    boost.memory_percent.lower_to(value, id);
                 }
-                if let Some(value) = profile_boost.bandwidth_percent {
-                    boost.bandwidth_percent = boost.bandwidth_percent.min(boost_field(
-                        boost_keys::KEY_BANDWIDTH_PERCENT,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.bandwidth_percent {
+                    let value =
+                        read.percent(BOOST, boost_keys::KEY_BANDWIDTH_PERCENT, value, origin);
+                    boost.bandwidth_percent.lower_to(value, id);
                 }
-                if let Some(value) = profile_boost.headroom_cpu_percent {
-                    boost.headroom_cpu_percent = boost.headroom_cpu_percent.min(boost_field(
-                        boost_keys::KEY_HEADROOM_CPU_PERCENT,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.headroom_cpu_percent {
+                    let value =
+                        read.percent(BOOST, boost_keys::KEY_HEADROOM_CPU_PERCENT, value, origin);
+                    boost.headroom_cpu_percent.lower_to(value, id);
                 }
-                if let Some(value) = profile_boost.min_idle_seconds {
-                    boost.min_idle_seconds = boost.min_idle_seconds.max(value);
+                if let Some(value) = own.min_idle_seconds {
+                    boost.min_idle_seconds.raise_to(value, id);
                 }
-                if let Some(value) = profile_boost.ramp_up_seconds {
-                    boost.ramp_up_seconds = boost.ramp_up_seconds.max(boost_seconds(
-                        boost_keys::KEY_RAMP_UP_SECONDS,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.ramp_up_seconds {
+                    let value = read.within(BOOST, boost_keys::KEY_RAMP_UP_SECONDS, value, origin);
+                    boost.ramp_up_seconds.raise_to(value, id);
                 }
-                if let Some(value) = profile_boost.ramp_down_seconds {
-                    boost.ramp_down_seconds = boost.ramp_down_seconds.min(boost_seconds(
-                        boost_keys::KEY_RAMP_DOWN_SECONDS,
-                        value,
-                        origin,
-                    ));
+                if let Some(value) = own.ramp_down_seconds {
+                    let value =
+                        read.within(BOOST, boost_keys::KEY_RAMP_DOWN_SECONDS, value, origin);
+                    boost.ramp_down_seconds.lower_to(value, id);
                 }
             }
         }
 
-        // Boost ceilings below their base ceiling are contradictions:
-        // clamp up with a warning at load time.
-        let boost_cpu = ensure_boost_at_least(boost.cpu_percent, limits.cpu_percent, "cpu");
-        let boost_memory =
-            ensure_boost_at_least(boost.memory_percent, limits.memory_percent, "memory");
-        let boost_bandwidth = ensure_boost_at_least(
-            boost.bandwidth_percent,
-            limits.bandwidth_percent,
-            "bandwidth",
+        let adjustments = &mut read.adjustments;
+        at_least_base(
+            adjustments,
+            "cpu",
+            &mut boost.cpu_percent,
+            &limits.cpu_percent,
         );
-
-        let ramp_up = Duration::from_secs(boost.ramp_up_seconds);
-        let mut ramp_down = Duration::from_secs(boost.ramp_down_seconds);
-        // A documented rule that every command accepts, so INFO: the
-        // user has nothing to act on.
-        if ramp_down > ramp_up {
-            logging::info(
-                "idleBoost.rampDownSeconds exceeds rampUpSeconds; using the up-ramp so a returning user never waits",
-                &[
-                    ("ramp_down_seconds", boost.ramp_down_seconds.to_string()),
-                    ("ramp_up_seconds", boost.ramp_up_seconds.to_string()),
-                ],
-            );
-            ramp_down = ramp_up;
+        at_least_base(
+            adjustments,
+            "memory",
+            &mut boost.memory_percent,
+            &limits.memory_percent,
+        );
+        at_least_base(
+            adjustments,
+            "bandwidth",
+            &mut boost.bandwidth_percent,
+            &limits.bandwidth_percent,
+        );
+        if boost.ramp_down_seconds.value > boost.ramp_up_seconds.value {
+            adjustments.push(Adjustment::RampDownCut {
+                ramp_down_seconds: boost.ramp_down_seconds.value,
+                ramp_up_seconds: boost.ramp_up_seconds.value,
+            });
+            boost.ramp_down_seconds = boost.ramp_up_seconds.clone();
         }
 
         Self {
-            cpu_percent: limits.cpu_percent,
-            memory_percent: limits.memory_percent,
-            bandwidth_percent: limits.bandwidth_percent,
-            concurrent_transfers,
-            boost_enabled,
-            min_idle: Duration::from_secs(boost.min_idle_seconds),
-            boost_cpu_percent: boost_cpu,
-            boost_memory_percent: boost_memory,
-            boost_bandwidth_percent: boost_bandwidth,
-            headroom_cpu_percent: boost.headroom_cpu_percent,
-            ramp_up,
-            ramp_down,
+            resource_limits: limits,
+            idle_boost: boost,
+            adjustments: read.adjustments,
         }
     }
 }
 
-/// `value` of `group.field` inside its range, with a warning when the
-/// file holds a value outside it. Only an edit by hand writes one: the
-/// commands refuse it.
-fn clamped(group: &str, field: &str, value: u64, origin: &str) -> u64 {
-    let Some(range) = LimitRange::of(group, field) else {
-        return value;
-    };
-    let effective = range.clamp(value);
-    if effective != value {
-        logging::warning(
-            "A limit in vapor.json is outside its range; using the nearest value inside it",
-            &[
-                ("origin", origin.to_string()),
-                ("key", format!("{group}.{field}")),
-                ("configured", value.to_string()),
-                ("effective", effective.to_string()),
-            ],
-        );
-    }
-    effective
-}
-
-fn clamped_percent(group: &str, field: &str, value: u8, origin: &str) -> u8 {
-    u8::try_from(clamped(group, field, u64::from(value), origin)).unwrap_or(u8::MAX)
-}
-
-/// A configured transfer-concurrency ceiling inside its range; `None`
-/// passes through (automatic).
-fn clamped_transfer_ceiling(configured: Option<u8>, origin: &str) -> Option<usize> {
-    let configured = u64::from(configured?);
-    let effective = clamped(
-        constants::config::KEY_RESOURCE_LIMITS,
-        constants::resource_limits::KEY_CONCURRENT_TRANSFERS,
-        configured,
-        origin,
-    );
-    Some(usize::try_from(effective).unwrap_or(usize::MAX))
-}
-
-/// A boost ceiling below its base counts as the base: a documented rule
-/// that every command accepts, so it is logged at INFO.
-fn ensure_boost_at_least(boost: u8, base: u8, resource: &str) -> u8 {
-    if boost < base {
-        logging::info(
-            "idleBoost ceiling below its resourceLimits base; using the base",
-            &[
-                ("resource", resource.to_string()),
-                ("boost", boost.to_string()),
-                ("base", base.to_string()),
-            ],
-        );
-        base
-    } else {
-        boost
+/// A boost ceiling below its base contradicts it: the base holds, with
+/// its source.
+fn at_least_base(
+    adjustments: &mut Vec<Adjustment>,
+    resource: &'static str,
+    boost: &mut InEffect<u8>,
+    base: &InEffect<u8>,
+) {
+    if boost.value < base.value {
+        adjustments.push(Adjustment::BoostBelowBase {
+            resource,
+            boost: boost.value,
+            base: base.value,
+        });
+        *boost = base.clone();
     }
 }
 
@@ -780,6 +947,164 @@ mod tests {
         }];
         let resolved = EffectiveBudgetConfig::resolve(&config);
         assert_eq!(resolved.cpu_percent, 15);
+    }
+
+    /// Each value in effect names where it comes from: the global value
+    /// until an enabled profile names a more cautious one, the first of
+    /// them on a tie, and for a value that a rule sets, the source of
+    /// the value that set it.
+    #[test]
+    fn each_limit_in_effect_names_the_profile_it_comes_from() {
+        use vapor_shared::config::{IdleBoostOverride, ResourceLimitsOverride};
+        let mut config = VaporConfig::default();
+        config.resource_limits.memory_percent = 20;
+        config.idle_boost.ramp_up_seconds = 30;
+        config.idle_boost.ramp_down_seconds = 120;
+        let profile = |id: &str, enabled, limits, boost| ProfileConfig {
+            id: id.to_string(),
+            enabled,
+            resource_limits: Some(limits),
+            idle_boost: Some(boost),
+            ..ProfileConfig::default()
+        };
+        config.profiles = vec![
+            // The daemon reads the id without the spaces around it.
+            profile(
+                " home ",
+                None,
+                ResourceLimitsOverride {
+                    cpu_percent: Some(5),
+                    memory_percent: Some(20),
+                    concurrent_transfers: Some(4),
+                    ..Default::default()
+                },
+                IdleBoostOverride {
+                    enabled: Some(true),
+                    cpu_percent: Some(3),
+                    ramp_up_seconds: Some(60),
+                    ..Default::default()
+                },
+            ),
+            profile(
+                "work",
+                Some(true),
+                ResourceLimitsOverride {
+                    cpu_percent: Some(5),
+                    concurrent_transfers: Some(2),
+                    ..Default::default()
+                },
+                IdleBoostOverride {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            ),
+            // A disabled profile counts for nothing, and neither does an
+            // entry that the daemon skips: an id that it cannot use, or
+            // one that an earlier entry has.
+            profile(
+                "old",
+                Some(false),
+                ResourceLimitsOverride {
+                    cpu_percent: Some(1),
+                    bandwidth_percent: Some(1),
+                    ..Default::default()
+                },
+                IdleBoostOverride::default(),
+            ),
+            profile(
+                "Not An Id",
+                None,
+                ResourceLimitsOverride {
+                    cpu_percent: Some(1),
+                    bandwidth_percent: Some(1),
+                    ..Default::default()
+                },
+                IdleBoostOverride::default(),
+            ),
+            profile(
+                "work",
+                None,
+                ResourceLimitsOverride {
+                    cpu_percent: Some(1),
+                    bandwidth_percent: Some(1),
+                    ..Default::default()
+                },
+                IdleBoostOverride::default(),
+            ),
+        ];
+        let limits = LimitsInEffect::of(&config);
+        let from = |value: &InEffect<u8>| (value.value, value.profile.clone());
+        let home = Some("home".to_string());
+        let base = &limits.resource_limits;
+        assert_eq!(
+            from(&base.cpu_percent),
+            (5, home.clone()),
+            "the first on a tie"
+        );
+        assert_eq!(
+            from(&base.memory_percent),
+            (20, None),
+            "a tie with the global value"
+        );
+        assert_eq!(
+            from(&base.bandwidth_percent),
+            (constants::resource_limits::DEFAULT_BANDWIDTH_PERCENT, None)
+        );
+        assert_eq!(
+            base.concurrent_transfers,
+            InEffect {
+                value: Some(2),
+                profile: Some("work".to_string())
+            }
+        );
+        let boost = &limits.idle_boost;
+        assert_eq!(
+            boost.enabled,
+            InEffect {
+                value: false,
+                profile: Some("work".to_string())
+            }
+        );
+        assert_eq!(
+            from(&boost.cpu_percent),
+            (5, home.clone()),
+            "a boost ceiling under its base is the base, from where the base comes"
+        );
+        assert_eq!(boost.ramp_up_seconds.value, 60);
+        assert_eq!(
+            boost.ramp_down_seconds, boost.ramp_up_seconds,
+            "the down-ramp is cut to the up-ramp, with its source"
+        );
+        assert_eq!(
+            limits.adjustments,
+            [
+                Adjustment::BoostBelowBase {
+                    resource: "cpu",
+                    boost: 3,
+                    base: 5
+                },
+                Adjustment::RampDownCut {
+                    ramp_down_seconds: 120,
+                    ramp_up_seconds: 60
+                }
+            ],
+            "a value of the file inside its range needs no line"
+        );
+        assert_eq!(
+            EffectiveBudgetConfig::from(&limits),
+            EffectiveBudgetConfig::resolve(&config),
+            "the daemon applies what the limits in effect say"
+        );
+
+        // With no profile, automatic stays automatic.
+        let alone = LimitsInEffect::of(&VaporConfig::default());
+        assert_eq!(
+            alone.resource_limits.concurrent_transfers,
+            InEffect {
+                value: None,
+                profile: None
+            }
+        );
     }
 
     #[test]

@@ -110,7 +110,7 @@ In flight and coming next:
 | `vapor pause` | `--profile <id>`, `--json` | Pauses sync, for every profile or for one. Changes are still recorded and sync on resume. |
 | `vapor resume` | `--profile <id>`, `--json` | Resumes sync, for every profile or for one. |
 | `vapor reconcile` | `--profile <id>`, `--json` | Compares both folders now and syncs the differences, for every profile or for one. |
-| `vapor profiles list` | `--json` | Lists the sync profiles: the folders, the cloud, the direction. |
+| `vapor profiles list` | `--json` | Lists the sync profiles: the folders, the cloud, the direction, and the limits in effect with the profile that each one comes from. |
 | `vapor profiles add` | `--id <id>`, `--name <name>`, `--provider <provider>`, `--local <path>`, `--cloud <path>`, `--mode <mode>`, `--json` | Adds a profile. On a terminal it asks for what you leave out; a script has to give `--local` and `--cloud`. A running daemon starts it within seconds, with no restart. `vapor init` runs it for a fresh install, with the sign-in and the background service. |
 | `vapor profiles enable <id>` | `--json` | Starts a profile that was disabled, where it stopped. No restart. |
 | `vapor profiles disable <id>` | `--json` | Stops syncing a profile and keeps its sync state, its sign-in, and the files. The other profiles go on. |
@@ -186,7 +186,7 @@ Each `profiles` entry has an `id` and optionally `name`, `enabled`, `provider`, 
 
 Your first profile lives in the top-level `provider`, `syncMode`, `localRoot`, and `cloudRoot`. The command that puts it into the `profiles` list (a second `add`, or `disable`, `rename`, or `set` of that profile) moves the four keys into its entry, so the entry is the one place that holds them. A top-level value that you write by hand next to the list stays, as the default of an entry that sets none.
 
-`vapor profiles set <id>` sets a limit for one profile. The flag is the key from the table in kebab-case, so `resourceLimits.cpuPercent` is `--resource-limits-cpu-percent` and `idleBoost.enabled` is `--idle-boost-enabled`, which takes `on` or `off`. The value `null` takes a limit away, and the profile follows the top-level value again. A value outside its range is refused, by `vapor profiles set` and by `vapor config set` alike, and nothing is written. The ranges are in `docs/product/configuration.md`.
+`vapor profiles set <id>` sets a limit for one profile. The flag is the key from the table in kebab-case, so `resourceLimits.cpuPercent` is `--resource-limits-cpu-percent` and `idleBoost.enabled` is `--idle-boost-enabled`, which takes `on` or `off`. The value `null` takes a limit away, and the profile follows the top-level value again. A value outside its range is refused, by `vapor profiles set` and by `vapor config set` alike, and nothing is written. The ranges are in `docs/product/configuration.md`. For each limit the daemon uses the most cautious value of the top level and the enabled profiles: `vapor profiles list` shows that value and where it comes from, and `vapor profiles set` says when the daemon does not use a limit as it was written.
 
 ```sh
 vapor profiles set work --resource-limits-cpu-percent 5 --idle-boost-enabled off
