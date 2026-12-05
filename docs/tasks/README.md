@@ -98,8 +98,8 @@ decides the order; this is the order by what a user loses.
   The perf gate measures E-31 since 2026-11-29, so a slower build
   fails it. Its cases for Google Drive (P-9) join with the Drive leg,
   `core.md` TR-8.
-- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
-  CT-12, `macos.md` O-5, M3-20, M3-21.
+- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, CT-12,
+  `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of that boundary (2026-11-29): `core.md`
   E-73 (a scan fails each second without end when the listing of one
   cloud folder keeps failing), E-75 (on Linux the look for a
@@ -168,7 +168,7 @@ and did not build, by what a user loses:
 - Renames that still cost more than one step: `core.md` P-21 (a
   folder that this device made, until a scan), P-15 and P-16 (the
   file-by-file path that stays).
-- The rest: `core.md` E-50, E-52, E-53.
+- The rest: `core.md` E-50, E-52.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
 

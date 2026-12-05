@@ -57,6 +57,7 @@ in its pull request and in the documents under `docs/`.
 - A folder that you rename or move on this device is one move of the folder in the cloud. No file is sent again, and a folder of thousands of files costs one move and not one for each file. On Google Drive, another device gets one rename.
 - `vapor config set` refuses a limit outside its range, as `vapor profiles set` does. New `userActivity` says who is at a device with no keyboard signal, such as a server. Breaking: a first profile that moves into `profiles` takes the top-level `provider` and `syncMode` with it.
 - `vapor config set autoLaunch false` and `vapor init --auto-launch off` now stop Vapor from starting at login, and `true` starts it, as the switch in the app does. A command run with another `VAPOR_DIR` or `HOME` never changes the service of the real install.
+- An idle Google Drive profile no longer asks Drive about its cloud folder every 15 seconds. The changes feed reports a cloud folder that moved, got another name, or went to the trash, and Vapor checks the folder then, and every 10 minutes.
 
 ### Fixed
 

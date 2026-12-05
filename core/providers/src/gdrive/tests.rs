@@ -93,6 +93,209 @@ fn the_root_ancestry_holds_the_id_of_each_folder_on_the_way_to_the_root() {
     );
 }
 
+/// A provider whose cloud root is `/Work/Vapor`: the folder `Work`
+/// (`id-work`) at the top of My Drive (`my-drive`), and `Vapor`
+/// (`id-vapor`) in it.
+fn provider_with_a_root_two_folders_deep(
+    transport: &Arc<ScriptedHttpTransport>,
+) -> GoogleDriveProvider {
+    transport.push_response(200, folder_listed("id-work", "Work", "my-drive"));
+    transport.push_response(200, folder_listed("id-vapor", "Vapor", "id-work"));
+    let provider = provider_with(transport.clone());
+    provider.ensure_cloud_root("/Work/Vapor").expect("ensure");
+    provider
+}
+
+/// Whether one poll whose answer holds `changes` reports that the
+/// root may have moved, and how many requests the poll sent.
+fn root_report(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    changes: &str,
+) -> (bool, usize) {
+    let before = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        format!(r#"{{"newStartPageToken":"next","changes":[{changes}]}}"#),
+    );
+    let ChangesPoll::Page(page) = provider.poll_changes(Some("token"), 100).expect("poll") else {
+        panic!("expected a page");
+    };
+    (
+        page.root_changed,
+        transport.recorded_requests().len() - before,
+    )
+}
+
+#[test]
+fn the_feed_reports_each_change_that_can_move_the_cloud_root() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_root_two_folders_deep(&transport);
+    let trashed = |id: &str, name: &str, parent: &str| {
+        format!(
+            r#"{{"fileId":"{id}","file":{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"],"trashed":true}}}}"#
+        )
+    };
+
+    // An entry of the root or of a folder above it that is where the
+    // walk found it (a change of its time) is no report, and it costs
+    // no lookup.
+    assert_eq!(
+        root_report(
+            &provider,
+            &transport,
+            &format!(
+                "{},{}",
+                folder_entry("id-vapor", "Vapor", "id-work"),
+                folder_entry("id-work", "Work", "my-drive")
+            )
+        ),
+        (false, 1)
+    );
+    // A file that changed in the root is no report either.
+    let file_in_the_root = r#"{"fileId":"f1","file":{"id":"f1","name":"a.txt","mimeType":"text/plain","size":"1","md5Checksum":"h1","parents":["id-vapor"]}}"#;
+    transport.push_response(
+        200,
+        r#"{"newStartPageToken":"next","changes":[FILE]}"#.replace("FILE", file_in_the_root),
+    );
+    // The lookup of its name.
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"f1","name":"a.txt","mimeType":"text/plain","parents":["id-vapor"]}]}"#,
+    );
+    let ChangesPoll::Page(page) = provider.poll_changes(Some("token"), 100).expect("poll") else {
+        panic!("expected a page");
+    };
+    assert!(!page.root_changed);
+    assert_eq!(page.changes.len(), 1, "the change of the file");
+
+    for (what, entry) in [
+        (
+            "the root renamed",
+            folder_entry("id-vapor", "Vapor old", "id-work"),
+        ),
+        (
+            "the root moved",
+            folder_entry("id-vapor", "Vapor", "id-elsewhere"),
+        ),
+        (
+            "the root in the trash",
+            trashed("id-vapor", "Vapor", "id-work"),
+        ),
+        (
+            "the root removed",
+            r#"{"fileId":"id-vapor","removed":true}"#.to_string(),
+        ),
+        (
+            "the folder above renamed",
+            folder_entry("id-work", "Work old", "my-drive"),
+        ),
+        (
+            "the folder above in the trash",
+            trashed("id-work", "Work", "my-drive"),
+        ),
+    ] {
+        assert_eq!(
+            root_report(&provider, &transport, &entry),
+            (true, 1),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn the_feed_reports_an_object_that_takes_the_name_and_place_of_a_folder_of_the_root_path() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_root_two_folders_deep(&transport);
+    let now = SystemTime::now();
+
+    // A lookup of the path could find either one of two objects under
+    // one name. The change names the top of My Drive by its own id.
+    for (what, entry) in [
+        (
+            "a folder Vapor next to the root",
+            folder_entry_made("id-twin", "Vapor", "id-work", now),
+        ),
+        (
+            "a folder Work next to the folder above",
+            folder_entry_made("id-twin-2", "Work", "my-drive", now),
+        ),
+    ] {
+        assert_eq!(
+            root_report(&provider, &transport, &entry),
+            (true, 1),
+            "{what}"
+        );
+    }
+    // What a lookup of the path never finds is no report.
+    for (what, entry) in [
+        (
+            "a folder Vapor in the root",
+            folder_entry_made("id-inside", "Vapor", "id-vapor", now),
+        ),
+        (
+            "a folder Vapor in the trash",
+            r#"{"fileId":"id-gone","file":{"id":"id-gone","name":"Vapor","mimeType":"application/vnd.google-apps.folder","parents":["id-work"],"trashed":true}}"#.to_string(),
+        ),
+        (
+            "a Google document named Vapor",
+            r#"{"fileId":"id-doc","file":{"id":"id-doc","name":"Vapor","mimeType":"application/vnd.google-apps.document","parents":["id-work"]}}"#.to_string(),
+        ),
+    ] {
+        assert_eq!(
+            root_report(&provider, &transport, &entry),
+            (false, 1),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_root_that_the_first_contact_made_knows_the_id_of_the_top_of_my_drive() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"made-vapor","parents":["my-drive"]}"#);
+    let provider = provider_with(transport.clone());
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+
+    let twin = folder_entry_made("id-twin", "Vapor", "my-drive", SystemTime::now());
+    assert_eq!(root_report(&provider, &transport, &twin), (true, 1));
+}
+
+#[test]
+fn the_endpoint_of_a_request_in_the_log_has_no_id_and_no_query() {
+    for (url, endpoint) in [
+        (
+            format!(
+                "{API_BASE}/files?q=%27root%27%20in%20parents%20and%20name%20%3D%20%27Taxes%27"
+            ),
+            "drive/v3/files",
+        ),
+        (
+            format!("{API_BASE}/files/1AbC-secret_id?fields=id"),
+            "drive/v3/files/{id}",
+        ),
+        (
+            format!("{API_BASE}/files/1AbC/revisions/0Xy?alt=media"),
+            "drive/v3/files/{id}/revisions/{id}",
+        ),
+        (
+            format!("{API_BASE}/changes?pageToken=123&pageSize=100"),
+            "drive/v3/changes",
+        ),
+        (
+            format!("{API_BASE}/changes/startPageToken"),
+            "drive/v3/changes/startPageToken",
+        ),
+        (
+            format!("{UPLOAD_BASE}/files?uploadType=resumable&upload_id=session-secret"),
+            "upload/drive/v3/files",
+        ),
+    ] {
+        assert_eq!(endpoint_for_log(&url), endpoint, "{url}");
+    }
+}
+
 #[test]
 fn ensure_creates_missing_folder_chain() {
     let transport = Arc::new(ScriptedHttpTransport::new());

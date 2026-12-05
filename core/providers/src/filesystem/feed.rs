@@ -698,6 +698,7 @@ impl ChangesFeed {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: ring.head_cursor().to_string(),
+                root_changed: false,
             }));
         };
         if ring.lost_events {
@@ -727,6 +728,7 @@ impl ChangesFeed {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor: next_cursor.to_string(),
+            root_changed: false,
         }))
     }
 

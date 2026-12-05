@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vapor_providers::tags::OpIdTagStore;
 use vapor_providers::{
-    ChangesPoll, ProviderError, RemoteChange, RemoteChangeKind, RemoteEntryKind,
+    ChangesPoll, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
+    RemoteEntryKind,
 };
 use vapor_shared::{SyncMode, ThrottleState, constants};
 
@@ -61,6 +62,9 @@ pub struct RemotePollReport {
     /// Files and folders that got another name or place in the cloud
     /// and were renamed on this device in one step this poll.
     pub renamed_on_device: usize,
+    /// The page holds a change that can move the cloud root
+    /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
+    pub root_changed: bool,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -117,6 +121,16 @@ pub struct RemotePoller {
     page_was_full: bool,
     /// When a change was last near (`note_activity`).
     last_activity_inst: Option<Instant>,
+    /// The cadence that the poll in flight kept.
+    in_flight_cadence: Option<Duration>,
+    /// When the last page landed, and the cadence that its poll kept.
+    last_page: Option<(Instant, Duration)>,
+    /// The last poll failed, or the provider refused it.
+    last_poll_failed: bool,
+    /// When the page that gave the cursor its start landed. `None` for
+    /// a cursor of an earlier run, which is older than anything that
+    /// this run did.
+    cursor_origin: Option<Instant>,
     /// The wait ended with a poll that failed, so a walk may have
     /// started with no cursor. The baseline that answers later is
     /// newer than the listings of that walk, and a change between the
@@ -143,6 +157,10 @@ impl RemotePoller {
             awaiting_cursor: true,
             page_was_full: false,
             last_activity_inst: None,
+            in_flight_cadence: None,
+            last_page: None,
+            last_poll_failed: false,
+            cursor_origin: None,
             walk_may_predate_cursor: false,
         }
     }
@@ -180,6 +198,51 @@ impl RemotePoller {
     /// asked for at once.
     pub fn more_changes_expected(&self) -> bool {
         self.in_flight.is_some() || self.page_was_full
+    }
+
+    /// Whether the feed vouches for the cloud root at `now_inst`, so
+    /// that the root check can wait for its report. It does when the
+    /// provider reports each change that can move the root, the feed
+    /// polls in this throttle state, and each change since the probe
+    /// that last found the root (`root_found`, when it started) is in a
+    /// page that this poller applied or in the next one:
+    ///
+    /// 1. The probe saw the root as it was at its start or later.
+    /// 2. The cursor is older than that start, so each change after it
+    ///    is in a page of the feed; no page is left to read, and no
+    ///    poll failed.
+    /// 3. The last page landed less than two cadences ago, which limits
+    ///    the wait for the page with the next change.
+    pub fn covers_the_root(
+        &self,
+        capabilities: ProviderCapabilities,
+        state: ThrottleState,
+        now_inst: Instant,
+        root_found: Option<Instant>,
+    ) -> bool {
+        let (Some(probe_started), Some((page_landed, kept))) = (root_found, self.last_page) else {
+            return false;
+        };
+        let Some(cadence) = Self::cadence_for(
+            state,
+            capabilities.changes_feed_is_watched,
+            self.change_is_near(now_inst),
+        ) else {
+            return false;
+        };
+        // A poll that kept a slower cadence than this state's is not
+        // late until that cadence ran out twice.
+        let fresh = now_inst.saturating_duration_since(page_landed) <= 2 * cadence.max(kept);
+        capabilities.changes_feed_reports_the_root
+            && fresh
+            && self.cursor.is_some()
+            && !self.awaiting_cursor
+            && !self.discard_history
+            && !self.last_poll_failed
+            && !self.page_was_full
+            && self
+                .cursor_origin
+                .is_none_or(|origin| origin <= probe_started)
     }
 
     /// Collisions found since the last call, for the timeline.
@@ -262,6 +325,7 @@ impl RemotePoller {
                 return Ok(report);
             };
             self.in_flight = None;
+            let kept = self.in_flight_cadence.take();
             if self.discard_history {
                 // Started before the recovery: whatever it carries is
                 // the outage's history.
@@ -269,7 +333,8 @@ impl RemotePoller {
             }
             report.polled = true;
             if let Some(poll) = self.unwrap_poll(result, &mut report) {
-                self.apply_poll(poll, state_db, &mut env, now, &mut report)?;
+                let landed = kept.map(|kept| (clock.now(), kept));
+                self.apply_poll(poll, state_db, &mut env, now, landed, &mut report)?;
             }
             return Ok(report);
         }
@@ -302,6 +367,7 @@ impl RemotePoller {
             self.cursor = state_db
                 .state(&self.cursor_state_key)?
                 .map(|entry| entry.value);
+            self.cursor_origin = None;
             self.cursor_loaded = true;
         }
         if self.discard_history {
@@ -324,11 +390,13 @@ impl RemotePoller {
         });
         let Some(result) = call.take() else {
             self.in_flight = Some(call);
+            self.in_flight_cadence = Some(cadence);
             return Ok(report);
         };
         report.polled = true;
         if let Some(poll) = self.unwrap_poll(result, &mut report) {
-            self.apply_poll(poll, state_db, &mut env, now, &mut report)?;
+            let landed = Some((clock.now(), cadence));
+            self.apply_poll(poll, state_db, &mut env, now, landed, &mut report)?;
         }
         Ok(report)
     }
@@ -344,11 +412,13 @@ impl RemotePoller {
         match result {
             Ok(Ok(poll)) => Some(poll),
             Ok(Err(error)) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
+                self.last_poll_failed = true;
                 report.sign_in_refused = true;
                 self.refused_sign_in = Some(error.message);
                 None
             }
             Ok(Err(error)) => {
+                self.last_poll_failed = true;
                 self.end_wait_without_cursor();
                 logging::warning(
                     "Remote changes poll failed; will retry on the next cadence",
@@ -360,6 +430,7 @@ impl RemotePoller {
                 None
             }
             Err(panic) => {
+                self.last_poll_failed = true;
                 self.end_wait_without_cursor();
                 logging::error(
                     "Remote changes poll panicked; will retry on the next cadence",
@@ -370,12 +441,15 @@ impl RemotePoller {
         }
     }
 
+    /// Works one answer of the feed. `landed` is when it landed, and
+    /// the cadence that its poll kept.
     fn apply_poll(
         &mut self,
         poll: ChangesPoll,
         state_db: &mut DurableStateDb,
         env: &mut PollEnv<'_>,
         now: SystemTime,
+        landed: Option<(Instant, Duration)>,
         report: &mut RemotePollReport,
     ) -> Result<(), StateDbError> {
         let Some(local_root) = env.local_root else {
@@ -432,6 +506,12 @@ impl RemotePoller {
             }
             ChangesPoll::Page(mut page) => {
                 self.awaiting_cursor = false;
+                self.last_poll_failed = false;
+                report.root_changed = page.root_changed;
+                if self.cursor.is_none() {
+                    self.cursor_origin = landed.map(|(at, _)| at);
+                }
+                self.last_page = landed;
                 // A page for a poll with a cursor holds every change
                 // since that cursor, so only a baseline leaves a gap.
                 if std::mem::take(&mut self.walk_may_predate_cursor) && self.cursor.is_none() {
@@ -1311,6 +1391,7 @@ mod tests {
             Ok(ChangesPoll::Page(vapor_providers::RemoteChangesPage {
                 changes,
                 next_cursor: format!("left-{}", pages.len()),
+                root_changed: false,
             }))
         }
     }

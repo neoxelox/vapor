@@ -71,15 +71,6 @@ found and did not build:
       moves in at that moment, read as the echo of the rename and wait
       for the next scan. In `pull-only` a file that the user changed
       around the rename gets no restore until that scan.
-- [ ] E-53 Measure what the Google Drive provider does at a start
-      with the ids of a large index. Before the first tick the runtime
-      reads the id of every synced file and folder and hands the list
-      to the provider, on the thread that starts the profile. The
-      engine's part is measured (2026-11-26, a release build on the
-      contributor Mac, with a soak on the host): 105 000 ids, of
-      100 000 files and 5 000 folders, are read and handed over in
-      45 ms to 50 ms. The provider then builds its maps from the list
-      under its lock; that part was not measured.
 
 ### Left open by the folder rename as one move (2026-11-29)
 
@@ -596,18 +587,6 @@ provider, and `two-way`, on an idle device.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-17 The check of the cloud root costs Google Drive requests all
-      day. Each profile checks its two roots every 15 seconds
-      (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check
-      is one request for each folder of the cloud root's path: 5 760
-      requests a day for `/Vapor`, on a device where nothing changes.
-      It was two requests for each folder until 2026-11-30, when a
-      check stopped ensuring a root that its provider holds.
-      The changes feed already reports a root folder that moved, got
-      another name, or went to the trash. A check that follows the
-      feed, with the timer as a fallback at a longer interval, costs
-      nothing while nothing changes. Seen with the test account,
-      2026-11-24.
 - [ ] P-23 The trash of a cloud folder on a disk holds its room until
       the retention ends. A deletion there moves the file into
       `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it

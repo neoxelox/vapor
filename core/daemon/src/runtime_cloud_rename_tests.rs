@@ -380,6 +380,7 @@ impl Provider for IdProvider {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: head(&book),
+                root_changed: false,
             }));
         };
         let seen = cursor
@@ -393,6 +394,7 @@ impl Provider for IdProvider {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes: book.feed[seen..].to_vec(),
             next_cursor: head(&book),
+            root_changed: false,
         }))
     }
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
