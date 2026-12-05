@@ -10,7 +10,6 @@
 //! the first run and never derived again: a renamed machine keeps its
 //! id.
 
-use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::Path;
@@ -120,7 +119,7 @@ pub fn resolve_or_persist(config_path: &Path) -> io::Result<String> {
 }
 
 fn read_config_object(path: &Path) -> io::Result<serde_json::Value> {
-    match fs::read_to_string(path) {
+    match crate::runtime_paths::read_config_text(path) {
         Ok(contents) if contents.trim().is_empty() => {
             Ok(serde_json::Value::Object(Default::default()))
         }

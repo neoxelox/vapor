@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use vapor_shared::constants;
 
 use crate::logging;
@@ -60,6 +60,9 @@ struct CompiledRule {
     /// The rule as it was written (`build/`, `*.log`), for the list of
     /// what the rules hide.
     pattern: String,
+    /// The ignore file and the line the rule came from; `None` for a
+    /// rule of `vapor.json`.
+    origin: Option<(PathBuf, usize)>,
 }
 
 /// One glob of a rule. A rule that ends in `/` names folders: its
@@ -82,12 +85,7 @@ struct GlobOwner {
 pub struct EventPathFilter {
     watch_root: PathBuf,
     rules: Vec<CompiledRule>,
-    /// All rule globs compiled into one automaton for O(1)-per-event
-    /// matching on the fs-watch callback thread; `glob_owner[i]` names
-    /// the rule that contributed the i-th glob so last-match-wins
-    /// (highest matching rule index) still holds.
-    glob_set: GlobSet,
-    glob_owner: Vec<GlobOwner>,
+    matcher: RuleMatcher,
     /// The ignore files these rules were read from, each with the
     /// state it had then. A walk that meets an ignore file in another
     /// state, or one that is not here, holds rules that are not in
@@ -99,41 +97,109 @@ pub struct EventPathFilter {
 /// modification time and its size.
 pub(crate) type IgnoreFileState = (Option<std::time::SystemTime>, u64);
 
-/// Compiles every rule's globs into a single [`GlobSet`], recording which
-/// rule each glob belongs to.
-fn build_glob_set(rules: &[CompiledRule]) -> (GlobSet, Vec<GlobOwner>) {
-    let mut builder = GlobSetBuilder::new();
-    let mut glob_owner = Vec::new();
-    for (rule_index, rule) in rules.iter().enumerate() {
-        for rule_glob in &rule.globs {
-            builder.add(rule_glob.glob.clone());
-            glob_owner.push(GlobOwner {
-                rule: rule_index,
-                folder_only: rule_glob.folder_only,
-            });
+/// The most globs in one automaton. A set of globs compiles into one
+/// automaton, and past a size the regex engine refuses to build it, so
+/// a filter with more globs holds several sets.
+const GLOBS_PER_SET: usize = 4096;
+
+/// How much of a rule that is left out the log shows.
+const LOGGED_PATTERN_CHARS: usize = 80;
+
+/// Every rule glob, compiled into sets that are matched on the fs-watch
+/// callback thread. Each glob keeps the rule it came from, so the last
+/// rule that matches wins over all the sets as it does in one.
+#[derive(Debug)]
+struct RuleMatcher {
+    sets: Vec<(GlobSet, Vec<GlobOwner>)>,
+}
+
+impl RuleMatcher {
+    /// The sets for `rules`, at most `globs_per_set` globs each, and the
+    /// rules left out: those with a glob that does not build even in a
+    /// set of its own. A rule is left out whole, so none applies in part.
+    fn build(rules: &[CompiledRule], globs_per_set: usize) -> (Self, Vec<usize>) {
+        Self::build_with(rules, globs_per_set, build_glob_set)
+    }
+
+    fn build_with(
+        rules: &[CompiledRule],
+        globs_per_set: usize,
+        build_set: SetBuilder,
+    ) -> (Self, Vec<usize>) {
+        let mut left_out = std::collections::BTreeSet::new();
+        loop {
+            let globs: Vec<(&Glob, GlobOwner)> = rules
+                .iter()
+                .enumerate()
+                .filter(|(rule, _)| !left_out.contains(rule))
+                .flat_map(|(rule, compiled)| {
+                    compiled.globs.iter().map(move |rule_glob| {
+                        let owner = GlobOwner {
+                            rule,
+                            folder_only: rule_glob.folder_only,
+                        };
+                        (&rule_glob.glob, owner)
+                    })
+                })
+                .collect();
+            let mut sets = Vec::new();
+            let mut failed = Vec::new();
+            for chunk in globs.chunks(globs_per_set.max(1)) {
+                build_sets(chunk, build_set, &mut sets, &mut failed);
+            }
+            if failed.is_empty() {
+                return (Self { sets }, left_out.into_iter().collect());
+            }
+            left_out.extend(failed);
         }
     }
-    // Every glob already compiled individually in compile_rule, so the set
-    // build cannot fail; fall back to an empty set defensively.
-    let glob_set = builder.build().unwrap_or_else(|_| GlobSet::empty());
-    (glob_set, glob_owner)
+}
+
+/// Builds one set of globs; `None` when the set does not build.
+type SetBuilder = fn(&[(&Glob, GlobOwner)]) -> Option<GlobSet>;
+
+fn build_glob_set(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for (glob, _) in globs {
+        builder.add((*glob).clone());
+    }
+    builder.build().ok()
+}
+
+/// `globs` as one set or, when that does not build, as two halves, down
+/// to one glob. The rule of a glob that does not build alone goes to
+/// `failed`.
+fn build_sets(
+    globs: &[(&Glob, GlobOwner)],
+    build_set: SetBuilder,
+    sets: &mut Vec<(GlobSet, Vec<GlobOwner>)>,
+    failed: &mut Vec<usize>,
+) {
+    match build_set(globs) {
+        Some(set) => sets.push((set, globs.iter().map(|(_, owner)| *owner).collect())),
+        None if globs.len() > 1 => {
+            let (first, second) = globs.split_at(globs.len() / 2);
+            build_sets(first, build_set, sets, failed);
+            build_sets(second, build_set, sets, failed);
+        }
+        None => failed.extend(globs.iter().map(|(_, owner)| owner.rule)),
+    }
 }
 
 /// The last rule that matches one path: read as a file, and read as a
 /// folder. `None` when no rule matches. The two differ only where a
 /// folder rule names the path itself.
-fn winning_rules(
-    glob_set: &GlobSet,
-    glob_owner: &[GlobOwner],
-    normalized: &str,
-) -> (Option<usize>, Option<usize>) {
+fn winning_rules(matcher: &RuleMatcher, normalized: &str) -> (Option<usize>, Option<usize>) {
     let mut as_file: Option<usize> = None;
     let mut as_folder: Option<usize> = None;
-    for glob_index in glob_set.matches(normalized) {
-        let owner = glob_owner[glob_index];
-        as_folder = as_folder.max(Some(owner.rule));
-        if !owner.folder_only {
-            as_file = as_file.max(Some(owner.rule));
+    let candidate = Candidate::new(normalized);
+    for (set, owners) in &matcher.sets {
+        for glob_index in set.matches_candidate(&candidate) {
+            let owner = owners[glob_index];
+            as_folder = as_folder.max(Some(owner.rule));
+            if !owner.folder_only {
+                as_file = as_file.max(Some(owner.rule));
+            }
         }
     }
     (as_file, as_folder)
@@ -148,14 +214,13 @@ fn winning_rules(
 /// decide here, so a file is in scope for both or for neither.
 fn ignoring_rule(
     rules: &[CompiledRule],
-    glob_set: &GlobSet,
-    glob_owner: &[GlobOwner],
+    matcher: &RuleMatcher,
     normalized: &str,
     is_folder: &dyn Fn() -> bool,
 ) -> Option<usize> {
     let is_ignore =
         |winner: Option<usize>| winner.filter(|index| rules[*index].action == RuleAction::Ignore);
-    let own = match winning_rules(glob_set, glob_owner, normalized) {
+    let own = match winning_rules(matcher, normalized) {
         (as_file, as_folder) if as_file == as_folder => as_file,
         (as_file, as_folder) => {
             if is_folder() {
@@ -174,7 +239,7 @@ fn ignoring_rule(
     // A negation matched. It includes the path again unless a folder
     // above it is excluded.
     normalized.match_indices('/').find_map(|(end, _)| {
-        let (_, as_folder) = winning_rules(glob_set, glob_owner, &normalized[..end]);
+        let (_, as_folder) = winning_rules(matcher, &normalized[..end]);
         is_ignore(as_folder)
     })
 }
@@ -195,6 +260,15 @@ impl EventPathFilter {
     }
 
     fn build(watch_root: &Path, options: &EventPathFilterOptions, read_ignore_files: bool) -> Self {
+        Self::build_in_sets(watch_root, options, read_ignore_files, GLOBS_PER_SET)
+    }
+
+    fn build_in_sets(
+        watch_root: &Path,
+        options: &EventPathFilterOptions,
+        read_ignore_files: bool,
+        globs_per_set: usize,
+    ) -> Self {
         let mut rules = Vec::new();
 
         append_user_rules(&mut rules, &options.pre_user_rules);
@@ -209,6 +283,7 @@ impl EventPathFilter {
                 watch_root,
                 constants::filtering::GIT_IGNORE_FILE_NAME,
                 &mut ignore_files,
+                globs_per_set,
             );
         }
 
@@ -218,6 +293,7 @@ impl EventPathFilter {
                 watch_root,
                 constants::filtering::VAPOR_IGNORE_FILE_NAME,
                 &mut ignore_files,
+                globs_per_set,
             );
         }
 
@@ -244,12 +320,34 @@ impl EventPathFilter {
             ],
         );
 
-        let (glob_set, glob_owner) = build_glob_set(&rules);
+        let (matcher, left_out) = RuleMatcher::build(&rules, globs_per_set);
+        if !left_out.is_empty() {
+            let named: Vec<String> = left_out
+                .iter()
+                .map(|index| {
+                    let rule = &rules[*index];
+                    // Only a rule of hundreds of kilobytes is left out: the
+                    // log names it by its start.
+                    let start: String = rule.pattern.chars().take(LOGGED_PATTERN_CHARS).collect();
+                    match &rule.origin {
+                        Some((path, line)) => format!("{}:{line}: {start}", path.display()),
+                        None => format!("vapor.json: {start}"),
+                    }
+                })
+                .collect();
+            logging::warning(
+                "Skipping ignore rules that are too large to match",
+                &[
+                    ("watch_root", watch_root.display().to_string()),
+                    ("count", left_out.len().to_string()),
+                    ("rules", named.join("; ")),
+                ],
+            );
+        }
         Self {
             watch_root: watch_root.to_path_buf(),
             rules,
-            glob_set,
-            glob_owner,
+            matcher,
             ignore_files,
         }
     }
@@ -281,10 +379,12 @@ impl EventPathFilter {
     }
 
     /// Engine-internal artifacts (atomic-write temp files, op-id
-    /// side-files) and Vapor's own directories with everything under
-    /// them. They are unconditionally invisible: loop prevention depends
-    /// on them never becoming intents, so no user rule may re-include
-    /// them.
+    /// side-files) and Vapor's own directories, each with everything
+    /// under it. They are unconditionally invisible: loop prevention
+    /// depends on them never becoming intents, so no user rule may
+    /// re-include them. A folder that has the name of an artifact
+    /// takes what it holds with it: the walk does not enter it, so the
+    /// watcher must not send what is inside either.
     fn is_internal(&self, path: &Path) -> bool {
         if is_internal_artifact(path) {
             return true;
@@ -292,11 +392,9 @@ impl EventPathFilter {
         let Ok(relative_path) = path.strip_prefix(&self.watch_root) else {
             return false;
         };
-        relative_path.components().any(|component| {
-            component.as_os_str().to_str().is_some_and(|name| {
-                constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES.contains(&name)
-            })
-        })
+        relative_path
+            .components()
+            .any(|component| component.as_os_str().to_str().is_some_and(is_internal_name))
     }
 
     fn deciding_rule(&self, path: &Path, is_folder: &dyn Fn() -> bool) -> Option<usize> {
@@ -307,8 +405,7 @@ impl EventPathFilter {
         }
         ignoring_rule(
             &self.rules,
-            &self.glob_set,
-            &self.glob_owner,
+            &self.matcher,
             &normalized_relative_path,
             is_folder,
         )
@@ -350,9 +447,12 @@ impl EventPathFilter {
 /// Whether the file name marks a Vapor-internal artifact
 /// (`constants::filtering::INTERNAL_IGNORE_FILE_*`).
 fn is_internal_artifact(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_internal_name)
+}
+
+fn is_internal_name(name: &str) -> bool {
     constants::filtering::INTERNAL_IGNORE_FILE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -368,20 +468,21 @@ fn append_rules_from_file_tree(
     watch_root: &Path,
     file_name: &str,
     loaded: &mut std::collections::BTreeMap<PathBuf, IgnoreFileState>,
+    globs_per_set: usize,
 ) -> usize {
     // Mirror git: never read an ignore file inside a directory that the
     // rules compiled so far already exclude. Otherwise a third-party
     // ignore file (e.g. a vendored `.gitignore` with a `!keep` negation)
     // inside a user-excluded `vendor/` could re-include content the user
     // opted out of, and the walk would descend huge excluded trees.
-    let (glob_set, glob_owner) = build_glob_set(rules);
+    // A rule left out here is left out of the filter too, which says so.
+    let (matcher, _) = RuleMatcher::build(rules, globs_per_set);
     let is_ignored_dir = |dir: &Path| {
         let Ok(relative_path) = dir.strip_prefix(watch_root) else {
             return false;
         };
         let normalized = normalize_relative_path(relative_path);
-        !normalized.is_empty()
-            && ignoring_rule(rules, &glob_set, &glob_owner, &normalized, &|| true).is_some()
+        !normalized.is_empty() && ignoring_rule(rules, &matcher, &normalized, &|| true).is_some()
     };
     let ignore_files = collect_ignore_files(watch_root, file_name, &is_ignored_dir);
     for ignore_file in &ignore_files {
@@ -521,8 +622,8 @@ fn append_rules_from_file(rules: &mut Vec<CompiledRule>, watch_root: &Path, path
         .and_then(|parent| parent.strip_prefix(watch_root).ok())
         .unwrap_or_else(|| Path::new(""));
 
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) => {
             logging::warning(
                 "Failed to read ignore rules file; skipping",
@@ -535,14 +636,42 @@ fn append_rules_from_file(rules: &mut Vec<CompiledRule>, watch_root: &Path, path
         }
     };
 
-    for (index, line) in contents.lines().enumerate() {
+    // An editor's byte-order mark at the start of the file is not a part
+    // of the first rule, as in git.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+
+    // A byte that is not UTF-8 is no character of a name that Vapor
+    // syncs. It becomes a NUL, which no name holds, so it matches
+    // nothing, and the rest of its rule holds: `[e\xE9]tude.txt` still
+    // hides `etude.txt`, as in git.
+    let mut lines_not_text = 0usize;
+    for (index, line) in text.split(|byte| *byte == b'\n').enumerate() {
+        let mut rule = String::with_capacity(line.len());
+        for chunk in line.utf8_chunks() {
+            rule.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                rule.push('\0');
+            }
+        }
+        if rule.contains('\0') {
+            lines_not_text += 1;
+        }
         append_rule_line(
             rules,
-            line,
+            &rule,
             "file",
             Some(path),
             Some(index + 1),
             Some(relative_parent),
+        );
+    }
+    if lines_not_text > 0 {
+        logging::info(
+            "Ignore rule lines hold bytes that are not UTF-8 text, which match no name",
+            &[
+                ("path", path.display().to_string()),
+                ("lines", lines_not_text.to_string()),
+            ],
         );
     }
 }
@@ -566,7 +695,10 @@ fn append_rule_line(
     };
 
     match compile_rule(action, pattern.as_str(), base_directory) {
-        Ok(rule) => rules.push(rule),
+        Ok(mut rule) => {
+            rule.origin = source_path.map(Path::to_path_buf).zip(line_number);
+            rules.push(rule);
+        }
         Err(error) => {
             let mut metadata = vec![
                 ("source", source.to_string()),
@@ -648,6 +780,7 @@ fn compile_rule(
             RuleAction::Ignore => raw_pattern.to_string(),
             RuleAction::Allow => format!("!{raw_pattern}"),
         },
+        origin: None,
     })
 }
 
@@ -690,7 +823,9 @@ fn expand_glob_patterns(
         if let Some(base_directory) = base_directory {
             let base_directory = normalize_relative_path(base_directory);
             if !base_directory.is_empty() {
-                resolved = format!("{base_directory}/{resolved}");
+                // The folder is a name, not a pattern: `[draft]` and
+                // `*` in it match themselves.
+                resolved = format!("{}/{resolved}", escape_glob(&base_directory));
             }
         }
 
@@ -705,8 +840,26 @@ fn expand_glob_patterns(
     Ok(patterns)
 }
 
+/// `path` with `/` between its names, the separator of the rules. A
+/// `\` separates names on Windows only; on macOS and Linux it is a
+/// character of a name.
 fn normalize_relative_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `text` as a glob that matches it and nothing else.
+fn escape_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -748,6 +901,20 @@ mod tests {
         assert!(filter.should_ignore(&watch_root.join("docs/.vapor-tmp-upload")));
         assert!(filter.should_ignore(&watch_root.join("docs/report.md.vapor-meta.json")));
         assert!(!filter.should_ignore(&watch_root.join("docs/report.md")));
+    }
+
+    #[test]
+    fn a_folder_named_like_an_artifact_hides_what_it_holds() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        let filter =
+            EventPathFilter::for_watch_root(&watch_root, &EventPathFilterOptions::default());
+
+        // The walk never enters such a folder, so the watcher must not
+        // send what it holds either.
+        for folder in [".vapor-tmp-upload", "notes.vapor-meta.json"] {
+            assert!(filter.should_ignore_kind(&watch_root.join(folder), true));
+            assert!(filter.should_ignore(&watch_root.join(folder).join("draft.txt")));
+        }
     }
 
     #[test]
@@ -913,6 +1080,126 @@ mod tests {
 
         assert!(filter.should_ignore(&watch_root.join("apps/web/generated/app.js")));
         assert!(!filter.should_ignore(&watch_root.join("generated/app.js")));
+    }
+
+    /// Only the ignore files of the tree, none of the defaults.
+    fn files_only() -> EventPathFilterOptions {
+        EventPathFilterOptions {
+            pre_user_rules: Vec::new(),
+            post_user_rules: Vec::new(),
+            ..EventPathFilterOptions::default()
+        }
+    }
+
+    /// Windows refuses `*` and `?` in a name, so it tests the others.
+    #[test]
+    fn a_nested_ignore_file_applies_under_a_folder_with_each_glob_character() {
+        let characters: &[char] = if cfg!(windows) {
+            &['[', ']', '{', '}']
+        } else {
+            &['[', ']', '*', '?', '{', '}']
+        };
+        for character in characters {
+            let (_watch_root_guard, watch_root) = create_test_directory();
+            let folder = format!("Photos {character}2024");
+            fs::create_dir_all(watch_root.join(&folder)).expect("nested dir");
+            fs::write(watch_root.join(&folder).join(".gitignore"), "*.tmp\n")
+                .expect("nested rules");
+            // A folder that the name would match if it were a pattern.
+            fs::create_dir_all(watch_root.join("Photos x2024")).expect("look-alike dir");
+
+            let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+            assert!(
+                filter.should_ignore(&watch_root.join(&folder).join("scan.tmp")),
+                "the rules under {folder:?} do not apply"
+            );
+            assert!(
+                !filter.should_ignore(&watch_root.join("Photos x2024/scan.tmp")),
+                "the rules under {folder:?} apply to another folder"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backslash_in_a_rule_escapes_the_next_character() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        fs::write(watch_root.join(".gitignore"), "/report\\[1\\].txt\n").expect("rules");
+
+        let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+        assert!(filter.should_ignore(&watch_root.join("report[1].txt")));
+        assert!(!filter.should_ignore(&watch_root.join("report1.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backslash_separates_names_on_windows() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        fs::write(watch_root.join(".gitignore"), "logs/\n").expect("rules");
+
+        let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+        assert!(filter.should_ignore(&watch_root.join("logs\\today.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_part_of_a_name_where_it_does_not_separate_names() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        fs::write(
+            watch_root.join(".gitignore"),
+            "/notes\\\\draft.txt\nlogs/\n",
+        )
+        .expect("rules");
+
+        let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+        assert!(filter.should_ignore(&watch_root.join("notes\\draft.txt")));
+        // `logs\today.txt` is one file at the root, not a file in `logs`.
+        assert!(!filter.should_ignore(&watch_root.join("logs\\today.txt")));
+        assert!(filter.should_ignore(&watch_root.join("logs/today.txt")));
+    }
+
+    #[test]
+    fn a_byte_that_is_not_utf8_matches_no_character_of_a_name() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        fs::write(
+            watch_root.join(".gitignore"),
+            b"# caf\xe9 menu, saved as Latin-1\n.env\n*.k\0ey\n*.key\nnotes\xff.txt\n\
+              [e\xe9]tude.txt\n{draft,brouillon-\xe9t\xe9}.md\n",
+        )
+        .expect("rules");
+
+        let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+        assert!(filter.should_ignore(&watch_root.join(".env")));
+        assert!(filter.should_ignore(&watch_root.join("certs/server.key")));
+        // A lossy read would make the line a rule for this name.
+        assert!(!filter.should_ignore(&watch_root.join("notes\u{fffd}.txt")));
+        // The rest of a line with such a byte still holds.
+        assert!(filter.should_ignore(&watch_root.join("etude.txt")));
+        assert!(filter.should_ignore(&watch_root.join("draft.md")));
+        assert!(!filter.should_ignore(&watch_root.join("brouillon-t.md")));
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_of_an_ignore_file_is_not_a_part_of_the_first_rule() {
+        let (_watch_root_guard, watch_root) = create_test_directory();
+        fs::write(
+            watch_root.join(".gitignore"),
+            b"\xEF\xBB\xBF.env\n*.key\n\xEF\xBB\xBFnotes.txt\n",
+        )
+        .expect("rules");
+
+        let filter = EventPathFilter::for_watch_root(&watch_root, &files_only());
+
+        assert!(filter.should_ignore(&watch_root.join(".env")));
+        assert!(filter.should_ignore(&watch_root.join("x.key")));
+        // Only the mark at the start goes: a later one is a character of
+        // its rule.
+        assert!(!filter.should_ignore(&watch_root.join("notes.txt")));
+        assert!(filter.should_ignore(&watch_root.join("\u{feff}notes.txt")));
     }
 
     #[test]
@@ -1182,5 +1469,145 @@ mod tests {
         let guard = TempDir::new().expect("failed to create test directory");
         let root = guard.path().to_path_buf();
         (guard, root)
+    }
+
+    /// The common `.gitignore` of a Node project.
+    const NODE_GITIGNORE: &str = "logs\n*.log\nnpm-debug.log*\nyarn-debug.log*\nyarn-error.log*\n\
+        lerna-debug.log*\n.pnpm-debug.log*\nreport.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json\npids\n*.pid\n\
+        *.seed\n*.pid.lock\nlib-cov\ncoverage\n*.lcov\n.nyc_output\n.grunt\nbower_components\n\
+        .lock-wscript\nbuild/Release\nnode_modules/\njspm_packages/\nweb_modules/\n*.tsbuildinfo\n\
+        .npm\n.eslintcache\n.stylelintcache\n.rpt2_cache/\n.rts2_cache_cjs/\n.rts2_cache_es/\n\
+        .rts2_cache_umd/\n.node_repl_history\n*.tgz\n.yarn-integrity\n.env\n.env.development.local\n\
+        .env.test.local\n.env.production.local\n.env.local\n.cache\n.parcel-cache\n.next\nout\n\
+        .nuxt\ndist\n.cache/\n.vuepress/dist\n.temp\n.docusaurus\n.serverless/\n.fusebox/\n\
+        .dynamodb/\n.tern-port\n.vscode-test\n.yarn/cache\n.yarn/unplugged\n.yarn/build-state.yml\n\
+        .yarn/install-state.gz\n.pnp.*\n";
+
+    /// More globs than one automaton holds: every rule still applies.
+    #[test]
+    fn a_tree_with_more_rules_than_one_set_holds_keeps_every_rule() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+        let folders = 160;
+        for index in 0..folders {
+            let project = root.join(format!("project-{index}"));
+            fs::create_dir(&project).expect("create a project");
+            fs::write(project.join(".gitignore"), NODE_GITIGNORE).expect("write .gitignore");
+        }
+
+        let filter = EventPathFilter::for_watch_root(&root, &EventPathFilterOptions::default());
+
+        for index in [0, folders - 1] {
+            let project = root.join(format!("project-{index}"));
+            assert!(
+                filter.should_ignore_kind(&project.join(".env"), false),
+                "project-{index}/.env syncs"
+            );
+            assert!(
+                !filter.should_ignore_kind(&project.join("index.js"), false),
+                "project-{index}/index.js is ignored"
+            );
+        }
+    }
+
+    /// Rules in sets of a few globs decide each path as one set does: the
+    /// last rule that matches wins across the border of two sets, also
+    /// for a `!` rule and for the rules of a nested ignore file.
+    #[test]
+    fn rules_in_several_sets_decide_as_one_set_does() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+        fs::create_dir_all(root.join("app/logs")).expect("create folders");
+        // Ignore files inside excluded folders, which the walk must not
+        // read with either filter.
+        fs::create_dir_all(root.join("cache")).expect("create folders");
+        fs::create_dir_all(root.join("logs")).expect("create folders");
+        fs::write(root.join("cache/.vaporignore"), "!x\n").expect("write");
+        fs::write(root.join("logs/.gitignore"), "!x.txt\n").expect("write");
+        fs::write(
+            root.join(".gitignore"),
+            "*.log\n!keep.log\nlogs/\n!app/logs/\n",
+        )
+        .expect("write");
+        fs::write(
+            root.join("app/.vaporignore"),
+            "!*.log\nsecret.*\n!secret.txt\n*.tmp\n",
+        )
+        .expect("write");
+        let options = EventPathFilterOptions {
+            use_gitignore: true,
+            use_vaporignore: true,
+            pre_user_rules: vec!["*.tmp".into(), "!a.tmp".into(), "cache/".into()],
+            post_user_rules: vec!["!app/b.tmp".into(), "app/keep.log".into()],
+        };
+        let paths = [
+            "a.log",
+            "keep.log",
+            "app/a.log",
+            "app/keep.log",
+            "logs",
+            "logs/x.txt",
+            "app/logs",
+            "app/logs/x.log",
+            "app/secret.env",
+            "app/secret.txt",
+            "a.tmp",
+            "b.tmp",
+            "app/a.tmp",
+            "app/b.tmp",
+            "cache",
+            "cache/x",
+            "app/cache/x",
+            "notes.txt",
+        ];
+        let one = EventPathFilter::build_in_sets(&root, &options, true, usize::MAX);
+        assert_eq!(one.matcher.sets.len(), 1);
+        for globs_per_set in 1..=5 {
+            let split = EventPathFilter::build_in_sets(&root, &options, true, globs_per_set);
+            assert!(
+                split.matcher.sets.len() > 1,
+                "{globs_per_set} globs per set"
+            );
+            assert_eq!(
+                split.signature(),
+                one.signature(),
+                "the walk read other files"
+            );
+            for path in paths {
+                for is_folder in [false, true] {
+                    let path = root.join(path);
+                    assert_eq!(
+                        split.ignored_by_rule(&path, is_folder),
+                        one.ignored_by_rule(&path, is_folder),
+                        "{} (folder: {is_folder}) in sets of {globs_per_set}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// A glob that does not build even alone takes its whole rule out, and
+    /// every other rule still applies.
+    #[test]
+    fn a_rule_with_a_glob_that_does_not_build_is_left_out_whole() {
+        fn refuse_one_glob(globs: &[(&Glob, GlobOwner)]) -> Option<GlobSet> {
+            if globs.iter().any(|(glob, _)| glob.glob() == "**/huge/**") {
+                return None;
+            }
+            build_glob_set(globs)
+        }
+        let mut rules = Vec::new();
+        append_user_rules(&mut rules, &["*.key".into(), "huge".into(), ".env".into()]);
+
+        let (matcher, left_out) = RuleMatcher::build_with(&rules, 2, refuse_one_glob);
+
+        assert_eq!(left_out, vec![1]);
+        let decide = |path: &str| ignoring_rule(&rules, &matcher, path, &|| false);
+        assert_eq!(decide("id.key"), Some(0));
+        assert_eq!(decide(".env"), Some(2));
+        // The globs of the rule that did build are left out with it.
+        assert_eq!(decide("huge"), None);
+        assert_eq!(decide("a/huge"), None);
     }
 }

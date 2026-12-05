@@ -40,7 +40,9 @@ reported in the daemon log; the app's Settings banner names an invalid
 value in a key it shows. `null` counts as unset everywhere. A file that
 does not parse, or that exists and is empty, is reported as a load
 issue and leaves the daemon with no profile: it stays up, syncs
-nothing, and `vapor status` says what to fix.
+nothing, and `vapor status` says what to fix. A byte-order mark at the
+start of the file, which Notepad writes, is not a part of the
+document, and a write by Vapor leaves it out.
 
 The app and every command write the file under one lock
 (`vapor.json.lock`), and each writes only the keys it changes, so a

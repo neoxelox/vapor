@@ -564,7 +564,7 @@ impl PlannedProfile {
 }
 
 fn read_document(config_path: &Path) -> Result<Map<String, Value>, ProfilesError> {
-    match std::fs::read_to_string(config_path) {
+    match vapor_shared::runtime_paths::read_config_text(config_path) {
         Ok(contents) if contents.trim().is_empty() => Ok(Map::new()),
         Ok(contents) => match serde_json::from_str::<Value>(&contents) {
             Ok(Value::Object(map)) => Ok(map),

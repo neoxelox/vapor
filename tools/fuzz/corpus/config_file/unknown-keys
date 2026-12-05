@@ -1,0 +1,1 @@
+{ "futureKey": [1, 2], "trash": { "binDays": 3 }, "profiles": [ { "id": "a", "localSyncDirectory": "~/A", "resourceLimits": { "gpu": 1 } } ] }

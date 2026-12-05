@@ -16,7 +16,6 @@
 //! can surface: the file itself is never modified or overwritten by the
 //! loader.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -491,7 +490,7 @@ pub fn load_default() -> VaporConfigLoadResult {
 /// disk). An unreadable or unparsable file is the defaults with a
 /// `load_issue` saying why, and `unreadable` set.
 pub fn load_from(path: &Path) -> VaporConfigLoadResult {
-    let contents = match fs::read_to_string(path) {
+    let contents = match crate::runtime_paths::read_config_text(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return VaporConfigLoadResult::default();
@@ -817,6 +816,49 @@ mod tests {
         // ...and the problem is surfaced.
         let issue = result.load_issue.expect("bad field surfaced");
         assert!(issue.contains("timelineLimit"), "issue: {issue}");
+    }
+
+    #[test]
+    fn a_document_written_back_after_an_edit_loads_the_same() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.json");
+        // A number too long for an integer reads as a float. Unless it
+        // reads to the nearest one, the writer prints another number.
+        let long = format!("18{}73709551615", "6467440".repeat(26));
+        std::fs::write(&path, format!(r#"{{ "timelineLimit": {long} }}"#)).expect("seed");
+        let before = load_from(&path);
+        let document: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+
+        crate::runtime_paths::write_config_document(&path, &document).expect("write back");
+
+        assert_eq!(load_from(&path), before);
+    }
+
+    /// Notepad saves UTF-8 with a byte-order mark at the start.
+    #[test]
+    fn a_byte_order_mark_at_the_start_of_vapor_json_is_not_a_part_of_the_document() {
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("vapor.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{ \"localRoot\": \"~/Documents\", \"cloudRoot\": \"~/Cloud\" }\n",
+        )
+        .expect("seed");
+
+        let loaded = load_from(&path);
+        assert!(loaded.load_issue.is_none(), "{:?}", loaded.load_issue);
+        assert_eq!(loaded.config.configured_local_root(), Some("~/Documents"));
+        assert_eq!(loaded.config.configured_cloud_root(), Some("~/Cloud"));
+
+        // The first write of the daemon adds the device id to the file.
+        crate::device_id::resolve_or_persist(&path).expect("write the device id");
+        let written = std::fs::read(&path).expect("read");
+        assert!(
+            !written.starts_with("\u{feff}".as_bytes()),
+            "the mark was written back"
+        );
+        assert_eq!(load_from(&path).config, loaded.config);
     }
 
     #[test]

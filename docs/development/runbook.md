@@ -29,6 +29,7 @@
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>`
 - Performance gate (the property tests at 4 000 cases each, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
+- Fuzz targets of the parsers: `./scripts/fuzz.sh --stable` on any host (`proptest` edits the corpus, 4 000 cases for each target; `--cases <n>`, `--target <name>`); `./scripts/fuzz.sh` runs `cargo-fuzz` (`--seconds <n>`), which needs a pinned nightly toolchain that the script installs only on a GitHub-hosted runner (`--install`), so the perf gate runs it; see `docs/architecture/testing-strategy.md` (Fuzz tests)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--status`, `--verify`; see `docs/development/soak-testing.md`)
 - Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
 - End-to-end verification of the real binaries in disposable sandboxes: `./scripts/e2e.sh` (`--only Sxx`, `--keep`, `--skip-build`, `--json`, `--list`, `--sandbox`, `--sandbox-stop`; see `docs/development/e2e-verification.md`)
@@ -154,7 +155,11 @@ Fast facts for local dev:
   release profile with its report asserted against the targets, then
   the latency suite against measured budgets. On a host with no measured budgets,
   a contributor's Mac among them, the latency figures are printed and
-  gate nothing.
+  gate nothing. The `fuzz` job of `perf.yml` runs each parser's fuzz
+  target under libFuzzer; on a contributor's host,
+  `./scripts/fuzz.sh --stable` is the bounded run of the same targets.
+  A finding goes into `tools/fuzz/corpus/<target>/` with its fix, and
+  Tier 1 replays that corpus.
 - **Soak verification** runs via `./scripts/soak.sh` (Tier S): hours
   of seeded churn with faults and a model-checked oracle; a release
   gate in `soak.yml` and on demand; see

@@ -246,9 +246,22 @@ fn dispatch_method(service: &dyn Service, method: Method, profile: Option<&str>)
     }
 }
 
+/// Writes `response` as one frame. An answer that does not fit in a frame
+/// goes as a short `Backend` error that gives its size, so the client
+/// learns why and the session goes on.
 fn send_response<W: Write>(writer: &mut W, response: Response) -> Result<(), FrameError> {
     let bytes = serde_json::to_vec(&response).expect("Response always serializes");
-    write_frame(writer, &bytes)
+    match write_frame(writer, &bytes) {
+        Err(FrameError::OversizedFrame { max, .. }) => {
+            let too_large = Response::Err(ErrorBody::Backend(format!(
+                "the answer is {} bytes, over the frame limit of {max} bytes",
+                bytes.len()
+            )));
+            let bytes = serde_json::to_vec(&too_large).expect("Response always serializes");
+            write_frame(writer, &bytes)
+        }
+        written => written,
+    }
 }
 
 /// Recovers the method name from a `Call` frame whose `Method` variant did
@@ -687,5 +700,101 @@ mod tests {
         let mut response_reader = Cursor::new(response_buf);
         let ack = read_response_frame(&mut response_reader);
         assert!(matches!(ack, Response::Ok(ResponseBody::HelloAck(_))));
+    }
+
+    fn current_hello() -> Request {
+        Request::Hello(Hello {
+            schema_version: vapor_shared::constants::ipc::SCHEMA_VERSION_CURRENT,
+            supported_min_version: vapor_shared::constants::ipc::SCHEMA_VERSION_CURRENT,
+            client_id: "vapor-cli/test".to_string(),
+        })
+    }
+
+    /// The answer to an unknown method repeats its name, so a request
+    /// just under the frame limit gets an answer just over it.
+    #[test]
+    fn an_answer_over_the_frame_limit_to_an_unknown_method_is_a_short_error_and_the_session_goes_on()
+     {
+        let max = vapor_shared::constants::ipc::MAX_PAYLOAD_BYTES;
+        let call = |name: &str| format!(r#"{{"kind":"Call","payload":{{"method":"{name}"}}}}"#);
+        let name = "A".repeat(max - call("").len());
+        let request = call(&name);
+        assert_eq!(request.len(), max);
+        let answer = serde_json::to_vec(&Response::Err(ErrorBody::MethodNotFound(name)))
+            .expect("serialize answer");
+        assert!(answer.len() > max, "the answer must not fit in a frame");
+
+        let mut request_buf = Vec::new();
+        write_request_frame(&mut request_buf, &current_hello());
+        write_frame(&mut request_buf, request.as_bytes()).expect("write raw frame");
+        write_request_frame(
+            &mut request_buf,
+            &Request::Call {
+                method: Method::Status,
+                profile: None,
+            },
+        );
+
+        let service = StaticService {
+            status: fixture_status(),
+        };
+        let mut reader = Cursor::new(request_buf);
+        let mut response_buf = Vec::new();
+        serve_connection(&mut reader, &mut response_buf, &service).expect("serve");
+
+        let mut response_reader = Cursor::new(response_buf);
+        let _ack = read_response_frame(&mut response_reader);
+        match read_response_frame(&mut response_reader) {
+            Response::Err(ErrorBody::Backend(message)) => {
+                assert!(message.contains(&answer.len().to_string()), "{message}");
+                assert!(message.contains(&max.to_string()), "{message}");
+                assert!(!message.contains("AAAA"), "the error repeats the request");
+            }
+            other => panic!("expected Backend, got {other:?}"),
+        }
+        assert!(matches!(
+            read_response_frame(&mut response_reader),
+            Response::Ok(ResponseBody::Status(_))
+        ));
+    }
+
+    #[test]
+    fn a_service_answer_over_the_frame_limit_is_a_short_error_and_the_session_goes_on() {
+        let max = vapor_shared::constants::ipc::MAX_PAYLOAD_BYTES;
+        let service = StaticService {
+            status: StatusResponse {
+                provider: "p".repeat(max),
+                ..fixture_status()
+            },
+        };
+        let mut request_buf = Vec::new();
+        write_request_frame(&mut request_buf, &current_hello());
+        for method in [Method::Status, Method::Pause] {
+            write_request_frame(
+                &mut request_buf,
+                &Request::Call {
+                    method,
+                    profile: None,
+                },
+            );
+        }
+
+        let mut reader = Cursor::new(request_buf);
+        let mut response_buf = Vec::new();
+        serve_connection(&mut reader, &mut response_buf, &service).expect("serve");
+
+        let mut response_reader = Cursor::new(response_buf);
+        let _ack = read_response_frame(&mut response_reader);
+        match read_response_frame(&mut response_reader) {
+            Response::Err(ErrorBody::Backend(message)) => {
+                assert!(message.contains(&max.to_string()), "{message}");
+                assert!(!message.contains("ppp"), "the error repeats the answer");
+            }
+            other => panic!("expected Backend, got {other:?}"),
+        }
+        assert!(matches!(
+            read_response_frame(&mut response_reader),
+            Response::Ok(ResponseBody::Ack(_))
+        ));
     }
 }

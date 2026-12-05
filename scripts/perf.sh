@@ -30,7 +30,8 @@
 #                                         and 2 do not run
 #
 # The budgets and the runs they came from are in
-# tools/soak/src/perf/budgets.json. Fuzz runs join here as they land.
+# tools/soak/src/perf/budgets.json. The fuzz leg of the gate is a job of
+# its own in perf.yml (scripts/fuzz.sh), so its load moves no figure.
 # Document: docs/performance/acceptance-budgets-and-benchmark-harness.md
 set -euo pipefail
 

@@ -132,7 +132,7 @@ pub fn write_support_report(
                     .lines()
                     .for_each(|line| redactor.learn_log_line(line)),
             };
-        if let Ok(contents) = fs::read_to_string(&config_path) {
+        if let Ok(contents) = vapor_shared::runtime_paths::read_config_text(&config_path) {
             learn_json(&contents);
         }
         if let Some(live) = &live {
@@ -174,7 +174,7 @@ pub fn write_support_report(
     // Runtime config (no secrets by design; tokens live in the secret
     // store).
     if config_path.is_file() {
-        let contents = fs::read_to_string(&config_path)?;
+        let contents = vapor_shared::runtime_paths::read_config_text(&config_path)?;
         fs::write(path.join(config_name), redact_json(contents))?;
         artifacts.push(config_name.to_string());
     }

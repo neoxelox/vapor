@@ -679,6 +679,10 @@ of the following:
   matrix). `proptest` covers each of them
   (`core/daemon/tests/properties.rs`), 256 cases each in Tier 1 and
   4 000 in the release gate.
+- **Fuzz targets** for each parser that reads input Vapor did not
+  write (`tools/fuzz`). Tier 1 replays each corpus, and the release
+  gate runs the targets under `cargo-fuzz`. An input that found a
+  fault stays in its corpus.
 - **Platform-trait contract tests.** Each trait's test body runs against
   the in-memory fake and the native impl on the shipping OS. The native
   `ServiceInstaller` registers real jobs, so its body runs against the
@@ -743,7 +747,8 @@ If a test's failure mode is "I typo'd a default value", skip it.
   against the release profile with the SLO checks asserted on its
   report, then the latency suite: what a user waits for, each figure
   against the budget that runs on the same class of host measured;
-  fuzz corpora as they land. Not a PR gate.
+  next to them, each fuzz target under `cargo-fuzz`
+  (`scripts/fuzz.sh`). Not a PR gate.
 - **Tier S**: `./scripts/soak.sh` (the `tools/soak` driver), a
   release gate in `soak.yml` and on demand. Hours of seeded file churn on
   both sides of a real daemon, fault injection, and a model-checked

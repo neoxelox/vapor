@@ -46,9 +46,9 @@ Testing runs in five tiers. Authoritative definition:
   `workflow_dispatch` for a run by hand; no schedule). The property
   tests at 4 000 cases each, one soak cell against the release
   profile with the SLO checks on its report, and the latency suite
-  with each figure against the budget of the runner's class. Fuzz
-  targets are open work and join this tier when they exist. **Not a
-  PR gate.**
+  with each figure against the budget of the runner's class; in a job
+  of its own, each fuzz target under libFuzzer for five minutes.
+  **Not a PR gate.**
 - **Tier S**: `soak.yml` (release gate, invoked by `release.yml`, and
   `workflow_dispatch` for a run by hand; no schedule). Five soak cells
   across sync modes, loads, faults, and throttle walks, on macOS and

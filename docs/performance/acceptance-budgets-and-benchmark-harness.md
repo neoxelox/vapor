@@ -133,6 +133,12 @@ The resource-ceiling integration tests (`core/daemon/tests/resource_ceilings.rs`
 A red part makes the gate red. The gate is a release gate and runs on
 demand. It is never a PR gate and has no schedule.
 
+`perf.yml` has one more leg, the `fuzz` job: `./scripts/fuzz.sh` runs
+each parser's fuzz target under libFuzzer for five minutes, on a Linux
+runner next to the macOS job, so its load moves no figure of this
+document. A fault in a parser makes the gate red too
+(`docs/architecture/testing-strategy.md`, Fuzz tests).
+
 ### Where it runs at a release
 
 `release.yml` calls `perf.yml`, which runs `./scripts/perf.sh` on a
@@ -161,7 +167,9 @@ One run of the gate on the runner takes about 45 minutes: 3 for the
 property tests, 15 for the soak cell, 2 for the build of the tool,
 and about 24 for the latency suite, ten of them the idle window. A run
 that measures budgets runs the soak cell and the latency suite once
-for each round: about two hours for three rounds.
+for each round: about two hours for three rounds. The `fuzz` job runs
+at the same time and takes less: the build, then twenty minutes of
+libFuzzer.
 
 ### The soak cell
 
