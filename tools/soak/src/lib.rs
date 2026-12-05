@@ -14,6 +14,8 @@ pub mod driver;
 pub mod faults;
 pub mod health;
 pub mod model;
+pub mod perf;
+pub mod reaper;
 pub mod report;
 pub mod rng;
 pub mod throttle_file;

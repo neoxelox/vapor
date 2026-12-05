@@ -95,6 +95,9 @@ pub struct Report {
     pub phases: Vec<PhaseRecord>,
     pub faults: Vec<FaultRecord>,
     pub violations: Vec<Violation>,
+    /// The health of the `quiet` phases alone.
+    #[serde(default)]
+    pub quiet_health: HealthSummary,
     pub slo: SloChecks,
     pub daemon_errors: Vec<String>,
 }

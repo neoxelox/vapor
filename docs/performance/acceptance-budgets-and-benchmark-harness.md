@@ -8,14 +8,21 @@ All thresholds below are initial SLOs and are intended to tighten as benchmark c
 Each threshold carries its state, so nobody reads a target as a
 measured fact:
 
-- **gated**: `scripts/perf.sh` asserts it on the report of the Tier 2
-  soak cell, and a release does not ship without it.
-- **reported**: the soak report holds the number; nothing fails on it.
+- **gated**: `scripts/perf.sh` asserts it, and a release does not ship
+  without it. The row names what gates it: the soak cell of the gate,
+  or a figure of the latency suite by its id.
 - **tested**: a test asserts the rule in a constructed case (Tier 1,
   or the e2e scenario the row names); no release run measures it under
   the soak workload.
 - **not measured**: a target with no tool behind it yet
   (`docs/tasks/core.md`).
+
+A target and a budget are two numbers. A target is what the product
+must stay under on any device, and the tables below state it. A budget
+is what one class of host measured for a figure, plus a margin, and it
+is what the gate checks. A build that gets slower fails its budget long
+before it reaches a target. A measured figure that is worse than its
+target is a finding, with a task in `docs/tasks/core.md`.
 
 ## Scenario SLO thresholds
 
@@ -23,29 +30,41 @@ measured fact:
 
 | Threshold | State |
 |---|---|
-| Daemon CPU average <= 1.0% | reported (the `quiet` phases of the soak cell) |
-| Daemon CPU p95 <= 3.0% | not measured |
-| Disk read+write throughput p95 <= 1.5 MB/s | not measured |
-| Throttle state stays out of `Suspended` for >= 99% of sampled intervals | not measured |
+| Daemon CPU average <= 1.0% | gated: `idle-10k-cpu-avg`, and `quiet-cpu-avg` |
+| Daemon CPU p95 <= 3.0% | gated: `idle-10k-cpu-p95`, and `quiet-cpu-p95` |
+| Disk read+write throughput p95 <= 1.5 MB/s | gated: `idle-10k-disk-p95`, and `quiet-disk-p95` |
+| Throttle state stays out of `Suspended` for >= 99% of sampled intervals | gated: `idle-suspended` |
+
+The `idle-10k` figures and `idle-suspended` are one window of ten
+minutes after the 10 000-file fixture, read each second, with the
+daemon on the throttle inputs of the host: the window of the target.
+The `quiet` figures read the same daemon in the 20-second `quiet`
+phases of the soak cell, after churn.
 
 ### SLO-2 Load protection
 
 | Threshold | State |
 |---|---|
-| Daemon CPU average <= 5.0% across the cell, throttle walk included | gated |
-| Daemon CPU p95 <= 12.0% | not measured |
+| Daemon CPU average <= 5.0% across the cell, throttle walk included | gated: soak cell |
+| Daemon CPU p95 <= 12.0% | gated: `cell-cpu-p95` |
 | Work outside `Idle` stays inside the caps of the state: one planner, one hash worker, one upload, and one download in `Throttled` | tested |
 | The daemon uses well under half a core while a transfer waits for bandwidth | tested (e2e S59) |
-| p95 intent-to-queued latency <= 2.0 seconds | not measured |
+| p95 intent-to-queued latency <= 2.0 seconds | gated: `queued-p95`, one change at a time on an idle daemon; under load, not measured |
 
 ### SLO-3 Storm backpressure and bounded memory
 
 | Threshold | State |
 |---|---|
 | Event/intent bookkeeping stays bounded (global pending path entries <= 20_000, per-subtree pending entries <= 5_000 before coalesce/reconcile deferral) | tested |
-| Daemon RSS p95 <= 350 MB | gated |
+| Daemon RSS p95 <= 350 MB | gated: soak cell, and `sync-10k-rss` for a sync of 10 000 files |
 | No DB, hash, or network work in the callback path | tested (the `timing_guardrail_*` tests) |
-| After pressure clears, pending intents converge to < 500 within 15 minutes | not measured |
+| After pressure clears, pending intents converge to < 500 within 15 minutes | gated: `storm-drained`, for a storm of 6 000 files on an idle daemon |
+
+`storm-drained` times a storm of 6 000 files in 60 folders, from its
+last write until the queue is empty, which is stricter than fewer
+than 500. The storm compacts into scans of its folders, but it reaches
+neither the global cap of 20 000 pending paths nor a throttle state
+other than `Idle`.
 
 ### SLO-4 Network degradation and rate-limit resilience
 
@@ -56,16 +75,16 @@ measured fact:
 | After network recovery, the failed-attempt rate falls below 5% within 10 minutes | not measured |
 
 No run measures SLO-4 on a live provider until the Google Drive soak
-mode exists.
+mode exists. The `filesystem` provider has no network to recover.
 
 ### SLO-5 Crash/restart durability and replay
 
 | Threshold | State |
 |---|---|
-| A crash loses zero persisted intents, and every injected crash is followed by a phase that converges with no oracle violation | gated |
-| Every phase of the cell converges inside its deadline | gated |
-| Replay begins within 30 seconds after daemon restart | not measured |
-| On an idle device, replay of 10_000 queued intents reaches >= 95% completion within 5 minutes | not measured |
+| A crash loses zero persisted intents, and every injected crash is followed by a phase that converges with no oracle violation | gated: soak cell |
+| Every phase of the cell converges inside its deadline | gated: soak cell |
+| Replay begins within 30 seconds after daemon restart | gated: `replay-begins` |
+| On an idle device, replay of 10_000 queued intents reaches >= 95% completion within 5 minutes | gated: `replay-95` |
 
 ## SLO applicability under user resource ceilings
 
@@ -103,13 +122,53 @@ The resource-ceiling integration tests (`core/daemon/tests/resource_ceilings.rs`
 - Current Rust micro-regression coverage includes callback burst, debounce tick, and scheduler superseding hot-path guards inside the daemon test suite.
 - Current Rust stress coverage also exercises large per-subtree caps, large global caps, and multi-subtree deferred-storm markers so bounded in-memory behavior stays regression-tested.
 
-## Release gate: one soak cell (Tier 2)
+## Release gate (Tier 2)
 
-`scripts/perf.sh`, invoked by `release.yml` through `perf.yml`, runs
-one soak cell against the release profile (`./scripts/soak.sh
---release --mode two-way --load mixed --faults crash --throttle walk`,
-twelve minutes by default, `VAPOR_PERF_SOAK_DURATION` overrides) and
-asserts on its report:
+`scripts/perf.sh` runs three parts, all against the release profile:
+
+1. The property tests at 4 000 cases each.
+2. One soak cell.
+3. The latency suite: what a user waits for.
+
+A red part makes the gate red. The gate is a release gate and runs on
+demand. It is never a PR gate and has no schedule.
+
+### Where it runs at a release
+
+`release.yml` calls `perf.yml`, which runs `./scripts/perf.sh` on a
+GitHub-hosted `macos-latest` runner. That run is the gate of a
+release. `./scripts/release.sh`, which runs on the maintainer's Mac,
+does not run the perf gate.
+
+A budget belongs to one class of host, so each entry of the `perf.yml`
+matrix names its class, and `perf.sh` takes it as `--budgets <class>`.
+The runner is the class `github-macos-arm64`. A run with no
+`--budgets` prints every figure, gates no latency figure, and says so
+in one line. That is what a contributor's Mac does: it has no measured
+budgets, and the budgets of the runner would be loose on a faster Mac
+and say nothing there. The soak cell checks its targets on every host.
+
+The supervisor case installs a real service, so it runs only where
+`perf.yml` asks for it with `--supervisor`, on a GitHub-hosted runner,
+which is thrown away after the job. `perf.sh` and the tool refuse that
+flag before anything runs unless `GITHUB_ACTIONS` is `true` and
+`RUNNER_ENVIRONMENT` is `github-hosted`, so the case never runs on a
+contributor's machine or on a self-hosted runner. A signal that ends
+the tool during the case leaves its two jobs on the runner, which is
+thrown away all the same.
+
+One run of the gate on the runner takes about 45 minutes: 3 for the
+property tests, 15 for the soak cell, 2 for the build of the tool,
+and about 24 for the latency suite, ten of them the idle window. A run
+that measures budgets runs the soak cell and the latency suite once
+for each round: about two hours for three rounds.
+
+### The soak cell
+
+`./scripts/soak.sh --release --mode two-way --load mixed --faults
+crash --throttle walk`, twelve minutes by default
+(`VAPOR_PERF_SOAK_DURATION` overrides). `perf.sh` asserts on its
+report:
 
 - zero oracle violations (nothing lost, nothing invented, both trees
   converged after every phase);
@@ -119,12 +178,380 @@ asserts on its report:
 - daemon CPU average under 5% across the cell, throttle walk included
   (SLO-2).
 
-Those five checks are every "gated" row above. The soak driver, its
-model, and how to read its report are in
-`docs/development/soak-testing.md`.
+Those five checks are targets, the same on every host. The latency
+suite reads four more figures from the same report and checks them
+against measured budgets: `cell-cpu-p95`, `quiet-cpu-avg`,
+`quiet-cpu-p95`, and `quiet-disk-p95`. The soak driver, its model, and
+how to read its report are in `docs/development/soak-testing.md`.
+
+## The latency suite
+
+`vapor-soak perf` (`tools/soak/src/perf/`) starts the real `vapord` in
+a sandbox under `.vapor/e2e/` and drives it through `vapor`, as a user
+does. The daemon has what a user's daemon has: the default settings,
+the default log level, the `filesystem` provider, and a link that it
+measures. Only its throttle inputs come from a file
+(`VAPOR_THROTTLE_INPUTS=file:`), so a run is not shaped by who types on
+the host. "A user at the device" is that file saying so. The one
+exception is the idle window of the `ten-thousand` group, which reads
+the inputs of the host on purpose: it is where a daemon that suspends
+itself on a normal host shows.
+
+### How a case is timed
+
+A case makes a change and looks at the other folder every 20
+milliseconds. Its sample is the time from the moment the change is
+complete to the moment the other folder holds exactly that change.
+
+- A light case runs seven times. A heavy case, which costs tens of
+  seconds or gigabytes, runs three times.
+- The figure of a case is the median of its samples. One slow sample
+  does not move it, and a slower build moves every sample.
+- A few figures are not a median of samples, and the table of cases
+  names each one: the first save next to a storm is one sample,
+  `queued-p95` is a 95th percentile, `sync-10k-rss` a maximum, the
+  windows of 90 seconds and of ten minutes an average, a 95th
+  percentile, or a share of readings taken each second, and the
+  adapter figures the median of five batches of 200 uploads.
+- A sample that does not arrive in 180 seconds fails its group. The
+  other groups still run, and the run is red.
+- Nothing runs a second time. A run that is red stays red.
+- A sample that is three times worse than the median of its case gets
+  a `NOTE` line in the output and in the report. It fails nothing: the
+  median is the figure so that one slow sample does not fail a build.
+  It is still something a user met, so a reader looks at it.
+
+The daemon log of every sandbox outlives it in
+`.vapor/e2e/perf-last-logs/`, and in the artifact of `perf.yml`, so a
+figure over its budget can be read against the log of the daemon that
+gave it.
+
+### The cases
+
+| Group | Cases |
+|---|---|
+| `changes` | One change at a time, each direction: a new 300-byte file, an edit, a new 5 MB file, a rename, a deletion (`new-file-*`, `edit-*`, `file-5mb-*`, `rename-*`, `delete-*`). The time from a change on this device to its row in the durable queue (`queued-p95`). A new file with a user at the device (`in-use-new-file-*`). 20 changes on each side during a pause, from the resume, and while the daemon was stopped, from its start (`catch-up-pause`, `catch-up-stop`). A kill: the tool starts the daemon at once, and the figures are the time to `running` and to one synced change of each side (`restart-running`, `restart-first-sync`). A daemon with two open questions and nothing to sync, over 90 seconds: a name that is a file here and a folder in the cloud, and a conflict (`question-cpu`, `question-rss-growth`). |
+| `bulk` | A save next to a folder that a tool rewrites twice a second, 300 files at a time: the first save, and the median of the seven after it (`busy-neighbour-first`, `busy-neighbour-save`). A burst of 1 500 small files, from its last write (`burst-first`, `burst-last`). 6 000 files of 100 bytes, from the last write, and the time until the queue is empty (`small-files-rate`, `storm-drained`). The last write is when the user who made a burst starts to wait; a file that reaches the cloud folder before it gets a `NOTE` line. One file of 256 MiB each way (`large-file-up`, `large-file-down`). The three figures that follow the runner's disk are also set against a probe of the host taken just before each sample (see "A busy runner or a slower build"): `small-files-ratio`, `storm-drained-ratio`, `large-file-down-ratio`. |
+| `ten-thousand` | 10 000 files of 1 KiB wait in the durable queue when the daemon is killed, three times, each time with a daemon that never ran before. From the next start: the first file that moves, 9 500 files in the cloud folder, all of them, and the most memory the daemon held (`replay-begins`, `replay-95`, `sync-10k`, `sync-10k-rss`). Then ten minutes idle on the throttle inputs of the host (`idle-10k-cpu-avg`, `idle-10k-cpu-p95`, `idle-10k-disk-p95`, `idle-suspended`). |
+| `remote-apply` | 8 000 new files in the cloud folder, three times, each batch put there whole by one rename. The time of a batch, and the time of its last quarter against its second quarter, which is 1 when the cost of a file does not grow with the number of files (`remote-apply-8k`, `remote-apply-growth`). The two quarters run on the same host in the same half minute, and the wait before the first file is in neither. |
+| `adapter` | In the tool's own process: 200 uploads of 1 KiB through `FilesystemProvider`, against the same bytes written under a temporary name, flushed to the drive, and renamed (`adapter-upload`, `adapter-overhead`). |
+| `supervisor` | On a GitHub-hosted runner only. `vapor service install` registers the daemon and its supervisor with the service manager, and the daemon is killed three times. The figure is the time from the kill to a new daemon that answers as running (`supervisor-restart`). The crash history is cleared between kills, so each one is a first crash. After a restart, the supervisor looks again only at its next tick, 30 s later, so a daemon killed in that time waits for that tick: the first kill after the install takes about 10 s, the two after it about 27 s. The budget records that behaviour, which is a fault (`docs/tasks/cli.md`). |
+
+Each group has a sandbox and a daemon of its own. Every group that
+syncs must pass the tree oracle: a figure of a run that left the two
+folders apart is no figure. The `changes` group passes it before it
+opens its two questions, which hold a file apart on purpose.
+
+A file of megabytes reaches the cloud folder complete: the tool writes
+it outside both roots and renames it into place, as a cloud shows an
+object when its upload ended. On this device the tool writes a file in
+place, as a program that saves it does.
+
+### A busy runner or a slower build
+
+The suite measures the host too, with no daemon in the path:
+
+- `host-timer-delay`: how late a 20 ms sleep of the tool ends, at the
+  95th percentile of every poll of the run. A host whose CPUs are
+  taken wakes the tool late, and the daemon with it.
+- `host-fsync`: the time of a 4 KiB write with a flush to the drive,
+  taken between the samples. Every transfer ends with that flush.
+- `host-disk-write`: the rate of a 128 MiB write with a flush, taken
+  just before each large download.
+- `host-file-create`: the rate at which the tool writes 1 000 files of
+  100 bytes in one folder and then flushes the drive once, taken just
+  before each burst of 6 000 small files.
+
+The two probes of the disk flush the drive before they start their
+clock, so a probe does not pay for what the case before it left in the
+cache of the drive.
+
+The last two also make the ratio figures. A figure that follows the
+disk of the runner is set against the probe taken next to it:
+`large-file-down-ratio` is the download rate over the write rate of
+the disk, `small-files-ratio` the rate of the burst over the rate of
+the probe, and `storm-drained-ratio` the time to empty the queue over
+the time the probe would take for 6 000 files. A runner whose disk is
+slow for a while moves both sides of a ratio, so a ratio keeps
+catching a build that got slower there.
+
+A ratio adds to its figure and does not replace it: both are gated. A
+ratio can miss what its figure catches. When the daemon still writes
+while the probe runs, the probe reads slow and the ratio looks better;
+and a probe that reads fast on a disk that is busy again for the case
+makes the ratio look worse, with every control in range.
+
+A host control fails no run. It says what a failure means:
+
+| Verdict | When | Exit code |
+|---|---|---|
+| every figure is inside its budget | no figure is over its budget | 0 |
+| the build is slower | a figure is over its budget, and every control is in its range | 1 |
+| the host was busy: no verdict on the build | a figure is over its budget, and a control is out of its range | 4 |
+| a group failed | a sample did not arrive in time, or the trees differ | 1 |
+| the host is of another class: no verdict | the host has another count of CPUs than the hosts that measured the budgets; the gate stops before it measures anything | 4 |
+
+The controls tell a host that starves the tool, or one whose drive
+got slow. A host with some load from other programs can slow a
+case and move neither control. That is one more reason why a budget
+belongs to the runner that measured it, and why a contributor's Mac
+gates nothing.
+
+The ranges of the controls belong to a class too. The runner runs a
+job as a background process: a 20 ms sleep ends about 80 ms late at
+the median and 154 ms late at the 95th percentile, where a Mac at a
+desk reads 5 ms and 10 ms. The daemon of an install is a background
+process as well (`ProcessType` `Background` in its LaunchAgent), so the
+figures of the runner are close to what an install gives. A sample on
+the runner is exact to about a tenth of a second.
+
+A run with no verdict is still red. Run the gate one more time; a
+second failure is real. `./scripts/perf.sh --only <groups>` runs a part
+of the suite alone, for a second look at one case; that run is not the
+gate.
+
+## Budgets
+
+### They are data
+
+`tools/soak/src/perf/budgets.json` holds, for each class of host, the
+figures that runs on that host measured, each with the run that it came
+from. It also holds the rule that makes a limit from them, and the
+targets of the tables above. It holds no limit, and the code holds no
+number: the tool computes each limit when it runs. A budget cannot be a
+number that somebody assumed, and a Tier 1 test reads the file.
+
+### The rule
+
+A run that measures budgets gives one figure for each round. For a
+figure where lower is better:
+
+    budget = worst round + margin
+    margin = the largest of: the spread of the rounds,
+                             25% of the worst round,
+                             the floor of the unit
+
+A rate, where higher is better, is judged as the time it takes for one
+unit (one file, one MiB): the rule runs on those times, and the budget
+is the rate of the time limit. So a rate two times as bad is a time
+two times as long, and a wide spread never brings the budget of a rate
+to zero. No rate unit has a floor.
+
+- **The spread** (the highest round minus the lowest) is what the
+  runner itself moved the figure by, between rounds and between
+  runners.
+- **25%** is the margin of a figure that did not move. Most latencies
+  here are set by timers of the daemon, and their rounds agree to a
+  few hundredths of a second. Three runs cannot show every runner,
+  so a quarter stands for the runners that were not seen. The gate has
+  to catch a figure that got twice as bad, and a quarter leaves that
+  far outside the budget.
+- **The floor** is the smallest step that a unit can tell: 0.25 s (one
+  debounce tick of the daemon), 0.5 points of a percentage (a share
+  of CPU, a share of time in a state), 8 MiB of memory,
+  1 ms, 16 KiB/s, 0.1 of a ratio. It keeps a figure near zero from a
+  budget near zero.
+
+A budget is never over the target of its figure. Where the rule gives
+more than the target of a row above, the target is the budget, and the
+table says "the target". So a figure that gates a row never passes
+with that row broken.
+
+A budget that the spread set, and that is over 1.8 times the median
+(for a rate: a time for one unit over 1.8 times the median one),
+cannot catch a figure that got twice as bad. The table marks such a
+figure "noisy". The answer to a noisy figure is a better measurement,
+never a wider rule.
+
+### The budgets of `github-macos-arm64`
+
+The class is the GitHub-hosted `macos-latest` runner: the macOS 26
+image, Apple silicon, 3 CPUs. The table is what `vapor-soak
+perf-budgets github-macos-arm64` prints from the file.
+
+The file holds the count of CPUs of the class. A runner of the same
+name can come with another machine: one measuring run on 2026-12-05
+got 5 CPUs and 14 GiB, with a disk two times as fast, and its figures
+that follow the disk were up to two times as fast. A gate on a host
+with another count gives no verdict and stops before it measures
+anything (`perf.sh` asks `vapor-soak perf-host <class>` first), and
+`perf-adopt` refuses the report of such a host. Start the gate again
+to get a runner of the class.
+
+| Figure | What it measures | Runs | Rounds | Median | Worst | Margin | Budget |
+|---|---|---|---|---|---|---|---|
+| `new-file-up` | a new small file, this device to the cloud folder | 5 | 15 | 1.41 s | 1.58 s | 0.40 s | at most 1.98 s |
+| `edit-up` | an edit of a small file, this device to the cloud folder | 5 | 15 | 1.44 s | 1.54 s | 0.39 s | at most 1.93 s |
+| `file-5mb-up` | a new 5 MB file, this device to the cloud folder | 5 | 15 | 1.32 s | 1.42 s | 0.35 s | at most 1.77 s |
+| `rename-up` | a rename, this device to the cloud folder | 5 | 15 | 1.47 s | 1.53 s | 0.38 s | at most 1.91 s |
+| `delete-up` | a deletion, this device to the cloud folder | 5 | 15 | 1.49 s | 1.54 s | 0.39 s | at most 1.93 s |
+| `queued-p95` | a change on this device to its row in the durable queue, 95th percentile | 5 | 15 | 1.64 s | 1.71 s | 0.43 s | at most 2.00 s (the target) |
+| `in-use-new-file-up` | a new small file with a user at the device, to the cloud folder | 5 | 15 | 1.45 s | 1.56 s | 0.39 s | at most 1.96 s |
+| `catch-up-stop` | 40 changes on both sides while the daemon was stopped, from its start | 5 | 15 | 2.34 s | 2.39 s | 0.60 s | at most 2.99 s |
+| `restart-running` | a killed daemon answers as running again, from its start | 5 | 15 | 0.14 s | 0.19 s | 0.25 s | at most 0.44 s |
+| `restart-first-sync` | a change on each side while the daemon was dead, from its start | 5 | 15 | 1.54 s | 1.59 s | 0.40 s | at most 1.99 s |
+| `question-cpu` | CPU of a daemon with two open questions and nothing to sync, average | 5 | 15 | 0.18 % | 0.23 % | 0.50 % | at most 0.73 % |
+| `question-rss-growth` | growth of its resident memory over that window | 5 | 15 | 0.02 MiB | 0.02 MiB | 8.00 MiB | at most 8.02 MiB |
+| `busy-neighbour-first` | the first save next to a folder where a storm of writes just began | 5 | 14 | 25.5 s | 25.9 s | 6.47 s | at most 32.3 s |
+| `busy-neighbour-save` | one later save next to that folder, while the storm goes on | 5 | 14 | 1.49 s | 1.60 s | 0.40 s | at most 2.00 s |
+| `burst-first` | the first file of a burst of 1 500 in the cloud folder | 5 | 14 | 2.08 s | 2.22 s | 0.56 s | at most 2.78 s |
+| `burst-last` | the last file of a burst of 1 500 in the cloud folder | 5 | 14 | 3.10 s | 3.77 s | 1.06 s | at most 4.83 s |
+| `small-files-rate` | 6 000 files of 100 bytes to the cloud folder | 5 | 14 | 902 files/s | 585 files/s | 176 files/s | at least 409 files/s (noisy) |
+| `storm-drained` | the queue is empty after that burst of 6 000 | 5 | 14 | 6.65 s | 10.3 s | 4.43 s | at most 14.7 s (noisy) |
+| `large-file-up` | one 256 MiB file, this device to the cloud folder | 5 | 14 | 77.5 MiB/s | 61.2 MiB/s | 13.6 MiB/s | at least 47.6 MiB/s |
+| `small-files-ratio` | small-files-rate against the rate at which the host creates small files, taken next to it | 1 | 3 | 0.09 x | 0.08 x | 0.03 x | at least 0.06 x |
+| `storm-drained-ratio` | storm-drained against the time the host takes to create 6 000 small files, taken next to it | 1 | 3 | 11.3 x | 11.8 x | 5.01 x | at most 16.9 x |
+| `replay-begins` | the first file of 10 000 queued moves after a kill, from the start | 2 | 6 | 0.70 s | 1.48 s | 0.83 s | at most 2.31 s (noisy) |
+| `replay-95` | 9 500 of those 10 000 files are in the cloud folder, from the start | 2 | 6 | 11.6 s | 12.8 s | 4.17 s | at most 17.0 s |
+| `sync-10k` | all 10 000 files are in the cloud folder, from the start | 2 | 6 | 12.1 s | 13.5 s | 4.33 s | at most 17.8 s |
+| `sync-10k-rss` | resident memory of the daemon during that sync, maximum | 2 | 6 | 38.8 MiB | 39.8 MiB | 9.96 MiB | at most 49.8 MiB |
+| `idle-10k-cpu-avg` | CPU of an idle daemon that holds 10 000 files, average | 1 | 3 | 0.17 % | 0.17 % | 0.50 % | at most 0.67 % |
+| `idle-10k-cpu-p95` | CPU of an idle daemon that holds 10 000 files, 95th percentile | 1 | 3 | 0.31 % | 0.32 % | 0.50 % | at most 0.82 % |
+| `idle-10k-disk-p95` | disk reads and writes of an idle daemon that holds 10 000 files, 95th percentile | 1 | 3 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
+| `idle-suspended` | share of an idle window in `Suspended`, on the inputs of the host | 1 | 3 | 0.00 % | 0.00 % | 0.50 % | at most 0.50 % |
+| `remote-apply-growth` | time of the last quarter of that batch against its second quarter | 2 | 6 | 0.95 x | 1.38 x | 0.55 x | at most 1.93 x (noisy) |
+| `adapter-upload` | one small upload through the provider | 5 | 15 | 1.31 ms | 2.15 ms | 1.38 ms | at most 3.53 ms (noisy) |
+| `adapter-overhead` | that upload against a plain durable write of the same bytes | 5 | 15 | 1.17 x | 1.47 x | 0.42 x | at most 1.89 x |
+| `supervisor-restart` | a daemon killed under the supervisor of an install answers as running again | 1 | 3 | 27.1 s | 27.1 s | 6.78 s | at most 33.9 s |
+| `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 2 | 6 | 3.73 % | 4.14 % | 1.04 % | at most 5.18 % |
+| `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 2 | 6 | 0.24 % | 0.26 % | 0.50 % | at most 0.76 % |
+| `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 2 | 6 | 0.63 % | 0.80 % | 0.50 % | at most 1.30 % |
+| `quiet-disk-p95` | disk reads and writes of the daemon in the quiet phases, 95th percentile | 2 | 6 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
+| `host-timer-delay` | how late a 20 ms sleep of the tool ends, 95th percentile | 5 | 15 | 153 ms | 154 ms | 38.5 ms | at most 193 ms (host control) |
+| `host-fsync` | a 4 KiB write with a flush to the drive, median | 5 | 15 | 2.97 ms | 3.26 ms | 1.00 ms | at most 4.26 ms (host control) |
+| `host-disk-write` | a 128 MiB write with a flush to the drive, median | 1 | 3 | 727 MiB/s | 568 MiB/s | 183 MiB/s | at least 385 MiB/s (host control) |
+| `host-file-create` | 1 000 files of 100 bytes written in one folder, then one flush of the drive, median | 1 | 3 | 7227 files/s | 4341 files/s | 1664 files/s | at least 2677 files/s (host control) |
+
+The runs that the figures come from:
+
+| Run | Date | Commit | Rounds | What is left out |
+|---|---|---|---|---|
+| [46298965804](https://github.com/neoxelox/vapor/actions/runs/46298965804) | 2026-11-29 | `cc5064a` | 3 | Nine figures: the suite measured eight of them in another way then (the placement of a large file in the cloud folder, one sample for the replay, three sizes for the scaling), and a rename from the cloud folder works another way since this run. The four figures of the soak cell and the three idle figures left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. The bulk group failed in round 2, so its figures have two rounds. |
+| [46305861176](https://github.com/neoxelox/vapor/actions/runs/46305861176) | 2026-11-29 | `9a21517` | 3 | `rename-down`, for the reason above. The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
+| [46314548513](https://github.com/neoxelox/vapor/actions/runs/46314548513) | 2026-11-29 | `ebbd1d7` | 3 | The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
+| [46386631597](https://github.com/neoxelox/vapor/actions/runs/46386631597) | 2026-11-30 | `126b6fa` | 3 | The idle figures: this run read an idle window of 90 seconds. The ten figures that the feed of the cloud folder moved left the file later. |
+| [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved left the file later. |
+
+The figures with one run in the column "Runs" are new in the last run:
+the four idle figures of the ten-minute window, two of the ratio
+figures, the two probes of the disk, and `supervisor-restart`.
+
+Ten figures have no budget at the moment. Since 2026-12-05 the changes
+feed of a cloud folder on a disk reports a file when it stays the
+same, so each change in the cloud folder reaches this device about
+one second later. Measured on a Mac before and after that change, one
+round each: about 1 s more for `new-file-down`, `edit-down`,
+`file-5mb-down`, `rename-down`, `delete-down`, `in-use-new-file-down`,
+and `catch-up-pause`, 1.9 s more for `remote-apply-8k`, and for
+`large-file-down` a rate of about 92 MiB/s instead of 104 to 151
+(256 MiB in the same time plus one second), and its ratio with it. No
+other figure moved by more than its noise. Their rounds left the file
+from every run. They gate nothing until a measuring run on a runner of
+the class gives them budgets again, after the next change to when a
+deletion in the cloud folder reaches this device, which moves some of
+them again (`docs/tasks/core.md`).
+
+Five figures are noisy: their budget is over 1.8 times their median,
+or for a rate a time for one unit over 1.8 times the median one.
+A figure that got two times as bad is at the edge of such a budget or
+inside it. The last column says how much worse than its median a
+figure must get before the budget catches it. A hang always fails the
+case after 180 seconds.
+
+| Figure | Median | Budget | Caught when worse than the median by |
+|---|---|---|---|
+| `small-files-rate` | 902 files/s | at least 409 files/s | 2.2 times |
+| `storm-drained` | 6.65 s | at most 14.7 s | 2.2 times |
+| `replay-begins` | 0.70 s | at most 2.31 s | 3.3 times |
+| `remote-apply-growth` | 0.95 x | at most 1.93 x | 2.0 times |
+| `adapter-upload` | 1.31 ms | at most 3.53 ms | 2.7 times |
+
+- `small-files-rate` and `storm-drained` moved by up to 1.8 times
+  between rounds on one runner while the timer and the flush stayed
+  flat. The probe of small files did not track the burst, and the two
+  ratios of the burst moved as much as their figures. The probe of the
+  disk did track the large download in the last run: the slow round
+  had half the download rate and half the write rate, so
+  `large-file-down-ratio` moved by a third where its figure moved by
+  nearly two times. The ratio budgets rest on one run.
+- `replay-begins` read 1.3 to 1.5 s in two rounds of one run and
+  0.65 to 0.72 s in the other four rounds, with the controls in range.
+  The cause is not known. `replay-95` and `sync-10k` gate the replay
+  as a whole and are not noisy.
+- `remote-apply-growth` sets the last quarter of a batch against its
+  second quarter, each about three seconds. One round read 1.38 where
+  the others read 0.8 to 1.1: a stall of about one second in one
+  quarter moves it that far. `remote-apply-8k` gates the batch as a
+  whole.
+- `adapter-upload` is one upload of about a millisecond. Its rounds
+  read 0.8 to 1.6 ms in the first four runs and 1.7 to 2.1 ms in the
+  last one. `adapter-overhead` sets the same upload against a plain
+  durable write of the same bytes on the same disk, and is not noisy.
+
+### To measure budgets again
+
+A class holds the runs that describe the build of today. Measure again
+when the runner changes (a new image of `macos-latest`, or another
+machine for good), and when a
+change makes a case faster or slower on purpose. A case that gets
+slower on purpose is a decision for the project owner, with the new
+figures in the same change.
+
+1. Start `perf.yml` by hand with `rounds` at 3, two times, so that two
+   runners measure. Such a run runs the soak cell and the latency
+   suite three times, and gates no latency figure.
+2. Download the `perf-reports-<os>` artifact of each run.
+3. Build the tool (`cargo build --release -p vapor-soak`). For each
+   artifact, add the figures of its `perf-last-report.json` to the
+   class:
+   `target/release/vapor-soak perf-adopt <perf-last-report.json>
+   --host-class <class> --run <name> --url <link of the run> --date
+   <date> --commit <sha>`. To replace what a class holds, remove its
+   old runs from the file first. `--except <figures>` leaves out a
+   figure that the run measured in a way the suite no longer does, and
+   `--note` says so in the file. The tool refuses the report of a host
+   with another count of CPUs than the class: measure that run again.
+4. Print the table for this document:
+   `target/release/vapor-soak perf-budgets <class>`.
+5. Start `perf.yml` one more time with `rounds` at 1. It must be green.
+
+### When a change moves a figure on purpose
+
+A change can make a case slower or faster by design: a fix that waits
+until a file is quiet before it moves it, a pairing that makes a rename
+faster. The budgets of such a figure then describe the old build. A
+figure that got faster only loosens the gate. A figure that got slower
+makes every gate on the new `main` red.
+
+1. The pull request of the change names each figure that it moves,
+   the direction, and why.
+2. The project owner decides that the move is wanted. A budget is never
+   widened to make a slower figure pass.
+3. After the change merges, a measuring run of `perf.yml` (`rounds` at
+   3) runs on the new `main`.
+4. The rounds of each moved figure leave the data file, from every
+   run: `target/release/vapor-soak perf-forget --host-class <class>
+   --figures <ids> --why <one sentence>`. Each run that loses a figure
+   says so in its note. The other figures keep their rounds.
+5. The new rounds go in with `perf-adopt`, and `perf-budgets` prints
+   the new table for this document. A moved figure then rests on one
+   run, and the table says so.
+6. A gated run on that commit must be green, and the new budgets merge
+   before the next release.
+
+### What the gate does not measure
+
+- Google Drive. The same cases join with the Drive leg of the harness.
+- The failed-attempt rate after a network recovery (SLO-4).
+- A class of host other than the runner. A platform joins `perf.yml`
+  when its class has measured budgets.
+
+Each one is in `docs/tasks/core.md`.
 
 ## Reporting policy
 
 - Record baseline results for each release line.
 - Track regressions by scenario and metric.
 - Include a soak report reference (`soak-last-report.json` or the CI artifact) in PRs that change daemon hot paths, throttling, scheduler behavior, deletion, or provider execution flow.
+- For a change that is meant to move a latency figure, include the
+  latency report (`perf-last-report.json` or the CI artifact) too.

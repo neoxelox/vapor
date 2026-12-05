@@ -96,8 +96,9 @@ one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
 - Speed: `core.md` E-31, P-9.
-  `core.md` PT-3 measures each of them in the perf gate, so a
-  slower build fails it.
+  The perf gate measures E-31 since 2026-11-29, so a slower build
+  fails it. Its cases for Google Drive (P-9) join with the Drive leg,
+  `core.md` TR-8.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, P-17,
   CT-12, `macos.md` O-5, M3-20, M3-21.
 - Left by the volume boundary of a sync root (2026-11-26): `core.md`
@@ -151,6 +152,23 @@ decides the order; this is the order by what a user loses.
   app).
 - Left by the slow writer into a cloud folder (2026-11-30): `core.md`
   E-108 (nothing says that a file waits for its writer).
+
+### Before the next wave: findings of the perf gate, 2026-11-29
+
+Status: open. The first runs of the latency suite found these, by
+what a user loses:
+
+- A daemon that crashes again soon after a restart: `cli.md` L1-17
+  (the supervisor sees it up to 30 s later).
+- Waits: `core.md` E-85 (the first save next to a storm, 25 s), P-37
+  (a rename made in a cloud folder on a disk, 4 s for some
+  starts of the daemon).
+- Figures that gate nothing yet: `core.md` PT-8 (ten figures that a
+  change to the feed of a cloud folder moved).
+- Loads that the soak does not make: `core.md` TR-22 (a rewrite that
+  keeps the size of a file during a storm, which left an edit out of
+  the cloud until 2026-11-29), TR-23 (a folder that gets another
+  name).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 

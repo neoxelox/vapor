@@ -11,10 +11,15 @@ scenario locally.
   `acceptance-budgets-and-benchmark-harness.md` and run
   `./scripts/perf.sh` before merging if the change is performance-
   sensitive.
-- **Investigating a regression?** The soak cell that `perf.sh` runs is
-  the reproducible starting point. Each threshold says whether a tool
-  gates it, reports it, tests it in a constructed case, or does not
-  measure it yet; only the gated ones are pass/fail today.
+- **Investigating a regression?** A red gate names the case, its
+  figure, and its budget. `./scripts/perf.sh --only <group>` runs that
+  group of the latency suite again; the soak cell is the reproducible
+  starting point for CPU and memory. Each threshold says whether the
+  gate checks it, a test asserts it in a constructed case, or nothing
+  measures it yet.
+- **A latency figure moved on purpose?** Measure its budget again on
+  the runner. The steps are in the budgets document; a budget is never
+  edited by hand.
 - **Tuning the throttle or budget system?** SLOs constrain what you can
   change: user resource ceilings must hold under every scenario, and
   idle-boost must never preempt `Suspended`.
@@ -26,10 +31,15 @@ scenario locally.
 - `acceptance-budgets-and-benchmark-harness.md`: five-scenario SLO
   matrix (idle impact, load protection, storm backpressure, network
   degradation, crash durability) with explicit CPU / memory / disk /
-  latency thresholds and the state of each one (gated, reported,
-  tested, not measured); the Tier 2 release gate; cross-product
-  coverage requirements when layered with user resource ceilings and
-  idle boost.
+  latency thresholds and the state of each one (gated, tested, not
+  measured); the Tier 2 release gate and where it runs; the latency
+  suite, which measures what a user waits for; the budgets of each
+  class of host, the runs they came from, the rule that makes them,
+  and how to measure them again; cross-product coverage requirements
+  when layered with user resource ceilings and idle boost.
+
+The budgets themselves are data next to the tool that reads them:
+`tools/soak/src/perf/budgets.json`.
 
 ## Related references
 

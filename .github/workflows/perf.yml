@@ -1,12 +1,18 @@
 name: perf
 
-# Tier 2: one bounded soak cell against the release profile with the
-# SLO checks asserted on its report. A release gate: release.yml calls
-# it next to lint, test, and soak. Runs on demand through
-# workflow_dispatch; never on a schedule, never a PR gate. The defaults
-# are the release numbers (a fixed seed and length keep CPU and memory
-# readings comparable from one release to the next); a run by hand may
-# pick others.
+# Tier 2: the property tests at 4 000 cases each, one bounded soak cell
+# against the release profile with the SLO checks asserted on its
+# report, and the latency suite with each figure against the budget of
+# this class of runner. A release gate: release.yml calls it next to
+# lint, test, and soak. Runs on demand through workflow_dispatch; never
+# on a schedule, never a PR gate. The defaults are the release numbers
+# (a fixed seed and length keep CPU and memory readings comparable from
+# one release to the next); a run by hand may pick others.
+# A run by hand that measures budgets says so in its name, so it is
+# never read as a green gate. A release always gates: it cannot pass
+# `rounds`.
+run-name: "${{ inputs.rounds && inputs.rounds != '1' && format('perf: measures budgets in {0} rounds, gates no latency figure', inputs.rounds) || 'perf' }}"
+
 on:
   workflow_call:
     inputs:
@@ -28,6 +34,10 @@ on:
         description: "Workload seed"
         type: string
         default: "11"
+      rounds:
+        description: "Rounds of the soak cell and the latency suite. More than 1 measures budgets and gates no latency figure"
+        type: string
+        default: "1"
 
 permissions:
   contents: read
@@ -36,19 +46,25 @@ jobs:
   perf:
     name: perf (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # A gate run takes under an hour. A run that measures budgets runs
+    # the latency suite several times.
+    timeout-minutes: 180
 
     strategy:
       fail-fast: false
       matrix:
-        # The budgets in docs/performance/acceptance-budgets-and-benchmark-harness.md
-        # are measured on macOS, the shipping OS. A platform joins this
-        # list when its surface ships and its budgets are calibrated.
-        # The same scripts/perf.sh runs on every runner; on a host whose
-        # daemon cannot run yet, the driver skips the cell by name and
-        # the gate reports the skip.
+        # A budget is a figure that this class of runner measured
+        # (tools/soak/src/perf/budgets.json), so each runner names its
+        # class. A platform joins this list when its surface ships and
+        # its class has budgets. The same scripts/perf.sh runs on every
+        # runner; on a host whose daemon cannot run yet, the driver
+        # skips by name and the gate reports the skip.
         include:
           - os: macos-latest
+            budgets: github-macos-arm64
+            # The supervisor case drives launchd, so an entry asks for it
+            # only where the host has it.
+            supervisor: true
 
     steps:
       - name: Checkout
@@ -72,22 +88,57 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-perf-
 
-      # One bounded soak cell against the release profile; the SLO checks
-      # are asserted on its report. See docs/development/soak-testing.md.
-      - name: Run performance gate
+      # What the runner is, next to the figures it gives.
+      - name: Describe the runner
+        shell: bash
+        run: |
+          echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}, ${RUNNER_ENVIRONMENT:-unknown}"
+          uname -a
+          if command -v sysctl >/dev/null 2>&1; then
+            sysctl -n hw.ncpu hw.memsize 2>/dev/null || true
+          fi
+          df -h .
+
+      - name: Say that this run gates no latency figure
+        if: ${{ (inputs.rounds || '1') != '1' }}
+        shell: bash
+        env:
+          PERF_ROUNDS: ${{ inputs.rounds }}
+        run: |
+          message="This run measures budgets in $PERF_ROUNDS rounds. It gates no latency figure, so a green run is not a green gate."
+          echo "::warning title=Not a gate::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: ${{ (inputs.rounds || '1') == '1' && 'Run performance gate' || 'Measure budgets (no latency gate)' }}
         shell: bash
         env:
           VAPOR_PERF_SOAK_DURATION: ${{ inputs.duration || '12m' }}
           VAPOR_PERF_SOAK_SEED: ${{ inputs.seed || '11' }}
-        run: ./scripts/perf.sh
+          PERF_ROUNDS: ${{ inputs.rounds || '1' }}
+          PERF_BUDGETS: ${{ matrix.budgets }}
+          PERF_SUPERVISOR: ${{ matrix.supervisor || false }}
+        # A GitHub-hosted runner is thrown away after the job, so it may
+        # install the real service that the supervisor case needs.
+        run: |
+          supervisor=()
+          if [[ "$PERF_SUPERVISOR" == "true" ]]; then
+            supervisor=(--supervisor)
+          fi
+          ./scripts/perf.sh --budgets "$PERF_BUDGETS" --rounds "$PERF_ROUNDS" ${supervisor[@]+"${supervisor[@]}"}
 
-      - name: Upload soak report
+      - name: Upload perf reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: perf-soak-report-${{ matrix.os }}
+          name: perf-reports-${{ matrix.os }}
           path: |
             .vapor/e2e/soak-last-report.json
+            .vapor/e2e/perf-soak-round-*.json
             .vapor/e2e/soak-*/soak-report.json
             .vapor/e2e/soak-*/ops.jsonl
+            .vapor/e2e/perf-last-report.json
+            .vapor/e2e/perf-last-logs/
+            .vapor/e2e/perf-*/perf-report.json
+            .vapor/e2e/perf-*/r*/*/home/logs/vapord.log
+            .vapor/e2e/perf-*/r*/*/primary-daemon.out
           if-no-files-found: ignore

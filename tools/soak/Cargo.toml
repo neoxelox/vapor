@@ -16,6 +16,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 vapor-e2e = { path = "../e2e" }
 vapor-ipc = { path = "../../core/ipc" }
+vapor-providers = { path = "../../core/providers" }
 vapor-shared = { path = "../../core/shared" }
 
 [target.'cfg(unix)'.dependencies]

@@ -468,6 +468,28 @@ and did not build:
       disk, the same check runs after the move into the trash. Found
       by the review of the pull request, 2026-12-05.
 
+### Found by the latency suite of the perf gate (2026-11-29)
+
+The perf gate measures what a user waits for since 2026-11-29
+(`docs/performance/acceptance-budgets-and-benchmark-harness.md`). Its
+first runs used a release build of `de1be01`, the `filesystem`
+provider, and `two-way`, on an idle device.
+
+- [ ] E-85 The first save next to a folder where a storm just began
+      waits up to 30 seconds. A new folder `code/` got one file and an
+      empty folder, and 0.3 s later the log said `Compacted pending
+      paths into a subtree reconcile intent` for `code`, with
+      `reason=DirectoryEventCountStorm tracked_path_count=1
+      suppressed_event_count=190`: a storm for one path. A real storm
+      then began in `code/demo` and pushed that scan back to its limit
+      (`DEFERRED_RECONCILE_IDLE_MAX_DELAY_MILLIS`), so a save in
+      `code/other-project` reached the cloud folder after 25.5 s.
+      After that scan the storm was compacted at `code/demo` alone,
+      and a save next to it took 1.4 s. Find what counts 190 events
+      for one path, and keep a compaction that holds one path from
+      growing over its siblings. The perf gate holds the figure as
+      `busy-neighbour-first`.
+
 ## Providers
 
 - [ ] P-26 An upload that is in flight when a disk is mounted over
@@ -561,6 +583,29 @@ and did not build:
       each with every file. An id that the volume keeps for a file and
       a folder (the inode on a local volume) would let the provider
       report one move, where the volume keeps it across a remount.
+- [ ] P-37 A file that gets another name in a cloud folder on a disk
+      reaches this device in one of two ways, and mostly in the same
+      way for one start of the daemon. The perf gate on 2026-11-29,
+      one rename at a time, seven for each start. The fast way: the
+      log says `Renamed the local file instead of downloading a moved
+      cloud object` (0.3 s to 0.9 s). The slow way: it says `Moved a
+      file Vapor removed on this device to the trash` with
+      `reason=cloud-delete`, and the new name comes down as a new file
+      (4.2 s to 4.7 s). Of three starts on the runner, two took the
+      slow way for six and seven renames, and one took the fast way
+      for all seven. What differs: both slow starts log `The cloud
+      root watcher asked for a rescan; the next poll expires the
+      cursor` and `Remote changes cursor expired; scheduling
+      whole-scope reconcile and re-baselining` about 1.2 s after the
+      start, while the tool writes its first files, and the fast start
+      logs neither. So a re-baseline of the changes feed is a likely
+      cause, which three starts do not prove. The `filesystem` provider
+      has no id for a file (P-20), so a rename arrives as a removal
+      and a new file, and the removal waits `MOVE_SETTLE_DELAY_SECONDS`
+      for its other half when the two are not paired. Make every start
+      pair. The perf gate holds the figure as `rename-down`, with a
+      wide budget that spans both ways; after the fix, measure its
+      budget again.
 - [ ] P-21 Give a folder that this device makes in the cloud its id in
       the index at once. The index gets the id of a file when its
       transfer ends, and the id of a folder when a scan compares the
@@ -999,6 +1044,12 @@ runners. What remains before Linux ships a surface:
       harness for the sign-in, and an oracle over cloud listings.
       Hours of churn also need a budget of requests for the shared
       account.
+      The perf gate joins this leg with its cases for Google Drive (one
+      change at a time from device to device, measured in a Mac guest
+      on `80c842a`: a new file 9 s to 12 s, an edit 9 s, a 5 MB file
+      23 s to 27 s, a rename 11 s, a deletion 16 s), and with the
+      failed-attempt rate after a network recovery that the budgets
+      document lists as not measured.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
@@ -1009,38 +1060,32 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
-      build fails the gate. `scripts/perf.sh` checks CPU and memory of
-      a soak cell today and no latency. `tools/vm/workloads/latency.py`
-      times one change at a time in both directions; the gate needs
-      the same on the CI runner, with budgets set there and not from a
-      guest. The cases, with what a Mac guest of 4 CPUs measured on
-      `80c842a` between two local folders (this device to the cloud
-      folder, then the other way): a new file 1.5 s and 3.6 s, an
-      edit 1.4 s and 3.6 s, a 5 MB file 4.3 s and 3.3 s (E-41), a
-      rename 1.5 s and 2.8 s, a deletion 5.3 s and 6.7 s (E-40); with
-      a user at the device a new file 1.4 s and 58 s (P-11); one save
-      next to a busy project 54 s to 248 s (E-19); the first file of a
-      burst of 1 500 after 33 s and the last after 39 s (E-38); small
-      files a second up, 160 (E-31); one large file 96 MiB/s up and
-      124 down; the catch-up after a pause 33 s and after a stop 22 s
-      (17 s and 16 s on `d18a288`, one run each); the restart after a
-      kill 21 s (PL-6); and the memory and CPU of a daemon with an
-      open question (E-39). The same cases for Google Drive join with
-      its leg (TR-8); measured on `80c842a` from device to device: a
-      new file 9 s to 12 s, an edit 9 s, a 5 MB file 23 s to 27 s, a
-      rename 11 s, a deletion 16 s, and 31 files with one of 20 MiB
-      64 s.
-- [ ] PT-1 Tune the soak cell `scripts/perf.sh` gates on (duration,
-      seed, load) using release baseline history once per-OS baselines
-      exist; gate SLO-1 on the `quiet` phases. Give the thresholds that
-      the budgets document marks "not measured" a measurement.
-- [ ] PT-2 Tier-2 perf fixtures: a 10k-file provider-backed fixture
-      within engine budgets, a remote-apply linear-scaling measurement,
-      and provider-adapter overhead microbenches. Belongs to the
-      `scripts/perf.sh` release-gate suite; Tier-1 guard-rails (storm
-      bounds, burst admission) already cover the regression-catching
-      role on every PR.
+- [ ] TR-22 A soak load that rewrites a file with the same byte count
+      while its upload runs, during a storm. Such an edit stayed out of
+      the cloud for good until 2026-11-29 (the scan read a sync index
+      row with no local time as "not touched"), and the perf gate found
+      it, not the soak, which has the edit and the storm but never both
+      at once: 300 files of one folder rewritten twice a second, and 81
+      kept an older version in the cloud folder across a restart.
+- [ ] TR-23 Renames and moves of folders with files in the soak
+      workload, on both sides, with the oracle as it is. A folder that
+      this device renames is one move of the cloud folder since
+      2026-11-29, and the soak never runs it: the workload renames and
+      moves files and removes whole folders, and never gives a folder
+      another name or place.
+- [ ] PT-8 Ten figures of the perf gate have no budget: `new-file-down`,
+      `edit-down`, `file-5mb-down`, `rename-down`, `delete-down`,
+      `in-use-new-file-down`, `catch-up-pause`, `remote-apply-8k`,
+      `large-file-down`, and `large-file-down-ratio`. Since 2026-12-05
+      the changes feed of a cloud folder on a disk reports a file when
+      it stays the same, so each change in the cloud folder reaches
+      this device about one second later, and their old rounds left
+      `tools/soak/src/perf/budgets.json`. Measure them with three
+      rounds on `main`, on a runner of the class `github-macos-arm64`
+      (3 CPUs), after the change to when a deletion in the cloud folder
+      is applied, which moves `delete-down` and its neighbours again.
+      Then adopt the run and run the gate once. The procedure is in
+      `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 
 ## Backlog
 

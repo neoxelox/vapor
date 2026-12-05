@@ -28,7 +28,7 @@
 - Release gate (format check, lint, Tier 1, the e2e suite once per provider, and the Tier VM suite; the Google Drive leg needs the sign-in of the test account, which `./scripts/e2e.sh --drive-sign-in` renews, and the Tier VM leg needs Tart and the guest image): `./scripts/release.sh`
 - Release body for a version (the changelog section, cut at GitHub's limit): `./scripts/notes.sh <version>`
 - What a CI job runs for a change (`docs/ci/overview.md`): `./scripts/scope.sh <lint|test|build> <macos|linux|windows>`
-- Performance gate (the property tests at 4 000 cases each, then one release-profile soak cell with SLO assertions): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`)
+- Performance gate (the property tests at 4 000 cases each, one release-profile soak cell with SLO assertions, then the latency suite): `./scripts/perf.sh` (`VAPOR_PERF_PROPERTY_CASES`, `VAPOR_PERF_SOAK_DURATION`, `VAPOR_PERF_SOAK_SEED`; `--budgets <class>` gates the latency figures with the budgets of a class of host, `--rounds <n>` measures budgets, `--only <groups>` runs a part of the latency suite alone, `--supervisor` adds a case that installs a real service and is refused unless the host is a GitHub-hosted runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`); see `docs/performance/acceptance-budgets-and-benchmark-harness.md`)
 - Soak verification (Tier S): `./scripts/soak.sh` (`--duration`, `--seed`, `--mode`, `--load`, `--faults`, `--throttle`, `--release`, `--status`, `--verify`; see `docs/development/soak-testing.md`)
 - Verification of the installed Mac app in a macOS virtual machine (Tier VM): `./scripts/vm.sh` (`--only Vxx`, `--keep`, `--video`, `--skip-build`, `--json`, `--list`, `--guest`, `--guest-stop`, `--setup`, `--clean`; needs Tart; see `docs/development/vm-verification.md`)
 - End-to-end verification of the real binaries in disposable sandboxes: `./scripts/e2e.sh` (`--only Sxx`, `--keep`, `--skip-build`, `--json`, `--list`, `--sandbox`, `--sandbox-stop`; see `docs/development/e2e-verification.md`)
@@ -147,9 +147,12 @@ Fast facts for local dev:
   surfaces), interactive TTY behavior on the `vapor` CLI. See
   `AGENTS.md §9.3` and `docs/architecture/testing-strategy.md`.
 - **Performance SLO checks** run via `./scripts/perf.sh` (Tier 2; a
-  release gate and on demand in `perf.yml`, not a PR gate): one soak
-  cell against the release profile, its report asserted against the
-  budgets.
+  release gate and on demand in `perf.yml`, not a PR gate): the
+  property tests at 4 000 cases each, one soak cell against the
+  release profile with its report asserted against the targets, then
+  the latency suite against measured budgets. On a host with no measured budgets,
+  a contributor's Mac among them, the latency figures are printed and
+  gate nothing.
 - **Soak verification** runs via `./scripts/soak.sh` (Tier S): hours
   of seeded churn with faults and a model-checked oracle; a release
   gate in `soak.yml` and on demand; see

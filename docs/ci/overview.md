@@ -21,10 +21,22 @@ GitHub Actions workflows are defined in `.github/workflows/`:
 - `perf.yml`: Tier 2, a release gate and on demand, never a PR gate:
   the property tests at 4 000 cases each, then one soak cell against
   the release profile with the SLO checks
-  asserted on its report (`scripts/perf.sh`), on a runner matrix that
-  holds `macos-latest` today. `release.yml` calls it through
-  `workflow_call`; `workflow_dispatch` takes a duration and a seed for
-  a run by hand, with the release numbers as defaults.
+  asserted on its report, then the latency suite with each figure
+  against the budget of the runner's class (`scripts/perf.sh`), on a
+  runner matrix that holds `macos-latest` today. Each entry of the
+  matrix names its class of host, because a budget is a figure that
+  this class measured
+  (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
+  `release.yml` calls it through `workflow_call`; `workflow_dispatch`
+  takes a duration and a seed for a run by hand, with the release
+  numbers as defaults, and `rounds`: more than one runs the soak cell
+  and the latency suite that many times to measure budgets, and gates
+  no latency figure. The macOS entry of the matrix also runs the
+  supervisor case (`--supervisor`), which installs a real service: a
+  GitHub-hosted runner is thrown away after the job, and the flag is
+  refused anywhere else.
+  Every run uploads the soak and the latency reports, with the daemon
+  logs of the latency suite, as the `perf-reports-<os>` artifact.
 - `soak.yml`: Tier S, a release gate and on demand, never a PR gate: a
   matrix of soak cells (mode, load, faults, throttle) over
   `macos-latest` and `ubuntu-latest`, each uploading its report,
@@ -179,7 +191,7 @@ The `PUT` replaces the whole list, so send every pattern each time.
 
 Pull requests from forks do not start these workflows until a maintainer approves the run (repository setting *Approval for running fork pull request workflows from contributors* = **all external contributors**). Fork runs already get a read-only token and no secrets, but they still execute the PR's code on the runner, including `./scripts/e2e.sh --full`, which installs a real LaunchAgent; the approval step keeps that a deliberate act. Inspect or change it with `gh api repos/neoxelox/vapor/actions/permissions/fork-pr-contributor-approval`.
 
-`perf.yml` and `soak.yml` have no schedule and no PR trigger: `release.yml` calls both through `workflow_call` for versioned release runs, and `workflow_dispatch` runs either by hand with a duration and a seed.
+`perf.yml` and `soak.yml` have no schedule and no PR trigger: `release.yml` calls both through `workflow_call` for versioned release runs, and `workflow_dispatch` runs either by hand with a duration and a seed (`perf.yml` also with `rounds`).
 
 `release.yml` runs on pushed tags matching `v*`. Preflight validates that the tag exactly matches `VERSION`, that the tagged commit is on `main`, and that `CHANGELOG.md` has the tag's section; then `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` run in parallel. The soak matrix is the long leg: nine cells of 45 minutes each, side by side. After all four gates pass, `package (<platform>)` runs once per shipping platform, on that platform's runner and under its protected environment (`release-macos` in the matrix today; `release-windows` and `release-linux` exist with the same protection and join the matrix when those surfaces ship), and uploads its assets as the `release-<platform>` artifact (`Vapor-macos-arm64.pkg` on macOS, after the same install check as the `build` job); `./scripts/build.sh package` stays the source of truth. The `publish` job then downloads every platform's assets, writes one `Checksums.txt` over all of them, and creates or updates the draft GitHub Release. Preflight and `publish` run on `ubuntu-latest`: nothing in them is platform work.
 

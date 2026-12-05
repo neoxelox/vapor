@@ -1,51 +1,144 @@
 #!/usr/bin/env bash
-# Tier 2 performance gate (a release gate, and on demand): the property
-# tests at a case count that Tier 1 has no time for, then one bounded
-# soak cell against the release profile, with the SLO checks from
-# docs/performance/acceptance-budgets-and-benchmark-harness.md asserted
-# on its report. Fuzz and loom runs join here as they land.
+# Tier 2 performance gate (a release gate, and on demand). Three parts,
+# all against the release profile:
+#
+#   1. the property tests at a case count that Tier 1 has no time for;
+#   2. one bounded soak cell, with the SLO checks asserted on its report;
+#   3. the latency suite: what a user waits for (one change at a time in
+#      both directions, bursts, large files, catch-ups, a restart, the
+#      10 000-file fixture), each figure against the budget that runs on
+#      the same class of host measured.
+#
+# Usage:
+#   ./scripts/perf.sh                     the gate; the latency figures are
+#                                         printed and gate nothing
+#   ./scripts/perf.sh --budgets <class>   gate the latency figures with the
+#                                         budgets of a class of host; a host
+#                                         of another class gives no verdict
+#                                         (exit 4) before anything runs
+#   ./scripts/perf.sh --rounds 3          measure budgets: the soak cell and
+#                                         the latency suite three times, no
+#                                         latency figure gated
+#   ./scripts/perf.sh --supervisor        add the case that installs a real
+#                                         service and kills its daemon; a
+#                                         GitHub-hosted runner only, refused
+#                                         anywhere else before anything runs
+#   ./scripts/perf.sh --only <groups>     only these groups of the latency
+#                                         suite, for a second look at a case
+#                                         (changes, bulk, ten-thousand,
+#                                         remote-apply, adapter); parts 1
+#                                         and 2 do not run
+#
+# The budgets and the runs they came from are in
+# tools/soak/src/perf/budgets.json. Fuzz runs join here as they land.
+# Document: docs/performance/acceptance-budgets-and-benchmark-harness.md
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-export VAPOR_ENV="${VAPOR_ENV:-dev}"
+# The tool scopes each daemon to a sandbox of its own; a runtime
+# environment of the invoking shell must never reach it.
+export VAPOR_ENV="dev"
 
 DURATION="${VAPOR_PERF_SOAK_DURATION:-12m}"
 SEED="${VAPOR_PERF_SOAK_SEED:-11}"
 
-# Tier 1 runs each property 256 times. A counterexample that shows one
-# time in thousands needs thousands of cases.
-PROPERTY_CASES="${VAPOR_PERF_PROPERTY_CASES:-4000}"
-echo "[perf] property tests: $PROPERTY_CASES cases for each property"
-# The tests get the runtime directory of every repository script.
-VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$PROPERTY_CASES" \
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
-  -p vapor-daemon --test properties --release
+# A bad invocation exits 2, never 1: exit 1 says that a part was red.
+needs_value() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    echo "[perf] $1 needs a value" >&2
+    exit 2
+  fi
+}
 
-echo "[perf] soak cell: two-way, mixed load, crash faults, release profile, $DURATION, seed $SEED"
-report="$ROOT_DIR/.vapor/e2e/soak-last-report.json"
-# A stale report from an earlier run must never stand in for this one.
-rm -f "$report"
-# The daemon under test lives in the driver's own sandbox, so this
-# script sets no runtime directory. A host that cannot run the cell (the
-# driver's exit 3, turned into a clean exit by the wrapper) leaves no
-# report behind; the gate then reports the skip and exits clean, so a
-# platform whose daemon has not shipped yet does not block a release.
-"$ROOT_DIR/scripts/soak.sh" --duration "$DURATION" --seed "$SEED" --release \
-  --mode two-way --load mixed --faults crash --throttle walk
+budgets=""
+rounds="1"
+only=""
+supervisor=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --budgets) needs_value "$@"; budgets="$2"; shift 2 ;;
+    --rounds) needs_value "$@"; rounds="$2"; shift 2 ;;
+    --only) needs_value "$@"; only="$2"; shift 2 ;;
+    --supervisor) supervisor=1; shift ;;
+    *) echo "[perf] unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
 
-if [[ ! -f "$report" ]]; then
-  echo "[perf] skipped: this host cannot run the soak cell, so there is no report to check"
-  exit 0
+# The supervisor case registers jobs with the service manager of the
+# host. Only a GitHub-hosted runner, which is thrown away after the job,
+# may do that; a self-hosted runner sets GITHUB_ACTIONS too. The check
+# comes before anything is built or run.
+if [[ "$supervisor" -eq 1 && ( "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ) ]]; then
+  echo "[perf] --supervisor installs a real service, which only a GitHub-hosted runner may do (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted); it never runs on a contributor's machine or a self-hosted runner" >&2
+  exit 2
 fi
 
-python3 - "$report" <<'PY'
+if [[ ! "$rounds" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[perf] --rounds needs a number from 1 up, and got: $rounds" >&2
+  exit 2
+fi
+
+# The tool is built for release: one of its cases times the provider
+# inside the tool's own process. It is built first, so that a gate on a
+# host of another class stops before it measures anything.
+cargo build --quiet --release --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-soak
+PERF_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/release/vapor-soak"
+if [[ "$(uname -s 2>/dev/null || echo unknown)" == MINGW* || "$(uname -s 2>/dev/null || echo unknown)" == MSYS* ]]; then
+  PERF_BIN="$PERF_BIN.exe"
+fi
+
+# Budgets belong to a class of host. A runner of the same name can come
+# with more CPUs and a faster disk; a gate there gives no verdict (exit
+# 4), and says so before the property tests and the soak cell run.
+if [[ -n "$budgets" && "$rounds" -eq 1 ]]; then
+  "$PERF_BIN" --repo-root "$ROOT_DIR" perf-host "$budgets" || exit $?
+fi
+
+report="$ROOT_DIR/.vapor/e2e/soak-last-report.json"
+# Reports and logs of an earlier run must never stand in for this one,
+# also when this run stops before it writes its own.
+rm -rf "$ROOT_DIR/.vapor/e2e/perf-last-report.json" "$ROOT_DIR/.vapor/e2e/perf-last-logs"
+rm -f "$ROOT_DIR"/.vapor/e2e/perf-soak-round-*.json
+slo_status=0
+# The report of the soak cell of each round, for the latency suite.
+soak_reports=()
+
+if [[ -z "$only" ]]; then
+  # Tier 1 runs each property 256 times. A counterexample that shows one
+  # time in thousands needs thousands of cases.
+  PROPERTY_CASES="${VAPOR_PERF_PROPERTY_CASES:-4000}"
+  echo "[perf] property tests: $PROPERTY_CASES cases for each property"
+  # The tests get the runtime directory of every repository script.
+  VAPOR_DIR="${VAPOR_DIR:-$ROOT_DIR/.vapor}" PROPTEST_CASES="$PROPERTY_CASES" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p vapor-daemon --test properties --release
+
+  for ((round = 1; round <= rounds; round++)); do
+    echo "[perf] soak cell $round of $rounds: two-way, mixed load, crash faults, release profile, $DURATION, seed $SEED"
+    # A stale report from an earlier run must never stand in for this one.
+    rm -f "$report"
+    # The daemon under test lives in the driver's own sandbox, so this
+    # script sets no runtime directory. A host that cannot run the cell (the
+    # driver's exit 3, turned into a clean exit by the wrapper) leaves no
+    # report behind; the gate then reports the skip and exits clean, so a
+    # platform whose daemon has not shipped yet does not block a release.
+    "$ROOT_DIR/scripts/soak.sh" --duration "$DURATION" --seed "$SEED" --release \
+      --mode two-way --load mixed --faults crash --throttle walk
+
+    if [[ ! -f "$report" ]]; then
+      echo "[perf] skipped: this host cannot run the soak cell, so there is no report to check"
+      exit 0
+    fi
+
+    python3 - "$report" <<'PY' || slo_status=$?
 import json
 import sys
 
 report = json.load(open(sys.argv[1], encoding="utf-8"))
 slo = report["slo"]
 health = report["status"]["health"]
+quiet = report["quiet_health"]
 failures = []
 if report["violations"]:
     failures.append(f"{len(report['violations'])} oracle violation(s)")
@@ -64,11 +157,51 @@ if not slo["cpu_avg_within_budget"]:
 print(
     f"[perf] phases={len(report['phases'])} ops={report['status']['ops_done']} "
     f"faults={len(report['faults'])} rss_p95={health['rss_p95_bytes'] // (1024 * 1024)}MiB "
-    f"cpu_avg={health['cpu_avg_percent']:.1f}% threads_max={health['threads_max']}"
+    f"cpu_avg={health['cpu_avg_percent']:.1f}% cpu_p95={health['cpu_p95_percent']:.1f}% "
+    f"quiet_cpu_avg={quiet['cpu_avg_percent']:.2f}% quiet_samples={quiet['samples']} "
+    f"threads_max={health['threads_max']}"
 )
 if failures:
     for failure in failures:
         print(f"[perf] FAIL {failure}")
     sys.exit(1)
-print("[perf] all SLO checks passed")
+print("[perf] the SLO checks of the soak cell passed")
 PY
+
+    kept="$ROOT_DIR/.vapor/e2e/perf-soak-round-$round.json"
+    cp "$report" "$kept"
+    soak_reports+=(--soak-report "$kept")
+  done
+fi
+
+# The latency suite.
+perf_args=(--release --rounds "$rounds")
+if [[ -n "$budgets" ]]; then
+  perf_args+=(--budgets "$budgets")
+fi
+if [[ "$supervisor" -eq 1 ]]; then
+  perf_args+=(--supervisor)
+fi
+if [[ -n "$only" ]]; then
+  perf_args+=(--only "$only")
+  echo "[perf] a part of the latency suite ($only): not the gate"
+else
+  perf_args+=(${soak_reports[@]+"${soak_reports[@]}"})
+fi
+
+# The tool gives each daemon a runtime directory of its own; the one of
+# the invoking shell must never reach it.
+unset VAPOR_DIR
+perf_status=0
+"$PERF_BIN" --repo-root "$ROOT_DIR" perf "${perf_args[@]}" || perf_status=$?
+# Exit 3 names a need of the host that the suite cannot do without (no
+# native watcher, no Unix signals): a skip, the way the soak cell skips.
+if [[ "$perf_status" -eq 3 ]]; then
+  echo "[perf] skipped: this host cannot run the latency suite (reasons above)"
+  perf_status=0
+fi
+
+if [[ "$slo_status" -ne 0 ]]; then
+  exit "$slo_status"
+fi
+exit "$perf_status"

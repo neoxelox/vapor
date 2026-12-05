@@ -1,7 +1,8 @@
-//! Daemon process health: resident memory, CPU time, threads, open
-//! descriptors. Sampled through `ps` and `lsof` so the driver never
-//! links against anything the daemon does not expose; the numbers feed
-//! the SLO checks in the report.
+//! Daemon process health: resident memory, CPU time, disk bytes,
+//! threads, open descriptors. Read from the kernel's accounting of the
+//! process and through `ps` and `lsof`, so the driver never links
+//! against anything the daemon does not expose; the numbers feed the
+//! SLO checks in the report.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -12,6 +13,16 @@ pub struct HealthSample {
     pub rss_bytes: u64,
     /// CPU utilisation over the interval since the previous sample.
     pub cpu_percent: f64,
+    /// Bytes the process read from and wrote to storage in a second,
+    /// over the same interval. `None` where the host does not account
+    /// them for a process.
+    #[serde(default)]
+    pub disk_bytes_per_second: Option<f64>,
+    /// A reading with no rate, which counts in no average: the first
+    /// reading of a process, or one taken less than a second after the
+    /// reading that the next rate starts from.
+    #[serde(default)]
+    pub base: bool,
     pub threads: u64,
     pub open_files: Option<u64>,
 }
@@ -19,33 +30,54 @@ pub struct HealthSample {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct HealthSummary {
     pub samples: usize,
+    /// The readings that carry a rate. With none, the CPU and disk
+    /// figures are no reading, whatever they say.
+    #[serde(default)]
+    pub rated_samples: usize,
     pub rss_max_bytes: u64,
     pub rss_p95_bytes: u64,
     pub cpu_avg_percent: f64,
     pub cpu_p95_percent: f64,
+    #[serde(default)]
+    pub disk_p95_bytes_per_second: Option<f64>,
     pub threads_max: u64,
     pub open_files_max: Option<u64>,
+}
+
+/// What a process has used since it started.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProcessUsage {
+    pub cpu: Duration,
+    /// Bytes read from and written to storage. `None` where the host
+    /// does not account them for a process.
+    pub disk_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
 pub struct HealthMonitor {
     started: Instant,
-    last_cpu: Option<(Instant, Duration)>,
+    /// The reading the next rate starts from, and its process.
+    last: Option<(u32, Instant, ProcessUsage)>,
     pub samples: Vec<HealthSample>,
 }
+
+/// A rate over a shorter interval is mostly the step of the clock: one
+/// tick of 10 ms in 50 ms reads as 20% of a core.
+const MIN_RATE_SECONDS: f64 = 1.0;
 
 impl HealthMonitor {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
-            last_cpu: None,
+            last: None,
             samples: Vec::new(),
         }
     }
 
-    /// The daemon restarted: CPU deltas restart from zero.
+    /// The daemon restarted, or a window of its own begins: the next
+    /// reading is a base, and rates start again from it.
     pub fn reset_process(&mut self) {
-        self.last_cpu = None;
+        self.last = None;
     }
 
     pub fn sample(&mut self, pid: u32, with_open_files: bool) -> Option<HealthSample> {
@@ -56,20 +88,36 @@ impl HealthMonitor {
         let text = String::from_utf8_lossy(&output.stdout);
         let mut parts = text.split_whitespace();
         let rss_kib: u64 = parts.next()?.parse().ok()?;
-        let cpu_time = parse_cputime(parts.next()?)?;
+        // `ps` counts CPU time in hundredths of a second, which is one
+        // percent of a reading a second apart. The kernel's own figure
+        // is exact; `ps` stands in where there is none.
+        let from_ps = parse_cputime(parts.next()?)?;
+        let usage = process_usage(pid).unwrap_or(ProcessUsage {
+            cpu: from_ps,
+            disk_bytes: None,
+        });
         let now = Instant::now();
-        let cpu_percent = match self.last_cpu {
-            Some((then, previous)) if cpu_time >= previous => {
-                let wall = now.saturating_duration_since(then).as_secs_f64();
-                if wall > 0.0 {
-                    (cpu_time - previous).as_secs_f64() / wall * 100.0
-                } else {
-                    0.0
-                }
-            }
-            _ => 0.0,
-        };
-        self.last_cpu = Some((now, cpu_time));
+        // A rate needs a reading of the same process before it.
+        let previous = self
+            .last
+            .filter(|(last_pid, _, previous)| *last_pid == pid && usage.cpu >= previous.cpu)
+            .map(|(_, then, previous)| {
+                (now.saturating_duration_since(then).as_secs_f64(), previous)
+            });
+        let too_close = previous.is_some_and(|(wall, _)| wall < MIN_RATE_SECONDS);
+        let rated = previous.filter(|_| !too_close);
+        let cpu_percent = rated.map_or(0.0, |(wall, previous)| {
+            (usage.cpu - previous.cpu).as_secs_f64() / wall * 100.0
+        });
+        let disk_bytes_per_second = rated.and_then(|(wall, previous)| {
+            let bytes = usage.disk_bytes?.checked_sub(previous.disk_bytes?)?;
+            Some(bytes as f64 / wall)
+        });
+        // A reading too close to the last one leaves it in place, so the
+        // next rate spans the whole interval.
+        if !too_close {
+            self.last = Some((pid, now, usage));
+        }
         let threads = thread_count(pid);
         let open_files = if with_open_files {
             Command::new("lsof")
@@ -89,6 +137,8 @@ impl HealthMonitor {
             at_seconds: now.saturating_duration_since(self.started).as_secs_f64(),
             rss_bytes: rss_kib * 1024,
             cpu_percent,
+            disk_bytes_per_second,
+            base: rated.is_none(),
             threads,
             open_files,
         };
@@ -102,14 +152,18 @@ impl HealthMonitor {
         }
         let mut rss: Vec<u64> = self.samples.iter().map(|s| s.rss_bytes).collect();
         rss.sort_unstable();
-        // The first sample has no CPU delta; skip it for the averages.
-        let cpu: Vec<f64> = self.samples.iter().skip(1).map(|s| s.cpu_percent).collect();
+        // A base reading has no rate; it counts in no average.
+        let rated = || self.samples.iter().filter(|sample| !sample.base);
+        let cpu: Vec<f64> = rated().map(|s| s.cpu_percent).collect();
         let mut cpu_sorted = cpu.clone();
         cpu_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut disk: Vec<f64> = rated().filter_map(|s| s.disk_bytes_per_second).collect();
+        disk.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let p95 =
             |sorted_len: usize| ((sorted_len as f64 * 0.95).ceil() as usize).saturating_sub(1);
         HealthSummary {
             samples: self.samples.len(),
+            rated_samples: cpu.len(),
             rss_max_bytes: *rss.last().unwrap_or(&0),
             rss_p95_bytes: rss.get(p95(rss.len())).copied().unwrap_or(0),
             cpu_avg_percent: if cpu.is_empty() {
@@ -121,6 +175,7 @@ impl HealthMonitor {
                 .get(p95(cpu_sorted.len()))
                 .copied()
                 .unwrap_or(0.0),
+            disk_p95_bytes_per_second: disk.get(p95(disk.len())).copied(),
             threads_max: self.samples.iter().map(|s| s.threads).max().unwrap_or(0),
             open_files_max: self.samples.iter().filter_map(|s| s.open_files).max(),
         }
@@ -131,6 +186,97 @@ impl Default for HealthMonitor {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// CPU time and disk bytes of `pid` as the kernel accounts them, or
+/// `None` on a host with no such figure for another process.
+#[cfg(target_os = "macos")]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `proc_pid_rusage` with `RUSAGE_INFO_V2` writes one
+    // `rusage_info_v2` into the buffer, which is one and outlives the
+    // call. The kernel checks the pid.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            libc::c_int::try_from(pid).ok()?,
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: the call returned success, so it filled the struct; the
+    // buffer was zeroed before, and every field is a plain integer.
+    let info = unsafe { info.assume_init() };
+    // The times are in ticks of the Mach clock, which are not
+    // nanoseconds on Apple silicon.
+    let ticks = u128::from(info.ri_user_time) + u128::from(info.ri_system_time);
+    let nanos = ticks * 1_000_000_000 / u128::from(mach_ticks_per_second()?);
+    Some(ProcessUsage {
+        cpu: Duration::from_nanos(u64::try_from(nanos).ok()?),
+        disk_bytes: Some(
+            info.ri_diskio_bytesread
+                .saturating_add(info.ri_diskio_byteswritten),
+        ),
+    })
+}
+
+/// How many ticks the Mach clock counts in a second.
+#[cfg(target_os = "macos")]
+fn mach_ticks_per_second() -> Option<u64> {
+    static TICKS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let mut ticks = 0u64;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: `sysctlbyname` writes at most `size` bytes into the
+        // integer it is given, and the name ends with a NUL.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"hw.tbfrequency".as_ptr(),
+                std::ptr::from_mut(&mut ticks).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && ticks > 0).then_some(ticks)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and brackets; the fields after
+    // its closing bracket are plain. `utime` and `stime` are the 14th
+    // and 15th of the line.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    // SAFETY: `sysconf` reads a constant of the system and touches no
+    // memory of this process.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let per_second = u64::try_from(per_second).ok().filter(|ticks| *ticks > 0)?;
+    // The file is readable for a process of the same user only; where
+    // it is not, the CPU time alone is reported.
+    let disk_bytes = std::fs::read_to_string(format!("/proc/{pid}/io"))
+        .ok()
+        .and_then(|io| {
+            let field = |name: &str| {
+                io.lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            };
+            Some(field("read_bytes:")?.saturating_add(field("write_bytes:")?))
+        });
+    Some(ProcessUsage {
+        cpu: Duration::from_secs_f64(ticks as f64 / per_second as f64),
+        disk_bytes,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_usage(_pid: u32) -> Option<ProcessUsage> {
+    None
 }
 
 /// `ps` prints cumulative CPU time as `[[dd-]hh:]mm:ss[.cc]`.
@@ -203,6 +349,8 @@ mod tests {
                 at_seconds: index as f64,
                 rss_bytes: index * 1000,
                 cpu_percent: index as f64,
+                disk_bytes_per_second: Some(index as f64 * 10.0),
+                base: false,
                 threads: index,
                 open_files: Some(index),
             });
@@ -212,6 +360,103 @@ mod tests {
         assert_eq!(summary.rss_p95_bytes, 19_000);
         assert_eq!(summary.threads_max, 20);
         assert_eq!(summary.open_files_max, Some(20));
-        assert!(summary.cpu_avg_percent > 10.0);
+        assert_eq!(summary.cpu_avg_percent, 10.5);
+        assert_eq!(summary.cpu_p95_percent, 19.0);
+        assert_eq!(summary.disk_p95_bytes_per_second, Some(190.0));
+    }
+
+    // A reading needs `ps`, which the hosts of the soak have.
+    #[cfg(unix)]
+    #[test]
+    fn a_reading_under_a_second_after_the_last_carries_no_rate() {
+        let pid = std::process::id();
+        let mut monitor = HealthMonitor::new();
+        let first = monitor.sample(pid, false).expect("a reading");
+        let second = monitor.sample(pid, false).expect("a reading");
+        assert!(first.base, "the first reading of a process has no rate");
+        assert!(second.base, "a reading milliseconds later has no rate");
+        // An interval of a second or more gives a rate again, from the
+        // first reading: the second one did not move the start.
+        let (_, then, usage) = monitor.last.expect("a start of the next rate");
+        monitor.last = Some((pid, then - Duration::from_secs(2), usage));
+        assert!(!monitor.sample(pid, false).expect("a reading").base);
+        assert_eq!(monitor.summary().rated_samples, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reading_of_another_process_carries_no_rate() {
+        let mut monitor = HealthMonitor::new();
+        monitor
+            .sample(std::process::id(), false)
+            .expect("a reading");
+        let (pid, then, usage) = monitor.last.expect("a start of the next rate");
+        monitor.last = Some((pid, then - Duration::from_secs(2), usage));
+        let other = std::os::unix::process::parent_id();
+        let reading = monitor.sample(other, false).expect("a reading");
+        assert!(reading.base, "counters of two processes give no rate");
+    }
+
+    #[test]
+    fn a_monitor_with_only_base_readings_has_no_rated_sample() {
+        let mut monitor = HealthMonitor::new();
+        monitor.samples = vec![HealthSample {
+            base: true,
+            rss_bytes: 1024,
+            ..HealthSample::default()
+        }];
+        let summary = monitor.summary();
+        assert_eq!(summary.samples, 1);
+        assert_eq!(summary.rated_samples, 0);
+    }
+
+    #[test]
+    fn a_base_reading_counts_in_no_average() {
+        let mut monitor = HealthMonitor::new();
+        let sample = |cpu_percent: f64, base: bool| HealthSample {
+            cpu_percent,
+            base,
+            ..HealthSample::default()
+        };
+        // A daemon that restarted: its first reading has no rate, and a
+        // zero there would pull the average of a busy daemon down.
+        monitor.samples = vec![
+            sample(0.0, true),
+            sample(8.0, false),
+            sample(0.0, true),
+            sample(4.0, false),
+        ];
+        assert_eq!(monitor.summary().cpu_avg_percent, 6.0);
+    }
+
+    /// The kernel's figure for this process against `getrusage`, whose
+    /// unit is known. A wrong unit of the Mach clock is a factor of
+    /// about forty on Apple silicon.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn process_usage_counts_cpu_time_in_the_unit_of_getrusage() {
+        let own_cpu = || {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: `getrusage` fills the struct it is given.
+            let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+            assert_eq!(status, 0);
+            // SAFETY: the call succeeded, so the struct is filled.
+            let usage = unsafe { usage.assume_init() };
+            let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+            seconds(usage.ru_utime) + seconds(usage.ru_stime)
+        };
+        let started = own_cpu();
+        let mut spin = 0u64;
+        while own_cpu() - started < 0.3 {
+            spin = std::hint::black_box(spin.wrapping_add(1));
+        }
+        let reference = own_cpu();
+        let usage = process_usage(std::process::id()).expect("usage of this process");
+        let ratio = usage.cpu.as_secs_f64() / reference;
+        assert!(
+            (0.8..1.25).contains(&ratio),
+            "the kernel says {:?} of CPU time and getrusage says {reference:.3}s",
+            usage.cpu
+        );
     }
 }
