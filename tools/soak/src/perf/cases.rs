@@ -434,9 +434,9 @@ pub fn bulk(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
     })();
     stop.store(true, Ordering::Relaxed);
     let _ = writer.join();
-    // The first save is a figure of its own: it meets the scan that
-    // the daemon put off when the storm began, and the later ones do
-    // not.
+    // The first save is a figure of its own. It comes in the first
+    // seconds of the storm, when a compaction of the folder above the
+    // storm would hold it until the scan that the storm put off.
     let mut saves = saves?;
     let first = saves.remove(0);
     round.value("busy-neighbour-first", first, Vec::new());

@@ -473,28 +473,6 @@ and did not build:
       disk, the same check runs after the move into the trash. Found
       by the review of the pull request, 2026-12-05.
 
-### Found by the latency suite of the perf gate (2026-11-29)
-
-The perf gate measures what a user waits for since 2026-11-29
-(`docs/performance/acceptance-budgets-and-benchmark-harness.md`). Its
-first runs used a release build of `de1be01`, the `filesystem`
-provider, and `two-way`, on an idle device.
-
-- [ ] E-85 The first save next to a folder where a storm just began
-      waits up to 30 seconds. A new folder `code/` got one file and an
-      empty folder, and 0.3 s later the log said `Compacted pending
-      paths into a subtree reconcile intent` for `code`, with
-      `reason=DirectoryEventCountStorm tracked_path_count=1
-      suppressed_event_count=190`: a storm for one path. A real storm
-      then began in `code/demo` and pushed that scan back to its limit
-      (`DEFERRED_RECONCILE_IDLE_MAX_DELAY_MILLIS`), so a save in
-      `code/other-project` reached the cloud folder after 25.5 s.
-      After that scan the storm was compacted at `code/demo` alone,
-      and a save next to it took 1.4 s. Find what counts 190 events
-      for one path, and keep a compaction that holds one path from
-      growing over its siblings. The perf gate holds the figure as
-      `busy-neighbour-first`.
-
 ## Providers
 
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and

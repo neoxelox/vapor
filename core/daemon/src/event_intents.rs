@@ -593,11 +593,16 @@ impl BoundedEventIntentMaps {
             .cloned()
             .collect();
 
-        let suppressed_event_count = event_paths.len();
+        // A compacted folder counts each event that it takes in after
+        // this moment, so the paths it takes count with their events.
+        let suppressed_path_count = event_paths.len();
+        let mut suppressed_event_count = 0usize;
         let suppressed_intent_count = intent_paths.len();
 
         for path in event_paths {
-            self.event_map.remove(&path);
+            if let Some(record) = self.event_map.remove(&path) {
+                suppressed_event_count += record.burst_count;
+            }
             self.untrack_path(&path);
         }
 
@@ -660,7 +665,7 @@ impl BoundedEventIntentMaps {
             &[
                 ("subtree", subtree_root.display().to_string()),
                 ("reason", format!("{:?}", reason)),
-                ("tracked_path_count", self.tracked_path_count().to_string()),
+                ("suppressed_path_count", suppressed_path_count.to_string()),
                 (
                     "suppressed_event_count",
                     total_suppressed_event_count.to_string(),
@@ -1714,6 +1719,81 @@ mod tests {
         assert!(
             maps.pending_event(&other).is_some(),
             "the save next to the burst travels as its own event"
+        );
+    }
+
+    #[test]
+    fn changes_pending_next_to_a_storm_stay_their_own_events() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let busy = code.join("demo");
+        let other = code.join("other-project");
+        let seed = other.join("seed.ts");
+        let save = other.join("save.ts");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 99,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        maps.record_event(fs_event(other.clone(), FsEventKind::Created, 1));
+        maps.record_event(fs_event(seed.clone(), FsEventKind::Created, 1));
+        for index in 0..7 {
+            maps.record_event(fs_event(
+                busy.join(format!("gen{index}.ts")),
+                FsEventKind::Modified,
+                1,
+            ));
+        }
+        assert_eq!(maps.compacted_subtree_count(), 0);
+
+        // The tenth event of `code` is a save next to the burst.
+        maps.record_event(fs_event(save.clone(), FsEventKind::Created, 1));
+
+        assert!(
+            maps.compacted_subtree(&busy).is_some(),
+            "the burst is compacted in its own folder"
+        );
+        assert!(maps.compacted_subtree(&code).is_none());
+        for path in [&other, &seed, &save] {
+            assert!(
+                maps.pending_event(path).is_some(),
+                "{} stays an event of its own",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_compaction_counts_every_event_of_the_paths_it_takes() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let busy = watch_root.join("code").join("demo");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 2,
+                ..small_storm_thresholds()
+            },
+        );
+        for _ in 0..3 {
+            maps.record_event(fs_event(busy.join("a.ts"), FsEventKind::Modified, 1));
+        }
+        maps.record_event(fs_event(busy.join("b.ts"), FsEventKind::Modified, 1));
+
+        let compacted = maps.compacted_subtree(&busy).expect("compacted");
+        assert_eq!(
+            compacted.suppressed_event_count, 4,
+            "two paths, four events"
+        );
+        // One event more, in the compacted folder, is one more.
+        maps.record_event(fs_event(busy.join("a.ts"), FsEventKind::Modified, 1));
+        assert_eq!(
+            maps.deferred_reconcile_summaries(),
+            vec![(busy, 5, timestamp(31))]
         );
     }
 
