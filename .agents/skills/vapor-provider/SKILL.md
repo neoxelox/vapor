@@ -105,8 +105,9 @@ Full checklist with acceptance criteria:
   op-id of this device and this profile that its index row does not
   hold, and calls
   `note_unrecorded_write(path, base_hash, content_hash, op_id)`: the
-  base is what the index row held, the content is what the object
-  holds. A backend with follow-ups starts the work of that write
+  base is what the index row held, the content is what that upload
+  sent, from the record of the engine (what the object holds, when
+  the engine has no record). A backend with follow-ups starts the work of that write
   there, and reports it as `Started`. The call runs on the tick
   thread and uses memory only; an id that the backend does not know
   is read later, on a worker. The call can come more than once for
