@@ -1993,6 +1993,12 @@ impl StagedExecutor {
                 }
                 ProviderJobOutcome::TransferFailed { error, phase } => {
                     app.release_work(permit);
+                    if error.kind == vapor_shared::ProviderErrorKind::SourceChanged {
+                        // The try landed nothing, so its op-id proves
+                        // nothing. Without it, the record keeps its room
+                        // for an earlier upload of the path.
+                        forget_upload_try(state_db, &plan.local_path, &plan.op_id);
+                    }
                     if phase == TransferPhase::Step
                         && error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
                         && env.sync_mode == vapor_shared::SyncMode::TwoWay
@@ -6987,6 +6993,19 @@ fn forget_upload_record(state_db: &mut DurableStateDb, local_path: &Path) {
     }
 }
 
+/// The upload `op_id` of `local_path` landed nothing: it leaves the
+/// record of the uploads of the path, and the other uploads stay.
+fn forget_upload_try(state_db: &mut DurableStateDb, local_path: &Path, op_id: &str) {
+    if let Err(error) = state_db.forget_upload_of_record(local_path, op_id) {
+        // Harmless: the op-id stays in the record, and an op-id that no
+        // object carries proves nothing.
+        crate::logging::warning(
+            "Could not remove a try that landed nothing from the record of an upload",
+            &[("error", error.to_string())],
+        );
+    }
+}
+
 /// Whether the cloud object at `local_path` holds an upload of this
 /// install that no index row recorded. This install recorded the
 /// upload before it went out: the object carries its op-id and holds
@@ -10048,6 +10067,9 @@ mod tests {
         deletions_fail: Arc<std::sync::atomic::AtomicBool>,
         /// Every read of a hash fails, as when the cloud does not answer.
         hash_reads_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// The next uploads land nothing, as when a program writes their
+        /// file while it is read.
+        source_changes_left: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     /// An upload that lands and whose answer does not come.
@@ -10158,6 +10180,21 @@ mod tests {
             self.noted
                 .uploads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .noted
+                .source_changes_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err(vapor_providers::ProviderError::new(
+                    vapor_shared::ProviderErrorKind::SourceChanged,
+                    "the file changed while it was read",
+                ));
+            }
             if let Some((object, bytes)) = self
                 .noted
                 .written_before_the_next_upload
@@ -10637,6 +10674,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_save_goes_over_an_unrecorded_upload_after_more_tries_that_landed_nothing_than_a_record_holds()
+     {
+        // An upload landed and its outcome was lost. The next save is
+        // read while a program still writes it, more times than a record
+        // holds uploads, and each of those tries lands nothing. The
+        // record still proves the upload that landed, and the save goes
+        // over it with no copy.
+        let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"a later edit");
+        let tries = constants::state::UPLOAD_RECORDS_PER_PATH + 1;
+        noted
+            .source_changes_left
+            .store(tries, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Upload, fixture_now())
+            .expect("enqueue");
+        let mut at = fixture_now();
+        for _ in 0..=tries {
+            let Some(due) = upload_rows(&fixture, &local)
+                .first()
+                .map(|row| row.available_at)
+            else {
+                break;
+            };
+            at = at.max(due);
+            run_due_intent_at(&mut fixture, at);
+        }
+
+        assert!(
+            fixture.conflict_copies_of("doc").is_empty(),
+            "{:?}",
+            fixture.conflict_copies_of("doc")
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("doc.txt")).expect("the object"),
+            b"a later edit"
+        );
+        assert_eq!(noted.uploads(), tries + 1);
+        assert!(upload_rows(&fixture, &local).is_empty());
+        assert!(
+            upload_record(&fixture.state_db, &local).is_none(),
+            "the outcome is recorded, and the record of the uploads goes"
+        );
     }
 
     #[test]
