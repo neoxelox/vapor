@@ -1280,6 +1280,8 @@ mod tests {
                 vapor_providers::RemoteChangesPage {
                     changes: Vec::new(),
                     next_cursor: String::new(),
+                    root_changed: false,
+                    has_more: false,
                 },
             ))
         }

@@ -1229,7 +1229,27 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   another pair of folders is another mirror.
 - **Checks.** At every start and every 15 seconds afterwards
   (`ROOT_CHECK_INTERVAL_SECONDS`), each root through a worker: the
-  tick thread reads no marker and makes no folder. For the local root
+  tick thread reads no marker and makes no folder. A provider whose
+  changes feed reports each change that can move the cloud root
+  (`changes_feed_reports_the_root`, Google Drive) has its root checked
+  by the feed instead. A page with such a change starts a check in
+  the tick of the poll, in place of a check on its way that read the
+  root before the change, and the check holds the profile as any
+  other. No new work is leased until a check that started after that
+  page found the root, so no transfer from the page goes to a folder
+  that moved. Between two such pages the cloud root is checked every 10
+  minutes (`CLOUD_ROOT_CHECK_FALLBACK_SECONDS`), for a report that
+  never came. That holds while the feed vouches for the root: it
+  polls in the throttle state (`Throttled` too, each 60 seconds), its
+  last page landed less than two of its cadences ago, no poll failed
+  since, no page is left to read, and its cursor is older than the
+  last check that found the root. Else the cloud root is checked
+  every 15 seconds, as under `Suspended`, where the feed is not
+  polled, and under a hold for the sign-in, which stops the feed. After a cursor that expired, the first check that runs
+  after the new cursor comes before the feed vouches again: a change
+  between the last check and that cursor is in neither. A check of a
+  Google Drive root is a request for each folder of its path, so an
+  idle profile sends none between two polls. For the local root
   the worker reads the marker, and at a first contact makes the
   folder and writes the marker; the tick that harvests it applies what
   it found. A missing root holds the profile and opens a

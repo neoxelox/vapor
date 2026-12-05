@@ -789,6 +789,15 @@ pub struct DaemonRuntime {
     /// were read in: ready, and held for no question.
     remote_ids_restored: bool,
     last_cloud_root_attempt_inst: Option<Instant>,
+    /// When the probe of the cloud root that is on its way started.
+    cloud_probe_started_inst: Option<Instant>,
+    /// When the last probe that found the cloud root started. The
+    /// changes feed vouches for the root only for what came after it
+    /// (`RemotePoller::covers_the_root`).
+    cloud_root_found: Option<Instant>,
+    /// The changes feed reported a change that can move the cloud root,
+    /// and no probe has found the root since: no new work is leased.
+    cloud_root_in_question: bool,
     /// The provider refused the sign-in. Like an unavailable root it
     /// stops admission and the changes poll while ingest keeps
     /// recording intents; unlike one, nothing about the tree is in
@@ -1143,6 +1152,7 @@ impl DaemonRuntime {
         let paused = self.app.snapshot().run_state == RunState::Paused
             || !self.cloud_root_ready
             || self.root_holds.any().is_some()
+            || self.cloud_root_in_question
             || self.first_local_check_pending
             || self.one_way_hold.is_some()
             || self.sign_in_hold
@@ -1220,6 +1230,9 @@ impl DaemonRuntime {
             {
                 self.mark_sign_in_required(&message, now);
             }
+            if report.remote_poll.root_changed {
+                self.probe_the_cloud_root_now(now)?;
+            }
             if report.remote_poll.name_collisions > 0
                 && let Some(timeline) = &self.timeline
             {
@@ -1235,6 +1248,16 @@ impl DaemonRuntime {
             self.mirror_revert_count += report.remote_poll.mirror_reverts as u64;
             self.mirror_delete_count += report.remote_poll.mirror_deletes as u64;
         }
+
+        // A report of the feed put the root in question in this tick,
+        // or its probe held the root, or the feed refused the sign-in:
+        // no new work is leased. In the daemon the probe runs on a
+        // worker, and the root stays in question until it lands.
+        let paused = paused
+            || !self.cloud_root_ready
+            || self.root_holds.any().is_some()
+            || self.cloud_root_in_question
+            || self.sign_in_hold;
 
         // One view of the renames in flight for the whole tick.
         let mut move_hints = crate::executor::MoveHints::default();
@@ -2426,6 +2449,9 @@ impl DaemonRuntime {
             first_cloud_probe_pending,
             remote_ids_restored: false,
             last_cloud_root_attempt_inst: None,
+            cloud_probe_started_inst: None,
+            cloud_root_found: None,
+            cloud_root_in_question: false,
             sign_in_hold: false,
             reconcile_walker: None,
             whole_scope_rescan_wanted: false,
@@ -3050,6 +3076,9 @@ impl DaemonRuntime {
         self.cloud_root_taken = false;
         self.cloud_root_call = None;
         self.cloud_answer_call = None;
+        // The check that ends the hold must not wait for the feed, which
+        // the hold stops.
+        self.cloud_root_found = None;
         logging::warning(
             "The provider refused the sign-in; sync is on hold until the user signs in again",
             &[
@@ -3588,6 +3617,7 @@ impl DaemonRuntime {
                 Err(panic) => CloudRootOutcome::Unreachable(panic),
             };
             self.note_what_the_provider_holds(&outcome);
+            self.note_when_the_root_was_found(&outcome);
             return Some(outcome);
         }
         let due = self
@@ -3620,6 +3650,7 @@ impl DaemonRuntime {
             AnswerToCarry::Wait => return None,
         };
         self.last_cloud_root_attempt_inst = Some(now_inst);
+        self.cloud_probe_started_inst = Some(now_inst);
         self.cloud_answer_call = answer.map(|(decision_id, _)| decision_id);
         let answer = answer.map(|(_, answer)| answer);
         let provider = self.app.provider_handle();
@@ -3651,7 +3682,50 @@ impl DaemonRuntime {
             }
         };
         self.note_what_the_provider_holds(&outcome);
+        self.note_when_the_root_was_found(&outcome);
         Some(outcome)
+    }
+
+    /// Notes when a probe that found the cloud root started: the
+    /// changes feed vouches for the root from then on. Any other answer
+    /// leaves the feed nothing to vouch for. A probe that started after
+    /// a report of the feed, and found the root or carried an answer
+    /// out, ends the question that the report put.
+    fn note_when_the_root_was_found(&mut self, outcome: &CloudRootOutcome) {
+        let started = self.cloud_probe_started_inst.take();
+        if started.is_some()
+            && matches!(
+                outcome,
+                CloudRootOutcome::Ready { .. } | CloudRootOutcome::Answered { .. }
+            )
+        {
+            self.cloud_root_in_question = false;
+        }
+        self.cloud_root_found =
+            started.filter(|_| matches!(outcome, CloudRootOutcome::Ready { .. }));
+    }
+
+    /// The changes feed reported a change that can move the cloud root.
+    /// A probe starts now, in place of one on its way that read the
+    /// root before the change. No new work is leased, and the feed
+    /// vouches for the root again, only after a probe found it.
+    fn probe_the_cloud_root_now(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        logging::info(
+            "The changes feed reported a change of the cloud root or of a folder above it; checking the root now",
+            &[("cloud_root", self.sync_scope.cloud_root.clone())],
+        );
+        self.cloud_root_in_question = true;
+        // A probe that carries an answer goes on: it reads the root
+        // when it carries the answer out. It started before the change,
+        // so what it finds does not vouch for the root.
+        if self.cloud_answer_call.is_none() {
+            self.cloud_root_call = None;
+        }
+        self.cloud_probe_started_inst = None;
+        self.cloud_root_found = None;
+        self.last_cloud_root_attempt_inst = None;
+        self.last_root_check_inst = None;
+        self.check_roots_if_due(now)
     }
 
     /// Whether the provider works in the adopted root after a probe: only
@@ -4370,12 +4444,26 @@ impl DaemonRuntime {
             }
         }
         self.look_at_disks(due, now);
+        // While the changes feed reports each change that can move the
+        // cloud root, it does the check, and a probe runs on a long
+        // timer for a report that never came. A probe costs a request
+        // for each folder of the path.
+        let cloud_interval = if self.remote_poller.covers_the_root(
+            self.app.provider().capabilities(),
+            self.app.snapshot().throttle_state,
+            now_inst,
+            self.cloud_root_found,
+        ) {
+            Duration::from_secs(constants::engine::CLOUD_ROOT_CHECK_FALLBACK_SECONDS)
+        } else {
+            interval
+        };
         if self.cloud_root_ready
             && self
                 .root_holds
                 .of(crate::root_identity::RootSide::Cloud)
                 .is_none()
-            && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, interval, now)
+            && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, cloud_interval, now)
         {
             self.note_store_answer(&outcome);
             match outcome {
@@ -6987,6 +7075,10 @@ fn name_other_volume_folder(
     }
     folder.display().to_string()
 }
+
+#[cfg(test)]
+#[path = "runtime_root_check_tests.rs"]
+mod root_check_tests;
 
 #[cfg(test)]
 mod tests {
