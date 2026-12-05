@@ -115,8 +115,9 @@ modes, and the blob ids before and after: the content of the file on
 the current base and in the merge. So the code is the same only when
 the pull request changes the same files of code to the same bytes, and
 `main` changed none of them between the two bases. A change of one
-space or of a file mode is another code. A document is not in the
-hash, so it cannot make a job skip.
+space or of a file mode is another code. Documents are not in the
+hash, so what a pull request writes in a document cannot change which
+record matches.
 
 **The record of a pass.** A `test` or `build` job that ran in full and
 is green uploads an artifact as its last step:
@@ -158,14 +159,16 @@ and 7.5 to 9 for `build (macos-latest)`.
   its log: no pull request, a checkout that is no merge, a change with
   no file of code, no `gh`, an API that does not answer, no record, an
   expired record, a record from a fork or from another branch.
-- A release, a push to `main`, and a tag never look for a record, and
-  run every step.
-- To get a wrong `passed`, an author must make a run of the pull
-  request upload a record for code that it did not test: a change to
-  a workflow or a script, in a head of the pull request. That change
-  is in the diff and the history of the pull request, and it gains
-  nothing: the same author can edit `test.yml` itself, and `lint`,
-  `main`, and the release still run.
+- A release, a tag, and a push to `main` never look for a record. A
+  release and a tag run every step, and a push to `main` runs what its
+  changed files need.
+- To get a wrong `passed`, an author must make an earlier run of the
+  pull request upload a record for code that it did not test: a
+  change to a workflow or a script, in an earlier head. A force push
+  can take that change out of the final diff, but the timeline of the
+  pull request keeps the force push and the run of that head. The gain
+  is small: `main` runs every test at the merge, so the break shows
+  one merge later, under the commit of the author.
 - `release.yml` calls `test.yml`, so it gives that job `actions: read`
   too. A called workflow cannot ask for more than its caller gives.
 

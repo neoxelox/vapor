@@ -62,8 +62,9 @@ The ruleset targets the default branch and enforces:
 - **Required status checks**: the nine checks above, on a branch that is
   up to date with `main` (`strict_required_status_checks_policy: true`).
   Once `main` moves, a pull request must pick up the new base and re-run
-  CI before it can merge. That run compiles the tree that will land
-  (clippy in `lint`, on every target). When the rebase changed no code
+  CI before it can merge. That run compiles the tree that will land:
+  clippy in `lint` checks every Rust target, and `test (macos-latest)`
+  compiles the Swift app and its tests. When the rebase changed no code
   of the pull request, it does not run the tests and the build again:
   `main` runs them on that tree at the merge.
 - **No force pushes** (`non_fast_forward`) and **no deletion** of `main`.
