@@ -134,6 +134,10 @@ enum CloudRootOutcome {
     /// The provider refused the sign-in, so nothing about the root is
     /// known. Carries the provider's message.
     SignInRequired(String),
+    /// The secret store could not be asked for the sign-in (a locked
+    /// keychain): nothing about the sign-in or the root is known.
+    /// Carries the provider's message, which says what to do.
+    StoreUnavailable(String),
     /// The probe carried out the user's answer: the folder at the path
     /// is adopted with this identity, and the provider took it. Nothing
     /// of it is in the state database yet.
@@ -319,12 +323,14 @@ fn probe_cloud_root(
     device_id: &str,
 ) -> CloudRootOutcome {
     use crate::root_identity::{RootStatus, classify_cloud_probe};
-    let unreachable = |error: vapor_providers::ProviderError| {
-        if error.kind == vapor_shared::ProviderErrorKind::Authentication {
+    let unreachable = |error: vapor_providers::ProviderError| match error.kind {
+        vapor_shared::ProviderErrorKind::Authentication => {
             CloudRootOutcome::SignInRequired(error.message)
-        } else {
-            CloudRootOutcome::Unreachable(error.message)
         }
+        vapor_shared::ProviderErrorKind::StoreUnavailable => {
+            CloudRootOutcome::StoreUnavailable(error.message)
+        }
+        _ => CloudRootOutcome::Unreachable(error.message),
     };
     // Adopts the folder at the path and has the provider take it. The
     // identity is read before the folder is taken, and checked after,
@@ -373,8 +379,14 @@ fn probe_cloud_root(
         return first_contact();
     };
     let probe = match provider.root_identity(cloud_root) {
-        Err(error) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
-            return CloudRootOutcome::SignInRequired(error.message);
+        Err(error)
+            if matches!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::Authentication
+                    | vapor_shared::ProviderErrorKind::StoreUnavailable
+            ) =>
+        {
+            return unreachable(error);
         }
         probe => probe,
     };
@@ -697,6 +709,10 @@ pub struct DaemonRuntime {
     /// now. The run reason names it, so a store that cannot be asked is
     /// never shown as a cloud that is away.
     cloud_root_error: Option<String>,
+    /// What the secret store said when the last probe of the cloud root
+    /// could not read the sign-in. While the profile waits for a
+    /// sign-in, the run reason gives it: the store comes first.
+    store_unavailable: Option<String>,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -2233,7 +2249,9 @@ impl DaemonRuntime {
                 }
                 false
             }
-            CloudRootOutcome::NewPlaceIsFree | CloudRootOutcome::Unreachable(_) => false,
+            CloudRootOutcome::NewPlaceIsFree
+            | CloudRootOutcome::Unreachable(_)
+            | CloudRootOutcome::StoreUnavailable(_) => false,
             CloudRootOutcome::SignInRequired(message) => {
                 startup_sign_in_hold = Some(message);
                 false
@@ -2384,6 +2402,7 @@ impl DaemonRuntime {
             cloud_root_taken: cloud_root_ready,
             cloud_root_seen_missing: cloud_missing,
             cloud_root_error: None,
+            store_unavailable: None,
             local_root_call: None,
             local_answer_taken: None,
             disk_look_call: None,
@@ -2924,14 +2943,35 @@ impl DaemonRuntime {
     /// The run-state reason while the sign-in hold is on: what happened
     /// and the command that ends it.
     fn sign_in_reason(&self) -> Option<String> {
-        self.sign_in_hold.then(|| {
-            format!(
+        self.sign_in_hold.then(|| match &self.store_unavailable {
+            // The sign-in cannot be read until the store answers, so
+            // what to do about the store comes first.
+            Some(reason) => reason.clone(),
+            None => format!(
                 "Vapor needs to sign in to {}: sync is on hold until then \
                  (vapor auth login --profile {})",
                 self.app.provider_name(),
                 self.profile_id
-            )
+            ),
         })
+    }
+
+    /// Keeps what the last probe of the cloud root said of the secret
+    /// store. While the profile waits for a sign-in, the run reason
+    /// follows it: a store that cannot be asked says how to make it
+    /// answer, and a store that answers again leaves the ask for a
+    /// sign-in.
+    fn note_store_answer(&mut self, outcome: &CloudRootOutcome) {
+        let unavailable = match outcome {
+            CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
+            _ => None,
+        };
+        if unavailable != self.store_unavailable {
+            self.store_unavailable = unavailable;
+            if self.sign_in_hold {
+                self.restore_run_state_after_root_recovery("cloud root checked");
+            }
+        }
     }
 
     /// Holds the profile because the provider refused the sign-in (an
@@ -3326,9 +3366,11 @@ impl DaemonRuntime {
         let provider_name = self.app.provider().name();
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
         self.cloud_root_error = match &outcome {
-            CloudRootOutcome::Unreachable(message) => Some(message.clone()),
+            CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
             _ => None,
         };
+        self.note_store_answer(&outcome);
         // A probe that read the root got through with the sign-in.
         if matches!(
             outcome,
@@ -3458,7 +3500,8 @@ impl DaemonRuntime {
                 self.first_cloud_probe_pending = first_probe;
                 self.last_cloud_root_attempt_inst = None;
             }
-            CloudRootOutcome::Unreachable(message) => {
+            CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::StoreUnavailable(message) => {
                 // The root gave no answer: the probe after this one is
                 // still the first of the start.
                 self.first_cloud_probe_pending = first_probe;
@@ -3474,11 +3517,14 @@ impl DaemonRuntime {
                     &[("error", message)],
                 );
                 // A provider that cannot read its sign-in says so before
-                // it sends anything. This failure came later: a sign-in
-                // is stored, and the way to the cloud is what is
-                // missing. The status must not go on asking for a
-                // sign-in that the user has just given.
-                let sign_in_is_stored = self.note_stored_sign_in(now);
+                // it sends anything. A store that cannot be asked says
+                // nothing of the sign-in, and a hold for one stays. Any
+                // other failure came later: a sign-in is stored, and the
+                // way to the cloud is what is missing. The status must
+                // not go on asking for a sign-in that the user has just
+                // given.
+                let sign_in_is_stored =
+                    self.store_unavailable.is_none() && self.note_stored_sign_in(now);
                 if first_probe || sign_in_is_stored {
                     self.restore_run_state_after_root_recovery("cloud root checked");
                 }
@@ -4331,6 +4377,7 @@ impl DaemonRuntime {
                 .is_none()
             && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, interval, now)
         {
+            self.note_store_answer(&outcome);
             match outcome {
                 CloudRootOutcome::Ready { .. } => {
                     if self.release_sign_in_hold(now) {
@@ -4340,7 +4387,8 @@ impl DaemonRuntime {
                 CloudRootOutcome::SignInRequired(message) => {
                     self.mark_sign_in_required(&message, now);
                 }
-                CloudRootOutcome::Unreachable(message) => logging::debug(
+                CloudRootOutcome::Unreachable(message)
+                | CloudRootOutcome::StoreUnavailable(message) => logging::debug(
                     "Cloud root check failed; keeping the last known state",
                     &[("error", message)],
                 ),
@@ -7952,7 +8000,8 @@ mod tests {
         adopt_fails: std::sync::atomic::AtomicUsize,
         /// While set, each call about the root fails with this message,
         /// the way a provider does whose secret store cannot be asked
-        /// (a locked keychain).
+        /// (a locked keychain). The store is asked before the cloud, so
+        /// this comes before a refused sign-in.
         store_away: Mutex<Option<String>>,
     }
 
@@ -7997,7 +8046,10 @@ mod tests {
 
         fn store_answers(&self) -> Result<(), vapor_providers::ProviderError> {
             match self.store_away.lock().expect("store").clone() {
-                Some(message) => Err(vapor_providers::ProviderError::transient(message)),
+                Some(message) => Err(vapor_providers::ProviderError::new(
+                    vapor_shared::ProviderErrorKind::StoreUnavailable,
+                    message,
+                )),
                 None => Ok(()),
             }
         }
@@ -8050,8 +8102,8 @@ mod tests {
             self.inner.content_hash_algorithm()
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
-            self.gate()?;
             self.root_calls.store_answers()?;
+            self.gate()?;
             self.root_calls.enter();
             self.root_calls
                 .ensures
@@ -8062,8 +8114,8 @@ mod tests {
             &self,
             dir: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.gate()?;
             self.root_calls.store_answers()?;
+            self.gate()?;
             self.root_calls.enter();
             let identity = self.inner.root_identity(dir);
             let mut removal = self.root_calls.remove_after_a_read.lock().expect("removal");
@@ -8081,8 +8133,8 @@ mod tests {
             dir: &str,
             device_id: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.gate()?;
             self.root_calls.store_answers()?;
+            self.gate()?;
             self.root_calls.enter();
             if self
                 .root_calls
@@ -8856,6 +8908,80 @@ mod tests {
             fixture.runtime.app().snapshot().reason
         );
         assert!(!fixture.runtime.sign_in_required());
+    }
+
+    /// A profile that waits for a sign-in goes on waiting while its
+    /// secret store cannot be asked (a locked keychain): the run reason
+    /// says how to make the store answer, and nothing says that a
+    /// sign-in is stored. Once the store answers, the profile asks for
+    /// the sign-in again, with no new line in the timeline.
+    #[test]
+    fn a_store_that_cannot_be_asked_keeps_the_wait_for_a_sign_in() {
+        const UNREADABLE: &str = "the sign-in of profile 'default' cannot be read now: \
+             the login keychain is locked";
+        // The store holds a sign-in that the provider refuses.
+        let signed_out = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let root_calls = Arc::new(RootCalls::default());
+        let calls = root_calls.clone();
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out,
+                    downloads_fail: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: Arc::default(),
+                    listings_held: Arc::default(),
+                    root_calls: calls,
+                })
+            },
+        );
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        assert!(fixture.runtime.sign_in_required());
+
+        // The keychain locks.
+        *root_calls.store_away.lock().expect("store") = Some(UNREADABLE.to_string());
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().reason
+                == UNREADABLE),
+            "the reason says how to make the store answer: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        for _ in 0..4 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            fixture.runtime.sign_in_required(),
+            "a store that cannot be asked says nothing of the sign-in"
+        );
+        assert_eq!(fixture.runtime.app().snapshot().reason, UNREADABLE);
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+
+        // The keychain is unlocked, and the sign-in is still refused.
+        *root_calls.store_away.lock().expect("store") = None;
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains("Vapor needs to sign in")),
+            "the ask for a sign-in is back: {}",
+            fixture.runtime.app().snapshot().reason
+        );
+        assert!(fixture.runtime.sign_in_required());
+        let sign_in_lines: Vec<String> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_SIGN_IN)
+            .map(|entry| entry.message)
+            .collect();
+        assert!(
+            sign_in_lines.is_empty(),
+            "the wait went on, so nothing about the sign-in changed: {sign_in_lines:?}"
+        );
     }
 
     #[test]

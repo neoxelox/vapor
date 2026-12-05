@@ -382,7 +382,10 @@ file, so it holds the profile instead of failing work
   that starts while the store is locked has no tokens: its profile
   waits, its run reason says that the cloud folder cannot be checked
   and gives the reason from the store, and it reads the sign-in at the
-  first check of the cloud folder after the store opens. A
+  first check of the cloud folder after the store opens. A profile
+  that waits for a sign-in keeps waiting while the store cannot be
+  asked, and its run reason gives the reason from the store in place
+  of the sign-in command. A
   store that answers and refuses (an item that names another build) is
   different: there a new sign-in is the way out. A token refresh never
   writes into a

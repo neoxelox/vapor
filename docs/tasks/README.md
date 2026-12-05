@@ -154,10 +154,6 @@ what a user loses:
 - Figures that gate nothing yet: `core.md` PT-8 (ten figures that a
   change to the feed of a cloud folder moved, and the restart under
   the supervisor).
-- Loads that the soak does not make: `core.md` TR-22 (a rewrite that
-  keeps the size of a file during a storm, which left an edit out of
-  the cloud until 2026-11-29), TR-23 (a folder that gets another
-  name).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
@@ -192,6 +188,10 @@ build, by what a user loses:
 - Found by its review, in older code: `core.md` E-87 (a local folder
   is removed on an answer of the cloud that is out of date), E-88 (a
   copy of a folder is paired on a volume that folds case).
+- Found by the soak (2026-12-05): `core.md` E-130 (a folder whose
+  capitals change while a file in it uploads gets conflict copies with
+  one writer, can take a file's plain name away, and can come back
+  after a move).
 
 ### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
 

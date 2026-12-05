@@ -207,6 +207,10 @@ pub enum ProviderErrorKind {
     RateLimited { retry_after: Option<Duration> },
     /// Credentials are missing, expired beyond refresh, or revoked.
     Authentication,
+    /// The secret store cannot be asked for the sign-in now (a locked
+    /// keychain, a keyring service that is away). The sign-in may be
+    /// there: nothing asks for a new one, and the call is tried again.
+    StoreUnavailable,
     /// The remote object changed underneath the planned operation
     /// (etag/revision mismatch, concurrent writer). Retryable after
     /// re-planning against fresh remote state.
@@ -242,6 +246,7 @@ impl ProviderErrorKind {
             Self::Transient => "transient",
             Self::RateLimited { .. } => "rate_limited",
             Self::Authentication => "authentication",
+            Self::StoreUnavailable => "store_unavailable",
             Self::PreconditionFailed => "precondition_failed",
             Self::NotFound => "not_found",
             Self::CloudRootUnavailable => "cloud_root_unavailable",
@@ -261,6 +266,7 @@ impl ProviderErrorKind {
             Self::Transient => RetryFailureKind::Transient,
             Self::RateLimited { retry_after } => RetryFailureKind::RateLimited { retry_after },
             Self::Authentication => RetryFailureKind::Authentication,
+            Self::StoreUnavailable => RetryFailureKind::Transient,
             Self::PreconditionFailed => RetryFailureKind::Transient,
             // Self-healing condition: the runtime blocks admission and
             // re-ensures the root, so the intent retries once sync

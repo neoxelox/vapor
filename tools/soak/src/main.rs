@@ -57,6 +57,16 @@ enum ImageFsArg {
     Exfat,
 }
 
+impl From<ImageFsArg> for ImageFs {
+    fn from(arg: ImageFsArg) -> Self {
+        match arg {
+            ImageFsArg::Apfs => ImageFs::Apfs,
+            ImageFsArg::ApfsCaseSensitive => ImageFs::ApfsCaseSensitive,
+            ImageFsArg::Exfat => ImageFs::ExFat,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Run a soak.
@@ -69,7 +79,7 @@ enum Cmd {
         seed: u64,
         #[arg(long, value_enum, default_value_t = ModeArg::TwoWay)]
         mode: ModeArg,
-        /// Load shape: mixed, trickle, coding, bulk, large.
+        /// Load shape: mixed, steady, trickle, coding, bulk, large.
         #[arg(long, default_value = "mixed")]
         load: String,
         /// Faults: none, crash, all, or a comma-separated list
@@ -87,6 +97,12 @@ enum Cmd {
         cloud_image_mb: Option<u32>,
         #[arg(long, value_enum, default_value_t = ImageFsArg::Apfs)]
         cloud_image_fs: ImageFsArg,
+        /// Put the local root on a throwaway disk image of this size
+        /// (macOS; a local volume that keeps capitals apart).
+        #[arg(long)]
+        local_image_mb: Option<u32>,
+        #[arg(long, value_enum, default_value_t = ImageFsArg::Apfs)]
+        local_image_fs: ImageFsArg,
         #[arg(long)]
         skip_build: bool,
         /// Build and run the release profile (what users get; the CPU
@@ -235,6 +251,8 @@ fn main() -> ExitCode {
             daemon,
             cloud_image_mb,
             cloud_image_fs,
+            local_image_mb,
+            local_image_fs,
             skip_build,
             release,
             keep,
@@ -294,11 +312,9 @@ fn main() -> ExitCode {
                 continue_on_violation,
                 status_interval: Duration::from_secs(5),
                 cloud_image_mb,
-                cloud_image_fs: match cloud_image_fs {
-                    ImageFsArg::Apfs => ImageFs::Apfs,
-                    ImageFsArg::ApfsCaseSensitive => ImageFs::ApfsCaseSensitive,
-                    ImageFsArg::Exfat => ImageFs::ExFat,
-                },
+                cloud_image_fs: cloud_image_fs.into(),
+                local_image_mb,
+                local_image_fs: local_image_fs.into(),
                 converge_deadline,
             };
             let blockers = Driver::host_blockers(&cfg);
@@ -551,13 +567,16 @@ fn main() -> ExitCode {
             {
                 Some(status) => {
                     println!(
-                        "{:?} phase {} {} | {} ops, {} files, {} faults, {} violations | {:.0}/{:.0}s | rss {} MiB cpu {:.1}% | {}",
+                        "{:?} phase {} {} | {} cycles, {} ops, {} files, {} faults, {} storms ({} hit), {} violations | {:.0}/{:.0}s | rss {} MiB cpu {:.1}% | {}",
                         status.state,
                         status.phase_index,
                         status.phase_name,
+                        status.cycles_done,
                         status.ops_done,
                         status.files_live,
                         status.faults_injected,
+                        status.storms.storms,
+                        status.storms.hit,
                         status.violations_total,
                         status.elapsed_seconds,
                         status.planned_seconds,

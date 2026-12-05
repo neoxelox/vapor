@@ -43,7 +43,7 @@ Reference implementations:
 Error taxonomy: every failure maps into `vapor_shared::ProviderErrorKind`
 (`Transient`, `RateLimited`, `Authentication`, `PreconditionFailed`,
 `NotFound`, `CloudRootUnavailable`, `StorageFull`, `SourceChanged`,
-`Permanent`).
+`StoreUnavailable`, `Permanent`).
 Classification drives retry/backoff, so err on `Transient` only for
 genuinely retryable failures and use `Authentication` for anything a
 user must fix (include the fixing command in the message).
@@ -56,6 +56,10 @@ continue. `SourceChanged` means the file of a transfer changed while it
 was read, a program still writes it, or an upload read other bytes
 than the engine planned to send: the transfer waits with no attempt
 spent, and the next event of the file starts it again.
+`StoreUnavailable` means the secret store cannot be asked for the
+sign-in now (a locked keychain): the sign-in may be there, so the
+engine asks for no new one and tries again. A backend keeps the tokens
+that it holds in memory, also when the cloud refuses the access token.
 
 ## Object ids
 

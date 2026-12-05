@@ -24,14 +24,18 @@ use vapor_e2e::wait;
 use crate::Failure;
 use crate::faults::{FaultKind, FaultPlan};
 use crate::health::HealthMonitor;
-use crate::model::{Expected, Model, SyncMode, Violation};
+use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::reaper::Reaped;
 use crate::report::{
-    FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, unix_now, write_json,
+    FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, StormRecord, StormSummary,
+    unix_now, write_json,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
-use crate::workload::{LoadShape, Op, Side, SizeClass, apply, content_for, sha256_hex, size_for};
+use crate::workload::{
+    LoadShape, Op, Side, SizeClass, Storm, apply, content_for, plan_storm, sha256_hex, size_for,
+    storm_write,
+};
 
 /// Daemon warnings a soak expects to see; anything else is listed in
 /// the report for a human to triage (never a violation by itself).
@@ -85,9 +89,32 @@ pub struct Config {
     /// Mount the cloud root on a throwaway disk image of this size.
     pub cloud_image_mb: Option<u32>,
     pub cloud_image_fs: ImageFs,
+    /// Mount the local root on a throwaway disk image of this size.
+    pub local_image_mb: Option<u32>,
+    pub local_image_fs: ImageFs,
     /// Longest a phase may take to converge.
     pub converge_deadline: Duration,
 }
+
+/// What one side may touch in a phase. Inside a phase a path has one
+/// writer, and a folder operation writes every path under its folder.
+#[derive(Clone, Copy, Debug)]
+enum Scope<'a> {
+    /// Every file and every folder: the phase has one writer.
+    All,
+    /// These files, in folders that the other side writes in too, so
+    /// no folder is the side's alone.
+    Files(&'a [String]),
+    /// These files and the folders above them. The side owns whole
+    /// top-level folders, so its folder operations and the files it
+    /// makes stay out of the other side's folders.
+    Folders(&'a [String]),
+}
+
+/// The longest wait of a storm for the transfers of its folder. A
+/// compacted folder is scanned 1.5 s after its storm in `Idle` and 30 s
+/// after it in the other throttle states; `Suspended` starts none.
+const STORM_TRANSFER_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PhaseKind {
@@ -138,6 +165,7 @@ pub struct Driver {
     quiet_health: HealthMonitor,
     throttle: Option<ThrottleScript>,
     image: Option<DiskImage>,
+    local_image: Option<DiskImage>,
     started: Instant,
     run_id: String,
     status_path: PathBuf,
@@ -154,6 +182,12 @@ pub struct Driver {
     daemon_errors: Vec<String>,
     warnings_seen: std::collections::BTreeSet<String>,
     ops_done: u64,
+    /// The operations that applied, by side and kind.
+    op_counts: std::collections::BTreeMap<String, u64>,
+    storms: Vec<StormRecord>,
+    cycles_done: usize,
+    /// Where the throttle walk holds the inputs now.
+    throttle_station: Option<Station>,
     crashes: u32,
     phase_index: usize,
     phase_name: String,
@@ -204,7 +238,7 @@ impl Driver {
         {
             needs.push(Need::Unix);
         }
-        if cfg.cloud_image_mb.is_some() {
+        if cfg.cloud_image_mb.is_some() || cfg.local_image_mb.is_some() {
             needs.push(Need::DiskImage);
         }
         needs
@@ -243,6 +277,17 @@ impl Driver {
             Some(size_mb) => {
                 let image = DiskImage::create(&root, "cloud-volume", size_mb, cfg.cloud_image_fs)?;
                 home.cloud = image.mount_point.join("Vapor");
+                Some(image)
+            }
+            None => None,
+        };
+        // In a folder of the volume, so the volume's own trash folder is
+        // not part of the tree that the oracle reads.
+        let local_image = match cfg.local_image_mb {
+            Some(size_mb) => {
+                let image = DiskImage::create(&root, "local-volume", size_mb, cfg.local_image_fs)?;
+                home.local = image.mount_point.join("local");
+                fs::create_dir_all(&home.local)?;
                 Some(image)
             }
             None => None,
@@ -287,6 +332,7 @@ impl Driver {
             quiet_health: HealthMonitor::new(),
             throttle,
             image,
+            local_image,
             started: now,
             run_id,
             status_path,
@@ -301,6 +347,10 @@ impl Driver {
             daemon_errors: Vec::new(),
             warnings_seen: std::collections::BTreeSet::new(),
             ops_done: 0,
+            op_counts: std::collections::BTreeMap::new(),
+            storms: Vec::new(),
+            cycles_done: 0,
+            throttle_station: None,
             crashes: 0,
             phase_index: 0,
             phase_name: "provision".to_string(),
@@ -517,11 +567,13 @@ impl Driver {
             phase_index: self.phase_index,
             phase_name: self.phase_name.clone(),
             phases_done: self.phases.len(),
+            cycles_done: self.cycles_done,
             ops_done: self.ops_done,
             files_live: self.model.live_files(),
             crashes: self.crashes,
             faults_injected: self.faults.len(),
             violations_total: self.violations.len(),
+            storms: StormSummary::of(&self.storms),
             last_verdict: self.last_verdict.clone(),
             health_latest: self.health.samples.last().cloned(),
             health: self.health.summary(),
@@ -553,6 +605,8 @@ impl Driver {
                     .any(|violation| violation.kind == "no-convergence"),
             },
             daemon_errors: self.daemon_errors.clone(),
+            op_counts: self.op_counts.clone(),
+            storms: self.storms.clone(),
         };
         write_json(&self.report_path, &report)?;
         self.model.save(&self.model_path)?;
@@ -588,11 +642,15 @@ impl Driver {
         match &result {
             Ok(()) => {
                 self.state = RunState::Finished;
+                let storms = StormSummary::of(&self.storms);
                 self.message = format!(
-                    "finished: {} phases, {} ops, {} faults, {} violations",
+                    "finished: {} phases in {} cycles, {} ops, {} faults, {} storms ({} with a rewrite during a transfer), {} violations",
                     self.phases.len(),
+                    self.cycles_done,
                     self.ops_done,
                     self.faults.len(),
+                    storms.storms,
+                    storms.hit,
                     self.violations.len()
                 );
                 let _ = self.stop_daemon();
@@ -602,11 +660,18 @@ impl Driver {
                     self.state = RunState::Failed;
                     self.message = format!("driver failed: {error}");
                 }
-                // The preserved sandbox must stay inspectable: leave the
-                // cloud volume mounted (`./scripts/clean.sh` detaches it).
-                if let Some(image) = self.image.take() {
-                    std::mem::forget(image);
-                }
+            }
+        }
+        let preserve =
+            self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
+        if preserve {
+            // A preserved sandbox keeps its trees: the volumes stay
+            // mounted (`./scripts/clean.sh` detaches them).
+            for image in [self.image.take(), self.local_image.take()]
+                .into_iter()
+                .flatten()
+            {
+                std::mem::forget(image);
             }
         }
         self.write_report()?;
@@ -614,12 +679,13 @@ impl Driver {
         println!("[soak] {}", self.message);
         println!("[soak] report: {}", self.report_path.display());
         let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
-        if self.state == RunState::Finished && self.violations.is_empty() && !self.cfg.keep {
+        if !preserve {
             // The report outlives the sandbox it describes.
             let kept = runner::e2e_root(&self.cfg.repo_root).join("soak-last-report.json");
             let _ = fs::copy(&self.report_path, &kept);
             println!("[soak] report kept at {}", kept.display());
             self.image.take();
+            self.local_image.take();
             let _ = vapor_e2e::sandbox::remove_tree(&self.sandbox.root);
         } else {
             let running = self.state == RunState::Frozen && self.leave_daemon_running();
@@ -641,14 +707,24 @@ impl Driver {
         self.run_phase(PhaseKind::Seed)?;
         let mut cycle = 0usize;
         while self.started.elapsed() < self.cfg.duration {
+            let mut ran = 0;
             for kind in PhaseKind::CYCLE {
                 if self.started.elapsed() >= self.cfg.duration {
                     break;
                 }
                 self.run_phase(*kind)?;
+                ran += 1;
             }
             cycle += 1;
-            self.note(format!("cycle {cycle} complete"));
+            // A cycle that the end of the run cut short does not count.
+            if ran == PhaseKind::CYCLE.len() {
+                self.cycles_done += 1;
+                self.note(format!("cycle {cycle} complete"));
+            } else {
+                self.note(format!(
+                    "cycle {cycle} cut short by the end of the run after {ran} phases"
+                ));
+            }
         }
         Ok(())
     }
@@ -701,39 +777,67 @@ impl Driver {
             PhaseKind::Seed => {
                 let seeding = self.cfg.load.seeding();
                 let shape = std::mem::replace(&mut self.cfg.load, seeding);
-                let result = self.churn(Side::Local, ops, None, &mut faults_this_phase);
+                let result = self.churn(Side::Local, ops, false, &mut faults_this_phase);
                 self.cfg.load = shape;
                 result?;
             }
-            PhaseKind::LocalChurn => self.churn(Side::Local, ops, None, &mut faults_this_phase)?,
-            PhaseKind::CloudChurn => self.churn(Side::Cloud, ops, None, &mut faults_this_phase)?,
+            PhaseKind::LocalChurn => self.churn(Side::Local, ops, true, &mut faults_this_phase)?,
+            PhaseKind::CloudChurn => self.churn(Side::Cloud, ops, true, &mut faults_this_phase)?,
             PhaseKind::BothChurn => {
-                // Disjoint halves of the owned set, interleaved. A
-                // subtree removal would take the other side's files with
-                // it, so both sides work file by file here.
-                let delete_tree = self.cfg.load.delete_tree;
-                self.cfg.load.delete_tree = 0;
-                let owned = self.model.owned_paths();
-                let (local_half, cloud_half): (Vec<String>, Vec<String>) = owned
-                    .into_iter()
-                    .enumerate()
-                    .fold((Vec::new(), Vec::new()), |(mut l, mut c), (i, p)| {
-                        if i % 2 == 0 {
-                            l.push(p)
-                        } else {
-                            c.push(p)
-                        }
-                        (l, c)
-                    });
-                for step in 0..ops {
-                    let (side, subset) = if step.is_multiple_of(2) {
-                        (Side::Local, &local_half)
-                    } else {
-                        (Side::Cloud, &cloud_half)
-                    };
-                    self.one_op(side, Some(subset), &mut faults_this_phase)?;
+                // Disjoint halves of the owned set, interleaved: every
+                // other file, so both sides write in the same folders,
+                // or whole top-level folders, so each side can rename,
+                // move, and remove folders of its own. Split file by
+                // file, a folder operation or a subtree removal would
+                // take the other side's files with it, so both sides
+                // work file by file.
+                let by_folder = self.cfg.load.moves_folders() && self.rng.chance(50);
+                let shape = self.cfg.load.clone();
+                if !by_folder {
+                    self.cfg.load.delete_tree = 0;
+                    self.cfg.load.rename_dir = 0;
+                    self.cfg.load.case_rename_dir = 0;
+                    self.cfg.load.move_dir = 0;
                 }
-                self.cfg.load.delete_tree = delete_tree;
+                let owned = self.model.owned_paths();
+                let (local_half, cloud_half) = if by_folder {
+                    split_by_top_folder(owned)
+                } else {
+                    split_by_file(owned)
+                };
+                self.note(format!(
+                    "both-churn: split {}",
+                    if by_folder {
+                        "by top-level folder"
+                    } else {
+                        "file by file"
+                    }
+                ));
+                // A storm makes or takes a folder, which only a side
+                // that owns whole folders may do.
+                let storm_at = (by_folder && self.cfg.load.storm_files > 0 && ops > 0)
+                    .then(|| self.rng.below_usize(ops));
+                let result = (|| -> Result<(), Failure> {
+                    for step in 0..ops {
+                        let (side, subset) = if step.is_multiple_of(2) {
+                            (Side::Local, &local_half)
+                        } else {
+                            (Side::Cloud, &cloud_half)
+                        };
+                        let scope = if by_folder {
+                            Scope::Folders(subset)
+                        } else {
+                            Scope::Files(subset)
+                        };
+                        if storm_at == Some(step) {
+                            self.storm(side, scope, &mut faults_this_phase)?;
+                        }
+                        self.one_op(side, scope, &mut faults_this_phase)?;
+                    }
+                    Ok(())
+                })();
+                self.cfg.load = shape;
+                result?;
             }
             PhaseKind::Conflicts => self.conflicts(ops)?,
             PhaseKind::Quiet => {
@@ -851,15 +955,22 @@ impl Driver {
 
     // ----- workload -----
 
+    /// The operations of a phase with one writer. With `storm`, one
+    /// storm comes before the operation at a step that the seed picks.
     fn churn(
         &mut self,
         side: Side,
         ops: usize,
-        subset: Option<&[String]>,
+        storm: bool,
         faults: &mut Vec<String>,
     ) -> Result<(), Failure> {
-        for _ in 0..ops {
-            self.one_op(side, subset, faults)?;
+        let storm_at =
+            (storm && self.cfg.load.storm_files > 0 && ops > 0).then(|| self.rng.below_usize(ops));
+        for step in 0..ops {
+            if storm_at == Some(step) {
+                self.storm(side, Scope::All, faults)?;
+            }
+            self.one_op(side, Scope::All, faults)?;
             if self.started.elapsed() >= self.cfg.duration + Duration::from_secs(60) {
                 break;
             }
@@ -874,24 +985,33 @@ impl Driver {
         }
     }
 
+    /// The files that a side owns now: those of its scope that the
+    /// model still holds.
+    fn owned_in(&self, scope: Scope<'_>) -> Vec<String> {
+        match scope {
+            Scope::All => self.model.owned_paths(),
+            Scope::Files(subset) | Scope::Folders(subset) => subset
+                .iter()
+                .filter(|path| self.model.files.contains_key(*path))
+                .cloned()
+                .collect(),
+        }
+    }
+
     fn one_op(
         &mut self,
         side: Side,
-        subset: Option<&[String]>,
+        scope: Scope<'_>,
         faults: &mut Vec<String>,
     ) -> Result<(), Failure> {
         if side == Side::Cloud && self.cloud_unavailable() {
             return Ok(());
         }
-        let owned: Vec<String> = match subset {
-            Some(subset) => subset
-                .iter()
-                .filter(|path| self.model.files.contains_key(*path))
-                .cloned()
-                .collect(),
-            None => self.model.owned_paths(),
+        let owned = self.owned_in(scope);
+        let dirs = match scope {
+            Scope::Folders(_) => directories_of(&owned),
+            Scope::All | Scope::Files(_) => self.model.directories(),
         };
-        let dirs = self.model.directories();
         let live = self.model.live_files();
         let op = crate::workload::next_op(&mut self.rng, &self.cfg.load, &owned, &dirs, live);
         let version = self.model.allocate_version();
@@ -963,14 +1083,260 @@ impl Driver {
         }));
         self.model.record(side, &op, written);
         self.ops_done += 1;
+        self.count_op(side, op.kind());
         if let Some(fault) = self.cfg.faults.pick_per_op(&mut self.rng) {
-            self.inject_per_op(fault, side, subset, faults)?;
+            self.inject_per_op(fault, side, scope, faults)?;
         }
         self.write_status(false)?;
         if self.cfg.load.op_interval_ms > 0 {
             std::thread::sleep(Duration::from_millis(self.cfg.load.op_interval_ms));
         }
         Ok(())
+    }
+
+    fn count_op(&mut self, side: Side, kind: &str) {
+        *self
+            .op_counts
+            .entry(format!("{} {kind}", side.label()))
+            .or_default() += 1;
+    }
+
+    /// One storm on `side`: pass 0 makes or rewrites a folder of
+    /// files at once, so the daemon takes the folder in as one scan.
+    /// The driver waits until the transfers of that scan run (uploads
+    /// in a local phase, downloads in a cloud phase), and then rewrites
+    /// every file again, pass after pass, each time with the byte count
+    /// it has. A rewrite that lands while the transfer of its file runs
+    /// leaves a sync index row that vouches for no time of the file,
+    /// and the scan after the storm must still carry the rewrite over.
+    /// The seed draws the whole storm before it starts; only the moment
+    /// of pass 1 waits on the daemon, and no draw depends on it. For
+    /// the fault dice a storm is one operation: at most one fault
+    /// fires, between two passes.
+    fn storm(
+        &mut self,
+        side: Side,
+        scope: Scope<'_>,
+        faults: &mut Vec<String>,
+    ) -> Result<(), Failure> {
+        if side == Side::Cloud && self.cloud_unavailable() {
+            return Ok(());
+        }
+        let owned = self.owned_in(scope);
+        let storm = plan_storm(&mut self.rng, &self.cfg.load, &owned);
+        let fault = self
+            .cfg
+            .faults
+            .pick_per_op(&mut self.rng)
+            .map(|fault| (fault, self.rng.below(u64::from(storm.passes)) as u32));
+        self.note(format!(
+            "storm on {}: {} files of {} ({}), {} more passes {} ms apart",
+            side.label(),
+            storm.files.len(),
+            storm.dir,
+            if storm.fresh() {
+                "a new folder"
+            } else {
+                "a folder of the tree"
+            },
+            storm.passes,
+            storm.gap_ms
+        ));
+        self.log_event(serde_json::json!({
+            "side": side.label(), "storm": storm.dir, "files": storm.files.len(),
+            "fresh": storm.fresh(), "passes": storm.passes, "gap_ms": storm.gap_ms,
+            "fault": fault.map(|(fault, after)| format!("{} after pass {after}", fault.label())),
+        }));
+        self.count_op(side, "storm");
+        let mut record = StormRecord {
+            phase: self.phase_index,
+            side: side.label().to_string(),
+            dir: storm.dir.clone(),
+            fresh: storm.fresh(),
+            files: storm.files.len(),
+            passes: storm.passes,
+            passes_during_transfers: 0,
+            transfers_stopped_by: None,
+            fault: None,
+        };
+        let result = self.storm_passes(side, scope, &storm, fault, &mut record, faults);
+        self.storms.push(record);
+        result
+    }
+
+    fn storm_passes(
+        &mut self,
+        side: Side,
+        scope: Scope<'_>,
+        storm: &Storm,
+        fault: Option<(FaultKind, u32)>,
+        record: &mut StormRecord,
+        faults: &mut Vec<String>,
+    ) -> Result<(), Failure> {
+        for pass in 0..=storm.passes {
+            if pass == 1 {
+                self.wait_for_storm_transfers(side, storm, record)?;
+            }
+            if self.storm_pass(side, storm, pass)? && pass > 0 {
+                record.passes_during_transfers += 1;
+            }
+            if let Some((fault, after)) = fault
+                && after == pass
+            {
+                self.inject_per_op(fault, side, scope, faults)?;
+                record.fault = Some(format!("{} after pass {pass}", fault.label()));
+            }
+            if pass > 0 {
+                std::thread::sleep(Duration::from_millis(storm.gap_ms));
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits, at most `STORM_TRANSFER_WAIT`, until the daemon has a
+    /// transfer under the storm folder in work. Not while a fault
+    /// stops every transfer: the passes then run at once, and the
+    /// record says why no transfer could run.
+    fn wait_for_storm_transfers(
+        &mut self,
+        side: Side,
+        storm: &Storm,
+        record: &mut StormRecord,
+    ) -> Result<(), Failure> {
+        if let Some(reason) = self.transfers_stopped() {
+            record.transfers_stopped_by = Some(reason.clone());
+            self.log_event(serde_json::json!({
+                "side": side.label(), "storm": storm.dir, "transfers_stopped_by": reason,
+            }));
+            return Ok(());
+        }
+        let waited = Instant::now();
+        let mut in_flight = 0;
+        while waited.elapsed() < STORM_TRANSFER_WAIT {
+            in_flight = self.transfers_in_flight(&storm.dir);
+            if in_flight > 0 {
+                break;
+            }
+            self.write_status(false)?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.log_event(serde_json::json!({
+            "side": side.label(), "storm": storm.dir, "in_flight": in_flight,
+            "waited_ms": waited.elapsed().as_millis() as u64,
+        }));
+        Ok(())
+    }
+
+    /// The fault of this moment that stops every transfer, if one does.
+    fn transfers_stopped(&self) -> Option<String> {
+        if self.cloud_parked.is_some() {
+            return Some(FaultKind::CloudRootVanish.label().to_string());
+        }
+        if self.cloud_locked_mode.is_some() {
+            return Some(FaultKind::CloudRootPermissions.label().to_string());
+        }
+        if self.filler_path().is_some_and(|filler| filler.exists()) {
+            return Some(FaultKind::DiskFull.label().to_string());
+        }
+        // `Suspended` stops uploads and hashing.
+        if self.throttle_station == Some(Station::Overloaded) {
+            return Some(format!(
+                "{}:{}",
+                FaultKind::ThrottleWalk.label(),
+                Station::Overloaded.label()
+            ));
+        }
+        None
+    }
+
+    /// One pass of a storm: every file of its folder, written once.
+    /// Returns whether a transfer under the folder was in work when
+    /// the pass began or ended.
+    fn storm_pass(&mut self, side: Side, storm: &Storm, pass: u32) -> Result<bool, Failure> {
+        let root = self.side_root(side);
+        let in_flight_before = self.transfers_in_flight(&storm.dir);
+        let creates = pass == 0 && storm.fresh();
+        let mut skipped = 0usize;
+        for (index, path) in storm.files.iter().enumerate() {
+            // A fault's extra operation can move or remove a storm file
+            // between two passes. A rewrite of that path would make a
+            // file that the daemon brought back look like a new write.
+            if !creates
+                && !self.model.files.contains_key(path)
+                && !self.model.to_be_reverted.contains_key(path)
+            {
+                skipped += 1;
+                continue;
+            }
+            let op = if creates {
+                Op::Create {
+                    path: path.clone(),
+                    size: SizeClass::Small,
+                }
+            } else {
+                Op::SameSizeEdit { path: path.clone() }
+            };
+            let version = self.model.allocate_version();
+            let size = creates.then(|| storm.sizes[index]);
+            match storm_write(&root, path, self.cfg.seed, version, size) {
+                Ok(bytes) => {
+                    let written = Expected {
+                        version,
+                        size: bytes.len() as u64,
+                        sha256: sha256_hex(&bytes),
+                        // A write through a new file takes the default
+                        // mode, as `facts_after` reads it for an edit.
+                        executable: false,
+                        writer: side,
+                    };
+                    self.log_event(serde_json::json!({
+                        "side": side.label(), "op": op, "version": version,
+                        "sha256": written.sha256, "size": written.size,
+                        "storm": storm.dir, "pass": pass,
+                    }));
+                    self.model.record(side, &op, Some(written));
+                    self.ops_done += 1;
+                    self.count_op(side, op.kind());
+                }
+                Err(error) => {
+                    // As for any operation that failed: the file is as
+                    // it was, and the model with it.
+                    skipped += 1;
+                    self.log_event(serde_json::json!({
+                        "side": side.label(), "op": op, "version": version,
+                        "storm": storm.dir, "pass": pass, "skipped": error.message,
+                    }));
+                    self.model.record_failed(side, &[]);
+                }
+            }
+        }
+        let in_flight_after = self.transfers_in_flight(&storm.dir);
+        self.log_event(serde_json::json!({
+            "side": side.label(), "storm": storm.dir, "pass": pass,
+            "in_flight_before": in_flight_before, "in_flight_after": in_flight_after,
+            "skipped": skipped,
+        }));
+        if skipped > 0 {
+            self.note(format!(
+                "storm pass {pass} on {}: skipped {skipped} of {} writes",
+                side.label(),
+                storm.files.len()
+            ));
+        }
+        self.write_status(false)?;
+        Ok(in_flight_before > 0 || in_flight_after > 0)
+    }
+
+    /// The transfers that the daemon has in work under a folder.
+    fn transfers_in_flight(&self, dir: &str) -> i64 {
+        let needle = format!("/{dir}/").replace('\'', "''");
+        self.db
+            .scalar_i64(&format!(
+                "SELECT COUNT(*) FROM queue_intents WHERE state = 'leased' \
+                 AND kind IN ('upload', 'download', 'delete', 'apply_remote_delete', 'rename') \
+                 AND instr(path_text, '{needle}') > 0;"
+            ))
+            .unwrap_or(0)
     }
 
     /// Reads back what an op produced, as the model must remember it.
@@ -1295,7 +1661,7 @@ impl Driver {
         &mut self,
         fault: FaultKind,
         side: Side,
-        subset: Option<&[String]>,
+        scope: Scope<'_>,
         faults: &mut Vec<String>,
     ) -> Result<(), Failure> {
         match fault {
@@ -1354,7 +1720,7 @@ impl Driver {
                 for _ in 0..held {
                     // No nested faults while paused.
                     let saved = std::mem::take(&mut self.cfg.faults.kinds);
-                    let result = self.one_op(side, subset, faults);
+                    let result = self.one_op(side, scope, faults);
                     self.cfg.faults.kinds = saved;
                     result?;
                 }
@@ -1367,7 +1733,7 @@ impl Driver {
                     .config_set("resourceLimits", r#"{"bandwidthPercent": 5}"#)?;
                 self.note("config-reload: bandwidth ceiling lowered to 5%");
                 let saved = std::mem::take(&mut self.cfg.faults.kinds);
-                let result = self.one_op(side, subset, faults);
+                let result = self.one_op(side, scope, faults);
                 self.cfg.faults.kinds = saved;
                 result?;
                 self.cli
@@ -1417,6 +1783,7 @@ impl Driver {
                 if let Some(script) = &self.throttle {
                     let station = *self.rng.pick(Station::WALK);
                     script.set(station)?;
+                    self.throttle_station = Some(station);
                     self.note(format!("throttle-walk: inputs set to {}", station.label()));
                     self.record_fault_event("throttle-walk", station.label().to_string());
                     faults.push(format!("throttle-walk:{}", station.label()));
@@ -1492,6 +1859,7 @@ impl Driver {
             FaultKind::ThrottleWalk => {
                 if let Some(script) = &self.throttle {
                     script.set(Station::Idle)?;
+                    self.throttle_station = Some(Station::Idle);
                 }
             }
             FaultKind::DiskFull => {
@@ -1516,6 +1884,43 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+/// Every other file to each side, so both sides write in the same
+/// folders.
+fn split_by_file(owned: Vec<String>) -> (Vec<String>, Vec<String>) {
+    owned
+        .into_iter()
+        .enumerate()
+        .fold((Vec::new(), Vec::new()), |(mut l, mut c), (i, p)| {
+            if i % 2 == 0 {
+                l.push(p)
+            } else {
+                c.push(p)
+            }
+            (l, c)
+        })
+}
+
+/// Every other top-level folder, with all files under it, to each
+/// side; a file at the root counts as a folder of its own. No folder
+/// below the root holds files of both sides.
+fn split_by_top_folder(owned: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for path in owned {
+        let top = path.split('/').next().unwrap_or(&path).to_string();
+        groups.entry(top).or_default().push(path);
+    }
+    let (mut local, mut cloud) = (Vec::new(), Vec::new());
+    for (index, (_, files)) in groups.into_iter().enumerate() {
+        if index % 2 == 0 {
+            local.extend(files);
+        } else {
+            cloud.extend(files);
+        }
+    }
+    (local, cloud)
 }
 
 fn join_relative(root: &Path, relative: &str) -> PathBuf {
@@ -1547,7 +1952,11 @@ pub fn verify(sandbox: &Path) -> Result<Vec<Violation>, Failure> {
     let status_text = fs::read_to_string(sandbox.join("soak-status.json"))?;
     let status: Status = serde_json::from_str(&status_text)?;
     let _ = status;
-    let local = sandbox.join("local");
+    let local = if sandbox.join("local-volume-mnt").join("local").exists() {
+        sandbox.join("local-volume-mnt").join("local")
+    } else {
+        sandbox.join("local")
+    };
     let cloud = if sandbox.join("cloud-volume-mnt").join("Vapor").exists() {
         sandbox.join("cloud-volume-mnt").join("Vapor")
     } else {
@@ -1559,4 +1968,50 @@ pub fn verify(sandbox: &Path) -> Result<Vec<Violation>, Failure> {
         sha256: String::new(),
     };
     model.check(&local, &cloud)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn top(path: &str) -> &str {
+        path.split('/').next().unwrap_or(path)
+    }
+
+    #[test]
+    fn a_split_by_top_folder_gives_no_folder_files_of_both_sides() {
+        let owned: Vec<String> = [
+            "a/one.txt",
+            "a/b/two.txt",
+            "a/b/c/three.txt",
+            "d/four.txt",
+            "d/e/five.txt",
+            "f.txt",
+            "g/six.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (local, cloud) = split_by_top_folder(owned.clone());
+        assert_eq!(local.len() + cloud.len(), owned.len());
+        let local_tops: std::collections::BTreeSet<&str> =
+            local.iter().map(|path| top(path)).collect();
+        let cloud_tops: std::collections::BTreeSet<&str> =
+            cloud.iter().map(|path| top(path)).collect();
+        assert!(local_tops.is_disjoint(&cloud_tops), "{local:?} {cloud:?}");
+        assert!(!local.is_empty() && !cloud.is_empty());
+        // So the folders of one side are never folders of the other.
+        let local_dirs = directories_of(&local);
+        let cloud_dirs = directories_of(&cloud);
+        assert!(local_dirs.iter().all(|dir| !cloud_dirs.contains(dir)));
+
+        // The split file by file puts every other file to each side,
+        // so the folder `a` holds files of both.
+        let (local, cloud) = split_by_file(owned);
+        assert_eq!(
+            local,
+            ["a/one.txt", "a/b/c/three.txt", "d/e/five.txt", "g/six.txt"]
+        );
+        assert_eq!(cloud, ["a/b/two.txt", "d/four.txt", "f.txt"]);
+    }
 }

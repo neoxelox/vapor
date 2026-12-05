@@ -1594,6 +1594,7 @@ impl GoogleDriveProvider {
             vapor_shared::ProviderErrorKind::Transient
                 | vapor_shared::ProviderErrorKind::RateLimited { .. }
                 | vapor_shared::ProviderErrorKind::Authentication
+                | vapor_shared::ProviderErrorKind::StoreUnavailable
                 | vapor_shared::ProviderErrorKind::CloudRootUnavailable
                 | vapor_shared::ProviderErrorKind::StorageFull
         );
