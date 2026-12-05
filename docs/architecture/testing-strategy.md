@@ -34,11 +34,15 @@ never `thread::sleep` for timing.
 Target modules with heavy coverage expected in `core/daemon`:
 
 - `debounce.rs`: quiet-window behavior per extension class; coalescing
-  under burst; tick cadence.
+  under burst; tick cadence; a file whose writes never pause counts as
+  waiting for its writer once it waited longer than the longest quiet
+  window, and a removal never counts.
 - `scheduler.rs`: superseding semantics; dirty-while-running;
   completion disposition.
 - `throttle.rs`: input-to-state mapping; per-state caps; hysteresis
-  and min-dwell.
+  and min-dwell; a state held by its min-dwell gives the reason it was
+  entered for, in the past tense, and never the reason of the state
+  that comes next.
 - `workgate.rs`: permit issuance and release; permit-id allocation
   (including wrap-around); reconfigure semantics.
 - `retry.rs`: backoff math; jitter bounds; rate-limit floor honoring.
@@ -397,6 +401,7 @@ Commands to snapshot:
 - `vapor service status --json`
 - `vapor timeline --json` (fixed input)
 - `vapor config get <key> --json`
+- `vapor ignored --json`
 - Every other `--json` command that exists at the time.
 
 ### End-to-end tests (Tier E2E; runtime-affecting changes)

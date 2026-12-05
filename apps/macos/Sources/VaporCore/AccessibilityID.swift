@@ -25,6 +25,8 @@ public enum AccessibilityID {
     public static let syncDetail = "dashboard.sync-detail"
     public static let syncNow = "dashboard.sync-now"
     public static let scanWaiting = "dashboard.scan-waiting"
+    public static let otherVolume = "dashboard.other-volume"
+    public static let stillWritten = "dashboard.still-written"
     public static let autoLaunch = "dashboard.auto-launch"
     public static let runtimeDirectory = "dashboard.runtime-directory"
     public static let configurationIssue = "dashboard.configuration-issue"

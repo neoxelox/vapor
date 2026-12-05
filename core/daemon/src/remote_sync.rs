@@ -43,8 +43,9 @@ pub struct RemotePollReport {
     pub ignored_changes: usize,
     pub enqueued_intents: usize,
     pub cursor_expired: bool,
-    /// Push-only strict-mirror restores scheduled this poll (remote
-    /// divergence overwritten with the local canonical).
+    /// Entries that a `push-only` mirror moves back to their name on
+    /// this device, found this poll. An upload that puts a file back
+    /// counts where it lands, in the executor.
     pub mirror_reverts: usize,
     /// Push-only strict-mirror removals scheduled this poll (cloud-only
     /// content deleted).
@@ -506,7 +507,6 @@ impl RemotePoller {
                         // walk of the folder removes the cloud's
                         // spelling and sends the local one again.
                         batch.push((folder, PendingIntentKind::ReconcileSubtree, event_time));
-                        report.mirror_reverts += 1;
                         continue;
                     }
                     if sync_mode != SyncMode::PushOnly
@@ -593,7 +593,6 @@ impl RemotePoller {
                                         PendingIntentKind::Upload,
                                         event_time,
                                     ));
-                                    report.mirror_reverts += 1;
                                 } else {
                                     batch.push((
                                         local_target,
@@ -654,14 +653,12 @@ impl RemotePoller {
                                         PendingIntentKind::ReconcileSubtree,
                                         event_time,
                                     ));
-                                    report.mirror_reverts += 1;
                                 } else if local_file_exists(&local_target) {
                                     batch.push((
                                         local_target,
                                         PendingIntentKind::Upload,
                                         event_time,
                                     ));
-                                    report.mirror_reverts += 1;
                                 } else if local_dir_exists(&local_target) {
                                     // A trashed remote folder arrives as a
                                     // single Removed (no per-descendant
@@ -673,7 +670,6 @@ impl RemotePoller {
                                         PendingIntentKind::ReconcileSubtree,
                                         event_time,
                                     ));
-                                    report.mirror_reverts += 1;
                                 }
                                 continue;
                             }

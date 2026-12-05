@@ -229,6 +229,8 @@ final class AppShellViewModel: ObservableObject {
         self.state.scanIsWaiting = status?.scanIsWaiting ?? false
         self.state.scanIsRunning = status?.scanIsRunning ?? false
         self.state.restartRequired = status?.restartRequired
+        self.state.otherVolumeFolders = status?.otherVolumeFolders ?? .none
+        self.state.filesStillWritten = status?.filesStillWritten ?? 0
         // The count is a durable fact about the profile state, so a
         // tick without a status answer (daemon stopped or restarting)
         // keeps the last known value instead of pretending nothing is

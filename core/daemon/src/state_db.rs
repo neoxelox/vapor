@@ -186,6 +186,14 @@ pub struct DurableFailedIntentRecord {
     pub last_error: String,
 }
 
+/// What [`DurableStateDb::forget_the_local_folder`] removed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForgottenFolder {
+    pub index_rows: usize,
+    pub queued: usize,
+    pub failed: usize,
+}
+
 #[derive(Debug)]
 pub struct DurableStateDb {
     path: PathBuf,
@@ -2566,25 +2574,33 @@ impl DurableStateDb {
     }
 
     /// Forgets what the profile holds about the files of its local
-    /// folder: the sync index, every queued intent, and each open
-    /// question about one path. A profile whose local folder is at
-    /// another path starts from none of it. Each of them names a path
-    /// of the folder before: such an intent can never run, and such a
-    /// row has nothing that reads it. With no row, nothing is deleted
-    /// on either side, and the scan that follows compares each file
-    /// one time. One write. Returns the index rows and the intents
-    /// that went.
+    /// folder: the sync index, every queued intent, every intent that
+    /// failed for good, and each open question about one path. A
+    /// profile whose local folder is at another path starts from none
+    /// of it. Each of them names a path of the folder before: such an
+    /// intent can never run, a failure would be counted as one of the
+    /// new folder, and such a row has nothing that reads it. With no
+    /// row, nothing is deleted on either side, and the scan that
+    /// follows compares each file one time: a file that still fails
+    /// fails again. One write. Returns what went.
     pub fn forget_the_local_folder(
         &mut self,
         now: SystemTime,
-    ) -> Result<(usize, usize), StateDbError> {
+    ) -> Result<ForgottenFolder, StateDbError> {
         self.in_one_write(|state_db| {
-            let rows = state_db.forget_the_sync_index()?;
-            let intents = state_db
+            let index_rows = state_db.forget_the_sync_index()?;
+            let queued = state_db
                 .connection
                 .execute("DELETE FROM queue_intents", [])?;
+            let failed = state_db
+                .connection
+                .execute("DELETE FROM failed_intents", [])?;
             state_db.withdraw_path_questions(now)?;
-            Ok((rows, intents))
+            Ok(ForgottenFolder {
+                index_rows,
+                queued,
+                failed,
+            })
         })
     }
 

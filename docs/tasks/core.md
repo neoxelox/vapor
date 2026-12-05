@@ -255,14 +255,6 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-57 A folder on another volume is named in the daemon log only.
-      `vapor status` and `vapor ignored` do not list it, so a user who
-      asks why a folder does not sync has to read the log. The walk
-      already hands the folders to the runtime
-      (`take_other_volume_dirs`); a field of the profile status next to
-      `ignoredPaths`, and a line in `vapor ignored`, would show them.
-      It changes the IPC payload, so the app follows in the same
-      change.
 - [ ] E-62 Two Google Drive profiles on one local folder with nested
       cloud folders run for a moment before the later one is held.
       The pair is known only when each provider found the ids of the
@@ -359,12 +351,6 @@ a task costs a user.
       taken at the next start or the next change of the profile, where
       it asks as a folder that the profile did not adopt. Read from
       the code; no run showed it.
-- [ ] E-72 The failures that `vapor status` lists keep the paths of a
-      local folder that the profile left. A change of the local folder
-      drops the sync index and the queue. The rows of intents that
-      failed for good stay for 30 days, as the record of what
-      happened, and they name files that are no longer part of the
-      profile.
 - [ ] E-105 Have the provider take a cloud root without making it.
       `Provider::ensure_cloud_root` makes a folder that is missing, and
       it is the one call that makes the provider work in a root. A
@@ -431,16 +417,6 @@ a task costs a user.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
-- [ ] E-92 The status shows a throttle state with the reason of
-      another state. The daemon holds a state for 5 seconds before it
-      leaves it, and for that time it reports the held state with the
-      reason of the state that it wants next
-      (`ThrottleController::evaluate` in `core/daemon/src/throttle.rs`,
-      which says that the pairing is intended for an operator). `vapor
-      status` and the app show the two as they come: the Dashboard of
-      a Tier VM run read "Throttled" with "idle, plugged in, and cool"
-      under it. A user reads a contradiction. Decide what a held state
-      gives as its reason.
 - [ ] E-93 An upload that waited for room in the cloud folder stayed
       queued after a smaller file took its place. Seen one time, in a
       manual Tier VM guest with the `filesystem` provider, and not
@@ -456,24 +432,6 @@ a task costs a user.
       itself and when, and whether a new version of the file should
       end it at once.
 
-### Found with a slow writer into a cloud folder (2026-11-30)
-
-- [ ] E-108 `vapor status` says nothing about a file that waits for
-      its writer, on either side. A file that a program writes in a
-      cloud folder on a disk waits in the changes feed of the
-      `filesystem` provider until its size and its time stay the same;
-      a file on this device whose writes never pause waits in the
-      debounce. Neither has a queue row, so a file that changes more
-      often than its transfer takes never lands, and the status gives
-      no reason. What exists: the log gets one INFO line when a file
-      of the cloud folder has waited 60 seconds for its writer, and one
-      when the feed reports it; a download that a scan asked for and
-      that the provider refused shows in `vapor diagnostics` with its
-      reason. The device side has no line. The status line needs a
-      Provider method that counts the paths that wait (memory only, on
-      the tick thread), the count of the debounce, both in the status
-      of the runtime, an IPC field, and its `--json` shape test.
-
 ### Left open by one writer with no conflict copy (2026-11-29)
 
 The engine records each upload of a path before it goes out, and a
@@ -482,16 +440,6 @@ save that follows an upload with no recorded outcome goes over it
 mirror sends only what the cloud does not hold. What that change found
 and did not build:
 
-- [ ] E-95 Count a mirror revert when the mirror changes the cloud. A
-      scan in `push-only` counts a revert for each upload that it
-      queues, and `vapor status` reports the count. The upload now
-      sends nothing for a file whose bytes the cloud holds, so a first
-      sync onto a folder with the same files counts each file as a
-      revert. The executor knows when an upload replaced other bytes;
-      the count could come from there. The e2e scenario S130 asserts
-      it and fails: `KNOWN-GAP S130: the mirror sent nothing, and
-      status counts 3 reverts`. Found while the mirror comparison was
-      built, 2026-11-29.
 - [ ] E-119 Delete in the cloud only the object that the probe saw. A
       deletion reads the cloud object, decides on what it read, and
       the delete job runs later. A writer that replaces the object in

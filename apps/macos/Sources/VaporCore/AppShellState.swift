@@ -129,6 +129,12 @@ public struct AppShellState: Equatable, Codable, Sendable {
   public var signInRequired: [SignInRequest]
   /// A browser sign-in started from the app is waiting for the user.
   public var signInInProgress: Bool
+  /// Folders inside the sync folders that are on another disk, so they
+  /// do not sync.
+  public var otherVolumeFolders: OtherVolumeFolders
+  /// Files that wait for their writer: each syncs when its writes
+  /// pause.
+  public var filesStillWritten: UInt64
 
   public init(
     syncState: SyncSurfaceState,
@@ -151,7 +157,9 @@ public struct AppShellState: Equatable, Codable, Sendable {
     scanIsWaiting: Bool = false,
     scanIsRunning: Bool = false,
     signInRequired: [SignInRequest] = [],
-    signInInProgress: Bool = false
+    signInInProgress: Bool = false,
+    otherVolumeFolders: OtherVolumeFolders = .none,
+    filesStillWritten: UInt64 = 0
   ) {
     self.syncState = syncState
     self.configurationIssuePath = configurationIssuePath
@@ -174,6 +182,8 @@ public struct AppShellState: Equatable, Codable, Sendable {
     self.scanIsRunning = scanIsRunning
     self.signInRequired = signInRequired
     self.signInInProgress = signInInProgress
+    self.otherVolumeFolders = otherVolumeFolders
+    self.filesStillWritten = filesStillWritten
   }
 
   /// The one line under the status label. Under Error or Paused the

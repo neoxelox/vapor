@@ -1160,6 +1160,10 @@ impl Provider for FilesystemProvider {
         listed
     }
 
+    fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        self.feed.files_waiting_for_writer()
+    }
+
     fn leaves_out(&self, path: &RemotePath) -> bool {
         self.ensured_root()
             .is_some_and(|root| self.mount_over(&root, &path.resolve_under(&root)).is_some())
@@ -3530,6 +3534,71 @@ mod tests {
             ),
             ChangesPoll::CursorExpired => panic!("the cursor expired"),
         }
+    }
+
+    #[test]
+    fn a_cloud_file_whose_writes_never_pause_counts_as_waiting_for_its_writer() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let (provider, feed) = FilesystemProvider::with_manual_feed(
+            &cloud,
+            Arc::new(NativeFilesystemCapabilities::for_current_host()),
+        )
+        .expect("provider");
+        let cloud = vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud");
+        feed.set_poll_time(poll_time(0));
+        let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
+        else {
+            panic!("a baseline is a page");
+        };
+        let growing = cloud.join("growing.csv");
+        let mut cursor = baseline.next_cursor;
+        // A line twice a second: never a pause as long as a quiet
+        // window. A removal that waits next to it counts for nothing.
+        let longest = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
+        let mut last = 0;
+        for step in 0..=(longest / 500 + 2) {
+            last = step * 500;
+            let mut writer = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&growing)
+                .expect("writer");
+            writeln!(writer, "line {step}").expect("a line");
+            feed.emit_modified(&growing, poll_time(last));
+            if step == 0 {
+                feed.emit_removed(cloud.join("gone.txt"), poll_time(last));
+            }
+            let (changes, next) = changes_at(&provider, &feed, &cursor, poll_time(last));
+            cursor = next;
+            assert!(!changes.contains(&"growing.csv".to_string()), "{changes:?}");
+            let waiting: Vec<String> = provider
+                .files_waiting_for_writer()
+                .iter()
+                .map(|path| path.as_str().to_string())
+                .collect();
+            let expected: &[&str] = if last > longest {
+                &["growing.csv"]
+            } else {
+                &[]
+            };
+            assert_eq!(waiting, expected, "at {last} ms");
+        }
+
+        // The writes stop. The file is reported when it stays the same,
+        // and nothing waits any more.
+        let mut reported = Vec::new();
+        for after in [1_000, 2_000, 3_000, 4_000, 5_000] {
+            let (changes, next) = changes_at(&provider, &feed, &cursor, poll_time(last + after));
+            cursor = next;
+            reported.extend(changes);
+        }
+        assert!(
+            reported.contains(&"growing.csv".to_string()),
+            "{reported:?}"
+        );
+        assert!(provider.files_waiting_for_writer().is_empty());
     }
 
     #[test]
