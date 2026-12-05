@@ -183,11 +183,15 @@ pub fn run(harness: ContractHarness<'_>) {
         harness.delivery,
     );
 
-    // Dropping the watcher closes the channel: a consumer blocked on
-    // it wakes with a disconnect instead of hanging.
     drop(mirror);
     drop(watcher);
-    let until = Instant::now() + harness.delivery;
+    assert_disconnects(&receiver, harness.delivery);
+}
+
+/// Dropping the watcher closes the channel: a consumer blocked on it
+/// wakes with a disconnect instead of hanging.
+fn assert_disconnects(receiver: &Receiver<WatchEvent>, delivery: Duration) {
+    let until = Instant::now() + delivery;
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -242,15 +246,17 @@ impl Drop for LockedFolders {
 pub fn run_with_folders_that_may_not_be_read(harness: ContractHarness<'_>) {
     let temp = tempfile::TempDir::new().expect("temp dir");
     let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
-    // Folders on both sides of the locked one, in whatever order the
-    // directory lists them, and a locked folder one level down.
-    let mut watched: Vec<PathBuf> = (0..8)
+    // Folders on both sides of the locked one, made before it and after
+    // it, so the order in which the directory lists them does not
+    // matter; and a locked folder one level down.
+    let watched: Vec<PathBuf> = (0..8)
         .map(|index| root.join(format!("folder-{index}")))
+        .chain([root.join("folder-0").join("inner")])
         .collect();
-    watched.push(root.join("folder-0").join("inner"));
     let locked = root.join("locked");
     let locked_below = root.join("folder-0").join("locked");
-    for folder in watched.iter().chain([&locked, &locked_below]) {
+    let (before, after) = watched.split_at(4);
+    for folder in before.iter().chain([&locked, &locked_below]).chain(after) {
         std::fs::create_dir_all(folder).expect("folder");
     }
     let Some(guard) = LockedFolders::lock(&[locked.clone(), locked_below.clone()]) else {
@@ -279,20 +285,27 @@ pub fn run_with_folders_that_may_not_be_read(harness: ContractHarness<'_>) {
     }
 
     // The watch of the folder follows the change of its permissions on
-    // a thread of its own, so each try writes a new file.
+    // a thread of its own, so a new file is written until one of them,
+    // whichever, is reported.
     LockedFolders::unlock(&locked);
     let until = Instant::now() + harness.delivery;
-    for attempt in 0.. {
+    'tries: for attempt in 0.. {
         let file = locked.join(format!("readable-again-{attempt}.txt"));
-        let started = SystemTime::now();
         std::fs::write(&file, b"seen").expect("write");
         (harness.reflect)(&mirror, &file, Action::Create);
-        let deadline = Duration::from_millis(200);
-        let arrived = std::iter::from_fn(|| receiver.recv_timeout(deadline).ok()).any(|event| {
-            event.path == file && event.observed_at + Duration::from_secs(5) >= started
-        });
-        if arrived {
-            break;
+        let next_try = (Instant::now() + Duration::from_millis(200)).min(until);
+        while let Some(left) = next_try.checked_duration_since(Instant::now()) {
+            let Ok(event) = receiver.recv_timeout(left) else {
+                break;
+            };
+            if event.path.parent() == Some(locked.as_path())
+                && matches!(
+                    event.kind,
+                    WatchEventKind::Created | WatchEventKind::Modified
+                )
+            {
+                break 'tries;
+            }
         }
         assert!(
             Instant::now() < until,
@@ -303,6 +316,7 @@ pub fn run_with_folders_that_may_not_be_read(harness: ContractHarness<'_>) {
 
     drop(mirror);
     drop(watcher);
+    assert_disconnects(&receiver, harness.delivery);
     drop(guard);
 }
 
