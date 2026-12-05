@@ -3791,6 +3791,198 @@ mod tests {
         }
     }
 
+    /// The filesystem provider, with the listing of one folder refused
+    /// for good, as Google Drive refuses a folder that the account may
+    /// not read.
+    struct RefusedFolder {
+        inner: vapor_providers::FilesystemProvider,
+        folder: &'static str,
+    }
+
+    impl vapor_providers::Provider for RefusedFolder {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn content_hash_algorithm(&self) -> vapor_providers::HashAlgorithm {
+            self.inner.content_hash_algorithm()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.ensure_cloud_root(dir)
+        }
+        fn root_identity(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.inner.root_identity(dir)
+        }
+        fn adopt_root(
+            &self,
+            dir: &str,
+            device_id: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.inner.adopt_root(dir, device_id)
+        }
+        fn enumerate(
+            &self,
+            directory: &vapor_providers::RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            if directory.as_str() == self.folder {
+                return Err(vapor_providers::ProviderError::permanent(
+                    "Drive denied the operation (403)",
+                ));
+            }
+            self.inner.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            self.inner.stat(path)
+        }
+        fn content_hash(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<String, vapor_providers::ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.inner.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.inner.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &vapor_providers::RemotePath,
+            op_id: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.delete(path, op_id)
+        }
+        fn move_object(
+            &self,
+            from: &vapor_providers::RemotePath,
+            to: &vapor_providers::RemotePath,
+            op_id: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.move_object(from, to, op_id)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    #[test]
+    fn status_shows_a_cloud_folder_that_was_set_aside_as_work_until_it_counts_as_blocked() {
+        let mut fixture = MultiFixture::new_after(&[("p", SyncMode::TwoWay, false)], |dir| {
+            let cloud = dir.join("cloud-p");
+            for (folder, file) in [("refused", "kept.txt"), ("other", "new.txt")] {
+                std::fs::create_dir_all(cloud.join(folder)).expect("cloud folder");
+                std::fs::write(cloud.join(folder).join(file), b"cloud").expect("seed");
+            }
+        });
+        let cloud = fixture.cloud_roots["p"].clone();
+        let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
+            Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
+        let (inner, _feed) = vapor_providers::FilesystemProvider::with_manual_feed(&cloud, caps)
+            .expect("manual provider");
+        fixture
+            .multi
+            .runtime_for("p")
+            .expect("runtime")
+            .replace_provider_for_testing(Box::new(RefusedFolder {
+                inner,
+                folder: "refused",
+            }));
+        let local = fixture.local_roots["p"].clone();
+        let refused = local.join("refused");
+        let tries = |fixture: &mut MultiFixture| {
+            fixture
+                .multi
+                .runtime_for("p")
+                .expect("runtime")
+                .state_db()
+                .list_queue_intents(16)
+                .expect("queue")
+                .into_iter()
+                .find(|intent| intent.path == refused)
+                .map(|intent| intent.tries())
+        };
+        let profile_status = |fixture: &MultiFixture| {
+            let status = fixture.multi.aggregate_status(fixture.clock.now_system());
+            let profile = status.profiles[0].clone();
+            (status, profile)
+        };
+
+        // The scan of the start syncs the other folder and sets the
+        // refused one aside.
+        for _ in 0..200 {
+            if local.join("other").join("new.txt").is_file() && tries(&mut fixture).is_some() {
+                break;
+            }
+            fixture.tick(1_000);
+            fixture
+                .multi
+                .tick_waker
+                .wait_timeout(Duration::from_millis(5));
+        }
+        assert!(
+            local.join("other").join("new.txt").is_file(),
+            "the scan goes on"
+        );
+        assert!(
+            !refused.join("kept.txt").exists(),
+            "nothing comes from the folder"
+        );
+
+        // Each try waits 15 minutes. Until the fifth, the folder is work
+        // that waits, and the profile never reads as all synced; from
+        // the fifth, it is named as blocked, with the reason.
+        for try_number in 0..=5 {
+            for _ in 0..200 {
+                if tries(&mut fixture).is_some_and(|tries| tries >= try_number) {
+                    break;
+                }
+                fixture.tick(60_000);
+                fixture
+                    .multi
+                    .tick_waker
+                    .wait_timeout(Duration::from_millis(5));
+            }
+            assert_eq!(tries(&mut fixture), Some(try_number));
+            let (status, profile) = profile_status(&fixture);
+            if try_number < 5 {
+                assert_eq!(
+                    (profile.queued, profile.blocked),
+                    (1, 0),
+                    "try {try_number}: the folder is work that waits"
+                );
+                assert!(status.blocked_files.is_empty());
+            } else {
+                assert_eq!((profile.queued, profile.blocked), (0, 1));
+                let blocked = &status.blocked_files[0];
+                assert_eq!(Path::new(&blocked.path), refused);
+                assert_eq!(blocked.action, "reconcile");
+                assert_eq!(blocked.reason, "Drive denied the operation (403)");
+                assert_eq!(blocked.attempts, 5);
+            }
+        }
+    }
+
     /// A quiet provider that found these folder ids on the way to its
     /// cloud root, as a cloud API with ids does.
     struct ChainedProvider(Vec<String>);
