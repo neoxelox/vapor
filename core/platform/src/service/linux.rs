@@ -227,7 +227,45 @@ fn quote(value: &str) -> String {
     out
 }
 
+/// The `Environment=` lines of a unit as [`NativeServiceInstaller`]
+/// writes them: one quoted `KEY=value` on each.
+fn unit_environment(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("Environment="))
+        .filter_map(unquote)
+        .filter_map(|entry| {
+            entry
+                .split_once('=')
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// The reverse of [`quote`]: the text between the double quotes, with
+/// its backslash escapes read.
+fn unquote(quoted: &str) -> Option<String> {
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(chars.next()?);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 impl ServiceInstaller for NativeServiceInstaller {
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+        match fs::read_to_string(&self.unit_path) {
+            Ok(text) => Ok(unit_environment(&text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(ServiceInstallError::Backend(Box::new(error))),
+        }
+    }
+
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
         self.write_unit()?;
         self.systemctl_ok(&["daemon-reload"])?;
@@ -305,6 +343,39 @@ mod tests {
             stderr_path: Some(PathBuf::from("/home/alex/.vapor/logs/vapord.stderr.log")),
             keep_alive,
         }
+    }
+
+    /// What an install wrote, a later install reads back, with no
+    /// systemd: a value that the unit has to quote comes back as it
+    /// was, and a job that is not installed holds nothing.
+    #[test]
+    fn the_environment_of_the_unit_reads_back_as_it_was_written() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let unit_path = temp.path().join("sh.arn.vapor.daemon.service");
+        let environment = vec![
+            ("VAPOR_DIR".to_string(), "/home/alex/my vapor".to_string()),
+            (
+                "VAPOR_SECRETS_COMMAND".to_string(),
+                "two words & <b> \"double\" 'single' 100% $HOME \\n é".to_string(),
+            ),
+            ("VAPOR_EMPTY".to_string(), String::new()),
+        ];
+        let installer = NativeServiceInstaller::with_unit_path(
+            ServiceDescriptor {
+                environment: environment.clone(),
+                ..descriptor(false)
+            },
+            unit_path.clone(),
+        );
+        assert_eq!(
+            installer.installed_environment().expect("no unit"),
+            Vec::<(String, String)>::new()
+        );
+        std::fs::write(&unit_path, installer.unit_contents()).expect("write unit");
+        assert_eq!(
+            installer.installed_environment().expect("read back"),
+            environment
+        );
     }
 
     #[test]

@@ -187,10 +187,23 @@ keeps the login keychain and a Linux desktop the Secret Service.
   first word is the program, and the others go before the verb. A
   secret is never an argument.
 - The daemon and the CLI both call it, so it must work without a
-  terminal, and both need the variable in their environment. The
-  service that `vapor service install` registers does not carry the
-  variable yet (`docs/tasks/core.md`): a daemon that a service manager
-  starts sees it only when the environment of that manager has it.
+  terminal, and both need the variable in their environment.
+  `vapor service install` copies it from its own environment into the
+  service definition (the launchd job, the systemd unit), as it does
+  for `VAPOR_DIR`, so the daemon that the service starts uses the same
+  store as `vapor auth login` in that shell (owner, 2026-12-05). The
+  command line is readable in that file, so it must hold no secret:
+  name a file or a vault entry that holds it, never the secret itself.
+- An install with no variable (the app at its start, a shell that
+  never set it) keeps the command that the job carries, and
+  `vapor service install` says so. An empty value takes it out:
+  `VAPOR_SECRETS_COMMAND= vapor service install` gives the daemon the
+  store of the OS again. Another value replaces it.
+- `vapor service status` names the store of the installed daemon
+  (`secretStore` with `--json`), and the `secret-store` row of
+  `vapor doctor` warns when the store of the shell and the store of
+  the installed service differ, with the command that fixes it. Both
+  name the program by its file name, never its arguments.
 - When the variable is set, the program is the store. The keychain or
   the Secret Service is not read and not written, and `vapord` writes
   no item for the CLI.

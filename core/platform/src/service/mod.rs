@@ -118,4 +118,9 @@ pub trait ServiceInstaller: Send + Sync {
     /// a daemon that holds its job and no longer answers.
     fn kill_daemon(&self) -> Result<(), ServiceInstallError>;
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError>;
+    /// The environment that the installed definition of the job holds,
+    /// read back from the service manager's file. Empty when no job is
+    /// installed. A later install reads it so that it does not drop
+    /// what an earlier install put there.
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError>;
 }

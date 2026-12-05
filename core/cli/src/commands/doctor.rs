@@ -123,9 +123,13 @@ pub fn run() -> DoctorReport {
         check_vapor_directory(&vapor_shared::runtime_paths::vapor_directory()),
         check_ipc_socket_path(&vapor_shared::runtime_paths::ipc_socket_location()),
         check_daemon_binary(daemon_binary::locate()),
-        check_secret_store(vapor_platform::open_store(
-            vapor_platform::SecretAccess::Interactive,
-        )),
+        check_secret_store(
+            vapor_platform::open_store(vapor_platform::SecretAccess::Interactive),
+            vapor_platform::CommandSecretStore::from_environment()
+                .and(std::env::var(constants::env::VAPOR_SECRETS_COMMAND).ok())
+                .as_deref(),
+            installed_daemon_environment().as_deref(),
+        ),
         check_gdrive_oauth_client(vapor_providers::gdrive::oauth::client_credentials()),
         check_throttle_inputs(std::env::var(constants::env::VAPOR_THROTTLE_INPUTS).ok()),
     ];
@@ -423,6 +427,65 @@ fn folder_can_be_written(folder: &Path) -> Result<(), String> {
 /// somebody set is never hidden. Opening the store touches nothing, so
 /// this never prompts.
 fn check_secret_store(
+    store: Result<Box<dyn vapor_platform::SecretStore>, vapor_platform::SecretStoreError>,
+    this_command: Option<&str>,
+    service: Option<&[(String, String)]>,
+) -> DoctorCheck {
+    let row = store_row(store);
+    let Some(job) = service else {
+        return row;
+    };
+    let job_command = super::service::installed_secret_command(job);
+    if job_command == this_command {
+        return row;
+    }
+    // The program by its file name only: an argument can name a
+    // secret file.
+    let here = match this_command {
+        Some(command) => vapor_platform::SecretStore::describe(
+            &vapor_platform::CommandSecretStore::with_command(command),
+        ),
+        None => "the store of the OS".to_string(),
+    };
+    let mut there = super::service::secret_store_of_the_job(job);
+    if there == here {
+        there.push_str(" with other arguments");
+    }
+    let fix = if this_command.is_some() {
+        "run `vapor service install` in this shell".to_string()
+    } else {
+        format!(
+            "export the same {var} here, or run `{var}= vapor service install` to give the \
+             service the store of the OS",
+            var = constants::env::VAPOR_SECRETS_COMMAND
+        )
+    };
+    DoctorCheck {
+        status: DoctorCheckStatus::Warning,
+        detail: format!(
+            "{}; the installed service keeps its sign-ins in {there}, so a sign-in made in this \
+             shell does not reach the daemon: {fix}",
+            row.detail
+        ),
+        ..row
+    }
+}
+
+/// The environment of the installed daemon job, on a host with a
+/// service manager.
+fn installed_daemon_environment() -> Option<Vec<(String, String)>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        super::service::installed_daemon_environment()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// The store of this process, by its name.
+fn store_row(
     store: Result<Box<dyn vapor_platform::SecretStore>, vapor_platform::SecretStoreError>,
 ) -> DoctorCheck {
     let name = constants::doctor::CHECK_SECRET_STORE.to_string();
@@ -972,7 +1035,7 @@ mod tests {
     #[test]
     fn the_secret_store_row_names_the_store_in_use() {
         // The store of the OS, by the name it gives itself.
-        let row = check_secret_store(Ok(Box::new(Persistent("login keychain"))));
+        let row = check_secret_store(Ok(Box::new(Persistent("login keychain"))), None, None);
         assert_eq!(row.name, "secret-store");
         assert_eq!(row.status, DoctorCheckStatus::Ok);
         assert_eq!(row.detail, "login keychain; tokens persist across restarts");
@@ -982,7 +1045,7 @@ mod tests {
         let command = vapor_platform::CommandSecretStore::with_command(
             "/opt/tools/vault-wrapper --token hvs.fixture",
         );
-        let row = check_secret_store(Ok(Box::new(command)));
+        let row = check_secret_store(Ok(Box::new(command)), None, None);
         assert_eq!(row.status, DoctorCheckStatus::Ok);
         assert_eq!(
             row.detail,
@@ -996,13 +1059,105 @@ mod tests {
         assert!(!rendered.to_string().contains("hvs.fixture"));
 
         // A store that keeps nothing past the process, and no store.
-        let memory = check_secret_store(Ok(Box::new(vapor_platform::InMemorySecretStore::new())));
+        let memory = check_secret_store(
+            Ok(Box::new(vapor_platform::InMemorySecretStore::new())),
+            None,
+            None,
+        );
         assert_eq!(memory.status, DoctorCheckStatus::Warning);
-        let none = check_secret_store(Err(vapor_platform::SecretStoreError::Unsupported(
-            "no store on this host",
-        )));
+        let none = check_secret_store(
+            Err(vapor_platform::SecretStoreError::Unsupported(
+                "no store on this host",
+            )),
+            None,
+            None,
+        );
         assert_eq!(none.status, DoctorCheckStatus::Warning);
         assert!(none.detail.contains("no store on this host"));
+    }
+
+    /// The store of this shell against the store of the installed
+    /// service: the row warns when they differ and names the fix, and
+    /// it names a program by its file name only.
+    #[test]
+    fn the_secret_store_row_warns_when_the_service_keeps_another_store() {
+        let shell = "/opt/tools/vault-wrapper --token-file /Users/sam/secret.txt";
+        let store = || -> Result<Box<dyn vapor_platform::SecretStore>, _> {
+            Ok(Box::new(vapor_platform::CommandSecretStore::with_command(
+                shell,
+            )))
+        };
+        let job = |command: Option<&str>| {
+            let mut environment = vec![("VAPOR_DIR".to_string(), "/Users/sam/.vapor".to_string())];
+            if let Some(command) = command {
+                environment.push(("VAPOR_SECRETS_COMMAND".to_string(), command.to_string()));
+            }
+            environment
+        };
+
+        // The same store, or no service: nothing to say.
+        let same = check_secret_store(store(), Some(shell), Some(&job(Some(shell))));
+        assert_eq!(same.status, DoctorCheckStatus::Ok, "{}", same.detail);
+        assert_eq!(
+            check_secret_store(store(), Some(shell), None).status,
+            DoctorCheckStatus::Ok
+        );
+
+        // A service with the store of the OS.
+        let row = check_secret_store(store(), Some(shell), Some(&job(None)));
+        assert_eq!(row.status, DoctorCheckStatus::Warning);
+        assert!(
+            row.detail
+                .contains("the installed service keeps its sign-ins in the store of the OS"),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail
+                .contains("run `vapor service install` in this shell")
+        );
+
+        // A shell with the store of the OS, and a service with a program.
+        let row = check_secret_store(
+            Ok(Box::new(Persistent("login keychain"))),
+            None,
+            Some(&job(Some(shell))),
+        );
+        assert_eq!(row.status, DoctorCheckStatus::Warning);
+        assert!(
+            row.detail.contains("external command `vault-wrapper`"),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail
+                .contains("VAPOR_SECRETS_COMMAND= vapor service install")
+        );
+
+        // The same program with other arguments.
+        let row = check_secret_store(
+            store(),
+            Some(shell),
+            Some(&job(Some("/opt/tools/vault-wrapper --other"))),
+        );
+        assert!(
+            row.detail.contains("with other arguments"),
+            "{}",
+            row.detail
+        );
+
+        // No argument of either command line is shown.
+        for row in [
+            check_secret_store(store(), Some(shell), Some(&job(None))),
+            check_secret_store(
+                store(),
+                Some(shell),
+                Some(&job(Some("/opt/tools/vault-wrapper --other"))),
+            ),
+        ] {
+            assert!(!row.detail.contains("secret.txt"), "{}", row.detail);
+            assert!(!row.detail.contains("--other"), "{}", row.detail);
+        }
     }
 
     /// A store that only says what it is.

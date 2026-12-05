@@ -641,20 +641,6 @@ and did not build:
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
-- [ ] P-34 The service that `vapor service install` registers does
-      not carry `VAPOR_SECRETS_COMMAND`. Its definition holds
-      `VAPOR_DIR`, `VAPOR_ENV`, and `VAPOR_THROTTLE_INPUTS`
-      (`service_environment` in `core/cli/src/commands/service.rs`).
-      So a daemon that launchd or systemd starts keeps the store of
-      the OS, while `vapor auth login` in a shell with the variable
-      writes to the program: the profile asks for a sign-in that the
-      daemon never finds. Decide with the owner: the install carries
-      the variable (its value, arguments included, then stands in the
-      plist or the unit), or the store becomes a key of `vapor.json`.
-      Until then the environment of the service manager has to hold
-      it (`launchctl setenv`, a systemd environment file). Linux had
-      this gap before; macOS has it since the variable works there.
-      Found on 2026-11-29.
 - [ ] P-35 On macOS, `vapor auth login` waits for ever when the home
       directory of the process has no keychain. The write goes to
       `vapord secret set`, which may ask the user, and macOS answers a
@@ -857,7 +843,8 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       handling (`FILE_ACTION_RENAMED_OLD_NAME` + `_NEW_NAME`) verified.
 - [ ] C6-2 `core/platform/service/windows.rs`: Task Scheduler impl
       (per-user, `AtLogOn` trigger, `RestartOnFailure`) via `ITaskService`
-      through the `windows` crate.
+      through the `windows` crate, with `installed_environment`, which
+      reads the environment of the installed task back.
 - [ ] C6-3 `core/platform/secrets/windows.rs`: Credential Manager via
       `keyring` or `windows` crate (`CredWriteW` / `CredReadW`). Windows
       also reads `VAPOR_SECRETS_COMMAND` then, as macOS and Linux do

@@ -117,7 +117,11 @@ there after 10 seconds is ended with `kill_daemon` (`SIGKILL`), which
 the supervisor also calls for a daemon that hangs. `status` reads
 whether the job is loaded from the service manager and whether its
 process runs from the process table, so it is right for a daemon that
-no longer answers.
+no longer answers. `installed_environment` reads the environment of the
+installed definition back from its file (the plist, the unit), with
+no call to the service manager: an install that sets no
+`VAPOR_SECRETS_COMMAND` keeps the one of the job, and `vapor doctor`
+compares it with the store of the shell.
 
 The contract body, `core/platform/src/service/contract.rs`, is the one
 of this crate outside `cfg(test)`. The tests of the crate run it

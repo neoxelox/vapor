@@ -1773,6 +1773,17 @@ fn dispatch_service(action: ServiceAction) -> Result<ExitCode, String> {
             }
             _ => {}
         }
+        // On stderr: stdout carries the answer a surface parses.
+        if command == ServiceCommand::Install
+            && let Some(note) = service_cmd::kept_secret_command_note(
+                std::env::var(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND)
+                    .ok()
+                    .as_deref(),
+                &installer.descriptor().environment,
+            )
+        {
+            eprintln!("vapor: {note}");
+        }
         #[cfg(target_os = "linux")]
         if command == ServiceCommand::Install {
             // On stderr: stdout carries the answer a surface parses.

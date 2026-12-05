@@ -183,6 +183,9 @@ the supervisor, not the daemon, so the crash-loop guard still owns
 every daemon restart and its budget. Its output lands in
 `<vapor_dir>/logs/vapor-supervisor.log`. `vapor service status` reports
 `supervisorInstalled`, and `vapor service uninstall` removes both jobs.
+The daemon job also carries `VAPOR_SECRETS_COMMAND` when the install
+had it (`docs/operations/provider-auth-operations.md`), and
+`vapor service status` names that store as `secretStore`.
 The same command reads the state of the job from launchd and from the
 process table, not from the daemon, and says in words when the process
 runs and gives no answer (`answers: false` with `--json`).

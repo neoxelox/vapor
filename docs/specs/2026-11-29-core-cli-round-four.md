@@ -141,6 +141,8 @@ a default, not a ban.
 | D20 | A deletion can also rest on the record that this device wrote before an upload whose outcome it never recorded. The record counts only when the cloud copy is exactly what it says. The deletion then goes to the cloud as every other deletion does, into the trash of the provider. With no such record, or with a cloud copy that differs from it, the rule of the sync index holds and keeping data wins (owner, 2026-12-05). The case: a save, a daemon that is killed before it records the upload, and then a deletion of the file. Before D20 the file came back. |
 | D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
 
+| D23 | `vapor service install` copies `VAPOR_SECRETS_COMMAND` from the environment of the command into the service definition (the launchd job, the systemd unit), as it does for `VAPOR_DIR`. The daemon that the service starts then uses the same secret store as `vapor auth login`. The command line is readable in that file, so the documents say that it must hold no secret. Vapor has no `vapor.json` key for the program: a hand edit of that file must not be able to start a program (owner, 2026-12-05). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

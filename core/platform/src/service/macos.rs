@@ -223,6 +223,14 @@ impl NativeServiceInstaller {
 }
 
 impl ServiceInstaller for NativeServiceInstaller {
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+        match fs::read_to_string(&self.plist_path) {
+            Ok(text) => Ok(plist_environment(&text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(ServiceInstallError::Backend(Box::new(error))),
+        }
+    }
+
     fn install_and_enable(&self) -> Result<(), ServiceInstallError> {
         self.validate_executable()?;
         let definition = self.render_plist();
@@ -405,6 +413,42 @@ fn current_uid() -> u32 {
     }
 }
 
+/// The `EnvironmentVariables` of a plist as [`NativeServiceInstaller`]
+/// writes it: `<key>` and `<string>` pairs in one `<dict>`.
+fn plist_environment(text: &str) -> Vec<(String, String)> {
+    fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a str)> {
+        let start = text.find(open)? + open.len();
+        let end = start + text[start..].find(close)?;
+        Some((&text[start..end], &text[end + close.len()..]))
+    }
+    let Some((_, after)) = text.split_once("<key>EnvironmentVariables</key>") else {
+        return Vec::new();
+    };
+    let Some((mut entries, _)) = between(after, "<dict>", "</dict>") else {
+        return Vec::new();
+    };
+    let mut environment = Vec::new();
+    while let Some((key, rest)) = between(entries, "<key>", "</key>") {
+        let Some((value, rest)) = between(rest, "<string>", "</string>") else {
+            break;
+        };
+        environment.push((xml_unescape(key), xml_unescape(value)));
+        entries = rest;
+    }
+    environment
+}
+
+/// The reverse of [`xml_escape`]. `&amp;` goes last, so `&amp;lt;`
+/// reads as `&lt;`.
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -482,6 +526,50 @@ mod tests {
         fs::set_permissions(&path, permissions).expect("set executable bit");
         path
     }
+
+    /// What an install wrote, a later install reads back, with no
+    /// launchd: a value that the plist has to escape comes back as it
+    /// was, and a job that is not installed holds nothing.
+    #[test]
+    fn the_environment_of_the_plist_reads_back_as_it_was_written() {
+        let temp = TempDir::new().expect("temp dir");
+        let executable = make_executable(&temp, "vapord");
+        let plist_path = temp.path().join("sh.arn.vapor.daemon.plist");
+        let environment = vec![
+            ("VAPOR_DIR".to_string(), "/Users/sam/my vapor".to_string()),
+            (
+                "VAPOR_SECRETS_COMMAND".to_string(),
+                TRICKY_VALUE.to_string(),
+            ),
+            ("VAPOR_EMPTY".to_string(), String::new()),
+        ];
+        let installer = NativeServiceInstaller::with_paths(
+            ServiceDescriptor {
+                label: "sh.arn.vapor.daemon".to_string(),
+                executable_path: executable,
+                arguments: vec![],
+                environment: environment.clone(),
+                stdout_path: None,
+                stderr_path: None,
+                keep_alive: false,
+            },
+            plist_path,
+            501,
+        );
+        assert_eq!(
+            installer.installed_environment().expect("no plist"),
+            Vec::<(String, String)>::new()
+        );
+        installer
+            .write_plist(&installer.render_plist())
+            .expect("write plist");
+        assert_eq!(
+            installer.installed_environment().expect("read back"),
+            environment
+        );
+    }
+
+    const TRICKY_VALUE: &str = "two words & <b> \"double\" 'single' 100% $HOME \\n é";
 
     #[test]
     fn the_supervisor_job_is_the_only_one_launchd_keeps_alive() {
