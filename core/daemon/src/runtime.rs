@@ -1143,8 +1143,7 @@ impl DaemonRuntime {
             self.release_one_way_hold_if_acknowledged(now)?;
         }
 
-        let (stabilized_events, suppressed_local_echoes, stabilize_mirror_reverts) =
-            self.stabilize_events(now);
+        let (stabilized_events, suppressed_local_echoes) = self.stabilize_events(now);
 
         // Pause semantics ("stops admitting new work"): ingest, debounce,
         // and the durable flush keep running so intent state is never
@@ -1179,7 +1178,6 @@ impl DaemonRuntime {
             )?;
             self.remote_ids_restored = true;
         }
-        self.mirror_revert_count += stabilize_mirror_reverts as u64;
         let mut report = RuntimeTickReport {
             released_deferred_reconciles: if paused {
                 0
@@ -1189,7 +1187,6 @@ impl DaemonRuntime {
             drained_pending_intents: self.drain_pending_intents(),
             stabilized_events,
             suppressed_local_echoes,
-            mirror_reverts: stabilize_mirror_reverts,
             durable_enqueues: self.flush_scheduler_to_durable_queue()?,
             ..RuntimeTickReport::default()
         };
@@ -1302,44 +1299,7 @@ impl DaemonRuntime {
             self.staged_executor
                 .advance(&mut self.app, &mut self.state_db, &mut env, now)?
         };
-        if staged_report.completed > 0 {
-            // This device is syncing: another device may answer soon.
-            self.remote_poller.note_activity(self.clock.now());
-        }
-        if staged_report.remote_change_expected {
-            // An intent waits for the feed to say where a cloud object
-            // went.
-            self.remote_poller.request_immediate_poll();
-        }
-        report.completed_intents += staged_report.completed;
-        report.requeued_intents += staged_report.retried;
-        report.failed_intents += staged_report.failed;
-        report.mirror_deletes += staged_report.mirror_deletes;
-        self.mirror_delete_count += staged_report.mirror_deletes as u64;
-        report.mirror_reverts += staged_report.mirror_reverts;
-        self.mirror_revert_count += staged_report.mirror_reverts as u64;
-        report.conflicts += staged_report.conflict_paths.len();
-        self.conflict_count += staged_report.conflict_paths.len() as u64;
-        report.conflict_paths.extend(staged_report.conflict_paths);
-        report.moves += staged_report.moves;
-        report.cloud_deletes.extend(staged_report.cloud_deletes);
-        if staged_report.cloud_root_unavailable > 0 {
-            self.mark_cloud_root_unavailable("a provider transfer reported the root missing", now);
-        }
-        if staged_report.local_root_suspect || staged_report.cloud_root_suspect {
-            self.last_root_check_inst = None;
-        }
-        if staged_report.cloud_root_suspect {
-            // The cloud side is checked at once too, not at its cadence.
-            self.last_cloud_root_attempt_inst = None;
-        }
-        if let Some(message) = &staged_report.cloud_storage_full {
-            self.mark_cloud_full(message, now);
-        }
-        self.reconcile_unsyncable_names(&staged_report.unsyncable_names, false, now)?;
-        if let Some(message) = &staged_report.authentication_required {
-            self.mark_sign_in_required(message, now);
-        }
+        self.take_executor_report(staged_report, &mut report, now)?;
 
         if let Some(reconcile_intent_id) = self.running_reconcile_intent_id {
             // A running reconcile performs one bounded chunk of real
@@ -1633,52 +1593,7 @@ impl DaemonRuntime {
                     &started_intent_ids,
                     &mut admission_report,
                 )?;
-                if admission_report.remote_change_expected {
-                    self.remote_poller.request_immediate_poll();
-                }
-                report.completed_intents += admission_report.completed;
-                report.requeued_intents += admission_report.retried;
-                report.failed_intents += admission_report.failed;
-                report.mirror_deletes += admission_report.mirror_deletes;
-                self.mirror_delete_count += admission_report.mirror_deletes as u64;
-                report.conflicts += admission_report.conflict_paths.len();
-                self.conflict_count += admission_report.conflict_paths.len() as u64;
-                report
-                    .conflict_paths
-                    .extend(admission_report.conflict_paths.iter().cloned());
-                report.moves += admission_report.moves;
-                report
-                    .cloud_deletes
-                    .extend(admission_report.cloud_deletes.iter().cloned());
-                if let Some(timeline) = &self.timeline {
-                    for (wanted, existing) in &admission_report.name_collisions {
-                        timeline.push(
-                            constants::timeline::KIND_COLLISION,
-                            self.profile_id.clone(),
-                            name_collision_message(wanted, existing),
-                            now,
-                        );
-                    }
-                }
-                if admission_report.cloud_root_unavailable > 0 {
-                    self.mark_cloud_root_unavailable(
-                        "a provider transfer reported the root missing",
-                        now,
-                    );
-                }
-                if admission_report.local_root_suspect || admission_report.cloud_root_suspect {
-                    self.last_root_check_inst = None;
-                }
-                if admission_report.cloud_root_suspect {
-                    self.last_cloud_root_attempt_inst = None;
-                }
-                if let Some(message) = &admission_report.cloud_storage_full {
-                    self.mark_cloud_full(message, now);
-                }
-                self.reconcile_unsyncable_names(&admission_report.unsyncable_names, false, now)?;
-                if let Some(message) = &admission_report.authentication_required {
-                    self.mark_sign_in_required(message, now);
-                }
+                self.take_executor_report(admission_report, &mut report, now)?;
             }
         }
 
@@ -1690,6 +1605,57 @@ impl DaemonRuntime {
         }
 
         Ok(report)
+    }
+
+    /// Adds what a pass of the staged executor did to the report of the
+    /// tick and to the counts of the runtime, and acts on what it found.
+    /// The pass of the tick and the pass that starts the intents leased
+    /// in the tick both land transfers, so both go through here.
+    fn take_executor_report(
+        &mut self,
+        executor_report: crate::executor::StagedExecutorReport,
+        report: &mut RuntimeTickReport,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        if executor_report.completed > 0 {
+            // This device is syncing: another device may answer soon.
+            self.remote_poller.note_activity(self.clock.now());
+        }
+        if executor_report.remote_change_expected {
+            // An intent waits for the feed to say where a cloud object
+            // went.
+            self.remote_poller.request_immediate_poll();
+        }
+        report.completed_intents += executor_report.completed;
+        report.requeued_intents += executor_report.retried;
+        report.failed_intents += executor_report.failed;
+        report.mirror_deletes += executor_report.mirror_deletes;
+        self.mirror_delete_count += executor_report.mirror_deletes as u64;
+        report.mirror_reverts += executor_report.mirror_reverts;
+        self.mirror_revert_count += executor_report.mirror_reverts as u64;
+        report.conflicts += executor_report.conflict_paths.len();
+        self.conflict_count += executor_report.conflict_paths.len() as u64;
+        report.conflict_paths.extend(executor_report.conflict_paths);
+        report.moves += executor_report.moves;
+        report.cloud_deletes.extend(executor_report.cloud_deletes);
+        if executor_report.cloud_root_unavailable > 0 {
+            self.mark_cloud_root_unavailable("a provider transfer reported the root missing", now);
+        }
+        if executor_report.local_root_suspect || executor_report.cloud_root_suspect {
+            self.last_root_check_inst = None;
+        }
+        if executor_report.cloud_root_suspect {
+            // The cloud side is checked at once too, not at its cadence.
+            self.last_cloud_root_attempt_inst = None;
+        }
+        if let Some(message) = &executor_report.cloud_storage_full {
+            self.mark_cloud_full(message, now);
+        }
+        self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
+        if let Some(message) = &executor_report.authentication_required {
+            self.mark_sign_in_required(message, now);
+        }
+        Ok(())
     }
 
     /// Whether a reconcile walk has to wait for the changes feed: the
@@ -5201,19 +5167,19 @@ impl DaemonRuntime {
         count
     }
 
-    fn stabilize_events(&mut self, now: SystemTime) -> (usize, usize, usize) {
+    fn stabilize_events(&mut self, now: SystemTime) -> (usize, usize) {
         self.stabilize_events_with(now, false)
     }
 
     /// With `force`, every pending event stabilizes now regardless of
     /// its quiet window (shutdown flush).
-    fn stabilize_events_with(&mut self, now: SystemTime, force: bool) -> (usize, usize, usize) {
+    fn stabilize_events_with(&mut self, now: SystemTime, force: bool) -> (usize, usize) {
         let Some(recorder) = self.recorder.clone() else {
-            return (0, 0, 0);
+            return (0, 0);
         };
 
         let Some(watch_root) = self.sync_scope.local_root.clone() else {
-            return (0, 0, 0);
+            return (0, 0);
         };
         let watch_root = watch_root.as_path();
 
@@ -5227,7 +5193,7 @@ impl DaemonRuntime {
             .as_ref()
             .is_some_and(|filter| filter.rebuild_pending())
         {
-            return (0, 0, 0);
+            return (0, 0);
         }
 
         let stabilized = if force {
@@ -5237,7 +5203,6 @@ impl DaemonRuntime {
         };
         let mut accepted = 0;
         let mut suppressed = 0;
-        let mut mirror_reverts = 0;
         for event in stabilized {
             // The watcher bridge let this event through under the rules
             // of its moment; the rules in force now decide.
@@ -5355,13 +5320,14 @@ impl DaemonRuntime {
                 // reverts edits, re-materializes deletions, and removes
                 // local-only files when no remote counterpart exists. A
                 // folder that appeared was expanded into its files above,
-                // so what reaches here is a file or a vanished path.
+                // so what reaches here is a file or a vanished path. The
+                // revert counts where the download lands, and only when
+                // it replaces other bytes.
                 self.scheduler.upsert_intent(
                     event.path.clone(),
                     PendingIntentKind::Download,
                     event.last_observed_at,
                 );
-                mirror_reverts += 1;
                 accepted += 1;
                 continue;
             }
@@ -5369,7 +5335,7 @@ impl DaemonRuntime {
                 .upsert_stabilized_event_as(event, intent_kind);
             accepted += 1;
         }
-        (accepted, suppressed, mirror_reverts)
+        (accepted, suppressed)
     }
 
     /// Reports the files under a directory that just appeared, as the
@@ -12106,6 +12072,28 @@ mod tests {
         );
     }
 
+    /// The pass of the tick and the pass that starts the intents leased
+    /// in the tick both land transfers, and both report through one
+    /// method: a revert counts in either.
+    #[test]
+    fn a_revert_that_a_pass_of_the_executor_landed_counts() {
+        let mut fixture = BidirectionalFixture::new();
+        let mut report = RuntimeTickReport::default();
+        fixture
+            .runtime
+            .take_executor_report(
+                crate::executor::StagedExecutorReport {
+                    mirror_reverts: 1,
+                    ..Default::default()
+                },
+                &mut report,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("take the report");
+        assert_eq!(report.mirror_reverts, 1);
+        assert_eq!(fixture.runtime.mirror_counters().0, 1);
+    }
+
     #[test]
     fn remote_delete_echo_is_suppressed_after_local_delete_propagates() {
         let mut fixture = BidirectionalFixture::new();
@@ -12262,6 +12250,54 @@ mod tests {
         let (reverts, deletes) = fixture.runtime.mirror_counters();
         assert!(reverts >= 1, "the revert must be observable");
         assert!(deletes >= 1, "the removal must be observable");
+    }
+
+    #[test]
+    fn pull_only_counts_a_revert_only_for_bytes_that_it_replaced() {
+        let mut fixture = BidirectionalFixture::new_with_mode(vapor_shared::SyncMode::PullOnly);
+        for name in ["touched.txt", "edited.txt"] {
+            std::fs::write(fixture.cloud_root.join(name), b"canonical").expect("seed remote");
+            std::fs::write(fixture.watch_root.join(name), b"canonical").expect("seed local");
+        }
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(16);
+        let reverts = |fixture: &BidirectionalFixture| fixture.runtime.mirror_counters().0;
+        assert_eq!(reverts(&fixture), 0, "the trees were the same");
+
+        // A touch: the same bytes with a new time. The mirror puts the
+        // file back, and nothing that it replaced differs.
+        let touched = fixture.watch_root.join("touched.txt");
+        let touched_at = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&touched)
+            .expect("open")
+            .set_modified(touched_at)
+            .expect("touch");
+        fixture.record_local_event(&touched, FsEventKind::Modified, fixture.now_ms);
+        fixture.converge(16);
+        let modified = std::fs::metadata(&touched)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        // A margin, so a filesystem that keeps a coarser time than the
+        // touch does not pass for a file that was put back.
+        assert!(
+            modified + Duration::from_secs(30) < touched_at,
+            "the mirror put the touched file back"
+        );
+        assert_eq!(std::fs::read(&touched).expect("touched"), b"canonical");
+        assert_eq!(reverts(&fixture), 0, "a touch replaces no other bytes");
+
+        // An edit: the mirror replaces other bytes, one revert.
+        let edited = fixture.watch_root.join("edited.txt");
+        std::fs::write(&edited, b"an edit").expect("edit");
+        fixture.record_local_event(&edited, FsEventKind::Modified, fixture.now_ms);
+        fixture.converge(16);
+        assert_eq!(std::fs::read(&edited).expect("edited"), b"canonical");
+        assert_eq!(reverts(&fixture), 1);
     }
 
     #[test]
@@ -17199,7 +17235,7 @@ mod tests {
         // The rebuild has not run. However long the events have been
         // quiet, none is released on the word of the old rules.
         let long_after = timestamp_ms(fixture.now_ms + 60_000);
-        let (released, _, _) = fixture.runtime.stabilize_events(long_after);
+        let (released, _) = fixture.runtime.stabilize_events(long_after);
         assert_eq!(released, 0);
 
         // The rules land, and they decide for the events that waited.

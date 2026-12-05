@@ -237,7 +237,14 @@ turned the trash off. The rules:
   A `push-only` upload counts one revert when it lands over what the
   cloud held and this device did not last sync: an object that another
   writer changed or removed, or other bytes with no index row. An
-  upload that sends nothing counts none.
+  upload that sends nothing counts none. A `pull-only` download counts
+  one revert when it lands over other bytes than the payload and than
+  the last sync, or over a file that this device removed. A file that
+  holds the bytes of the last sync or of the payload counts none, at
+  any time: a first sync onto the same files and a touch count
+  nothing. The download worker reads the hash of a touched file of the
+  same size as one of those two, up to one hash step (8 MiB); a larger
+  touched file counts, because nobody compared its bytes.
 
 ## Config surface
 

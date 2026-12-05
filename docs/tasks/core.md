@@ -845,7 +845,11 @@ runners. What remains before Linux ships a surface:
       volume boundary of a sync root compares `st_dev`
       (`core/daemon/src/volumes.rs`). A bind mount of a folder of the
       same filesystem has the device of its parent, so it syncs, and
-      its absence after an unmount reads as deletions. A btrfs
+      its absence after an unmount reads as deletions: in `two-way`
+      and `push-only` the cloud files that it held go to the trash of
+      the provider, though the user removed none of them. The status
+      and `vapor ignored` do not name it, and `data-flow.md` names the
+      limit. Not checked on Linux. A btrfs
       subvolume inside the root has a device of its own and is left
       out, though it is no disk that can go away. The mount id of
       `statx` (`STATX_MNT_ID`) tells a mount from a subvolume. The

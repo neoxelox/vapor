@@ -66,10 +66,10 @@ pub struct WalkStats {
     pub intents_enqueued: usize,
     /// Strict-mirror removals scheduled by this walk.
     pub mirror_deletes: usize,
-    /// Strict-mirror overwrites scheduled by this walk: the downloads
-    /// of `pull-only`, and the cloud entries that `push-only` moves back
-    /// to their name on this device. An upload of `push-only` counts
-    /// where it lands, in the executor.
+    /// Strict-mirror overwrites scheduled by this walk: the cloud
+    /// entries that `push-only` moves back to their name on this
+    /// device. A transfer of a mirror counts where it lands, in the
+    /// executor.
     pub mirror_reverts: usize,
     /// Entries on this device that an ignore rule kept out of the walk:
     /// a file, or a folder with everything under it, counted one time.
@@ -1438,8 +1438,9 @@ impl ReconcileWalker {
                                     batch.push((local_path, PendingIntentKind::Upload, now));
                                 }
                                 SyncMode::PullOnly => {
+                                    // The revert counts where the download
+                                    // lands, when it replaces other bytes.
                                     batch.push((local_path, PendingIntentKind::Download, now));
-                                    self.stats.mirror_reverts += 1;
                                 }
                                 SyncMode::PushOnly => {
                                     batch.push((local_path, PendingIntentKind::Upload, now));
@@ -2468,7 +2469,8 @@ mod tests {
             ]
         );
         assert_eq!(stats.mirror_deletes, 2);
-        assert_eq!(stats.mirror_reverts, 1);
+        // The download counts its revert when it lands.
+        assert_eq!(stats.mirror_reverts, 0);
     }
 
     #[test]
@@ -4431,16 +4433,16 @@ mod tests {
         );
 
         // The mirror modes compare the pair too, each in its direction.
-        // An upload counts its revert when it lands.
-        for (mode, kind, reverts) in [
-            (SyncMode::PushOnly, PendingIntentKind::Upload, 0),
-            (SyncMode::PullOnly, PendingIntentKind::Download, 1),
+        // A transfer counts its revert when it lands.
+        for (mode, kind) in [
+            (SyncMode::PushOnly, PendingIntentKind::Upload),
+            (SyncMode::PullOnly, PendingIntentKind::Download),
         ] {
             let mut fixture = Fixture::new();
             let path = seed_a_row_with_no_local_time(&mut fixture, ts(0));
             let stats = fixture.run_walk(mode);
             assert_eq!(fixture.queued_kinds(), vec![(path, kind)], "{mode:?}");
-            assert_eq!(stats.mirror_reverts, reverts, "{mode:?}");
+            assert_eq!(stats.mirror_reverts, 0, "{mode:?}");
         }
     }
 

@@ -284,7 +284,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
 - `core.md` PL-10: a check of the Secret Service store against a real
   locked keyring.
 - `core.md` PL-11: a mount that the device number does not show (a
-  bind mount), and a btrfs subvolume that it takes for one.
+  bind mount, whose unmount puts cloud files in the trash), and a
+  btrfs subvolume that it takes for one.
 - `core.md` PL-12: one message when the host has no inotify watch
   left, in place of a warning at each poll.
 - `core.md` PL-13: the watches of a tree that arrives with a folder
