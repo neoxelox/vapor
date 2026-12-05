@@ -1084,7 +1084,11 @@ say which reading is right. The rules:
   question is the user's notice. A rename fixes it, after which the
   next whole-scope walk finds the name gone and withdraws the
   question (a walk decides that when it has seen the whole scope, not
-  after each slice of it); `skip` stops the asking for that name. A
+  after each slice of it). A question under a folder that the walk did
+  not compare stays: a folder that it set aside or could not read, a
+  folder whose rename to the cloud's spelling waits for work under the
+  name, and a folder that is still owed a move. `skip` stops the asking
+  for that name. A
   name of that kind in the cloud folder of the filesystem provider is
   left where it is, with one warning in the log. Watcher events for
   such a path are dropped at the callback bridge, since the durable

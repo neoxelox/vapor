@@ -196,6 +196,10 @@ pub struct ReconcileWalker {
     /// new ones hide would upload. A reload was asked for, and the
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
+    /// Entries that this walk met and did not compare: a rename to the
+    /// cloud's spelling that waits for work under the name, and a move
+    /// that is still owed. Nothing under them was looked at.
+    entries_left_out: Vec<PathBuf>,
     /// Folders this walk left out because of a disk: they are on
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
@@ -249,6 +253,7 @@ impl ReconcileWalker {
             stop: None,
             compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
+            entries_left_out: Vec::new(),
             other_volume_dirs: Vec::new(),
             volumes: crate::volumes::VolumeBoundary::new(scope_root),
             pending_dirs: VecDeque::from([subtree_root.to_path_buf()]),
@@ -404,6 +409,10 @@ impl ReconcileWalker {
 
     pub fn take_dirs_waiting_for_rules(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.dirs_waiting_for_rules)
+    }
+
+    pub fn take_entries_left_out(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.entries_left_out)
     }
 
     /// A local file is set aside under a temp name for the moment a
@@ -621,6 +630,7 @@ impl ReconcileWalker {
                 ));
                 pairs.remove(local_name);
                 pairs.remove(remote_name);
+                self.entries_left_out.extend([local_path, cloud_spelled]);
                 continue;
             }
             if let Err(error) = fs::rename(&local_path, &cloud_spelled) {
@@ -683,6 +693,7 @@ impl ReconcileWalker {
                     here = true;
                     pairs.remove(name);
                     listed.insert(name.to_string());
+                    self.entries_left_out.push(path.clone());
                 }
             }
             if here {
@@ -3833,7 +3844,7 @@ mod tests {
             )
             .expect("carry");
 
-        walk_listing(
+        let mut walker = walk_listing(
             &mut fixture,
             vec![remote_entry_with_id(
                 "Pictures",
@@ -3842,6 +3853,15 @@ mod tests {
                 "id-photos",
             )],
             SyncMode::TwoWay,
+        );
+        assert_eq!(
+            walker.take_entries_left_out(),
+            vec![
+                root.join("Pics"),
+                root.join("Pictures"),
+                root.join("Photos")
+            ],
+            "nothing under the three names is looked at"
         );
 
         // Compared now, `Pics` would upload as a new folder, `Pictures`
@@ -4727,7 +4747,13 @@ mod tests {
         // of the folder is compared, and one walk of the folder above
         // is in the queue for a later time.
         for _ in 0..2 {
-            fixture.run_walk(SyncMode::TwoWay);
+            let mut walker = whole_scope_walker(&fixture);
+            walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+            assert_eq!(
+                walker.take_entries_left_out(),
+                vec![local.join("docs"), local.join("Docs")],
+                "nothing in the folder is looked at"
+            );
             assert_eq!(stored_names(&local), vec!["docs"], "the rename waits");
             assert!(has_row(&fixture, "docs/kept.txt") && !has_row(&fixture, "Docs/kept.txt"));
             let queued: Vec<_> = fixture
