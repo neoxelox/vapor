@@ -353,7 +353,10 @@ file, so it holds the profile instead of failing work
   the cloud refuses once it can be reached puts the hold back. A
   sign-in that is given while the profile waits for a cloud folder
   that is missing or replaced ends the ask, and the reason is the wait
-  for the folder again. A pause stays a pause. In the macOS app the menu bar mark turns orange, and
+  for the folder again. While the user pauses, the status can still
+  show a hold of a sync folder, a one-way hold, or a cloud folder
+  not reached yet, and after it the ask for a sign-in; sync stays
+  paused (`docs/tasks/core.md`). In the macOS app the menu bar mark turns orange, and
   the Dashboard and the menu show the notice with a Sign In button,
   which runs `vapor auth login --profile <id> --browser` from
   the bundled CLI.
