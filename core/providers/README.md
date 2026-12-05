@@ -31,6 +31,14 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   the ids and hands them back at a start (`restore_remote_ids`), so
   the feed names the old path of an object after a restart too.
   Operations: `docs/operations/provider-auth-operations.md`.
+- Both remove only the object that a deletion compared. `delete`
+  takes the object as the engine last read it, takes the object out of
+  its name into the trash, compares what it took, and puts back an
+  object that another device wrote in the meantime
+  (`DeleteOutcome::NotAsSeen`). Google Drive never puts a folder back:
+  it lists the folder before the request, and moves an entry that came
+  in after that listing into a new folder of the same name, out of the
+  trash with the same request.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.

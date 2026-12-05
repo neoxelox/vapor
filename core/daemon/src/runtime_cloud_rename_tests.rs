@@ -334,12 +334,19 @@ impl Provider for IdProvider {
             path,
         }))
     }
-    fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError> {
-        self.inner.delete(path, op_id)?;
-        let mut book = self.cloud.book();
-        book.forget(path.as_str());
-        book.deletes += 1;
-        Ok(())
+    fn delete(
+        &self,
+        path: &RemotePath,
+        op_id: &str,
+        seen: Option<&vapor_providers::RemoteEntry>,
+    ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+        let outcome = self.inner.delete(path, op_id, seen)?;
+        if outcome == vapor_providers::DeleteOutcome::Removed {
+            let mut book = self.cloud.book();
+            book.forget(path.as_str());
+            book.deletes += 1;
+        }
+        Ok(outcome)
     }
     fn move_object(
         &self,

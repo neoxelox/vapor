@@ -25,10 +25,10 @@ use std::time::SystemTime;
 use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
 use vapor_providers::filesystem::hash_hex_of_bytes;
 use vapor_providers::{
-    ChangesPoll, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder, PlannedHash, Provider,
-    ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemoteIdentity,
-    RemoteListing, RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep,
-    UploadRequest,
+    ChangesPoll, DeleteOutcome, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder,
+    PlannedHash, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
+    RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, TransferOutcome,
+    TransferSession, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -231,7 +231,11 @@ fn contract_upload_stat_download_delete_round_trip() {
 
         // Delete converges; a second delete reports NotFound.
         provider
-            .delete(&RemotePath::new("docs/contract.txt").expect("path"), "op-d")
+            .delete(
+                &RemotePath::new("docs/contract.txt").expect("path"),
+                "op-d",
+                None,
+            )
             .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"));
         assert!(
             provider
@@ -244,9 +248,146 @@ fn contract_upload_stat_download_delete_round_trip() {
             .delete(
                 &RemotePath::new("docs/contract.txt").expect("path"),
                 "op-d2",
+                None,
             )
             .expect_err("second delete must report NotFound");
         assert_eq!(second.kind, ProviderErrorKind::NotFound, "{name}");
+    }
+}
+
+#[test]
+fn contract_delete_removes_only_the_object_that_was_seen() {
+    // The engine reads an object, decides, and deletes later. A
+    // provider compares what it removes with what the engine read, so
+    // a write of that time is never lost to the deletion.
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let object = RemotePath::new("docs/seen.txt").expect("path");
+        let stat = |what: &str| {
+            provider
+                .stat(&object)
+                .unwrap_or_else(|error| panic!("{name}: stat {what}: {error}"))
+        };
+
+        upload(
+            provider,
+            scratch.path(),
+            "docs/seen.txt",
+            b"seen",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        let seen = stat("before the write").expect("the object");
+        // Another writer replaces the content after the look.
+        upload(
+            provider,
+            scratch.path(),
+            "docs/seen.txt",
+            b"written after the look",
+            RemotePrecondition::None,
+        )
+        .unwrap_or_else(|error| panic!("{name}: second upload failed: {error}"));
+
+        assert_eq!(
+            provider
+                .delete(&object, "op-delete", Some(&seen))
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+            DeleteOutcome::NotAsSeen,
+            "{name}: the object is not the one that was seen"
+        );
+        let kept = stat("after the refusal").expect("the object is at its path");
+        assert_eq!(
+            provider
+                .content_hash(&object)
+                .unwrap_or_else(|error| panic!("{name}: hash failed: {error}")),
+            hash_hex_of_bytes(b"written after the look"),
+            "{name}: the write of the other device is kept"
+        );
+
+        // With the look of this moment the deletion goes.
+        assert_eq!(
+            provider
+                .delete(&object, "op-delete", Some(&kept))
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+            DeleteOutcome::Removed,
+            "{name}"
+        );
+        assert!(stat("after the removal").is_none(), "{name}");
+
+        // A deletion with no look removes whatever the path holds: a
+        // mirror asks for that.
+        upload(
+            provider,
+            scratch.path(),
+            "docs/seen.txt",
+            b"again",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: third upload failed: {error}"));
+        assert_eq!(
+            provider
+                .delete(&object, "op-delete", None)
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+            DeleteOutcome::Removed,
+            "{name}"
+        );
+        assert!(stat("after the last removal").is_none(), "{name}");
+    }
+}
+
+#[test]
+fn contract_delete_keeps_a_folder_that_holds_an_entry() {
+    // The engine removes a folder that it saw empty. An entry that
+    // came in after that look must not go with the folder.
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let folder = RemotePath::new("folder").expect("path");
+        let file = RemotePath::new("folder/kept.txt").expect("path");
+        upload(
+            provider,
+            scratch.path(),
+            "folder/kept.txt",
+            b"kept",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        let Some(seen) = provider
+            .stat(&folder)
+            .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
+        else {
+            // A store with no folder objects has no folder to remove.
+            continue;
+        };
+
+        assert_eq!(
+            provider
+                .delete(&folder, "op-delete", Some(&seen))
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+            DeleteOutcome::NotAsSeen,
+            "{name}: a folder that holds an entry is not removed"
+        );
+        assert!(
+            provider
+                .stat(&file)
+                .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
+                .is_some(),
+            "{name}: the entry is where it was"
+        );
+
+        provider
+            .delete(&file, "op-delete", None)
+            .unwrap_or_else(|error| panic!("{name}: delete of the file failed: {error}"));
+        assert_eq!(
+            provider
+                .delete(&folder, "op-delete", Some(&seen))
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+            DeleteOutcome::Removed,
+            "{name}: the folder is empty now"
+        );
     }
 }
 
@@ -795,7 +936,7 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
         // new object, with an id that no object had before.
         if under_test.has_ids {
             provider
-                .delete(&path("ids/second.txt"), "op-delete")
+                .delete(&path("ids/second.txt"), "op-delete", None)
                 .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"));
             let mut freed = vec![("ids/second.txt", &second)];
             if moved {
@@ -1041,11 +1182,27 @@ impl Provider for MockObjectStoreProvider {
         }))
     }
 
-    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
-        if self.lock().remove(path.as_str()).is_none() {
+    fn delete(
+        &self,
+        path: &RemotePath,
+        _op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        // One lock for the comparison and the removal, so no write lands
+        // between the two.
+        let mut objects = self.lock();
+        let Some(content) = objects.get(path.as_str()) else {
             return Err(ProviderError::not_found(format!("no object at {path}")));
+        };
+        let as_seen = seen.is_none_or(|seen| {
+            seen.kind == RemoteEntryKind::File
+                && seen.content_hash.as_deref() == Some(hash_hex_of_bytes(content).as_str())
+        });
+        if !as_seen {
+            return Ok(DeleteOutcome::NotAsSeen);
         }
-        Ok(())
+        objects.remove(path.as_str());
+        Ok(DeleteOutcome::Removed)
     }
 
     fn poll_changes(
@@ -1292,19 +1449,30 @@ impl Provider for MockIdStoreProvider {
 
     /// Removes a file, or a folder that holds nothing, as the
     /// filesystem provider does.
-    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        path: &RemotePath,
+        _op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        // One lock for the comparison and the removal, so no write lands
+        // between the two.
         let mut store = self.lock();
-        if !store.objects.contains_key(path.as_str()) {
+        let Some(now) = store.entry(path) else {
             return Err(ProviderError::not_found(format!("no object at {path}")));
+        };
+        let as_seen = seen.is_none_or(|seen| {
+            seen.kind == now.kind && seen.id == now.id && seen.content_hash == now.content_hash
+        });
+        if !as_seen {
+            return Ok(DeleteOutcome::NotAsSeen);
         }
         let under = format!("{}/", path.as_str());
         if store.objects.keys().any(|key| key.starts_with(&under)) {
-            return Err(ProviderError::permanent(format!(
-                "folder {path} is not empty"
-            )));
+            return Ok(DeleteOutcome::NotAsSeen);
         }
         store.objects.remove(path.as_str());
-        Ok(())
+        Ok(DeleteOutcome::Removed)
     }
 
     fn move_object(
@@ -1544,7 +1712,7 @@ fn contract_a_disk_mounted_inside_the_cloud_folder_is_left_out_and_not_gone() {
     let stat = provider.stat(&hidden).expect_err("stat is refused");
     assert_eq!(stat.kind, ProviderErrorKind::Transient, "{stat}");
     let delete = provider
-        .delete(&hidden, "op-delete")
+        .delete(&hidden, "op-delete", None)
         .expect_err("delete is refused");
     assert_eq!(delete.kind, ProviderErrorKind::Transient, "{delete}");
     let written = upload(

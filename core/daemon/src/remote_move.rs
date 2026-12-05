@@ -219,6 +219,19 @@ impl DeviceRenames<'_> {
                 return Ok(Err("work is queued under the old path".to_string()));
             }
         }
+        // The rename goes by path, and the poll that asks for it can
+        // be seconds old. In a root that is another folder now (a disk
+        // that left, and another one mounted at its path), the old path
+        // names an entry of that folder.
+        if !crate::root_identity::local_root_is_adopted(self.state_db, self.local_root) {
+            return Ok(Err(crate::root_identity::LOCAL_ROOT_NOT_ADOPTED.to_string()));
+        }
+        // Links are no part of the sync. With a link above the old
+        // path, the path names an entry of another folder, and the
+        // rename would take it from there.
+        if let Err(reason) = crate::executor::verify_within_local_root(self.local_root, here) {
+            return Ok(Err(reason));
+        }
         if let Some(folder) = to.parent() {
             if let Err(reason) = crate::executor::verify_within_local_root(self.local_root, to) {
                 return Ok(Err(reason));
@@ -276,9 +289,13 @@ impl DeviceRenames<'_> {
             return Ok(());
         }
         if !is_folder {
-            return self.state_db.rekey_sync_index(from, to);
+            self.state_db.rekey_sync_index(from, to)?;
+            return self.state_db.touch_sync_index_tree(to, self.now);
         }
         self.state_db.rekey_sync_index_under(from, to)?;
+        // The rows are new at their path: a removal of a folder above
+        // it that asked the cloud before the move asks again.
+        self.state_db.touch_sync_index_tree(to, self.now)?;
         if let (Some(remote_from), Some(remote_to)) = (
             RemotePath::from_local(self.local_root, from),
             RemotePath::from_local(self.local_root, to),
@@ -950,6 +967,75 @@ mod tests {
         assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
         assert!(fixture.state_db.name_carries().expect("read").is_empty());
         assert!(on_the_disk.is_file() && fixture.renamed.is_empty());
+    }
+
+    #[test]
+    fn a_root_that_is_another_folder_takes_part_in_no_rename() {
+        let mut fixture = Fixture::new();
+        let synced = fixture.synced("Photos/a.jpg", b"aaa");
+        let root = fixture.root.clone();
+        crate::root_identity::check_local_root(&mut fixture.state_db, &root, "testdev", now())
+            .expect("adopt");
+        // The disk of the root leaves, and another disk comes at its
+        // path with an older copy of the folder: the same file with the
+        // same time, and no marker of the root.
+        let parked = root.with_file_name("local-that-went-away");
+        fs::rename(&root, &parked).expect("the root leaves");
+        let copy = root.join("Photos/a.jpg");
+        fs::create_dir_all(copy.parent().expect("parent")).expect("another folder at its path");
+        fs::copy(parked.join("Photos/a.jpg"), &copy).expect("copy");
+        let modified = fs::metadata(parked.join("Photos/a.jpg"))
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        fs::File::options()
+            .write(true)
+            .open(&copy)
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time of the copy");
+        assert_eq!(copy, synced, "the copy is at the path of the index row");
+
+        // The cloud gives the folder another name.
+        let outcome = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&root.join("Photos"), &root.join("Pictures"), true)
+            .expect("settle");
+
+        assert_eq!(
+            outcome,
+            CloudMove::FileByFile(crate::root_identity::LOCAL_ROOT_NOT_ADOPTED.to_string())
+        );
+        assert!(
+            copy.is_file() && !root.join("Pictures").exists(),
+            "a folder of another disk got another name"
+        );
+        assert!(fixture.renamed.is_empty());
+        assert!(fixture.has_row("Photos/a.jpg") && !fixture.has_row("Pictures/a.jpg"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_path_behind_a_link_takes_part_in_no_rename() {
+        let mut fixture = Fixture::new();
+        fixture.synced("Albums/Photos/a.jpg", b"aaa");
+        let root = fixture.root.clone();
+        // The user moved the folder above out of the root, and left a
+        // link to it.
+        let outside = root.with_file_name("outside");
+        fs::rename(root.join("Albums"), &outside).expect("out of the root");
+        std::os::unix::fs::symlink(&outside, root.join("Albums")).expect("a link in its place");
+
+        // The cloud moves the folder to a place with no link on the way.
+        let outcome = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&root.join("Albums/Photos"), &root.join("Pictures"), true)
+            .expect("settle");
+
+        assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        assert!(
+            outside.join("Photos/a.jpg").is_file() && !root.join("Pictures").exists(),
+            "a folder outside the sync root was moved into it"
+        );
+        assert!(fixture.renamed.is_empty());
     }
 
     #[test]

@@ -1800,7 +1800,7 @@ fn delete_moves_the_file_to_trash() {
     transport.push_response(200, r#"{"id":"victim","trashed":true}"#);
 
     provider
-        .delete(&RemotePath::new("gone.txt").expect("path"), "op-del")
+        .delete(&RemotePath::new("gone.txt").expect("path"), "op-del", None)
         .expect("delete");
 
     let requests = transport.recorded_requests();
@@ -1808,6 +1808,416 @@ fn delete_moves_the_file_to_trash() {
     assert_eq!(trash.method, "PATCH");
     let body: serde_json::Value = serde_json::from_slice(&trash.body).expect("json");
     assert_eq!(body["trashed"], true, "delete must trash, not purge");
+}
+
+/// The entry that a caller holds after a look at the file `id` under
+/// the name `gone.txt`, with the checksum `md5`.
+fn seen_file(id: &str, md5: &str) -> RemoteEntry {
+    RemoteEntry {
+        path: RemotePath::new("gone.txt").expect("path"),
+        kind: RemoteEntryKind::File,
+        size_bytes: 3,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: Some(md5.to_string()),
+        op_id: None,
+        id: Some(id.to_string()),
+    }
+}
+
+fn file_object(id: &str, md5: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"gone.txt","mimeType":"text/plain","size":"3","md5Checksum":"{md5}","parents":["root-folder"]}}"#
+    )
+}
+
+/// What the `PATCH` requests that leave an object in its folder set
+/// for `trashed`, in order.
+fn trash_requests(transport: &ScriptedHttpTransport) -> Vec<bool> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && !request.url.contains("addParents"))
+        .filter_map(sets_for_the_trash)
+        .collect()
+}
+
+/// What each request that gives an object another folder sets for
+/// `trashed`, in order.
+fn what_the_moves_set_for_the_trash(transport: &ScriptedHttpTransport) -> Vec<Option<bool>> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.url.contains("addParents"))
+        .map(sets_for_the_trash)
+        .collect()
+}
+
+fn sets_for_the_trash(request: &HttpRequest) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(&request.body)
+        .ok()?
+        .get("trashed")?
+        .as_bool()
+}
+
+#[test]
+fn a_delete_removes_the_file_that_the_caller_saw() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "aaa"));
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+}
+
+#[test]
+fn a_delete_takes_back_a_file_that_changed_before_the_request_landed() {
+    // The lookup still shows the bytes that the caller saw. Another
+    // device writes the file before the trash request lands: the
+    // answer of the request is the object as it went.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "bbb"));
+    transport.push_response(200, r#"{"id":"victim","trashed":false}"#);
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::NotAsSeen);
+    assert_eq!(
+        trash_requests(&transport),
+        vec![true, false],
+        "the file went to the trash and came back"
+    );
+}
+
+#[test]
+fn a_delete_sends_nothing_for_an_object_that_the_lookup_shows_changed() {
+    for now in [file_object("another", "aaa"), file_object("victim", "bbb")] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        transport.push_response(200, format!(r#"{{"files":[{now}]}}"#));
+
+        let outcome = provider
+            .delete(
+                &RemotePath::new("gone.txt").expect("path"),
+                "op-del",
+                Some(&seen_file("victim", "aaa")),
+            )
+            .expect("delete");
+
+        assert_eq!(outcome, DeleteOutcome::NotAsSeen, "{now}");
+        assert_eq!(trash_requests(&transport), Vec::<bool>::new(), "{now}");
+    }
+}
+
+#[test]
+fn a_file_that_is_gone_for_good_on_its_way_back_is_no_failure() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "bbb"));
+    transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::NotAsSeen);
+}
+
+const FOLDER_OBJECT: &str = r#"{"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+
+const REMOVED_BEFORE: &str =
+    r#"{"id":"f1","name":"old.txt","mimeType":"text/plain","explicitlyTrashed":true}"#;
+const CAME_IN: &str =
+    r#"{"id":"f2","name":"new.txt","mimeType":"text/plain","explicitlyTrashed":false}"#;
+const NO_ENTRY: &str = r#"{"files":[]}"#;
+
+fn entries(entries: &[&str]) -> String {
+    format!(r#"{{"files":[{}]}}"#, entries.join(","))
+}
+
+/// Deletes the folder `Reports` (`d1`), which the caller saw empty.
+/// `answers` are the responses after the lookup of the folder.
+fn delete_the_folder_seen_empty(
+    answers: &[(u16, String)],
+) -> (
+    Result<DeleteOutcome, ProviderError>,
+    Arc<ScriptedHttpTransport>,
+) {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    for (status, body) in answers {
+        transport.push_response(*status, body.clone());
+    }
+    let look = RemoteEntry {
+        path: RemotePath::new("Reports").expect("path"),
+        kind: RemoteEntryKind::Directory,
+        size_bytes: 0,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: None,
+        op_id: None,
+        id: Some("d1".to_string()),
+    };
+    let outcome = provider.delete(
+        &RemotePath::new("Reports").expect("path"),
+        "op-del",
+        Some(&look),
+    );
+    (outcome, transport)
+}
+
+/// The requests that list what the folder `d1` holds: whether each
+/// one asks only for the entries outside the trash.
+fn folder_listings(transport: &ScriptedHttpTransport) -> Vec<bool> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "GET" && request.url.contains("explicitlyTrashed"))
+        .map(|request| request.url.contains("trashed%20%3D%20false"))
+        .collect()
+}
+
+/// The requests that give an object another folder: the object, and
+/// the query of the request.
+fn moves(transport: &ScriptedHttpTransport) -> Vec<String> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.url.contains("addParents"))
+        .map(|request| {
+            request
+                .url
+                .rsplit("/files/")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_delete_sends_nothing_for_a_folder_that_holds_an_entry_now() {
+    // The caller saw the folder empty, and another device put a file
+    // in it since. The listing before the request shows the file.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[(200, entries(&[CAME_IN]))]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+    assert_eq!(
+        folder_listings(&transport),
+        vec![true],
+        "the listing leaves out what is in the trash"
+    );
+
+    // The file is on a later page of the listing.
+    let doc = r#"{"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document"}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, format!(r#"{{"nextPageToken":"p2","files":[{doc}]}}"#)),
+        (200, entries(&[CAME_IN])),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+}
+
+#[test]
+fn a_delete_removes_a_folder_whose_entries_went_before() {
+    // Drive puts a folder into the trash with everything in it. An
+    // entry that the engine removed before went by a request of its
+    // own, and no other entry is in the folder.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE])),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        folder_listings(&transport),
+        vec![true, false],
+        "the listing after the request reads the entries in the trash too"
+    );
+}
+
+#[test]
+fn an_entry_that_came_in_moves_out_of_the_folder_in_the_trash() {
+    // A file landed in the folder between the listing and the request,
+    // so it went into the trash with the folder. It moves into a new
+    // folder of the same name. The folder that went stays in the
+    // trash: its way back would bring `old.txt` back too.
+    let rescue = [
+        // No folder of the name is outside the trash.
+        (200, NO_ENTRY.to_string()),
+        (200, r#"{"id":"d2"}"#.to_string()),
+        (200, r#"{"id":"f2"}"#.to_string()),
+    ];
+    let one_page = [
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE, CAME_IN])),
+    ];
+    let two_pages = [
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (
+            200,
+            format!(r#"{{"nextPageToken":"p2","files":[{REMOVED_BEFORE}]}}"#),
+        ),
+        (200, entries(&[CAME_IN])),
+    ];
+    for listing in [&one_page[..], &two_pages[..]] {
+        let (outcome, transport) = delete_the_folder_seen_empty(&[listing, &rescue[..]].concat());
+        assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+        assert_eq!(
+            trash_requests(&transport),
+            vec![true],
+            "the folder that went stays in the trash"
+        );
+        let requests = transport.recorded_requests();
+        let made: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|request| request.method == "POST")
+            .filter_map(|request| serde_json::from_slice(&request.body).ok())
+            .collect();
+        assert_eq!(made.len(), 1, "one new folder");
+        assert_eq!(made[0]["name"], "Reports");
+        assert_eq!(made[0]["parents"][0], "root-folder");
+        assert_eq!(
+            moves(&transport),
+            vec!["f2?fields=id&addParents=d2&removeParents=d1"],
+            "only the entry that no deletion removed moves"
+        );
+        assert_eq!(
+            what_the_moves_set_for_the_trash(&transport),
+            vec![Some(false)],
+            "Drive can mark the entry as in the trash with the folder, so the request that \
+             moves it takes it out"
+        );
+    }
+}
+
+#[test]
+fn an_entry_that_came_in_moves_into_the_folder_that_has_the_name_now() {
+    // Another device made the folder again before this one looked.
+    let again = r#"{"id":"d9","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[CAME_IN])),
+        (200, entries(&[again])),
+        (200, r#"{"id":"f2"}"#.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        moves(&transport),
+        vec!["f2?fields=id&addParents=d9&removeParents=d1"]
+    );
+    assert_eq!(
+        what_the_moves_set_for_the_trash(&transport),
+        vec![Some(false)]
+    );
+}
+
+#[test]
+fn a_folder_comes_back_when_an_entry_cannot_move_out_of_it() {
+    // The new folder cannot be made. The entry that no deletion
+    // compared has no other way out of the trash than with the folder.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE, CAME_IN])),
+        (200, NO_ENTRY.to_string()),
+        (500, "{}".to_string()),
+        (200, r#"{"id":"d1","trashed":false}"#.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), vec![true, false]);
+}
+
+#[test]
+fn a_delete_with_no_look_asks_nothing_about_what_a_folder_holds() {
+    // A mirror removes whatever the path holds: one request, as for a
+    // file.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, FOLDER_OBJECT);
+    let before = transport.recorded_requests().len();
+
+    let outcome = provider
+        .delete(&RemotePath::new("Reports").expect("path"), "op-del", None)
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::Removed);
+    assert_eq!(transport.recorded_requests().len() - before, 2);
+}
+
+#[test]
+fn a_folder_goes_with_what_no_listing_shows_the_engine() {
+    // A Google Doc and a name with a slash are in no listing, so the
+    // engine cannot remove them first.
+    let unseen = r#"{"files":[
+            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false},
+            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","explicitlyTrashed":false}
+        ]}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, unseen.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, unseen.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(moves(&transport), Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_before_the_request_stays_where_it_is() {
+    let (outcome, transport) = delete_the_folder_seen_empty(&[(500, "{}".to_string())]);
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+}
+
+#[test]
+fn a_folder_stays_in_the_trash_when_what_went_with_it_cannot_be_read() {
+    // The listing of a moment before showed no entry. The way back of
+    // the folder would bring back every entry that a deletion removed
+    // from it, so the folder stays.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (500, "{}".to_string()),
+    ]);
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(trash_requests(&transport), vec![true]);
 }
 
 #[test]
