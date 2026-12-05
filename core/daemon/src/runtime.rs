@@ -616,6 +616,10 @@ pub struct DaemonRuntime {
     /// the disks last found them, each with nothing of the set under
     /// it. `None` until a whole-scope walk has finished.
     other_volume_folders: Option<std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>>,
+    /// The folders whose cloud listing failed and that a walk set
+    /// aside, so the log names each one time, and once more when it
+    /// can be listed again.
+    cloud_dirs_set_aside: std::collections::BTreeSet<PathBuf>,
     state_db: DurableStateDb,
     recorder: Option<Arc<BoundedFsEventRecorder>>,
     debounce: DebounceLoop,
@@ -644,6 +648,10 @@ pub struct DaemonRuntime {
     /// The names that cannot be synced which the whole-scope walk
     /// under way has met so far, over all of its slices.
     unsyncable_seen_by_walk: Vec<crate::unsyncable::UnsyncableName>,
+    /// The folders that the whole-scope walk under way did not compare
+    /// (it could not read or list them, or their rules were not in
+    /// force), over all of its slices.
+    dirs_not_compared_by_walk: Vec<PathBuf>,
     /// Why the local root cannot be read, while a walk found it so (a
     /// privacy permission the user refused, an I/O error). The run
     /// state carries it until a whole-scope walk reads the root again.
@@ -1308,32 +1316,66 @@ impl DaemonRuntime {
             // large tree converges across slices instead of restarting.
             match self.process_reconcile_walk(now) {
                 Err(walk_error) => {
-                    if let crate::reconcile_walk::WalkError::Provider(provider_error) = &walk_error
-                        && provider_error.kind
-                            == vapor_shared::ProviderErrorKind::CloudRootUnavailable
-                    {
-                        // Not a walk bug: the cloud root itself vanished.
-                        // Block admission and let the ensure-retry loop
-                        // recreate it instead of retrying the walk forever.
-                        self.mark_cloud_root_unavailable(&provider_error.message, now);
-                    } else if let crate::reconcile_walk::WalkError::Provider(provider_error) =
-                        &walk_error
-                        && provider_error.kind == vapor_shared::ProviderErrorKind::Authentication
-                    {
-                        self.mark_sign_in_required(&provider_error.message, now);
+                    use crate::reconcile_walk::WalkError;
+                    let listing_failed = match &walk_error {
+                        WalkError::Provider(provider_error)
+                            if provider_error.kind
+                                == vapor_shared::ProviderErrorKind::CloudRootUnavailable =>
+                        {
+                            // Not a walk bug: the cloud root itself
+                            // vanished. Block admission and let the
+                            // ensure-retry loop recreate it instead of
+                            // retrying the walk forever.
+                            self.mark_cloud_root_unavailable(&provider_error.message, now);
+                            None
+                        }
+                        WalkError::Provider(provider_error)
+                            if provider_error.kind
+                                == vapor_shared::ProviderErrorKind::Authentication =>
+                        {
+                            self.mark_sign_in_required(&provider_error.message, now);
+                            None
+                        }
+                        WalkError::Provider(provider_error)
+                        | WalkError::Stopped(provider_error) => Some(provider_error.clone()),
+                        WalkError::StateDb(_) => {
+                            logging::warning(
+                                "Reconcile comparison walk failed; yielding and retrying later",
+                                &[("error", format!("{walk_error:?}"))],
+                            );
+                            None
+                        }
+                    };
+                    // A walk that stopped for the provider keeps its
+                    // place; it goes on when its scan is due again.
+                    let stopped = matches!(walk_error, WalkError::Stopped(_));
+                    if stopped {
+                        if let Some(walker) = self.reconcile_walker.as_mut() {
+                            let unlisted = walker.take_unlisted_dirs();
+                            if walker.is_whole_scope() {
+                                self.dirs_not_compared_by_walk.extend(
+                                    unlisted.iter().map(|(directory, _)| directory.clone()),
+                                );
+                            }
+                            self.queue_walks_of_cloud_dirs_set_aside(unlisted, now)?;
+                        }
                     } else {
-                        logging::warning(
-                            "Reconcile comparison walk failed; yielding and retrying later",
-                            &[("error", format!("{walk_error:?}"))],
-                        );
+                        self.reconcile_walker = None;
                     }
-                    self.reconcile_walker = None;
-                    self.app.abort_reconcile(&mut self.scheduler, now);
-                    self.requeue_runtime_intent(
-                        reconcile_intent_id,
-                        now + blocked_intent_requeue_delay(),
-                        "reconcile comparison walk failed; will retry",
-                    )?;
+                    // Only the queue row says when the scan runs again.
+                    if let Some(root) = self.app.abort_reconcile(&mut self.scheduler, now) {
+                        self.scheduler.discard_pending(&root);
+                    }
+                    match listing_failed {
+                        Some(error) => {
+                            self.retry_the_scan_later(reconcile_intent_id, &error, stopped, now)?
+                        }
+                        None => self.requeue_runtime_intent(
+                            reconcile_intent_id,
+                            now + blocked_intent_requeue_delay(),
+                            "reconcile comparison walk failed; will retry",
+                        )?,
+                    }
                     self.running_reconcile_intent_id = None;
                     report.requeued_intents += 1;
                 }
@@ -1356,8 +1398,19 @@ impl DaemonRuntime {
                                 constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS,
                             );
                         let unreadable_dirs = walker.take_unreadable_dirs();
-                        self.walks_waiting_for_rules
-                            .extend(walker.take_dirs_waiting_for_rules());
+                        let unlisted_dirs = walker.take_unlisted_dirs();
+                        let waiting_for_rules = walker.take_dirs_waiting_for_rules();
+                        if whole_scope {
+                            self.dirs_not_compared_by_walk.extend(
+                                unreadable_dirs
+                                    .iter()
+                                    .map(|(directory, _)| directory)
+                                    .chain(unlisted_dirs.iter().map(|(directory, _)| directory))
+                                    .chain(&waiting_for_rules)
+                                    .cloned(),
+                            );
+                        }
+                        self.walks_waiting_for_rules.extend(waiting_for_rules);
                         for (folder, side) in walker.take_other_volume_dirs() {
                             report_other_volume_folder(
                                 &mut self.other_volume_dirs_reported,
@@ -1425,6 +1478,7 @@ impl DaemonRuntime {
                             self.local_echoes.record_rename(&old_path, &new_path, now);
                             report.moves += 1;
                         }
+                        self.queue_walks_of_cloud_dirs_set_aside(unlisted_dirs, now)?;
                         for path in mismatches {
                             self.open_type_mismatch_decision(&path, now)?;
                         }
@@ -1465,8 +1519,17 @@ impl DaemonRuntime {
                             self.running_reconcile_intent_id = None;
                             let seen = std::mem::take(&mut self.unsyncable_seen_by_walk);
                             self.settle_other_volume_folders(&completed_root);
+                            // The walk of a folder that was set aside
+                            // listed it: it ended with no error.
+                            if self.cloud_dirs_set_aside.remove(&completed_root) {
+                                logging::info(
+                                    "A cloud folder that was set aside can be listed again; it syncs",
+                                    &[("folder", completed_root.display().to_string())],
+                                );
+                            }
                             if self.sync_scope.local_root.as_ref() == Some(&completed_root) {
                                 self.reconcile_unsyncable_names(&seen, true, now)?;
+                                self.dirs_not_compared_by_walk.clear();
                                 self.last_whole_scope_scan_at = Some(now);
                                 self.ignored_paths = ignored;
                                 // A whole-scope walk that ended without
@@ -2358,6 +2421,7 @@ impl DaemonRuntime {
             other_volume_dirs_reported: std::collections::BTreeSet::new(),
             other_volume_seen_by_walk: std::collections::BTreeMap::new(),
             other_volume_folders: None,
+            cloud_dirs_set_aside: std::collections::BTreeSet::new(),
             sync_scope,
             state_db,
             recorder,
@@ -2375,6 +2439,7 @@ impl DaemonRuntime {
             last_stale_lease_sweep_inst: None,
             last_whole_scope_scan_at: None,
             unsyncable_seen_by_walk: Vec::new(),
+            dirs_not_compared_by_walk: Vec::new(),
             local_root_unreadable: None,
             local_root_unreadable_this_walk: false,
             local_marker_unreadable: None,
@@ -5592,10 +5657,15 @@ impl DaemonRuntime {
             if decision.kind != DECISION_KIND {
                 continue;
             }
-            let still_there = decision
-                .path
-                .as_ref()
-                .is_some_and(|path| found.iter().any(|name| &name.shown_path == path));
+            // A name under a folder that the walk did not compare was
+            // not looked for: it is not a name that is gone.
+            let still_there = decision.path.as_ref().is_some_and(|path| {
+                found.iter().any(|name| &name.shown_path == path)
+                    || self
+                        .dirs_not_compared_by_walk
+                        .iter()
+                        .any(|folder| path.starts_with(folder))
+            });
             if still_there {
                 continue;
             }
@@ -6734,6 +6804,7 @@ impl DaemonRuntime {
             // A new walk starts its own list of the names it meets.
             self.unsyncable_seen_by_walk.clear();
             self.other_volume_seen_by_walk.clear();
+            self.dirs_not_compared_by_walk.clear();
             let mut walker = crate::reconcile_walk::ReconcileWalker::new(
                 &scope_root,
                 &running_root,
@@ -6822,6 +6893,103 @@ impl DaemonRuntime {
         let scheduler = &mut self.scheduler;
         let completion = recorder.with_mut_state(|maps| app.complete_reconcile(maps, scheduler));
         Ok(completion.map(|completion| completion.root))
+    }
+
+    /// Queues a walk of each cloud folder that a walk set aside, at
+    /// the first delay of the retry module for its error: a few seconds
+    /// for a fault that can pass, the longest wait for one that will
+    /// not pass on its own. A folder that has a walk in the queue keeps
+    /// it, with its delay and its count of tries.
+    fn queue_walks_of_cloud_dirs_set_aside(
+        &mut self,
+        unlisted: Vec<(PathBuf, vapor_providers::ProviderError)>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        if unlisted.is_empty() {
+            return Ok(());
+        }
+        let mut walks = Vec::with_capacity(unlisted.len());
+        for (folder, error) in unlisted {
+            let retry_at = crate::retry::RetryPolicy::default()
+                .decide(0, 1, error.kind.retry_classification(), now)
+                .available_at
+                .unwrap_or_else(|| {
+                    now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS)
+                });
+            if self.cloud_dirs_set_aside.insert(folder.clone()) {
+                logging::warning(
+                    "Cannot list a cloud folder; the scan goes on without it and tries it again later",
+                    &[
+                        ("folder", folder.display().to_string()),
+                        ("error", error.message.clone()),
+                    ],
+                );
+            }
+            walks.push((folder, PendingIntentKind::ReconcileSubtree, retry_at));
+        }
+        self.state_db
+            .enqueue_intents_coalesced(&walks, crate::safeguards::IntentSource::ReconcileBacklog)?;
+        Ok(())
+    }
+
+    /// Puts back a scan whose walk ended at a listing that failed. The
+    /// delay comes from the retry module and grows with each failure;
+    /// the count is in the queue row, so a restart keeps it. A fault
+    /// that will not pass on its own waits the longest delay each time.
+    /// A walk that stopped for the provider keeps its place.
+    fn retry_the_scan_later(
+        &mut self,
+        intent_id: i64,
+        error: &vapor_providers::ProviderError,
+        stopped: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let Some(record) = self.state_db.intent_record(intent_id)? else {
+            return Ok(());
+        };
+        let class = error.kind.retry_classification();
+        let retries = matches!(
+            class,
+            vapor_shared::RetryFailureKind::Transient
+                | vapor_shared::RetryFailureKind::RateLimited { .. }
+        ) && record.attempt_count < constants::state::MAX_ATTEMPT_COUNT;
+        let retry_at = if retries {
+            self.app
+                .schedule_retry(&mut self.state_db, intent_id, class, &error.message, now)?
+                .intent
+                .available_at
+        } else {
+            let retry_at =
+                now + Duration::from_secs(constants::engine::RECONCILE_UNREADABLE_RETRY_SECONDS);
+            self.state_db
+                .defer_leased(intent_id, retry_at, &error.message)?;
+            retry_at
+        };
+        let wait_ms = retry_at
+            .duration_since(now)
+            .unwrap_or_default()
+            .as_millis()
+            .to_string();
+        if stopped {
+            logging::info(
+                "The scan stopped at a listing that failed for the provider; it goes on from there later",
+                &[
+                    ("root", record.path.display().to_string()),
+                    ("error", error.message.clone()),
+                    ("retry_in_ms", wait_ms),
+                ],
+            );
+        } else if self.cloud_dirs_set_aside.insert(record.path.clone()) {
+            logging::warning(
+                "Cannot list a cloud folder; the scan goes on without it and tries it again later",
+                &[
+                    ("folder", record.path.display().to_string()),
+                    ("error", error.message.clone()),
+                    ("retry_in_ms", wait_ms),
+                ],
+            );
+        }
+        Ok(())
     }
 
     fn requeue_runtime_intent(
@@ -15595,6 +15763,504 @@ mod tests {
             fixture.runtime.state_db().queue_depth().expect("depth"),
             0,
             "duplicate download must complete, not wedge leased"
+        );
+    }
+
+    /// A folder with every permission taken off, until the guard goes.
+    #[cfg(unix)]
+    struct LockedFolder(PathBuf);
+
+    #[cfg(unix)]
+    impl LockedFolder {
+        /// `None` when the tests run as a user that permissions do not
+        /// stop: the folder is then as it was.
+        fn lock(folder: &std::path::Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).expect("lock");
+            let locked = Self(folder.to_path_buf());
+            std::fs::read_dir(folder).is_err().then_some(locked)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LockedFolder {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// The walks of `folder` in the queue.
+    fn walks_of(
+        fixture: &BidirectionalFixture,
+        folder: &std::path::Path,
+    ) -> Vec<DurableIntentRecord> {
+        fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(256)
+            .expect("queue")
+            .into_iter()
+            .filter(|intent| {
+                intent.kind == PendingIntentKind::ReconcileSubtree && intent.path == folder
+            })
+            .collect()
+    }
+
+    /// A profile whose cloud folder holds `locked` with one file, synced,
+    /// and an empty folder `other`; then a file in each that only a
+    /// scan finds, and `locked` loses its permissions in the cloud.
+    /// `None` when permissions do not stop this user.
+    #[cfg(unix)]
+    fn a_profile_with_a_cloud_folder_that_cannot_be_listed() -> Option<(
+        BidirectionalFixture,
+        Arc<crate::runtime_control::RuntimeControl>,
+        LockedFolder,
+    )> {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        let cloud_locked = fixture.cloud_root.join("locked");
+        let cloud_other = fixture.cloud_root.join("other");
+        std::fs::create_dir_all(&cloud_locked).expect("cloud folder");
+        std::fs::create_dir_all(&cloud_other).expect("cloud folder");
+        std::fs::write(cloud_locked.join("kept.txt"), b"kept").expect("seed");
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .watch_root
+                .join("locked")
+                .join("kept.txt")
+                .is_file()),
+            "the first scan syncs the folder"
+        );
+        fixture.converge(32);
+        std::fs::write(cloud_locked.join("later.txt"), b"later").expect("seed");
+        std::fs::write(cloud_other.join("new.txt"), b"new").expect("seed");
+        let lock = LockedFolder::lock(&cloud_locked)?;
+        Some((fixture, control, lock))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_goes_on_past_a_cloud_folder_that_cannot_be_listed_and_tries_it_again_later() {
+        let Some((mut fixture, control, lock)) =
+            a_profile_with_a_cloud_folder_that_cannot_be_listed()
+        else {
+            return;
+        };
+        let locked = fixture.watch_root.join("locked");
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .watch_root
+                .join("other")
+                .join("new.txt")
+                .is_file()),
+            "the scan goes on with the other folder"
+        );
+        assert_eq!(
+            walks_of(&fixture, &locked).len(),
+            1,
+            "one walk of the folder waits"
+        );
+
+        // Each walk of the folder that fails waits longer than the one
+        // before it.
+        let mut waits = Vec::new();
+        while waits.len() < 5 {
+            let tries = walks_of(&fixture, &locked)[0].tries();
+            assert!(
+                fixture.tick_until(1_000, |fixture| walks_of(fixture, &locked)
+                    .first()
+                    .is_some_and(|walk| walk.tries() > tries)),
+                "the folder is tried again"
+            );
+            let walk = walks_of(&fixture, &locked).remove(0);
+            waits.push(
+                walk.available_at
+                    .duration_since(timestamp_ms(fixture.now_ms))
+                    .expect("a wait"),
+            );
+        }
+        assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "{waits:?}");
+        assert_eq!(
+            walks_of(&fixture, &locked).len(),
+            1,
+            "one walk for the folder"
+        );
+        let blocked = fixture
+            .runtime
+            .state_db()
+            .blocked_intents(8)
+            .expect("blocked");
+        assert!(
+            blocked.iter().any(|walk| walk.path == locked
+                && walk
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("Permission denied"))),
+            "status names the folder and the reason: {blocked:?}"
+        );
+        assert!(
+            locked.join("kept.txt").is_file(),
+            "nothing in the folder is touched"
+        );
+        assert!(
+            !locked.join("later.txt").exists(),
+            "nothing in the folder is compared"
+        );
+
+        // The listing works again: the next walk of the folder syncs it.
+        drop(lock);
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .watch_root
+                .join("locked")
+                .join("later.txt")
+                .is_file()),
+            "the folder syncs again"
+        );
+        assert!(fixture.tick_until(1_000, |fixture| walks_of(fixture, &locked).is_empty()));
+        assert!(fixture.runtime.cloud_dirs_set_aside.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_keeps_the_wait_of_a_cloud_folder_that_was_set_aside() {
+        let Some((mut fixture, control, _lock)) =
+            a_profile_with_a_cloud_folder_that_cannot_be_listed()
+        else {
+            return;
+        };
+        let locked = fixture.watch_root.join("locked");
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| walks_of(fixture, &locked)
+                .first()
+                .is_some_and(|walk| walk.tries() >= 2)),
+            "the walk of the folder failed twice"
+        );
+        let before = walks_of(&fixture, &locked).remove(0);
+        std::fs::write(fixture.cloud_root.join("other").join("after.txt"), b"after").expect("seed");
+
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .watch_root
+                .join("other")
+                .join("after.txt")
+                .is_file()),
+            "the scan of the start goes on past the folder"
+        );
+        let walks = walks_of(&fixture, &locked);
+        assert_eq!(walks.len(), 1, "the scan of the start adds no second walk");
+        assert!(
+            walks[0].tries() >= before.tries(),
+            "the count of tries is kept: {} after, {} before",
+            walks[0].tries(),
+            before.tries()
+        );
+        assert!(locked.join("kept.txt").is_file());
+        assert!(!locked.join("later.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_keeps_the_questions_about_names_in_a_folder_that_it_did_not_compare() {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        let folder = fixture.watch_root.join("odd");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let odd = folder.join("a\\b.txt");
+        std::fs::write(&odd, b"odd").expect("seed");
+        let asked = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .expect("decision")
+                .is_some()
+        };
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| asked(fixture)),
+            "the name is asked about"
+        );
+        fixture.converge(32);
+
+        let Some(_lock) = LockedFolder::lock(&folder) else {
+            return;
+        };
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.last_whole_scope_scan_at
+                != scanned_before),
+            "the scan ends"
+        );
+        assert!(
+            asked(&fixture),
+            "the scan did not look in the folder, so the name is not gone"
+        );
+    }
+
+    /// The filesystem provider, with the listing of each folder that a
+    /// test names failing with the error that it gives, a given number
+    /// of times; and a count of the listings of the root.
+    #[derive(Clone, Default)]
+    struct ListingFaults {
+        faults:
+            Arc<Mutex<std::collections::BTreeMap<String, (vapor_providers::ProviderError, usize)>>>,
+        root_listings: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ListingFaults {
+        fn fail(&self, folder: &str, error: vapor_providers::ProviderError, times: usize) {
+            self.faults
+                .lock()
+                .expect("faults")
+                .insert(folder.to_string(), (error, times));
+        }
+
+        fn root_listings(&self) -> usize {
+            self.root_listings.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct FaultyListings {
+        inner: vapor_providers::FilesystemProvider,
+        faults: ListingFaults,
+    }
+
+    impl Provider for FaultyListings {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn content_hash_algorithm(&self) -> vapor_providers::HashAlgorithm {
+            self.inner.content_hash_algorithm()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.ensure_cloud_root(dir)
+        }
+        fn root_identity(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.inner.root_identity(dir)
+        }
+        fn adopt_root(
+            &self,
+            dir: &str,
+            device_id: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.inner.adopt_root(dir, device_id)
+        }
+        fn enumerate(
+            &self,
+            directory: &vapor_providers::RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            if directory.is_root() {
+                self.faults
+                    .root_listings
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let mut faults = self.faults.faults.lock().expect("faults");
+            if let Some((error, times)) = faults.get_mut(directory.as_str())
+                && *times > 0
+            {
+                *times -= 1;
+                return Err(error.clone());
+            }
+            drop(faults);
+            self.inner.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            self.inner.stat(path)
+        }
+        fn content_hash(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<String, vapor_providers::ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.inner.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.inner.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &vapor_providers::RemotePath,
+            op_id: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.delete(path, op_id)
+        }
+        fn move_object(
+            &self,
+            from: &vapor_providers::RemotePath,
+            to: &vapor_providers::RemotePath,
+            op_id: &str,
+        ) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.move_object(from, to, op_id)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_stops_a_scan_that_goes_on_from_where_it_stopped() {
+        let faults = ListingFaults::default();
+        let in_the_provider = faults.clone();
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, move |inner| {
+                Box::new(FaultyListings {
+                    inner,
+                    faults: in_the_provider,
+                })
+            });
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(fixture.cloud_root.join(folder)).expect("cloud folder");
+        }
+        fixture.converge(32);
+        for folder in ["a", "b"] {
+            std::fs::write(fixture.cloud_root.join(folder).join("new.txt"), b"new").expect("seed");
+        }
+        faults.fail(
+            "b",
+            vapor_providers::ProviderError::rate_limited(
+                Some(Duration::from_secs(30)),
+                "Drive rate limit exceeded (429)",
+            ),
+            1,
+        );
+        let root_listings = faults.root_listings();
+        let root = fixture.watch_root.clone();
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(250, |fixture| walks_of(fixture, &root)
+                .first()
+                .is_some_and(|walk| walk.attempt_count > 0)),
+            "the scan stops at the limit"
+        );
+        let scan = walks_of(&fixture, &root).remove(0);
+        let now = timestamp_ms(fixture.now_ms);
+        assert!(
+            scan.available_at >= now + Duration::from_secs(30),
+            "the scan waits as long as the provider asked"
+        );
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .retry_slowdown_until()
+                .expect("slowdown")
+                .is_some_and(|until| until > now),
+            "the next listings go one at a time"
+        );
+
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .watch_root
+                .join("b")
+                .join("new.txt")
+                .is_file()),
+            "the scan goes on after the wait"
+        );
+        assert!(fixture.watch_root.join("a").join("new.txt").is_file());
+        assert_eq!(
+            faults.root_listings(),
+            root_listings + 1,
+            "the scan went on from the folder that stopped it, and did not start again"
+        );
+    }
+
+    #[test]
+    fn a_scan_that_stopped_keeps_the_questions_about_names_in_a_folder_that_it_set_aside() {
+        let faults = ListingFaults::default();
+        let in_the_provider = faults.clone();
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, move |inner| {
+                Box::new(FaultyListings {
+                    inner,
+                    faults: in_the_provider,
+                })
+            });
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        let folder = fixture.watch_root.join("odd");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let odd = folder.join("a\\b.txt");
+        std::fs::write(&odd, b"odd").expect("seed");
+        std::fs::create_dir_all(fixture.cloud_root.join("p")).expect("cloud folder");
+        let asked = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .open_decision(crate::unsyncable::DECISION_KIND, Some(&odd))
+                .expect("decision")
+                .is_some()
+        };
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| asked(fixture)),
+            "the name is asked about"
+        );
+        fixture.converge(32);
+
+        // The walk sets the first folder aside, then stops at the second
+        // one and goes on from there after the wait.
+        faults.fail(
+            "odd",
+            vapor_providers::ProviderError::permanent("Drive denied the operation (403)"),
+            usize::MAX,
+        );
+        faults.fail(
+            "p",
+            vapor_providers::ProviderError::rate_limited(
+                Some(Duration::from_secs(30)),
+                "Drive rate limit exceeded (429)",
+            ),
+            1,
+        );
+        let scanned_before = fixture.runtime.last_whole_scope_scan_at;
+        control.request_reconcile();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.last_whole_scope_scan_at
+                != scanned_before),
+            "the scan ends"
+        );
+        assert_eq!(
+            faults.faults.lock().expect("faults")["p"].1,
+            0,
+            "the scan stopped at the rate limit"
+        );
+        assert!(
+            asked(&fixture),
+            "the scan did not compare the folder, so the name is not gone"
         );
     }
 
