@@ -29,8 +29,8 @@ fail() {
 # The mode for a list of changed files, with no event in the way.
 mode_for() {
   local workflow="$1" os="$2" files="$3"
-  env -u GITHUB_EVENT_NAME -u GITHUB_REF VAPOR_SCOPE_FILES="$files" \
-    bash "$SCOPE" "$workflow" "$os" 2>/dev/null
+  env -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_STEP_SUMMARY VAPOR_SCOPE_FILES="$files" \
+    bash "$SCOPE" "$workflow" "$os" 2>/dev/null | grep '^mode='
 }
 
 expect() {
@@ -148,6 +148,18 @@ expect full test linux "D${tab}apps/macos/Sources/VaporCore/AccessibilityID.swif
 expect full test windows "D${tab}assets/locales/en.json"$'\n'"A${tab}assets/Locales/en.json"
 expect skip test linux "A${tab}apps/macos/Sources/VaporCore/NewView.swift"
 
+# A test of the Rust workspace reads every file under `.github/`, so
+# Markdown there is code. The driver of Tier VM is a Swift package:
+# everything in it is of the Mac app.
+expect_all ".github/PULL_REQUEST_TEMPLATE.md" \
+  full full full \
+  full full full \
+  full full full
+expect_all "tools/vm/driver/README.md" \
+  full docs skip \
+  full skip skip \
+  full skip skip
+
 # No changed file is no knowledge: everything runs.
 expect full build windows ""
 
@@ -157,10 +169,10 @@ expect full build macos-latest "apps/macos/Package.swift"
 expect skip test windows-latest "README.md"
 
 # Outside a pull request and a push to main, everything runs.
-got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME bash "$SCOPE" lint linux 2>/dev/null)"
-[[ "$got" == "mode=full" ]] || fail "no event: want mode=full, got $got"
-got="$(env -u VAPOR_SCOPE_FILES GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos 2>/dev/null)"
-[[ "$got" == "mode=full" ]] || fail "a run by hand: want mode=full, got $got"
+got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME -u GITHUB_STEP_SUMMARY bash "$SCOPE" lint linux 2>/dev/null)"
+[[ "$got" == $'mode=full\nrecord=' ]] || fail "no event: want mode=full and no record, got $got"
+got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos 2>/dev/null)"
+[[ "$got" == $'mode=full\nrecord=' ]] || fail "a run by hand: want mode=full and no record, got $got"
 
 if bash "$SCOPE" lint 2>/dev/null; then fail "one argument was accepted"; fi
 if bash "$SCOPE" deploy linux 2>/dev/null; then fail "an unknown workflow was accepted"; fi
@@ -197,10 +209,21 @@ new_repo() {
   echo "$repo"
 }
 
+# The whole output of the script in a fixture. Nothing reaches the
+# network or the summary of a CI job: the records are read by a `gh`
+# that is not there unless a case names the fake one.
+run_in() {
+  local repo="$1" workflow="$2" os="$3"
+  shift 3
+  (cd "$repo" && env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY -u GITHUB_REPOSITORY \
+    -u VAPOR_SCOPE_HEAD_REF -u GITHUB_EVENT_NAME -u GITHUB_REF -u GITHUB_RUN_ATTEMPT \
+    VAPOR_SCOPE_GH="$fixture/no-gh" "$@" bash scripts/scope.sh "$workflow" "$os" 2>/dev/null)
+}
+
 scope_in() {
   local repo="$1"
   shift
-  (cd "$repo" && env -u VAPOR_SCOPE_FILES "$@" bash scripts/scope.sh test linux 2>/dev/null)
+  run_in "$repo" test linux "$@" | grep '^mode='
 }
 
 # A pull request: the checkout is the merge of the head into the base.
@@ -268,5 +291,312 @@ got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_
 [[ "$got" == "mode=full" ]] || fail "a push with no commit before it: want mode=full, got $got"
 got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)"
 [[ "$got" == "mode=full" ]] || fail "a push with nothing known before it: want mode=full, got $got"
+
+# The code of a pull request, and the record of a pass of it. Each
+# state below is a checkout of the merge of the branch `change` into a
+# commit of `main`, as GitHub makes it.
+output_of() {
+  sed -n "s/^$1=//p" <<<"$2"
+}
+
+# Checks out the merge of `change` into the commit `$2`.
+merge_into() {
+  local repo="$1" base="$2"
+  git_in "$repo" checkout --quiet --detach "$base"
+  git_in "$repo" merge --quiet --no-ff --no-edit change >/dev/null
+}
+
+# The record that `test` on linux (or the job given) names for the
+# checkout, with no pass known.
+record_in() {
+  local repo="$1" workflow="${2:-test}" out
+  out="$(run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request)"
+  [[ "$(output_of mode "$out")" == full ]] || fail "no pass known: want mode=full, got $out"
+  output_of record "$out"
+}
+
+repo="$(new_repo code)"
+mkdir -p "$repo/.github/workflows"
+printf 'one\ntwo\nthree\nfour\nfive\n' >"$repo/core/main.rs"
+echo "fn lib() {}" >"$repo/core/lib.rs"
+echo "# Changelog" >"$repo/CHANGELOG.md"
+echo "name: test" >"$repo/.github/workflows/test.yml"
+echo "name: build" >"$repo/.github/workflows/build.yml"
+git_in "$repo" add -A
+git_in "$repo" commit --quiet -m "the files of the code case"
+git_in "$repo" checkout --quiet -b change
+sed 's/^five$/five, changed/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+git_in "$repo" commit --quiet -am "code change"
+base_one="$(git_in "$repo" rev-parse main)"
+
+merge_into "$repo" "$base_one"
+first="$(record_in "$repo")"
+[[ "$first" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "a pull request with code: want a record, got [$first]"
+[[ "$(record_in "$repo" build)" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
+[[ "$(record_in "$repo" build)" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
+out="$(run_in "$repo" lint linux GITHUB_EVENT_NAME=pull_request)"
+[[ -z "$(output_of record "$out")" ]] || fail "lint names a record: $out"
+
+# A document changes on the branch: the same code.
+git_in "$repo" checkout --quiet change
+echo "More." >>"$repo/docs/guide.md"
+git_in "$repo" commit --quiet -am "docs change"
+merge_into "$repo" "$base_one"
+[[ "$(record_in "$repo")" == "$first" ]] || fail "a push of a document changed the code"
+
+# `main` moves in other files, the changelog among them: the same code.
+git_in "$repo" checkout --quiet main
+echo "fn lib() { /* moved */ }" >"$repo/core/lib.rs"
+echo "- A line of another pull request." >>"$repo/CHANGELOG.md"
+git_in "$repo" commit --quiet -am "main moves in other files"
+base_two="$(git_in "$repo" rev-parse main)"
+merge_into "$repo" "$base_two"
+[[ "$(record_in "$repo")" == "$first" ]] || fail "a main that moved in other files changed the code"
+
+# `main` changes a file of the code: another code, though the change of
+# the branch merges cleanly.
+git_in "$repo" checkout --quiet main
+sed 's/^one$/one, on main/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+git_in "$repo" commit --quiet -am "main changes a file of the code"
+merge_into "$repo" "$(git_in "$repo" rev-parse main)"
+[[ "$(record_in "$repo")" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
+
+# The workflow file of a job changes on `main`: the code of that job
+# changes, and the code of the other one does not.
+merge_into "$repo" "$base_two"
+build_before="$(record_in "$repo" build)"
+git_in "$repo" checkout --quiet "$base_two"
+git_in "$repo" checkout --quiet -b main-with-new-test-job
+echo "  # one more step" >>"$repo/.github/workflows/test.yml"
+git_in "$repo" commit --quiet -am "main changes the test job"
+merge_into "$repo" "$(git_in "$repo" rev-parse main-with-new-test-job)"
+[[ "$(record_in "$repo")" != "$first" ]] || fail "a new test job on main kept the code of test"
+[[ "$(record_in "$repo" build)" == "$build_before" ]] || fail "a new test job on main changed the code of build"
+
+# One more line of code on the branch, or one more space: another code.
+git_in "$repo" checkout --quiet change
+echo "six" >>"$repo/core/main.rs"
+git_in "$repo" commit --quiet -am "one more line"
+merge_into "$repo" "$base_two"
+[[ "$(record_in "$repo")" != "$first" ]] || fail "one more line of code kept the code"
+git_in "$repo" checkout --quiet change
+git_in "$repo" reset --quiet --hard HEAD~1
+sed 's/^two$/two /' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+git_in "$repo" commit --quiet -am "one more space"
+merge_into "$repo" "$base_two"
+[[ "$(record_in "$repo")" != "$first" ]] || fail "one more space kept the code"
+
+# A change of the mode of a file is a change of the code.
+git_in "$repo" checkout --quiet change
+git_in "$repo" reset --quiet --hard HEAD~1
+# The bit goes on the file and in the index: a system with no file
+# modes (Windows) sees only the second.
+chmod +x "$repo/core/main.rs"
+git_in "$repo" update-index --chmod=+x core/main.rs
+git_in "$repo" commit --quiet -m "the file runs"
+merge_into "$repo" "$base_two"
+[[ "$(record_in "$repo")" != "$first" ]] || fail "a new mode kept the code"
+
+# A file that goes, a file that moves, and a link that points
+# elsewhere: another code each. The base is the one before `main`
+# changed `core/lib.rs`.
+git_in "$repo" checkout --quiet change
+git_in "$repo" reset --quiet --hard HEAD~1
+git_in "$repo" rm --quiet core/lib.rs
+git_in "$repo" commit --quiet -m "a file goes"
+merge_into "$repo" "$base_one"
+deleted="$(record_in "$repo")"
+[[ "$deleted" != "$first" ]] || fail "a deleted file kept the code"
+git_in "$repo" checkout --quiet change
+git_in "$repo" reset --quiet --hard HEAD~1
+git_in "$repo" mv core/lib.rs core/library.rs
+git_in "$repo" commit --quiet -m "a file moves"
+merge_into "$repo" "$base_one"
+moved="$(record_in "$repo")"
+[[ "$moved" != "$first" && "$moved" != "$deleted" ]] || fail "a moved file kept the code"
+# The link is written to the index, so that a system with no links
+# (Windows) records it the same way.
+git_in "$repo" checkout --quiet change
+git_in "$repo" reset --quiet --hard HEAD~1
+link_to() {
+  local blob
+  blob="$(printf '%s' "$1" | git_in "$repo" hash-object -w --stdin)"
+  git_in "$repo" update-index --add --cacheinfo "120000,$blob,core/link"
+  git_in "$repo" commit --quiet -m "the link points to $1"
+  git_in "$repo" checkout --quiet -- core/link
+}
+link_to main.rs
+merge_into "$repo" "$base_two"
+to_main="$(record_in "$repo")"
+git_in "$repo" checkout --quiet change
+link_to lib.rs
+merge_into "$repo" "$base_two"
+[[ "$(record_in "$repo")" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
+
+# A pull request of documents only has no code, and no record.
+repo="$(new_repo code-docs-only)"
+git_in "$repo" checkout --quiet -b change
+echo "More." >>"$repo/docs/guide.md"
+git_in "$repo" commit --quiet -am "docs change"
+merge_into "$repo" main
+out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
+[[ "$out" == $'mode=skip\nrecord=' ]] || fail "a pull request of documents: want mode=skip and no record, got $out"
+
+# The records of earlier runs come from a fake `gh`. It writes what it
+# was asked. For the list of records it answers with the lines that
+# `--jq` would print: expired, the run, its repository, the repository
+# of its head, its branch, its head, joined by `:`. For one run it
+# answers with its event and its workflow file.
+mkdir -p "$fixture/bin"
+cat >"$fixture/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_GH_LOG"
+case "$*" in
+  *"/actions/runs/"*)
+    if [[ -n "${FAKE_GH_RUN_FAIL:-}" ]]; then
+      echo "HTTP 404: Not Found" >&2
+      exit 1
+    fi
+    printf '%s\n' "${FAKE_GH_RUN:-}"
+    ;;
+  *)
+    if [[ -n "${FAKE_GH_FAIL:-}" ]]; then
+      echo "HTTP 403: Resource not accessible by integration" >&2
+      exit 1
+    fi
+    printf '%s' "${FAKE_GH_RUNS:-}"
+    ;;
+esac
+EOF
+chmod +x "$fixture/bin/gh"
+export FAKE_GH_LOG="$fixture/gh.log"
+
+repo="$(new_repo records)"
+mkdir -p "$repo/.github/workflows"
+echo "name: test" >"$repo/.github/workflows/test.yml"
+echo "name: build" >"$repo/.github/workflows/build.yml"
+git_in "$repo" add -A
+git_in "$repo" commit --quiet -m "the workflows"
+git_in "$repo" checkout --quiet -b change
+echo "// change" >>"$repo/core/main.rs"
+git_in "$repo" commit --quiet -am "code change"
+merge_into "$repo" main
+head_sha="0123456789abcdef0123456789abcdef01234567"
+pass="false:101:7:7:change:$head_sha"
+
+# The output of the script in the pull request of `change` of the
+# repository 7, with the fake `gh` and the records given. The run of a
+# record is a pull request run of the workflow of the job, unless the
+# case says otherwise.
+with_runs() {
+  local workflow="$1" runs="$2"
+  shift 2
+  : >"$FAKE_GH_LOG"
+  run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request GITHUB_REPOSITORY=example/vapor \
+    VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_GH="$fixture/bin/gh" FAKE_GH_RUNS="$runs" \
+    FAKE_GH_RUN="pull_request:.github/workflows/$workflow.yml" "$@"
+}
+
+summary="$fixture/summary.md"
+out="$(with_runs test "$pass" GITHUB_STEP_SUMMARY="$summary")"
+record="$(output_of record "$out")"
+[[ "$(output_of mode "$out")" == passed && "$record" == vapor-test-passed-linux-* ]] ||
+  fail "a pass of this code by this pull request: want mode=passed and its record, got $out"
+grep -q -- "name=$record" "$FAKE_GH_LOG" || fail "gh was not asked for the record $record"
+grep -q -- "actions/runs/101" "$FAKE_GH_LOG" || fail "gh was not asked what run 101 is"
+if ! grep -q "https://github.com/example/vapor/actions/runs/101" "$summary" ||
+  ! grep -q "0123456789ab" "$summary"; then
+  fail "the summary of the job does not name the run and the head of the pass: $(cat "$summary")"
+fi
+
+out="$(with_runs build "$pass")"
+[[ "$(output_of mode "$out")" == passed && "$(output_of record "$out")" == vapor-build-passed-linux-* ]] ||
+  fail "a pass of build: want mode=passed and its record, got $out"
+
+# The record of each system has its own name.
+names=""
+for os in macos linux windows; do
+  out="$(run_in "$repo" test "$os" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$(output_of record "$out")" == "vapor-test-passed-$os-"* ]] || fail "test on $os: want a record of $os, got $out"
+  names+="$(output_of record "$out" | sed "s/-$os-/-/")"$'\n'
+done
+[[ "$(sort -u <<<"$names" | grep -c .)" == 1 ]] || fail "the systems hash the same code to different codes: $names"
+
+# gh on Windows ends each line with a carriage return. Nothing of it
+# reaches the summary.
+: >"$summary"
+out="$(with_runs test "$pass"$'\r\n' FAKE_GH_RUN="pull_request:.github/workflows/test.yml"$'\r' \
+  GITHUB_STEP_SUMMARY="$summary")"
+[[ "$(output_of mode "$out")" == passed ]] || fail "lines that end in a carriage return: want mode=passed, got $out"
+if grep -q $'\r' "$summary"; then fail "a carriage return reached the summary"; fi
+
+# A record that does not count comes first; the next one does.
+out="$(with_runs test "false:100:7:9:change:fork"$'\n'"$pass")"
+[[ "$(output_of mode "$out")" == passed ]] || fail "a fork, then a pass of this pull request: want mode=passed, got $out"
+
+# Each pass that is not known runs the job in full, and keeps the
+# record, so that a green run can write it.
+expect_full_with_record() {
+  local what="$1" out="$2"
+  [[ "$(output_of mode "$out")" == full && "$(output_of record "$out")" == vapor-test-passed-linux-* ]] ||
+    fail "$what: want mode=full and a record, got $out"
+}
+expect_full_with_record "no record" "$(with_runs test "")"
+expect_full_with_record "an expired record" "$(with_runs test "true:101:7:7:change:$head_sha")"
+expect_full_with_record "a record from a fork" "$(with_runs test "false:101:7:9:change:$head_sha")"
+# A fork that was deleted has no head repository: its branch must not
+# take the place of the repository.
+expect_full_with_record "a record from a deleted fork" "$(with_runs test "false:101:7::7:$head_sha")"
+expect_full_with_record "a record with no repository" "$(with_runs test "false:101:::change:$head_sha")"
+expect_full_with_record "a record from another branch" "$(with_runs test "false:101:7:7:other:$head_sha")"
+expect_full_with_record "a record of another workflow" \
+  "$(with_runs test "$pass" FAKE_GH_RUN="pull_request:.github/workflows/lint.yml")"
+expect_full_with_record "a record of a run that is no pull request" \
+  "$(with_runs test "$pass" FAKE_GH_RUN="workflow_dispatch:.github/workflows/test.yml")"
+expect_full_with_record "a run that the API does not describe" "$(with_runs test "$pass" FAKE_GH_RUN_FAIL=1)"
+expect_full_with_record "an API that does not answer" "$(with_runs test "$pass" FAKE_GH_FAIL=1)"
+expect_full_with_record "no gh" "$(with_runs test "$pass" VAPOR_SCOPE_GH="$fixture/no-gh")"
+expect_full_with_record "no repository" "$(with_runs test "$pass" GITHUB_REPOSITORY=)"
+expect_full_with_record "no head branch" "$(with_runs test "$pass" VAPOR_SCOPE_HEAD_REF=)"
+# A run again by hand is how a person asks for the tests.
+out="$(with_runs test "$pass" GITHUB_RUN_ATTEMPT=2)"
+expect_full_with_record "a run again" "$out"
+[[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for a record"
+
+# Lint never takes a pass: its clippy compiles the tree that a rebase
+# made. It does not ask for a record.
+out="$(with_runs lint "$pass")"
+[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "lint took a pass: $out"
+
+# With no pull request, a pass is never asked for: a push to main and
+# a tag run in full.
+before="$(git_in "$repo" rev-parse HEAD^1)"
+for ref in refs/heads/main refs/tags/v1.0.0; do
+  out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF="$ref" VAPOR_SCOPE_BEFORE="$before")"
+  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a push to $ref took a pass: $out"
+done
+
+# A checkout that is no merge has no code, and asks for no record.
+git_in "$repo" checkout --quiet change
+out="$(with_runs test "$pass")"
+[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a checkout that is no merge took a pass: $out"
+
+# A merge with no workflow file for the job has no code.
+git_in "$repo" checkout --quiet -b no-test-workflow main
+git_in "$repo" rm --quiet .github/workflows/test.yml
+git_in "$repo" commit --quiet -m "no test workflow"
+merge_into "$repo" no-test-workflow
+out="$(with_runs test "$pass")"
+[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a merge with no test.yml took a pass: $out"
+
+# A merge that changes nothing has no code: everything runs, and no
+# record is written.
+git_in "$repo" checkout --quiet --detach main
+git_in "$repo" merge --quiet --no-ff --no-edit -s ours change >/dev/null
+out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
+[[ "$out" == $'mode=full\nrecord=' ]] || fail "a merge that changes nothing: want mode=full and no record, got $out"
 
 echo "[scope-test] OK"

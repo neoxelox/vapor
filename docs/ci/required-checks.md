@@ -32,7 +32,10 @@ because `fail-fast` is disabled in the matrix.
 Each of the nine checks reports on every pull request, and a job runs
 only what the change touches: with nothing to check, it passes in
 seconds (`scripts/scope.sh`; `overview.md`, "What a job runs for a
-change"). The gate is a condition on the steps of a job. A workflow
+change"). A push that keeps the code of an earlier green run of the
+same pull request, such as a rebase over a `main` that moved in other
+files, does not repeat `test` and `build` on a system where they
+passed (`overview.md`, "A push with the same code"). The gate is a condition on the steps of a job. A workflow
 with a `paths` filter, or a matrix job with an `if`, would leave a
 required check with no report, and that blocks every merge.
 
@@ -59,7 +62,11 @@ The ruleset targets the default branch and enforces:
 - **Required status checks**: the nine checks above, on a branch that is
   up to date with `main` (`strict_required_status_checks_policy: true`).
   Once `main` moves, a pull request must pick up the new base and re-run
-  CI before it can merge, so what lands is exactly what was tested.
+  CI before it can merge. That run compiles the tree that will land:
+  clippy in `lint` checks every Rust target, and `test (macos-latest)`
+  compiles the Swift app and its tests. When the rebase changed no code
+  of the pull request, it does not run the tests and the build again:
+  `main` runs them on that tree at the merge.
 - **No force pushes** (`non_fast_forward`) and **no deletion** of `main`.
 - **Bypass**: the *Repository admin* role, mode `always`. It does two
   jobs. With a single maintainer it is how pull requests get merged at
@@ -150,9 +157,12 @@ to scripts.
 - Test workflow (`.github/workflows/test.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/test.sh`
+  - a push with the same code as a green run: on macOS only
+    `./scripts/swift/test.sh build`, elsewhere nothing
 - Build workflow (`.github/workflows/build.yml`)
   - triggers: `pull_request`, `push` to `main`, `workflow_call`
   - `./scripts/build.sh`
+  - a push with the same code as a green run: nothing
   - macOS only: `./scripts/build.sh package`, then
     `apps/macos/scripts/verify-package.sh --install`
 - Perf workflow (`.github/workflows/perf.yml`)
