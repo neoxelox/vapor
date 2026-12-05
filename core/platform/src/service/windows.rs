@@ -46,4 +46,7 @@ impl ServiceInstaller for NativeServiceInstaller {
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
         Ok(ServiceStatus::NotInstalled)
     }
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+        Ok(Vec::new())
+    }
 }

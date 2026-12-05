@@ -117,7 +117,15 @@ there after 10 seconds is ended with `kill_daemon` (`SIGKILL`), which
 the supervisor also calls for a daemon that hangs. `status` reads
 whether the job is loaded from the service manager and whether its
 process runs from the process table, so it is right for a daemon that
-no longer answers.
+no longer answers. `installed_environment` reads the environment of the
+installed definition back from its file (the plist, the unit), with
+no call to the service manager: an install that sets no
+`VAPOR_SECRETS_COMMAND` keeps the one of the job, and `vapor doctor`
+compares it with the store of the shell. An install of a definition
+that changed restarts the job on both systems, so a process that runs
+gets it: launchd by its boot-out and boot-in, systemd by `restart`. The
+unit doubles every `%` (and every `$` of the command line), so systemd
+reads a value as it was written and never as a specifier.
 
 The contract body, `core/platform/src/service/contract.rs`, is the one
 of this crate outside `cfg(test)`. The tests of the crate run it
@@ -161,17 +169,18 @@ A read has three failures, and a caller must keep them apart.
 `NotFound`: the store answered, and the secret is not there.
 `Unavailable`: the store could not be asked, and the secret may be
 there (a locked login keychain on macOS; on Linux a keyring that is
-locked, a keyring service or a secrets command that fails). `Backend`:
+locked or a keyring service that fails; on both a secrets command that
+is missing or fails). `Backend`:
 the store answered and refused (an item that names another binary).
 For a sign-in the first is a sign-out, the second is a wait, and the
 third is a new sign-in.
 
 | OS | Native API | Status |
 |---|---|---|
-| macOS | Keychain Services (`SecItem*` through `security-framework-sys` and `core-foundation`) | Shipped. One generic-password item per secret under the `sh.arn.vapor` service, created by `vapord` (`vapor auth login` hands it the value on standard input), so the daemon reads a token with no dialog. A background read never opens one. Details: `docs/operations/provider-auth-operations.md`. |
+| macOS | Keychain Services (`SecItem*` through `security-framework-sys` and `core-foundation`) | Shipped. One generic-password item per secret under the `sh.arn.vapor` service, created by `vapord` (`vapor auth login` hands it the value on standard input), so the daemon reads a token with no dialog. A background read never opens one. Chosen when `VAPOR_SECRETS_COMMAND` is not set. Details: `docs/operations/provider-auth-operations.md`. |
 | Windows | Credential Manager | Stub. `for_current_user` returns `Unsupported`. |
 | Linux (desktop) | Secret Service through libsecret's `secret-tool` CLI (`lookup` / `store` / `clear` / `search`), items filed under the attribute `service = sh.arn.vapor` | Shipped. Chosen when `DBUS_SESSION_BUS_ADDRESS` is set, `secret-tool` is on `PATH`, and `VAPOR_SECRETS_COMMAND` is not. |
-| Linux (headless) | External command shim named by `VAPOR_SECRETS_COMMAND` (a `pass`, vault, or `age` wrapper): `<command> get <name>` prints the secret, `<command> set <name>` reads it on stdin, `<command> delete <name>`, `<command> list` prints one name per line; exit 1 means not found | Shipped. Takes precedence over the Secret Service when set. Never a plaintext file. |
+| macOS and Linux, with `VAPOR_SECRETS_COMMAND` | The external program that the variable names (a `pass`, vault, or `age` wrapper): `<command> get <name>` prints the secret, `<command> set <name>` reads it on stdin, `<command> delete <name>`, `<command> list` prints one name per line; exit 1 means not found | Shipped (`core/platform/src/secrets/command.rs`). When the variable is set, the program is the store, and the keychain or the Secret Service is not read. A program that is missing or fails is a store that cannot be asked, never a reason to use the other store; so is one that does not answer the daemon within 30 s, which the daemon then ends. Never a plaintext file. Windows does not read the variable yet (`docs/tasks/core.md`). |
 
 A Linux host with neither backend gets `Unsupported` from
 `for_current_user`, with a message naming the variable to set; the CLI
@@ -378,7 +387,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 |---|---|---|---|
 | `FsWatcher` | shipped (FSEvents) | shipped (inotify) | stub |
 | `ServiceInstaller` | shipped (LaunchAgent) | shipped (systemd user unit) | stub |
-| `SecretStore` | shipped (login keychain) | shipped (Secret Service, or the external command) | stub |
+| `SecretStore` | shipped (login keychain, or the external command) | shipped (Secret Service, or the external command) | stub |
 | `PlatformMetricsSampler` | shipped | shipped, with no interface speed | static defaults |
 | `IdleNotifier` | shipped | session presence only | zero idle time |
 | `FilesystemCapabilities` | shipped (xattr) | shipped (xattr, side-file fallback) | stub |

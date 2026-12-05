@@ -641,6 +641,18 @@ and did not build:
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
+- [ ] P-35 On macOS, `vapor auth login` waits for ever when the home
+      directory of the process has no keychain. The write goes to
+      `vapord secret set`, which may ask the user, and macOS answers a
+      write with no default keychain with a dialog, not with an error.
+      A real user has a login keychain, so this needs a home directory
+      that is not the real one: a test, a tool, a service account. The
+      fix is a keychain store that never shows a dialog: a write that
+      would need one fails with a reason, as a read of the daemon does.
+      Build it and test it in a Mac guest only, never on a host: the
+      failure it removes is a dialog on the screen. Found on
+      2026-11-29, when a test with a home directory of its own reached
+      that write.
 - [ ] P-12 Finish the Drive check for a replaced version. The check
       outlives the daemon: the provider gives the engine a record of
       each check, the engine stores it with the outcome of the
@@ -831,9 +843,13 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       handling (`FILE_ACTION_RENAMED_OLD_NAME` + `_NEW_NAME`) verified.
 - [ ] C6-2 `core/platform/service/windows.rs`: Task Scheduler impl
       (per-user, `AtLogOn` trigger, `RestartOnFailure`) via `ITaskService`
-      through the `windows` crate.
+      through the `windows` crate, with `installed_environment`, which
+      reads the environment of the installed task back.
 - [ ] C6-3 `core/platform/secrets/windows.rs`: Credential Manager via
-      `keyring` or `windows` crate (`CredWriteW` / `CredReadW`).
+      `keyring` or `windows` crate (`CredWriteW` / `CredReadW`). Windows
+      also reads `VAPOR_SECRETS_COMMAND` then, as macOS and Linux do
+      (`core/platform/src/secrets/command.rs`), with a stand-in for its
+      contract test that Windows can run.
 - [ ] C6-4 `core/platform/metrics/windows.rs`: `GetSystemTimes` +
       `GetProcessTimes`, `GetSystemPowerStatus`,
       `CallNtPowerInformation(SystemPowerInformation)`, the interface
@@ -982,28 +998,23 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] TR-8 Google Drive mode of the harness: a `CloudSide` the harness
-      performs through the provider crate, a per-run `VaporE2E-<run-id>`
-      folder created and deleted by the harness, the test account's
-      token put into each sandbox (a sandbox has its own secret scope),
-      longer wait budgets, `gdrive-provider` scenarios for token
-      refresh and rate limits, and the Drive leg of the soak. Runs only
-      as a leg of `./scripts/release.sh` on the maintainer's machine,
-      never in CI. The dedicated test account exists since 2026-11-22.
-      Its sign-in is in the maintainer's gitignored `.env` as
-      `VAPOR_E2E_GDRIVE_TOKEN`: the JSON document that `vapor auth
-      login --token -` reads. The harness has to read that variable,
-      and `.env.example` has to name it.
+- [ ] TR-8 The Google Drive leg of the soak. It needs the soak driver
+      (`tools/soak`) with the cloud side of the e2e harness
+      (`tools/e2e/src/cloud.rs`) as its second device, a folder of its
+      own in the test account for each run, the secret store of the
+      harness for the sign-in, and an oracle over cloud listings.
+      Hours of churn also need a budget of requests for the shared
+      account.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
       `perf.yml`, and the Google Drive soak mode once TR-8 lands.
-- [ ] TR-12 The Google Drive leg of the release gate has not run yet:
-      the first release after the dedicated test account exists runs
-      `./scripts/release.sh` with the Drive leg for real, and TR-8's
-      Drive-side scenarios land before or with it. Until then the leg
-      is empty (every scenario declares the filesystem provider) and
-      the gate refuses without credentials.
+- [ ] TR-12 The Google Drive leg of the release gate has not run
+      inside the gate yet. Its scenarios are there and ran by
+      themselves (`./scripts/e2e.sh --provider gdrive`); the first
+      release after 2026-11-29 runs `./scripts/release.sh` with the
+      leg for real. The gate stops at its start when the sign-in of
+      the test account is missing or over.
 - [ ] PT-3 Measure in the perf gate what a user waits for, so a slower
       build fails the gate. `scripts/perf.sh` checks CPU and memory of
       a soak cell today and no latency. `tools/vm/workloads/latency.py`

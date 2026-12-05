@@ -106,7 +106,7 @@ Finish with `./scripts/e2e.sh --sandbox-stop`.
 ## Writing a scenario
 
 1. Pick the group file under `tools/e2e/src/scenarios/` (basics, sync,
-   cli, structure, resilience, modes, service) and add an entry to its
+   cli, structure, resilience, modes, service, drive) and add an entry to its
    `scenarios()` list: next free `Sxx` id, kebab-case name, one-line
    `proves` stating the invariant, `needs`, `expect`.
 2. Write the body as `fn name(ctx: &mut Ctx) -> Result<(), Failure>`.
@@ -153,10 +153,11 @@ Things the product does on purpose that a scenario must account for:
 
 ## Known limits (today)
 
-- The filesystem provider plays the cloud; the Google Drive mode waits
-  on the Drive-side operations of the harness (`docs/tasks/core.md`).
-  A Drive change is checked in a Tier VM guest with the Internet
-  meanwhile (`vapor-vm`).
+- The default run uses the filesystem provider. `./scripts/e2e.sh
+  --provider gdrive` runs the Google Drive scenarios against the
+  dedicated test account, each run in a cloud folder of its own.
+  `--drive-check` says if the sign-in is still good, and
+  `--drive-sign-in` renews it (it ends each week). Never in CI.
 - Windows: the harness builds and runs `S01` on its CI job; daemon
   scenarios skip until the native traits ship. Linux runs them.
 - A scenario that needs a volume that folds case skips by name on one

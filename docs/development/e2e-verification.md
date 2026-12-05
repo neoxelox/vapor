@@ -97,8 +97,24 @@ machine or CI:
   `XDG_*_HOME` variables removed, so a `~` in a path, a default folder,
   a marker file, the user's trash, or a service unit lands inside the
   sandbox. The check of the binaries before a run is pinned the same
-  way. Only a Google Drive run and the `--full` launchd scenario keep
-  the real home, because the browser sign-in and `launchd` need it.
+  way. Only the `--full` launchd scenario keeps the real home, because
+  `launchd` needs it. Two things are outside `.vapor/e2e/`, both in
+  the temporary directory of the user, and neither holds data: the
+  socket of a daemon whose path would be too long, and the socket of
+  the secret store of each home.
+- No store of the person. Every home of a sandbox gets a secret store
+  of its own in the memory of the harness, which the product reaches
+  as an external program (`VAPOR_SECRETS_COMMAND`, set by the harness
+  for that home). A sandbox never reads or writes the login keychain,
+  and the variable of the person who runs the suite never reaches it.
+  A daemon logs its store at each start, and the end of a scenario
+  fails when a daemon of a sandbox names another store, or started and
+  named none. A process that needs no secret and outlives the store of
+  the harness (a manual sandbox, a soak run, the check of the binaries
+  before a run) gets `VAPOR_SECRETS_COMMAND=false`, a store that holds
+  nothing. The `--full` launchd scenario is the one exception, as for
+  `HOME`: launchd starts its daemon with the real home, on a disposable
+  runner only.
 - A failed scenario preserves its sandbox and prints diagnostics for
   every daemon it started; a green run deletes its sandboxes (keep them
   with `--keep`). Any non-zero exit preserves.
@@ -147,12 +163,13 @@ Two obligations when Tier E2E applies:
 ./scripts/e2e.sh --keep                # preserve the sandboxes after a green run
 ./scripts/e2e.sh --json out.json       # write the report here (default: in the run root)
 ./scripts/e2e.sh --daemon vapord       # start the shipped vapord binary instead of `vapor run`
-./scripts/e2e.sh --provider gdrive     # Google Drive mode (needs credentials; see below)
+./scripts/e2e.sh --provider gdrive     # Google Drive mode (the test account; see below)
+./scripts/e2e.sh --drive-check         # can Google Drive mode run here? (asks Google, no daemon)
 ./scripts/e2e.sh --list                # scenario catalog with needs and known gaps
 ./scripts/e2e.sh --full                # add the launchd round-trip (disposable runners only)
 ./scripts/e2e.sh --sandbox             # manual sandbox: provision + leave a daemon running
 ./scripts/e2e.sh --sandbox-stop        # stop and remove every manual sandbox
-./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core)
+./scripts/e2e.sh --jobs 1              # one scenario at a time (default: one per core, three for Google Drive)
 ```
 
 Scenarios run several at a time. Each has its own sandbox, runtime
@@ -218,9 +235,9 @@ this OS), `unix`, `fifo`, `posix-mode`, `xattr`, `launchd` (with
 `case-insensitive-fs`, `case-sensitive-fs`, `disk-image` (macOS
 `hdiutil`, used to mount a case-sensitive or tiny volume),
 `non-utf8-names` (the sandbox filesystem accepts a file name that is
-not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (the
-daemon can read tokens: always on macOS, on Linux only with
-`VAPOR_SECRETS_COMMAND` or a Secret Service session).
+not UTF-8: ext4 and tmpfs do, APFS refuses), `secret-store` (a sandbox
+has the secret store of the harness, which needs Unix sockets: macOS
+and Linux).
 
 ## Manual sandbox
 
@@ -269,27 +286,238 @@ its own. The missing client is the second guard. S21 and S55 use
 `gdrive` profiles with no client or a placeholder one, so neither
 reaches the network.
 
-`--provider gdrive` runs the same catalog against a real Google Drive
-with real credentials: the dedicated test account, and
-`VAPOR_GDRIVE_CLIENT_ID` set. It is a leg of `./scripts/release.sh`
-before a version bump, and an agent runs a Drive check with that
-account for a change to the Drive provider, with no question to the
-owner (`AGENTS.md` §9.8). It never runs in CI and never against a
-personal account. Because of the secret scope, the leg has to put the
-test account's token into each sandbox (`vapor auth login --token -`
-against the sandbox's runtime directory); that step is part of the
-open work below. It is wired in
-the harness and every scenario that manipulates the cloud root
-directly declares `filesystem-provider` and skips under it; the
-Drive-side operations (a `CloudSide` the harness performs through the
-provider crate, a per-run `VaporE2E-<run-id>` folder created and
-deleted by the harness, longer wait budgets, and the `gdrive-provider`
-scenarios for token refresh and rate limits) are open work tracked in
-`docs/tasks/core.md`. Until that work is done, a Drive change is
-checked in a Tier VM guest with the Internet, with the workloads of
-`tools/vm/workloads/`. No scenario
-contacts the network in the default mode. `./scripts/e2e.sh
+No scenario contacts the network in the default mode. `./scripts/e2e.sh
 --providers` lists the providers a run can target.
+
+## Google Drive mode
+
+`./scripts/e2e.sh --provider gdrive` runs the Google Drive scenarios
+(S99 and up in the catalog) through the real `vapor` and `vapord`
+against a real Google Drive: the dedicated test account, never a
+personal one. The scenarios that write into a cloud folder on this
+disk skip by name in this mode, and the Drive scenarios skip by name in
+the default mode. It is a leg of `./scripts/release.sh`, and it is how
+an agent checks a change to the Drive provider, or to how the engine
+uses a provider's listing or feed, with no question to the owner
+(`AGENTS.md` §9.8). It was built and measured on macOS. Linux uses the
+same code and has not run it yet.
+
+It needs three values, exported or in the gitignored `.env` of the
+checkout (`.env.example` names them):
+
+- `VAPOR_GDRIVE_CLIENT_ID` and `VAPOR_GDRIVE_CLIENT_SECRET`, the OAuth
+  client. The binaries under test are built without one, so the daemon
+  of a sandbox takes it from its environment.
+- `VAPOR_E2E_GDRIVE_TOKEN`, the sign-in of the test account: the JSON
+  document that `vapor auth login --token -` reads. The client is in
+  testing, so Google ends a sign-in after 7 days
+  (`docs/operations/provider-auth-operations.md`).
+
+The sign-in ends each week. `./scripts/e2e.sh --drive-sign-in` renews
+it in one step: a browser opens the Google page, a person accepts
+there with the test account, and the command writes the new sign-in
+into the `.env` of the checkout it runs in ("Where the sign-in goes",
+below). It writes the day too (`VAPOR_E2E_GDRIVE_SIGNED_IN`). From day
+5 a Drive run, `--drive-check`, and so the first step of the release
+gate print when the sign-in ends and the command that renews it. On
+day 7 Google refuses the sign-in, and the same step stops with that
+answer and the same command.
+
+`./scripts/e2e.sh --drive-check` says in about 15 seconds whether the
+mode can run. It asks Google whether the sign-in is good, makes a
+folder of its own, makes, edits, renames, moves, and removes a file and
+a folder in it through the provider crate, and moves the folder to the
+trash of the account. It starts no daemon and costs about 50 requests.
+`./scripts/release.sh` runs it first, so a sign-in that is missing or
+over stops the gate at its start.
+
+### One folder for each run
+
+A run works in `/VaporE2E-<run id>` in the test account and nowhere
+else. The harness makes that folder before the first scenario, and
+refuses when the account has a folder of that name already. Each
+scenario syncs a folder of its own inside it
+(`/VaporE2E-<run id>/S99`). At the end the harness moves the run folder
+to the trash of the account, whatever the verdict: after a red run,
+after a panic, and after a SIGINT or a SIGTERM, which only ask every
+wait to end so the scenarios stop their daemons and the run cleans up.
+A run that was stopped is red, so a gate that runs it stops too. A
+second signal ends the process at once. When the move to the trash
+fails, the run directory keeps its record (below), and the next Drive
+run removes the folder.
+
+Other people and other runs use the same account at the same time. So
+the harness never looks for folders by a pattern. It removes a folder
+through the provider that made it, which names the folder by its id.
+
+A `kill -9` leaves the folder. The run wrote its name and its id to
+`drive-run.json` in its run directory, and the next Drive run of that
+checkout moves the folder to the trash when the folder of that name
+still has that id. `./scripts/clean.sh` removes the run directory with
+that record, so run a Drive run before it after a hard stop, or remove
+the folder in the account by hand.
+
+### The other device
+
+A scenario of the `filesystem` provider writes into the cloud folder
+with `std::fs`. Google Drive has no directory, so the harness acts on
+it as another device does: through the provider crate
+(`tools/e2e/src/cloud.rs`, `CloudSide`). It makes a file, gives it new
+content, gives a file or a folder another name or another place,
+removes them, reads a file back, and lists the folder with the size,
+the hash, and the id of each file. Its writes carry a device id that
+is new for each run, so a daemon never takes one for an echo of its
+own. Its tokens stay in the memory of the harness, and all its
+providers share them, so a run asks Google for an access token one
+time.
+
+`CloudSide` takes any provider. Tier 1 tests it against the
+`filesystem` provider with no network.
+
+The tree oracle of a Drive scenario compares the local folder with a
+listing of the cloud folder: paths, sizes, and MD5 hashes, with the
+same ignore rules. Two files with one name in one cloud folder are a
+difference, because the provider reports the second one as a name that
+cannot sync.
+
+A scenario watches the daemon on this machine (its queue, its status,
+the local folder) and asks the cloud only for what it asserts. A wait
+on the cloud polls each 2 seconds.
+
+### Where the sign-in goes
+
+The sign-in of the test account is a real credential. It is in the
+`.env` of the checkout, in the memory of the harness, and on two
+pipes. It is never an argument, never in a tracked file, and never in
+a file under `.vapor/e2e/`.
+
+- The harness reads `VAPOR_E2E_GDRIVE_TOKEN` itself, from the
+  environment or from `.env`. `scripts/e2e.sh` does not export it. For
+  a person who exported it, the harness takes the variable out of the
+  environment of every `vapor`, `vapord`, and `cargo` that it starts.
+- A sandbox gets a secret store of its own, in the memory of the
+  harness (`tools/e2e/src/secret_agent.rs`). The product reaches it
+  as an external program: the harness sets `VAPOR_SECRETS_COMMAND` for
+  the sandbox to its own binary, which carries each request over a
+  Unix socket to the process that runs the scenario
+  (`docs/operations/provider-auth-operations.md`, "An external program
+  as the store"). No keychain is read or written, so no dialog of the
+  OS can open, and the store is gone when the scenario ends.
+- A scenario signs in as a user does: `vapor auth login --token -`,
+  with the document on the standard input of the command. Before
+  that, `vapor doctor --json` must name the store of the harness
+  (`vapor-e2e`), or no sign-in is written. It runs on a runtime
+  directory with no profile, so the check itself asks no store.
+- The socket is in a folder of its own under the temporary directory
+  of the user, open to that user alone. A socket path has a limit of
+  about 104 bytes, and a sandbox path is over it; the product moves
+  its own socket there for the same reason. The folder holds no data.
+
+Every Drive run proves that the sign-in went nowhere else. When a
+scenario ends, the harness searches every file of its sandbox, and
+every text it is about to print or to write into the report, for the
+access token and the refresh token of the account, for the secret of
+the OAuth client, and for anything with the shape of a Google token (a
+daemon gets tokens of its own from a refresh, which the harness never
+saw), each also as a URL or a form body spells it. A finding fails the scenario, names the file and the kind of
+secret, never the secret, and the file is removed. At the end of the
+run the same search covers what the run leaves under `.vapor/e2e/` and
+the report. Tier 1 tests the search (`tools/e2e/src/secrets.rs`).
+
+`./scripts/e2e.sh --drive-sign-in` is the one command that writes the
+sign-in. It runs `vapor auth login --browser` of the build in a
+sandbox with such a store, takes the new sign-in from the memory of
+the store, and replaces the one `VAPOR_E2E_GDRIVE_TOKEN` line of
+`.env`, and the line with the day of the sign-in. Every other line
+stays byte for byte, the file keeps its mode (a new file is open to
+its owner alone), no line of an old value stays, and no part of the
+value is printed. It then runs the check of
+`--drive-check`. It refuses in CI. A worktree takes its `.env` from
+the main clone, so run it there, or copy the line. A `.env` that is a
+link stays a link, and the file that it names gets the new line.
+
+### How many at a time
+
+Three Drive scenarios run at a time (`--jobs` changes it). The default
+mode runs one per core because its scenarios share only the CPU. Drive
+scenarios share one account, and Google limits the requests of an
+account as a whole, for every run and every person that uses it at
+that moment. Three keeps a run to a few requests a second, and the
+suite still ends in about the time of its two longest scenarios. The
+harness prints how many requests it sent itself at the end of a run.
+
+### Wait budgets
+
+The budgets of the Drive scenarios are measured, not assumed. One
+wait of each kind below notes its time in the report (`measured: a
+new file 4.4s`), so each run gives new figures. The other waits of a
+scenario (a `settle`, the drain of the queue, the check of a second
+fact after the first) use the budget of their kind and note no time.
+
+The samples below are from 16 runs on a Mac with Apple silicon on
+2026-11-29, three scenarios at a time, against the test account while
+other runs used it too. Ten were runs of the whole mode and six ran
+three scenarios each. Seconds, from the action to the proof on the
+other side:
+
+| The wait | Samples | Least | Middle | Most | Budget |
+|---|---|---|---|---|---|
+| A daemon starts, to a profile that syncs | 131 | 1.3 | 1.3 | 2.4 | `STARTUP`, 10 |
+| A daemon starts with a refused sign-in, to the hold | 10 | 0.5 | 0.5 | 0.8 | `STARTUP` |
+| A new file on this device, to the cloud | 33 | 3.3 | 4.4 | 6.5 | `TO_THE_CLOUD`, 35 |
+| An edit on this device | 13 | 3.9 | 4.2 | 4.5 | `TO_THE_CLOUD` |
+| A deletion on this device | 13 | 2.9 | 2.9 | 4.2 | `TO_THE_CLOUD` |
+| A folder renamed on this device, as one move | 16 | 4.4 | 4.5 | 4.9 | `TO_THE_CLOUD` |
+| Five new files in two new folders | 3 | 8.7 | 10.0 | 10.5 | `TO_THE_CLOUD` |
+| A new file after the access token expired | 10 | 3.4 | 4.0 | 4.8 | `TO_THE_CLOUD` |
+| A new file after Drive refused the access token | 10 | 3.5 | 3.7 | 4.3 | `TO_THE_CLOUD` |
+| A 24 MiB file, to its upload on its way | 8 | 2.1 | 2.1 | 2.4 | `TO_THE_CLOUD` |
+| A new file in the cloud, to this device | 8 | 10.4 | 11.4 | 16.8 | `FROM_THE_CLOUD`, 55 |
+| An edit in the cloud | 13 | 4.5 | 9.7 | 14.0 | `FROM_THE_CLOUD` |
+| A deletion in the cloud | 13 | 2.4 | 7.2 | 8.8 | `FROM_THE_CLOUD` |
+| A file renamed in the cloud | 10 | 6.2 | 8.0 | 16.1 | `FROM_THE_CLOUD` |
+| A folder renamed in the cloud | 13 | 2.6 | 9.6 | 16.8 | `FROM_THE_CLOUD` |
+| A conflict found at the start, both versions kept | 10 | 11.7 | 13.0 | 14.0 | `FROM_THE_CLOUD` |
+| A 24 MiB upload again after a kill | 13 | 11.3 | 13.4 | 18.0 | `LARGE_UPLOAD`, 55 |
+| A new sign-in, to a profile that syncs | 10 | 10.2 | 10.5 | 10.6 | `SIGN_IN_TAKES_EFFECT`, 35 |
+
+A budget is three times the slowest sample of its kind of wait,
+rounded up to 5 seconds: 3 × 2.4 gives 10, 3 × 10.5 gives 35, 3 × 16.8
+gives 55, 3 × 18.0 gives 55, and 3 × 10.6 gives 35. The harness doubles
+a budget when three scenarios run at a time, as it does for every
+scenario that shares a host, so a wait fails at six times the slowest
+sample. The room is for an account that other runs use and for a host
+that is busy.
+
+A change from the cloud is slower than a change to it. The other
+device makes its request (1 to 2 seconds), Google reports the change in
+its feed after some seconds, the daemon reads the feed each 5 seconds,
+and one download follows.
+
+A wait that runs out says in its failure that it depends on how fast
+Google Drive answers, and to run the scenario again by itself first
+(`--only S100 --jobs 1`). A run of the whole mode takes about 90
+seconds. The harness sends about 130 requests itself. The daemons
+under test send their own, which nothing counts; from what a daemon
+does, that is a few hundred more for a run.
+
+### What it does not cover
+
+- **A rate limit.** Google answers with one only after a flood of
+  requests, and a flood would hit every other user of the account. A
+  proxy cannot make one either: the transport checks the certificate
+  of Google. The answer to a rate limit is tested in Tier 1, on the
+  scripted transport (`docs/architecture/testing-strategy.md`).
+- **The scenarios of the `filesystem` provider.** They write into the
+  cloud folder as a directory and stay on that provider.
+
+### Never in CI
+
+Three things keep the mode out of CI. The harness refuses it when the
+`CI` variable is set, which GitHub Actions sets for every job. CI
+holds no sign-in of the test account. And a Tier 1 test fails when a
+workflow asks for the mode, for `--drive-check`, or for
+`scripts/release.sh`.
 
 ## Scenario catalog
 
@@ -395,6 +623,16 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S96 | a pull-only mirror removes no folder while a disk is mounted somewhere inside it, by the list of the mounts of the host: the folder that the cloud removed stays with the disk and its files, a folder with no disk in it is removed at once, and when the disk leaves the first folder is removed and no file of the disk is in the trash |
 | S97 | a synced folder that a disk is mounted at on this device, and that gets another name in the cloud: its files come down under the new name next to the mount point, nothing on the disk moves or is added, and when the disk leaves the copies under the old name go to the trash and nothing is lost. The `filesystem` provider gives an entry no id, so this run goes file by file from the start: the pairing by id and its check of the volume are covered in Tier 1 and by a run with Google Drive |
 | S98 | after `recreate` for the cloud root, a scan that runs while the uploads still wait for room in the cloud moves no file of this device to the trash: the sync index of the folder before is no evidence of a deletion in the new one (needs a disk image) |
+| S99 | with Google Drive, a new file, an edit of it, and its deletion on this device each reach the cloud folder |
+| S100 | with Google Drive, a new file, an edit of it, and its deletion in the cloud each reach this device through the changes feed, and the deleted file waits in the trash |
+| S101 | with Google Drive, a file that gets another name in the cloud is the same file under the new name on this device (same inode), with no download and nothing in the trash |
+| S102 | with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash |
+| S103 | with Google Drive, a file that changed on this device and in the cloud while Vapor did not run keeps both versions on both sides, and the timeline names the file |
+| S104 | with Google Drive, a daemon that is killed while a large upload is on its way sends the file again after the restart: the cloud holds it one time, byte for byte |
+| S105 | a sign-in that Google refuses holds the profile with its queue intact and names the command; a new sign-in ends the hold with no restart, and the file that waited reaches the cloud (Google Drive mode) |
+| S106 | a daemon whose access token is past its time gets a new one from Google and syncs, with no question to the user (Google Drive mode) |
+| S107 | a daemon whose access token Google Drive refuses, before its time is over, gets a new one and sends the request again: sync goes on with no question to the user (Google Drive mode) |
+| S108 | with Google Drive, a synced folder that is renamed on this device is one move of the cloud folder: the folder and each file in it keep their ids, so nothing is sent again and nothing is removed |
 | S113 | `vapor profiles set` changes the limits of one profile in `vapor.json`, and the daemon that runs takes them with no restart and without starting the profile again: a lower CPU ceiling and a boost turned off show in status, a value outside its range changes nothing, and `null` gives the profile the global values back |
 | S116 | an upload that reached the cloud in a daemon that stopped before it recorded the outcome, followed by one more save while the daemon is down, ends with the newest save under the name on both sides and no conflict copy (a state database put back from before the upload stands in for the kill) |
 | S117 | in `push-only`, renaming a synced file on this device moves its cloud object (same inode): the file is not sent again, and nothing goes to the trash of the cloud folder |
@@ -418,6 +656,13 @@ kebab-case name, a one-line `proves`, the `needs`, and an `expect`
 the CLI bound to a home, read-only DB access, marks and converge or
 settle waits, and the epilogue knobs (`allow_warning`, `allow_error`,
 `tolerate_failed_intents`, `skip_oracle`, `oracle_ignore`).
+
+A Google Drive scenario goes into `scenarios/drive.rs` and declares
+`gdrive-provider`. It gets its profile and its other device from
+`ctx.drive_home`, signs in with `ctx.drive_sign_in`, waits on the
+daemon of this machine first, and asks the cloud (`CloudSide`) only
+for what it asserts. It notes how long each wait took (`measured:` in
+the report), so a budget stays a figure and not a guess.
 
 Discipline rules:
 
@@ -455,8 +700,8 @@ Discipline rules:
 - **Load and duration.** Hours of churn, fault injection at random
   points, and the model-checked no-loss oracle belong to the soak
   driver (`tools/soak`, `docs/development/soak-testing.md`).
-- **Live Google Drive.** The mode exists as a flag; the Drive-side
-  operations and the credentials wait on the project owner (above).
+- **A rate limit of Google Drive**, and the `filesystem` scenarios on
+  Google Drive ("Google Drive mode" above).
 - **macOS app UI.** Tier E2E never starts the app. Tier VM
   (`vm-verification.md`) tests the installed app in a virtual machine,
   and the project owner judges the look.

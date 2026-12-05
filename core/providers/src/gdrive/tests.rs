@@ -2244,6 +2244,77 @@ fn a_store_that_is_empty_for_one_look_does_not_sign_the_profile_out() {
         .expect("the tokens are back: no sign-out");
 }
 
+/// A store that fails each read only after `delay`, as a secret
+/// program that the daemon ends at its time limit.
+struct StoreThatAnswersLate {
+    inner: InMemorySecretStore,
+    late: std::sync::atomic::AtomicBool,
+    delay: Duration,
+    late_reads: std::sync::atomic::AtomicU32,
+}
+
+impl SecretStore for StoreThatAnswersLate {
+    fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
+        if !self.late.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.get(name);
+        }
+        self.late_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        Err(vapor_platform::SecretStoreError::Unavailable(
+            "the program did not answer in time".to_string(),
+        ))
+    }
+    fn set(&self, name: &str, value: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.inner.set(name, value)
+    }
+    fn delete(&self, name: &str) -> Result<(), vapor_platform::SecretStoreError> {
+        self.inner.delete(name)
+    }
+    fn list(&self) -> Result<Vec<String>, vapor_platform::SecretStoreError> {
+        self.inner.list()
+    }
+}
+
+/// The next look at the store counts from its answer. A store that
+/// took longer than the time between two looks to fail is asked one
+/// time, and the call after it goes with the tokens in memory.
+#[test]
+fn a_store_that_answers_late_is_not_asked_again_at_once() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(StoreThatAnswersLate {
+        inner: InMemorySecretStore::new(),
+        late: std::sync::atomic::AtomicBool::new(false),
+        delay: Duration::from_millis(1500),
+        late_reads: std::sync::atomic::AtomicU32::new(0),
+    });
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+
+    secrets
+        .late
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut look = provider.tokens.look.lock().expect("look");
+        look.check = Duration::from_secs(1);
+        look.due = None;
+    }
+    transport.push_response(200, ROOT_LISTING);
+    provider
+        .ensure_cloud_root("/Vapor")
+        .expect("a store that does not answer is no sign-out");
+    transport.push_response(200, ROOT_LISTING);
+    provider
+        .ensure_cloud_root("/Vapor")
+        .expect("the tokens in memory");
+    assert_eq!(
+        secrets.late_reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the store was asked again right after an answer that came late"
+    );
+}
+
 /// What a store does at a chosen read, as another process that acts at
 /// that moment makes it.
 enum AtThatRead {

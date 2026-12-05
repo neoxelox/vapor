@@ -260,6 +260,100 @@ impl TreeOracle {
     }
 }
 
+/// One file of a cloud folder that is no directory on this machine, as
+/// a listing of the cloud reports it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedFile {
+    pub size: u64,
+    /// In the algorithm the caller hashes local files with.
+    pub hash: Option<String>,
+}
+
+impl TreeOracle {
+    /// Whether a path of a listing never syncs: the file, or a folder
+    /// above it, matches an ignore rule or is an internal name.
+    fn listed_path_is_ignored(&self, relative: &str) -> bool {
+        let mut end = 0;
+        for segment in relative.split('/') {
+            end += segment.len();
+            let is_file = end == relative.len();
+            if self.ignored(&relative[..end], !is_file) {
+                return true;
+            }
+            end += 1;
+        }
+        false
+    }
+
+    /// [`Self::compare`] for a cloud folder that the harness can list
+    /// and cannot walk. `hash_local` hashes a local file in the
+    /// algorithm of the listing. The executable bit is not compared: a
+    /// listing has none.
+    pub fn compare_with_listing(
+        &self,
+        local: &Path,
+        cloud: &BTreeMap<String, ListedFile>,
+        hash_local: &dyn Fn(&Path) -> Result<String, Failure>,
+    ) -> Result<OracleReport, Failure> {
+        let (local_files, local_skipped) = self.collect(local)?;
+        let mut report = OracleReport::default();
+        report.skipped.extend(
+            local_skipped
+                .into_iter()
+                .map(|path| format!("local: {path}")),
+        );
+        let cloud: BTreeMap<&String, &ListedFile> = cloud
+            .iter()
+            .filter(|(relative, _)| !self.listed_path_is_ignored(relative))
+            .collect();
+        for (relative, local_facts) in &local_files {
+            let Some(listed) = cloud.get(relative) else {
+                report.differences.push(Difference {
+                    relative: relative.clone(),
+                    detail: "present locally, missing in the cloud root".to_string(),
+                });
+                continue;
+            };
+            report.files_compared += 1;
+            if local_facts.size != listed.size {
+                report.differences.push(Difference {
+                    relative: relative.clone(),
+                    detail: format!(
+                        "size differs: local {} bytes, cloud {} bytes",
+                        local_facts.size, listed.size
+                    ),
+                });
+                continue;
+            }
+            let local_hash = hash_local(&local.join(relative))?;
+            match &listed.hash {
+                Some(cloud_hash) if *cloud_hash == local_hash => {}
+                Some(cloud_hash) => report.differences.push(Difference {
+                    relative: relative.clone(),
+                    detail: format!(
+                        "content differs: local hash {}…, cloud hash {}…",
+                        &local_hash[..local_hash.len().min(12)],
+                        &cloud_hash[..cloud_hash.len().min(12)]
+                    ),
+                }),
+                None => report.differences.push(Difference {
+                    relative: relative.clone(),
+                    detail: "the cloud reports no hash for the file".to_string(),
+                }),
+            }
+        }
+        for relative in cloud.keys() {
+            if !local_files.contains_key(*relative) {
+                report.differences.push(Difference {
+                    relative: (*relative).clone(),
+                    detail: "present in the cloud root, missing locally".to_string(),
+                });
+            }
+        }
+        Ok(report)
+    }
+}
+
 pub fn is_internal_name(name: &str) -> bool {
     constants::filtering::INTERNAL_IGNORE_FILE_PREFIXES
         .iter()
@@ -398,6 +492,54 @@ mod tests {
                 .iter()
                 .any(|d| d.starts_with("content.txt: content differs"))
         );
+    }
+
+    #[test]
+    fn a_listing_is_compared_like_a_tree_by_size_and_hash_with_the_same_ignore_rules() {
+        let temp = TempDir::new().expect("temp");
+        let local = temp.path().join("local");
+        fs::create_dir_all(local.join("sub")).unwrap();
+        fs::create_dir_all(local.join("junk")).unwrap();
+        fs::write(local.join("same.txt"), b"same").unwrap();
+        fs::write(local.join("sub/content.txt"), b"aaaa").unwrap();
+        fs::write(local.join("size.txt"), b"1234").unwrap();
+        fs::write(local.join("only-local.txt"), b"l").unwrap();
+        fs::write(local.join("junk/ignored.txt"), b"never syncs").unwrap();
+        let hash = |bytes: &[u8]| format!("h{}", String::from_utf8_lossy(bytes));
+        let listed = |bytes: &[u8]| ListedFile {
+            size: bytes.len() as u64,
+            hash: Some(hash(bytes)),
+        };
+        let cloud = BTreeMap::from([
+            ("same.txt".to_string(), listed(b"same")),
+            ("sub/content.txt".to_string(), listed(b"bbbb")),
+            ("size.txt".to_string(), listed(b"12")),
+            ("only-cloud.txt".to_string(), listed(b"c")),
+            // Under an ignored folder, and an ignored name.
+            ("junk/other.txt".to_string(), listed(b"x")),
+            ("deep/x.skipme".to_string(), listed(b"x")),
+        ]);
+        let report = oracle()
+            .compare_with_listing(&local, &cloud, &|path| Ok(hash(&fs::read(path)?)))
+            .expect("compare");
+        let details: Vec<String> = report
+            .differences
+            .iter()
+            .map(|d| format!("{}: {}", d.relative, d.detail))
+            .collect();
+        assert_eq!(report.files_compared, 3, "{details:?}");
+        assert_eq!(report.differences.len(), 4, "{details:?}");
+        for expected in [
+            "only-local.txt: present locally",
+            "only-cloud.txt: present in the cloud",
+            "size.txt: size differs",
+            "sub/content.txt: content differs",
+        ] {
+            assert!(
+                details.iter().any(|d| d.starts_with(expected)),
+                "{expected} missing in {details:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

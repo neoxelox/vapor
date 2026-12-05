@@ -227,6 +227,13 @@ impl Driver {
         runner::refuse_built_in_oauth_client(&paths.cli_bin, &root)?;
         let _host = Host::detect(&root, false, Provider::Filesystem);
         let mut home = sandbox.home("primary")?;
+        // A soak syncs a folder on a disk and needs no secret. The
+        // daemon gets a store that holds none, and so reaches no
+        // keychain and no secret program of the person.
+        home.extra_env.insert(
+            vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+            vapor_e2e::secret_agent::NO_STORE.to_string(),
+        );
 
         let image = match cfg.cloud_image_mb {
             Some(size_mb) => {

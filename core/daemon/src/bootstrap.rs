@@ -67,6 +67,8 @@ impl From<DaemonRuntimeError> for BootstrapError {
 /// signal arrives (or the runtime fails terminally).
 pub fn run_daemon() -> Result<(), BootstrapError> {
     install_shutdown_signal_handlers();
+    // No person is at the daemon to answer a secret program that waits.
+    vapor_platform::secrets::limit_secret_commands();
 
     // Exactly one daemon per vapor_dir: a second instance would race the
     // first on the durable queue and steal its IPC socket.
@@ -120,6 +122,21 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     }
     for problem in &profile_set.problems {
         logging::error("Configuration problem", &[("problem", problem.clone())]);
+    }
+
+    // Where the sign-ins are kept: the store of the OS, or the program
+    // that `VAPOR_SECRETS_COMMAND` names. Said at every start, so a
+    // store that somebody set is never hidden. The line names the
+    // store and nothing of what it holds.
+    match vapor_platform::open_store(vapor_platform::SecretAccess::Background) {
+        Ok(store) => logging::info(
+            "Sign-ins are kept in this store",
+            &[("store", store.describe())],
+        ),
+        Err(error) => logging::info(
+            "This host has no store for a sign-in; a profile that needs one cannot keep it",
+            &[("reason", error.to_string())],
+        ),
     }
 
     // Stable device identifier: persisted at first run, never

@@ -18,9 +18,9 @@ Tasks: `docs/tasks/core.md`.
   Windows; systemd on Linux).
 - `secrets`, per-provider OAuth tokens and other credentials. Keychain
   Services on macOS (shipped); on Linux the Secret Service of the
-  desktop session, or the external command named by
-  `VAPOR_SECRETS_COMMAND` on a headless host, never a plain file;
-  Credential Manager on Windows (a stub).
+  desktop session; on both, the external program that
+  `VAPOR_SECRETS_COMMAND` names, when it names one. Never a plain
+  file. Credential Manager on Windows (a stub).
 - `metrics`: `PlatformMetricsSampler` returning fresh `ThrottleInputs`
   once per throttle interval (host CPU, power, thermal, memory and user
   presence on macOS; `/proc` and `/sys` on Linux; static defaults on

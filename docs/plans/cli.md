@@ -110,7 +110,9 @@ profile without it.
 - `service status`: reports `running` / `stopped` / `not-installed` /
   `crash-loop-paused` (the crash-loop pause is overlaid from durable
   lifecycle state) plus `label`, `autoLaunch`, `supervisorInstalled`,
-  a `crashLoop` object, `health`, and `answers` with `--json`. `health`
+  a `crashLoop` object, `health`, `answers`, and `secretStore` (the
+  store of the installed daemon by its program's file name, `null`
+  with no job) with `--json`. `health`
   is what a `check` would find, read with nothing changed; it is what
   an app shows. `answers` is `false` when the daemon's process runs and
   its socket gives no answer, and absent when no process runs.

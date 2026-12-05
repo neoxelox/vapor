@@ -55,8 +55,8 @@ pub use mounts::{InMemoryMountTable, MountTable, NameRule, NativeMountTable};
 pub use process::{NativeProcessSupervisor, NoopProcessSupervisor, ProcessSupervisor};
 pub use proxy::{FixedProxySettings, NativeProxySettings, ProxySettings, SystemProxy};
 pub use secrets::{
-    InMemorySecretStore, NativeSecretStore, ScopedSecretStore, SecretAccess, SecretStore,
-    SecretStoreError, open_store,
+    CommandSecretStore, InMemorySecretStore, NativeSecretStore, ScopedSecretStore, SecretAccess,
+    SecretStore, SecretStoreError, open_store,
 };
 pub use service::{
     InMemoryServiceInstaller, NativeServiceInstaller, ServiceDescriptor, ServiceInstallError,

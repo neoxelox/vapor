@@ -35,6 +35,7 @@ in its pull request and in the documents under `docs/`.
 - The Mac app shows what sync is doing and why, has Sync now and a Sign In button, and its menu bar mark turns orange when Vapor needs you.
 - The daemon runs on Linux: inotify, a systemd user unit, the freedesktop trash, and the Secret Service or an external secrets command.
 - On macOS, sign-in tokens live in the login keychain, and the throttle reads the real device: CPU, power, thermal state, Low Power Mode, memory, keyboard and pointer.
+- On macOS, `VAPOR_SECRETS_COMMAND` names a program that keeps the sign-ins in place of the login keychain, as on Linux, and `vapor service install` gives it to the installed daemon. `vapor doctor` and the daemon log name the store in use. The e2e suite also runs against Google Drive (`./scripts/e2e.sh --provider gdrive`).
 
 ### Changed
 

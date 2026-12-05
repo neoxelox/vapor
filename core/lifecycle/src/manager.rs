@@ -1099,6 +1099,11 @@ mod tests {
         fn status(&self) -> Result<ServiceStatus, vapor_platform::ServiceInstallError> {
             self.inner.status()
         }
+        fn installed_environment(
+            &self,
+        ) -> Result<Vec<(String, String)>, vapor_platform::ServiceInstallError> {
+            self.inner.installed_environment()
+        }
     }
 
     #[test]

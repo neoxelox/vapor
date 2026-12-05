@@ -1400,6 +1400,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "vapor-ipc",
+ "vapor-platform",
+ "vapor-providers",
  "vapor-shared",
 ]
 

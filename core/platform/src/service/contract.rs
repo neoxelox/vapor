@@ -350,6 +350,17 @@ fn environment<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
                 format!("the process got {key}={got:?}, expected {value:?}")
             })?;
         }
+        // The definition gives back what it holds, as written.
+        let installed = installed_environment(&installer)?;
+        for (key, value) in &job.environment {
+            let got = installed
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value);
+            expect(got == Some(value), || {
+                format!("the installed definition holds {key}={got:?}, expected {value:?}")
+            })?;
+        }
         expect(process.stdout.contains(STDOUT_LINE), || {
             format!(
                 "the file of the standard output holds {:?}, not the line {STDOUT_LINE:?}",
@@ -375,6 +386,10 @@ fn uninstall<H: ServiceHost>(host: &H, point: &str) -> Result<(), String> {
         let status = status_of(&installer)?;
         expect(status == ServiceStatus::NotInstalled, || {
             format!("after the uninstall the status is {status:?}, not NotInstalled")
+        })?;
+        let left = installed_environment(&installer)?;
+        expect(left.is_empty(), || {
+            format!("after the uninstall the definition still holds {left:?}")
         })?;
         call(
             "the install after the uninstall",
@@ -635,6 +650,14 @@ fn status_of(installer: &impl ServiceInstaller) -> Result<ServiceStatus, String>
         .map_err(|error| format!("the status failed: {error}"))
 }
 
+fn installed_environment<I: ServiceInstaller>(
+    installer: &I,
+) -> Result<Vec<(String, String)>, String> {
+    installer
+        .installed_environment()
+        .map_err(|error| format!("the read of the installed environment failed: {error}"))
+}
+
 fn call(what: &str, result: Result<(), ServiceInstallError>) -> Result<(), String> {
     result.map_err(|error| format!("{what} failed: {error}"))
 }
@@ -801,6 +824,11 @@ mod tests {
         }
         fn status(&self) -> Result<ServiceStatus, crate::service::ServiceInstallError> {
             self.0.status()
+        }
+        fn installed_environment(
+            &self,
+        ) -> Result<Vec<(String, String)>, crate::service::ServiceInstallError> {
+            self.0.installed_environment()
         }
     }
 

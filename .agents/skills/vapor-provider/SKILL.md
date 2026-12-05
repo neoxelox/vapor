@@ -152,8 +152,10 @@ Full checklist with acceptance criteria:
   --provider gdrive` is a leg of the release gate, with a dedicated
   test account.
 - A change to the Google Drive provider is checked with that account
-  before it is reported as done, in a Tier VM guest with the Internet
-  (`vapor-vm`). Run the check without asking the owner: the account
+  before it is reported as done: `./scripts/e2e.sh --provider gdrive`
+  on the host, and a Tier VM guest with the Internet (`vapor-vm`) for
+  what needs the installed app or two devices. Run the check without
+  asking the owner: the account
   is there for it (`AGENTS.md` §9.8, §10.1). Never use the owner's own
   account.
 

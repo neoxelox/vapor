@@ -42,9 +42,8 @@ pub enum Need {
     /// The sandbox filesystem accepts a file name that is not UTF-8
     /// (ext4 and tmpfs do; APFS refuses).
     NonUtf8Names,
-    /// The platform secret store the daemon reads tokens from is
-    /// usable: always on macOS; on Linux only with
-    /// `VAPOR_SECRETS_COMMAND` or a Secret Service session.
+    /// A sandbox has a secret store: the one of the harness, which
+    /// needs Unix sockets (macOS and Linux).
     SecretStore,
 }
 
@@ -160,6 +159,14 @@ impl Host {
                     .clone()
                     .unwrap_or_else(|| "launchd unavailable".to_string()),
                 Need::Full => "run with --full to include it".to_string(),
+                Need::Gdrive => {
+                    "run with --provider gdrive, which uses the dedicated test account".to_string()
+                }
+                Need::Filesystem => {
+                    "the scenario writes into a cloud folder on this disk; run without \
+                     --provider gdrive"
+                        .to_string()
+                }
                 Need::NativeWatcher => format!("no native fs-watch on {}", self.os),
                 _ => format!("host lacks {}", need.label()),
             };
@@ -168,31 +175,10 @@ impl Host {
     }
 }
 
-/// The same choice `core/platform/src/secrets` makes when it picks a
-/// backend, from the outside: the harness never opens a store itself.
+/// Every home of a sandbox gets the store of the harness, which answers
+/// on a Unix socket.
 fn probe_secret_store() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        if set(vapor_shared::constants::env::VAPOR_SECRETS_COMMAND) {
-            return true;
-        }
-        set("DBUS_SESSION_BUS_ADDRESS")
-            && Command::new("secret-tool")
-                .arg("--version")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        false
-    }
+    cfg!(unix)
 }
 
 fn probe_fifo(root: &Path) -> bool {

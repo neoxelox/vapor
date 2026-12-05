@@ -217,18 +217,20 @@ one it gates.
    - Ensure docs and CI references are current.
 
 2. Validate before tagging
-   - Run the release gate: `./scripts/release.sh`. It runs the
-     format check (it changes no file), `lint`, `test`, and the e2e
-     suite once per provider the harness knows (`./scripts/e2e.sh
-     --providers`). The Google Drive leg runs only here, never in CI:
-     it needs the dedicated test account and `VAPOR_GDRIVE_CLIENT_ID`
-     in the environment or in `.env`, and a missing leg fails the
-     gate. The harness builds its binaries without a client, so the
-     leg's daemon takes it from the environment at run time. A sandbox
-     has its own runtime directory and so its own secret scope: it
-     does not see a sign-in made anywhere else. How the test account's
-     token reaches each sandbox is part of the open Drive-leg work
-     (`docs/development/e2e-verification.md` §Provider modes).
+   - Run the release gate: `./scripts/release.sh`. It asks Google
+     first whether the sign-in of the dedicated test account is good
+     (`./scripts/e2e.sh --drive-check`), then runs the format check
+     (it changes no file), `lint`, `test`, and the e2e suite once per
+     provider the harness knows (`./scripts/e2e.sh --providers`). The
+     Google Drive leg runs only here and by hand, never in CI. It
+     needs the sign-in of the test account (`VAPOR_E2E_GDRIVE_TOKEN`)
+     and the OAuth client in the environment or in `.env`, and a
+     missing leg fails the gate. A sign-in that is over stops the gate
+     at its start: `./scripts/e2e.sh --drive-sign-in` renews it. The
+     harness builds its binaries without a client, so the leg's daemon
+     takes it from the environment at run time. Each sandbox gets a
+     secret store of its own in the memory of the harness
+     (`docs/development/e2e-verification.md`, "Google Drive mode").
      The last leg is Tier VM (`./scripts/vm.sh`): it builds the
      installer and tests it in a macOS virtual machine. It needs Tart
      and the guest image on the maintainer's Mac

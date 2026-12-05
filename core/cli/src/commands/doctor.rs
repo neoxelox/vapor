@@ -123,7 +123,22 @@ pub fn run() -> DoctorReport {
         check_vapor_directory(&vapor_shared::runtime_paths::vapor_directory()),
         check_ipc_socket_path(&vapor_shared::runtime_paths::ipc_socket_location()),
         check_daemon_binary(daemon_binary::locate()),
-        check_secret_store(),
+        check_secret_store(
+            vapor_platform::open_store(vapor_platform::SecretAccess::Interactive),
+            // As an install writes it into the job: the program by its
+            // full path.
+            vapor_platform::CommandSecretStore::from_environment()
+                .and(std::env::var(constants::env::VAPOR_SECRETS_COMMAND).ok())
+                .map(|command| {
+                    super::service::with_the_program_found(
+                        &command,
+                        std::env::var_os("PATH").as_deref(),
+                        &std::env::current_dir().unwrap_or_default(),
+                    )
+                })
+                .as_deref(),
+            installed_daemon_environment().as_deref(),
+        ),
         check_gdrive_oauth_client(vapor_providers::gdrive::oauth::client_credentials()),
         check_throttle_inputs(std::env::var(constants::env::VAPOR_THROTTLE_INPUTS).ok()),
     ];
@@ -349,8 +364,23 @@ fn check_profile(
         // open a keychain dialog.
         let token_name =
             vapor_daemon::profiles::secret_key(&profile.id, &profile.provider_kind, "token");
-        let signed_in = secrets
-            .is_some_and(|store| store.list().is_ok_and(|names| names.contains(&token_name)));
+        let signed_in = match secrets.map(|store| store.list()) {
+            Some(Ok(names)) => names.contains(&token_name),
+            // A store that does not answer says nothing of the sign-in:
+            // the profile waits for the store, and a new sign-in would
+            // not help.
+            Some(Err(error)) => {
+                return DoctorCheck {
+                    name,
+                    status: DoctorCheckStatus::Warning,
+                    detail: format!(
+                        "cannot tell whether {} is signed in: {error}",
+                        profile.provider_kind
+                    ),
+                };
+            }
+            None => false,
+        };
         if !signed_in {
             return DoctorCheck {
                 name,
@@ -400,11 +430,80 @@ fn folder_can_be_written(folder: &Path) -> Result<(), String> {
     written
 }
 
-/// Whether `vapor auth login` tokens outlive the process on this OS.
-/// Constructing the store touches nothing, so this never prompts.
-fn check_secret_store() -> DoctorCheck {
+/// Which store keeps the sign-ins, and whether a sign-in outlives the
+/// process: the store of the OS, or the program that
+/// `VAPOR_SECRETS_COMMAND` names. The row names the store, so one that
+/// somebody set is never hidden. Opening the store touches nothing, so
+/// this never prompts.
+fn check_secret_store(
+    store: Result<Box<dyn vapor_platform::SecretStore>, vapor_platform::SecretStoreError>,
+    this_command: Option<&str>,
+    service: Option<&[(String, String)]>,
+) -> DoctorCheck {
+    let row = store_row(store);
+    let Some(job) = service else {
+        return row;
+    };
+    let job_command = super::service::installed_secret_command(job);
+    if job_command == this_command {
+        return row;
+    }
+    // The program by its file name only: an argument can name a
+    // secret file.
+    let here = match this_command {
+        Some(command) => vapor_platform::SecretStore::describe(
+            &vapor_platform::CommandSecretStore::with_command(command),
+        ),
+        None => "the store of the OS".to_string(),
+    };
+    let mut there = super::service::secret_store_of_the_job(job);
+    if there == here {
+        there.push_str(" with other arguments");
+    }
+    let fix = if this_command.is_some() {
+        "run `vapor service install` in this shell".to_string()
+    } else {
+        format!(
+            "export the same {var} here, or run `{var}= vapor service install` to give the \
+             service the store of the OS",
+            var = constants::env::VAPOR_SECRETS_COMMAND
+        )
+    };
+    DoctorCheck {
+        status: DoctorCheckStatus::Warning,
+        detail: format!(
+            "{}; the installed service keeps its sign-ins in {there}, so a sign-in made in this \
+             shell does not reach the daemon: {fix}",
+            row.detail
+        ),
+        ..row
+    }
+}
+
+/// The environment of the installed daemon job, on a host with a
+/// service manager, when the job serves the runtime directory of this
+/// process: each directory has a scope of its own in a store, so the
+/// job of another one (a real install, seen from a dev checkout) says
+/// nothing of this one.
+fn installed_daemon_environment() -> Option<Vec<(String, String)>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        super::service::installed_daemon_environment().filter(|job| {
+            super::service::job_serves(job, &vapor_shared::runtime_paths::vapor_directory())
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// The store of this process, by its name.
+fn store_row(
+    store: Result<Box<dyn vapor_platform::SecretStore>, vapor_platform::SecretStoreError>,
+) -> DoctorCheck {
     let name = constants::doctor::CHECK_SECRET_STORE.to_string();
-    match vapor_platform::open_store(vapor_platform::SecretAccess::Interactive) {
+    match store {
         Ok(store) if store.is_persistent() => DoctorCheck {
             name,
             status: DoctorCheckStatus::Ok,
@@ -712,6 +811,28 @@ mod tests {
         let typo = by_name("profile:typo");
         assert_eq!(typo.status, DoctorCheckStatus::Failure);
         assert!(typo.detail.contains("\"mirror\""), "{}", typo.detail);
+
+        // A store that does not answer is not a profile that is signed
+        // out: a new sign-in would not help.
+        let unanswering = vapor_platform::CommandSecretStore::with_command("/nonexistent/keeper");
+        let checks = check_profiles(&load, Some(&unanswering));
+        let drive = checks
+            .iter()
+            .find(|check| check.name == "profile:drive")
+            .expect("profile:drive");
+        assert_eq!(drive.status, DoctorCheckStatus::Warning);
+        assert!(
+            drive
+                .detail
+                .starts_with("cannot tell whether gdrive is signed in: "),
+            "{}",
+            drive.detail
+        );
+        assert!(
+            !drive.detail.contains("vapor auth login"),
+            "{}",
+            drive.detail
+        );
     }
 
     #[cfg(unix)]
@@ -923,6 +1044,158 @@ mod tests {
                 .render_text()
                 .starts_with("[WARN] linger: off, and no desktop")
         );
+    }
+
+    #[test]
+    fn the_secret_store_row_names_the_store_in_use() {
+        // The store of the OS, by the name it gives itself.
+        let row = check_secret_store(Ok(Box::new(Persistent("login keychain"))), None, None);
+        assert_eq!(row.name, "secret-store");
+        assert_eq!(row.status, DoctorCheckStatus::Ok);
+        assert_eq!(row.detail, "login keychain; tokens persist across restarts");
+
+        // A program that the user named: its file name and the variable,
+        // never its arguments.
+        let command = vapor_platform::CommandSecretStore::with_command(
+            "/opt/tools/vault-wrapper --token hvs.fixture",
+        );
+        let row = check_secret_store(Ok(Box::new(command)), None, None);
+        assert_eq!(row.status, DoctorCheckStatus::Ok);
+        assert_eq!(
+            row.detail,
+            "external command `vault-wrapper` (VAPOR_SECRETS_COMMAND); tokens persist across \
+             restarts"
+        );
+        let rendered = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(rendered["name"], "secret-store");
+        assert_eq!(rendered["status"], "ok");
+        assert_eq!(rendered["detail"], row.detail);
+        assert!(!rendered.to_string().contains("hvs.fixture"));
+
+        // A store that keeps nothing past the process, and no store.
+        let memory = check_secret_store(
+            Ok(Box::new(vapor_platform::InMemorySecretStore::new())),
+            None,
+            None,
+        );
+        assert_eq!(memory.status, DoctorCheckStatus::Warning);
+        let none = check_secret_store(
+            Err(vapor_platform::SecretStoreError::Unsupported(
+                "no store on this host",
+            )),
+            None,
+            None,
+        );
+        assert_eq!(none.status, DoctorCheckStatus::Warning);
+        assert!(none.detail.contains("no store on this host"));
+    }
+
+    /// The store of this shell against the store of the installed
+    /// service: the row warns when they differ and names the fix, and
+    /// it names a program by its file name only.
+    #[test]
+    fn the_secret_store_row_warns_when_the_service_keeps_another_store() {
+        let shell = "/opt/tools/vault-wrapper --token-file /Users/sam/secret.txt";
+        let store = || -> Result<Box<dyn vapor_platform::SecretStore>, _> {
+            Ok(Box::new(vapor_platform::CommandSecretStore::with_command(
+                shell,
+            )))
+        };
+        let job = |command: Option<&str>| {
+            let mut environment = vec![("VAPOR_DIR".to_string(), "/Users/sam/.vapor".to_string())];
+            if let Some(command) = command {
+                environment.push(("VAPOR_SECRETS_COMMAND".to_string(), command.to_string()));
+            }
+            environment
+        };
+
+        // The same store, or no service: nothing to say.
+        let same = check_secret_store(store(), Some(shell), Some(&job(Some(shell))));
+        assert_eq!(same.status, DoctorCheckStatus::Ok, "{}", same.detail);
+        assert_eq!(
+            check_secret_store(store(), Some(shell), None).status,
+            DoctorCheckStatus::Ok
+        );
+
+        // A service with the store of the OS.
+        let row = check_secret_store(store(), Some(shell), Some(&job(None)));
+        assert_eq!(row.status, DoctorCheckStatus::Warning);
+        assert!(
+            row.detail
+                .contains("the installed service keeps its sign-ins in the store of the OS"),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail
+                .contains("run `vapor service install` in this shell")
+        );
+
+        // A shell with the store of the OS, and a service with a program.
+        let row = check_secret_store(
+            Ok(Box::new(Persistent("login keychain"))),
+            None,
+            Some(&job(Some(shell))),
+        );
+        assert_eq!(row.status, DoctorCheckStatus::Warning);
+        assert!(
+            row.detail.contains("external command `vault-wrapper`"),
+            "{}",
+            row.detail
+        );
+        assert!(
+            row.detail
+                .contains("VAPOR_SECRETS_COMMAND= vapor service install")
+        );
+
+        // The same program with other arguments.
+        let row = check_secret_store(
+            store(),
+            Some(shell),
+            Some(&job(Some("/opt/tools/vault-wrapper --other"))),
+        );
+        assert!(
+            row.detail.contains("with other arguments"),
+            "{}",
+            row.detail
+        );
+
+        // No argument of either command line is shown.
+        for row in [
+            check_secret_store(store(), Some(shell), Some(&job(None))),
+            check_secret_store(
+                store(),
+                Some(shell),
+                Some(&job(Some("/opt/tools/vault-wrapper --other"))),
+            ),
+        ] {
+            assert!(!row.detail.contains("secret.txt"), "{}", row.detail);
+            assert!(!row.detail.contains("--other"), "{}", row.detail);
+        }
+    }
+
+    /// A store that only says what it is.
+    struct Persistent(&'static str);
+
+    impl vapor_platform::SecretStore for Persistent {
+        fn get(&self, name: &str) -> Result<String, vapor_platform::SecretStoreError> {
+            Err(vapor_platform::SecretStoreError::NotFound(name.to_string()))
+        }
+        fn set(&self, _name: &str, _value: &str) -> Result<(), vapor_platform::SecretStoreError> {
+            Ok(())
+        }
+        fn delete(&self, _name: &str) -> Result<(), vapor_platform::SecretStoreError> {
+            Ok(())
+        }
+        fn list(&self) -> Result<Vec<String>, vapor_platform::SecretStoreError> {
+            Ok(Vec::new())
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            self.0.to_string()
+        }
     }
 
     #[test]

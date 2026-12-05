@@ -73,7 +73,11 @@ are provider-neutral unless a section says otherwise.
   and refuse a filesystem-provider run over binaries that carry one. A
   sandbox has a secret scope of its own (see below), so it cannot read
   the sign-in of the real install; the refusal is the second barrier,
-  and it keeps a test binary from ever starting a real sign-in.
+  and it keeps a test binary from ever starting a real sign-in. In its
+  Google Drive mode the harness gives each sandbox a store of its own
+  through `VAPOR_SECRETS_COMMAND` (below), in the memory of the
+  harness, so a sandbox uses no keychain
+  (`docs/development/e2e-verification.md`).
 
 ## Consent screen status and token lifetime
 
@@ -82,7 +86,9 @@ Google's rules for the consent screen decide how long a sign-in lasts:
 - **Testing.** Only test users added by hand (up to 100) can sign in,
   and Google expires every refresh token after 7 days. The profile
   then signs out once a week; the sign-in hold below keeps that to a
-  click.
+  click. The sign-in of the dedicated test account ends the same way,
+  and `./scripts/e2e.sh --drive-sign-in` renews it in one step
+  (`docs/development/e2e-verification.md`).
 - **In production, unverified.** Refresh tokens stop expiring. Every
   user sees a "Google hasn't verified this app" screen once at
   consent, and the client is capped at 100 users.
@@ -154,12 +160,8 @@ is not visible in another: sign in again there.
 ## Where tokens live on Linux
 
 - With `VAPOR_SECRETS_COMMAND` set, every secret goes through that
-  program: `<command> get <name>` prints it, `<command> set <name>`
-  reads it on stdin, `<command> delete <name>` removes it, `<command>
-  list` prints one name per line, exit 1 means not found. A `pass`
-  wrapper is a few lines of shell; the daemon and the CLI both call
-  it, so it must work without a terminal. This is the headless
-  choice, and it wins over the desktop store when set.
+  program (next section). This is the headless choice, and it wins
+  over the desktop store when set.
 - Otherwise, on a desktop with a session bus and `secret-tool`
   (libsecret's CLI, package `libsecret-tools` on Debian and Ubuntu),
   each secret is a Secret Service item with the attributes `service =
@@ -169,6 +171,82 @@ is not visible in another: sign in again there.
   keeps the token in process memory only; a token is never written to
   a plaintext file. `vapor doctor` names the backend in use.
 - Windows has no native store yet; the CLI warns the same way.
+
+## An external program as the store
+
+`VAPOR_SECRETS_COMMAND` names a program that keeps the secrets, on
+macOS and on Linux (owner, 2026-11-29). With no such variable, macOS
+keeps the login keychain and a Linux desktop the Secret Service.
+
+- The program is called with four verbs: `<command> get <name>` prints
+  the secret, `<command> set <name>` reads it on standard input,
+  `<command> delete <name>` removes it, `<command> list` prints one
+  name per line. Exit 1 with no output means not found, so a program
+  that fails exits with another code. A `pass` wrapper is a few lines
+  of shell. The value of the variable is split at spaces: the
+  first word is the program, and the others go before the verb. A
+  secret is never an argument.
+- The daemon and the CLI both call it, so it must work without a
+  terminal, and both need the variable in their environment.
+  `vapor service install` copies it from its own environment into the
+  service definition (the launchd job, the systemd unit), as it does
+  for `VAPOR_DIR`, so the daemon that the service starts uses the same
+  store as `vapor auth login` in that shell (owner, 2026-12-05). The
+  command line is readable in that file, so it must hold no secret:
+  name a file or a vault entry that holds it, never the secret itself.
+- The service manager starts the daemon with a short PATH of its own
+  and none of the variables of the shell. So the install writes the
+  program by its full path, found on the PATH of the shell, and the
+  program must need nothing else from the shell (a `PASSWORD_STORE_DIR`
+  or a `VAULT_ADDR` goes into the program or its arguments). A change
+  of the command restarts a daemon that runs, on macOS and Linux.
+- An install with no variable (the app at its start, a shell that
+  never set it) keeps the command that the job carries, and
+  `vapor service install` says so. An empty value takes it out:
+  `VAPOR_SECRETS_COMMAND= vapor service install` gives the daemon the
+  store of the OS again. Another value replaces it. An uninstall
+  removes the job and its command, and says so: an install after it
+  with no variable gives the daemon the store of the OS (the app's
+  Launch at login switch, off and on, does that).
+- `vapor service status` names the store of the installed daemon
+  (`secretStore` with `--json`), and the `secret-store` row of
+  `vapor doctor` warns when the store of the shell and the store of
+  the installed service differ, with the command that fixes it. Both
+  name the program by its file name, never its arguments. Both read
+  the command from the service file, so one that the service manager
+  adds by itself (`launchctl setenv`, an `environment.d` file, a
+  drop-in) is not seen: give it through `vapor service install`.
+  Doctor compares only with a service of the same runtime directory,
+  because each directory keeps its sign-ins apart.
+- When the variable is set, the program is the store. The keychain or
+  the Secret Service is not read and not written, and `vapord` writes
+  no item for the CLI.
+- A Mac that already has a sign-in in the keychain: with the variable
+  set the daemon does not read it, so the profile asks for a sign-in
+  one time, and `vapor auth login` stores the new one in the program.
+  The keychain item stays where it is. It is in use again when the
+  variable goes, and Keychain Access or `vapor auth logout` with no
+  variable removes it.
+- A program that answers "not found" gives the sign-in hold (below). A
+  program that is missing or that fails is a store that cannot be
+  asked: the profile waits with that reason in `vapor status`, as with
+  a locked keychain, and asks for no new sign-in, because a new one
+  could not be stored either. The `profile:` row of `vapor doctor`
+  says that it cannot tell whether the profile is signed in. The
+  daemon never uses the store of the OS in its place.
+- The daemon gives the program 30 seconds for one answer. Then it ends
+  the program and every process of its process group, and the call
+  fails as for a program that fails: a profile that holds its tokens
+  in memory goes on with them, and one that needs the store waits. The
+  daemon logs one WARNING that names the store and the limit, and logs
+  it again only after the program answered. A CLI command has no
+  limit, `vapor init` included: a person is there to answer the
+  program or to stop it.
+- The store in use is never hidden. The daemon logs it at each start
+  (`Sign-ins are kept in this store`), and the `secret-store` row of
+  `vapor doctor` shows it. Both name the file name of the program and
+  never its arguments, which can hold anything.
+- Windows does not read the variable yet (`docs/tasks/core.md`).
 
 ## Token lifecycle policy
 

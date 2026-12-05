@@ -525,6 +525,160 @@ fn init_exits_one_while_a_step_waits_for_a_person() {
     );
 }
 
+/// `VAPOR_SECRETS_COMMAND` names the program that keeps the sign-ins,
+/// on macOS as on Linux.
+///
+/// The first question goes to `vapor doctor`, which reads no secret. A
+/// build that ignored the variable fails there, before any command
+/// writes one: on macOS a write for a home directory with no keychain
+/// waits on a dialog of the system. Each command also has a time
+/// limit, so nothing that waits can hold the suite.
+#[cfg(unix)]
+#[test]
+fn a_secret_command_keeps_the_sign_in_and_doctor_names_it() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = TempDir::new().expect("home");
+    // Next to the test binaries: a temporary directory of the host can
+    // be on a volume that runs no program.
+    let tools = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("tools");
+    let keeper = tools.path().join("keeper.sh");
+    let kept = home.path().join("kept");
+    let calls = home.path().join("calls.log");
+    // Keeps each secret as a file, and writes down its arguments. It
+    // takes two words before the verb, as a real wrapper can. Another
+    // process writes it: a file that this process has open for writing
+    // can reach the child of another test thread, and a program that
+    // anything has open for writing does not start.
+    let made = Command::new("sh")
+        .arg("-c")
+        .arg(r#"printf '%s' "$2" > "$1" && chmod 700 "$1""#)
+        .arg("sh")
+        .arg(&keeper)
+        .arg(format!(
+            "#!/bin/sh\necho \"$@\" >> \"{calls}\"\n[ \"$1\" = \"--vault\" ] && shift 2\nstore=\"{kept}\"\nmkdir -p \"$store\"\ncase \"$1\" in\n  get) [ -f \"$store/$2\" ] || exit 1; cat \"$store/$2\" ;;\n  set) cat > \"$store/$2\" ;;\n  delete) rm -f \"$store/$2\" ;;\n  list) ls \"$store\" ;;\n  *) exit 2 ;;\nesac\n",
+            calls = calls.display(),
+            kept = kept.display(),
+        ))
+        .status()
+        .expect("make the keeper");
+    assert!(made.success(), "the keeper is in place");
+    let command = format!("{} --vault team-a", keeper.display());
+    let run = |args: &[&str], input: Option<&str>| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .args(args)
+            .env("VAPOR_DIR", home.path())
+            .env("VAPOR_ENV", "dev")
+            .env("HOME", home.path())
+            .env("VAPOR_SECRETS_COMMAND", &command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("vapor binary runs");
+        let mut stdin = child.stdin.take().expect("stdin");
+        if let Some(input) = input {
+            stdin.write_all(input.as_bytes()).expect("input");
+        }
+        drop(stdin);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child
+            .try_wait()
+            .expect("vapor binary is waited for")
+            .is_none()
+        {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("vapor {args:?} did not end within 60 s: it waits on something");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.wait_with_output().expect("vapor binary ends")
+    };
+    let kept_files = || -> Vec<String> {
+        std::fs::read_dir(&kept)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+
+    // Before any profile and any secret: which store is in use. With no
+    // profile, doctor asks the store nothing.
+    let doctor = run(&["doctor", "--json"], None);
+    let report = json(&doctor);
+    let row = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "secret-store")
+        .expect("the secret-store row");
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(
+        row["detail"],
+        "external command `keeper.sh` (VAPOR_SECRETS_COMMAND); tokens persist across restarts"
+    );
+    assert!(
+        !stdout(&doctor).contains("team-a"),
+        "doctor shows an argument of the command"
+    );
+
+    let added = run(
+        &[
+            "profiles",
+            "add",
+            "--provider",
+            "gdrive",
+            "--local",
+            &home.path().join("local").to_string_lossy(),
+            "--cloud",
+            "/Vapor",
+        ],
+        None,
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    let token = r#"{"accessToken":"ya29.test","refreshToken":"1//test","expiresAtMs":1}"#;
+    let login = run(
+        &["auth", "login", "--token", "-"],
+        Some(&format!("{token}\n")),
+    );
+    assert!(login.status.success(), "{}", stderr(&login));
+    let said = format!("{}{}", stdout(&login), stderr(&login));
+    assert!(
+        said.contains("Signed profile default in to gdrive."),
+        "{said}"
+    );
+    assert!(
+        !said.contains("in this process only"),
+        "the token did not go to the command: {said}"
+    );
+    let files = kept_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with("auth.default.gdrive.token"), "{files:?}");
+    assert_eq!(
+        std::fs::read_to_string(kept.join(&files[0])).expect("the kept secret"),
+        token
+    );
+
+    let status = json(&run(&["auth", "status", "--json"], None));
+    assert_eq!(status["profiles"][0]["state"], "signed-in", "{status}");
+
+    let logout = run(&["auth", "logout"], None);
+    assert!(logout.status.success(), "{}", stderr(&logout));
+    assert!(kept_files().is_empty());
+    let status = json(&run(&["auth", "status", "--json"], None));
+    assert_eq!(status["profiles"][0]["state"], "signed-out", "{status}");
+
+    // The token went in on standard input, in every call.
+    let called = std::fs::read_to_string(&calls).expect("the calls");
+    assert!(called.contains("set "), "{called}");
+    assert!(!called.contains("ya29.test"), "{called}");
+}
+
 #[test]
 fn a_token_on_the_command_line_is_refused_and_never_stored() {
     let home = TempDir::new().expect("home");

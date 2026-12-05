@@ -11,11 +11,17 @@
 #   ./scripts/e2e.sh --sandbox            provision a manual sandbox
 #   ./scripts/e2e.sh --sandbox-stop       stop and remove manual sandboxes
 #   ./scripts/e2e.sh --list               list scenarios
+#   ./scripts/e2e.sh --drive-check        can Google Drive mode run here?
+#   ./scripts/e2e.sh --drive-sign-in      renew the sign-in of the test account
 #   ./scripts/e2e.sh -- <subcommand> ...  any other vapor-e2e subcommand
 #
 # Run options (see `vapor-e2e run --help`): --only S16,S23  --keep
 # --skip-build  --full  --provider filesystem|gdrive  --daemon
 # vapor-run|vapord  --json <path>
+#
+# Google Drive mode (`--provider gdrive`, `--drive-check`) uses the
+# dedicated test account. It reads the OAuth client and the sign-in of
+# that account from the environment or from the gitignored `.env`.
 #
 # Process doc: docs/development/e2e-verification.md
 set -euo pipefail
@@ -36,9 +42,17 @@ subcommand="run"
 args=()
 skip_harness_build=0
 verbatim=0
+drive_mode=0
+previous=""
 for arg in "$@"; do
-  # Everything after `--` belongs to the harness as written.
+  # Everything after `--` belongs to the harness as written. Google
+  # Drive mode is still seen there, because it needs the setup below.
   if [[ "$verbatim" -eq 1 ]]; then
+    case "$arg" in
+      --provider=gdrive | drive-check | drive-sign-in) drive_mode=1 ;;
+      gdrive) [[ "$previous" == "--provider" ]] && drive_mode=1 ;;
+    esac
+    previous="$arg"
     args+=("$arg")
     continue
   fi
@@ -47,14 +61,40 @@ for arg in "$@"; do
     --sandbox-stop) subcommand="sandbox-stop" ;;
     --list) subcommand="list" ;;
     --providers) subcommand="providers" ;;
+    --drive-check) subcommand="drive-check"; drive_mode=1 ;;
+    --drive-sign-in) subcommand="drive-sign-in"; drive_mode=1 ;;
     --skip-build) skip_harness_build=1; args+=("$arg") ;;
     --) subcommand=""; verbatim=1 ;;
+    --provider=gdrive) drive_mode=1; args+=("$arg") ;;
+    gdrive)
+      [[ "$previous" == "--provider" ]] && drive_mode=1
+      args+=("$arg")
+      ;;
     *) args+=("$arg") ;;
   esac
+  previous="$arg"
 done
 
+# The harness links the provider crate, which takes the Google Drive
+# OAuth client from the build environment. Neither the harness nor the
+# binaries under test are built with one: a run gets it at run time.
 if [[ "$skip_harness_build" -eq 0 || ! -x "$E2E_BIN" ]]; then
-  cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-e2e
+  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+    cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-e2e
+fi
+
+if [[ "$drive_mode" -eq 1 ]]; then
+  # The OAuth client reaches the harness and the daemons it starts in
+  # their environment. The sign-in of the test account does not: the
+  # harness reads it from `.env` itself and hands it to a sandbox on a
+  # pipe, so it is in no environment and on no command line.
+  # shellcheck source=scripts/dotenv.sh
+  source "$ROOT_DIR/scripts/dotenv.sh"
+  vapor_load_build_env "$ROOT_DIR"
+  # The harness is a client of Google Drive here, and the provider
+  # crate logs under the runtime directory of its process. That is a
+  # directory of the harness, never the one of a real install.
+  export VAPOR_DIR="$ROOT_DIR/.vapor/e2e/harness"
 fi
 
 if [[ -n "$subcommand" ]]; then

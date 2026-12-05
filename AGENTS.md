@@ -193,7 +193,7 @@ Do not move heavy compute into an app process or the fs-watch callback path.
 
 ## 6) Security and privacy
 
-- Secrets/tokens only via `core/platform/secrets::SecretStore`: the login keychain on macOS (one generic-password item per secret under the `sh.arn.vapor` service, created by `vapord`, so the daemon reads it with no dialog), Credential Manager on Windows, Secret Service on desktop Linux, the external command named by `VAPOR_SECRETS_COMMAND` on headless Linux, never a plaintext file. Tests use the in-memory fake; the fake and the native store run the same contract test.
+- Secrets/tokens only via `core/platform/secrets::SecretStore`: the login keychain on macOS (one generic-password item per secret under the `sh.arn.vapor` service, created by `vapord`, so the daemon reads it with no dialog), Credential Manager on Windows, Secret Service on desktop Linux, never a plaintext file. On macOS and Linux, `VAPOR_SECRETS_COMMAND` names an external program that keeps the secrets in place of the store of the OS; the daemon log and `vapor doctor` name the store in use, and a program that fails is never replaced by the store of the OS (owner, 2026-11-29). Tests use the in-memory fake; the fake and the native store run the same contract test.
 - A runtime directory other than the default one has its own scope in the store, so a dev checkout or a test sandbox never reads or removes the secrets of the real install. The daemon reads secrets without a prompt and holds for a sign-in when it cannot. A token never goes on a command line.
 - Logs must redact secrets, tokens, auth headers, and sensitive identifiers.
 - Telemetry is local-only unless explicitly designed otherwise.

@@ -187,11 +187,14 @@ listing, a lookup, and a transfer, kept by a move and an overwrite,
 and new for a name that is free again; on a backend without ids, no
 call reports one.
 
-Cloud-provider logic (Google Drive) is tested entirely offline through
-the injectable `HttpTransport` seam: `ScriptedHttpTransport` scripts
-exact HTTP responses (including rate limits, 401s, resumable-upload
-`Content-Range` handshakes, and changes-feed pages) and records
-requests for assertion. No Tier 1 test may contact the network.
+Cloud-provider logic (Google Drive) is tested offline in Tier 1,
+through the injectable `HttpTransport` seam: `ScriptedHttpTransport`
+scripts exact HTTP responses (including rate limits, 401s,
+resumable-upload `Content-Range` handshakes, and changes-feed pages)
+and records requests for assertion. No Tier 1 test may contact the
+network. The real service is the job of the Google Drive mode of Tier
+E2E (below). The answer to a rate limit is tested here only: Google
+gives one after a flood of requests, and the test account is shared.
 
 Integration tests must stay fast. Each test uses its own `TempDir`,
 cleans up automatically, and avoids real network. Fixtures with
@@ -260,8 +263,9 @@ machine that is not a virtual machine. `TrashBin`, `ProxySettings`,
 have one body
 next to the trait that the fake and the native implementation run.
 `SecretStore` runs its body against the
-in-memory fake, the login keychain on macOS, and the command shim on
-Linux (a file-backed shell script standing in for `pass`). `FsWatcher`
+in-memory fake, the login keychain on macOS, and the external-command
+store on macOS and Linux (a file-backed shell script standing in for
+`pass`). `FsWatcher`
 runs `core/platform/src/fs_watch/contract.rs` against the fake on
 every host, FSEvents on macOS, and inotify on Linux: the body performs
 real filesystem actions
@@ -365,6 +369,12 @@ tree oracle and the log-hygiene check. It is how an autonomous agent
 verifies "the product actually works", not just "the modules are
 correct". Fully sandboxed: never `~/.vapor`, never a host service
 install, never the macOS app, no network.
+
+`./scripts/e2e.sh --provider gdrive` is the one run that uses the
+network. It runs the Google Drive scenarios through the same binaries
+against the dedicated test account, with the harness as the other
+device. It is a leg of `./scripts/release.sh` and the check for a
+change to the Drive provider. It never runs in CI.
 
 Required after Tier 1 passes for any feature or fix that changes
 behavior a user would observe through the daemon or CLI; when a change

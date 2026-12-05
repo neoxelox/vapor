@@ -148,6 +148,14 @@ impl ServiceInstaller for InMemoryServiceInstaller {
     fn status(&self) -> Result<ServiceStatus, ServiceInstallError> {
         Ok(self.lock().status)
     }
+
+    fn installed_environment(&self) -> Result<Vec<(String, String)>, ServiceInstallError> {
+        Ok(if self.lock().status == ServiceStatus::NotInstalled {
+            Vec::new()
+        } else {
+            self.descriptor.environment.clone()
+        })
+    }
 }
 
 #[cfg(test)]

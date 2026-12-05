@@ -6,6 +6,7 @@ use crate::scenario::Scenario;
 
 pub mod basics;
 pub mod cli;
+pub mod drive;
 pub mod modes;
 pub mod resilience;
 pub mod service;
@@ -20,9 +21,16 @@ pub fn all() -> Vec<Scenario> {
     list.extend(structure::scenarios());
     list.extend(resilience::scenarios());
     list.extend(modes::scenarios());
+    list.extend(drive::scenarios());
     list.extend(service::scenarios());
-    // Stable run order: S scenarios by id, then the R phase.
-    list.sort_by_key(|scenario| (scenario.id.starts_with('R'), scenario.id));
+    // Stable run order: S scenarios by their number, then the R phase.
+    list.sort_by_key(|scenario| {
+        (
+            scenario.id.starts_with('R'),
+            scenario.id[1..].parse::<u32>().unwrap_or(u32::MAX),
+            scenario.id,
+        )
+    });
     list
 }
 
@@ -48,5 +56,15 @@ mod tests {
                 scenario.id
             );
         }
+    }
+
+    #[test]
+    fn the_catalog_is_in_the_order_of_the_numbers_also_past_ninety_nine() {
+        let ids: Vec<&str> = all().iter().map(|scenario| scenario.id).collect();
+        let place = |id: &str| ids.iter().position(|other| *other == id).expect(id);
+        assert!(place("S09") < place("S10"));
+        assert!(place("S90") < place("S99"));
+        assert!(place("S99") < place("S100"));
+        assert!(place("S100") < place("R01"));
     }
 }

@@ -141,9 +141,23 @@ a default, not a ban.
 | D20 | A deletion can also rest on the record that this device wrote before an upload whose outcome it never recorded. The record counts only when the cloud copy is exactly what it says. The deletion then goes to the cloud as every other deletion does, into the trash of the provider. With no such record, or with a cloud copy that differs from it, the rule of the sync index holds and keeping data wins (owner, 2026-12-05). The case: a save, a daemon that is killed before it records the upload, and then a deletion of the file. Before D20 the file came back. |
 | D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
 
+| D23 | `vapor service install` copies `VAPOR_SECRETS_COMMAND` from the environment of the command into the service definition (the launchd job, the systemd unit), as it does for `VAPOR_DIR`. The daemon that the service starts then uses the same secret store as `vapor auth login`. The command line is readable in that file, so the documents say that it must hold no secret. Vapor has no `vapor.json` key for the program: a hand edit of that file must not be able to start a program (owner, 2026-12-05). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
+
+D23 is built as the coordinator approved it on 2026-12-05. An install
+or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
+installed job, so the app at its start never moves the daemon to
+another store; an empty value takes it out; another value replaces it;
+the install writes the program by its full path. `vapor service
+status` names the store of the installed daemon (`secretStore`), and
+the `secret-store` row of `vapor doctor` warns when the shell and the
+service of the same runtime directory use different stores. Both show
+the program by its file name only. The `ServiceInstaller` trait reads
+the environment of an installed job back from its file
+(`installed_environment`).
 
 - D1: the answer to the root question clears the index rows and the
   queued intents of the profile in one write, before the scan that
