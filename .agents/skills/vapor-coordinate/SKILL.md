@@ -366,10 +366,10 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   provider error), your own subagents review, and your final report says so. Use no
   other provider instance.
 - After you open the PR, call watch_pull_request with until:"merged". On a conflict,
-  or when the coordinator says that main moved, repeat vapor-pr step 2 (the rebase)
-  and push one time. When the coordinator merges the PRs itself, it calls each worker
-  for its last rebase: if main moved and your PR is ready in every other way, report
-  "ready except the last rebase" and wait for the call. On red checks, fix them. Report "ready" only when vapor-pr
+  or when the coordinator asks you to rebase, repeat vapor-pr step 2 (the rebase)
+  and push one time. A coordinator that merges the PRs itself tells you when main
+  moved and calls you for your last rebase: when your PR is ready in every other way,
+  report "ready except the last rebase" and wait for the call. On red checks, fix them. Report "ready" only when vapor-pr
   step 7 holds: no conflict, the branch holds the latest main, nine green checks,
   every review finding fixed or declined, every human comment answered.
 - Before you report "ready", write your **final report** as a message in your own
@@ -478,13 +478,13 @@ worker's claim is not evidence. Check it.
   1. Check that `main` stays green for that commit (`gh run list
      --branch main --limit 5`). If the merge broke something, start a
      fix stage at once.
-  2. Tell each worker with an open PR that `main` moved, in one
-     message. The ruleset wants a branch that holds the latest `main`,
-     so the worker rebases and pushes one time. A worker with no PR
-     yet rebases when it opens one. When you merge the PRs yourself,
-     each worker still gets the message, but only the worker of the
-     next PR in the merge order rebases now. The others rebase at
-     their call.
+  2. Tell each worker with an open PR that `main` moved, and ask it
+     to rebase, in one message. The ruleset wants a branch that holds
+     the latest `main`, so the worker rebases and pushes one time. A
+     worker with no PR yet rebases when it opens one. When you merge
+     the PRs yourself, ask only the worker of the next PR in the merge
+     order to rebase now. Tell the others that `main` moved and that
+     they rebase at their call.
   3. Start the stages that the merge unblocks.
 - **Lessons.** When a worker makes a mistake that a rule could prevent
   (for example, it runs a test against `~/.vapor`), add the rule to
@@ -514,10 +514,10 @@ worker's claim is not evidence. Check it.
 
 ## Merge with the owner's permission
 
-Only the coordinator can merge, only a PR of its own project, and only
-with the owner's permission (`AGENTS.md` §10). It has the context of
-the whole project and manages the other agents, so the decision that a
-PR is ready is its own. A worker never merges.
+Only the coordinator can merge, and only with the owner's permission
+(`AGENTS.md` §10). It has the context of the whole project and manages
+the other agents, so the decision that a PR is ready is its own. A
+worker never merges.
 
 By default you do not merge: a ready PR shows as **Ready to merge**,
 and the owner merges it. You can ask the owner for the permission, in
