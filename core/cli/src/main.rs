@@ -1551,6 +1551,9 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
             let profile =
                 auth_cmd::select_profile(&config, profile.as_deref()).map_err(|e| e.to_string())?;
             auth_cmd::require_sign_in(&profile).map_err(|e| e.to_string())?;
+            // A token on the command line is refused before the store is
+            // asked.
+            refuse_a_token_argument(token.as_deref())?;
             // Google Drive without `--token -` runs the full
             // OAuth-PKCE browser flow, but only interactively. When stdin
             // is not a TTY (`echo "$TOKEN" | vapor auth login`, CI,
@@ -1563,12 +1566,13 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
                 == vapor_shared::constants::provider::GDRIVE
                 && token.is_none()
                 && (browser || std::io::stdin().is_terminal());
-            let token = if interactive_gdrive {
-                auth_cmd::run_gdrive_pkce_flow()?
-            } else {
-                resolve_auth_token(token)?
-            };
-            auth_cmd::login_into(store.as_ref(), &profile, &token).map_err(|e| e.to_string())?;
+            auth_cmd::login_with(store.as_ref(), &profile, || {
+                if interactive_gdrive {
+                    auth_cmd::run_gdrive_pkce_flow()
+                } else {
+                    resolve_auth_token(token)
+                }
+            })?;
             if persistent {
                 println!(
                     "Signed profile {} in to {}.",
@@ -1625,16 +1629,7 @@ fn dispatch_auth(action: AuthAction) -> Result<ExitCode, String> {
 /// refused and never stored: an argument is visible in the process list
 /// and stays in the shell history.
 fn resolve_auth_token(token: Option<String>) -> Result<String, String> {
-    if let Some(value) = token.as_deref()
-        && value != "-"
-    {
-        return Err(
-            "a token on the command line is visible in the process list and the shell \
-             history; pipe it on stdin instead: `<command that prints the token> | vapor auth \
-             login --token -`"
-                .to_string(),
-        );
-    }
+    refuse_a_token_argument(token.as_deref())?;
     use std::io::BufRead;
     if token.is_none() {
         eprintln!("vapor: reading token from stdin (end with newline / EOF)");
@@ -1649,6 +1644,20 @@ fn resolve_auth_token(token: Option<String>) -> Result<String, String> {
         return Err("no token provided on stdin".to_string());
     }
     Ok(token.to_string())
+}
+
+/// Refuses a token given to `--token` as a value. Only `-`, a read of
+/// stdin, is taken.
+fn refuse_a_token_argument(token: Option<&str>) -> Result<(), String> {
+    if token.is_some_and(|value| value != "-") {
+        return Err(
+            "a token on the command line is visible in the process list and the shell \
+             history; pipe it on stdin instead: `<command that prints the token> | vapor auth \
+             login --token -`"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// What a `vapor service` subcommand asks for.

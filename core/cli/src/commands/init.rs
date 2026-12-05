@@ -538,6 +538,16 @@ fn sign_in_step(
                 )),
             )));
         }
+        // A store that cannot take the sign-in now says why before the
+        // browser opens or a token is read, in the words of `vapor auth
+        // login`.
+        if let Err(error) = auth::can_store(store, profile_id) {
+            return Ok(SignIn::of(InitStep::new(
+                names::STEP_SIGN_IN,
+                names::STATE_FAILED,
+                Some(format!("{provider}: {error}")),
+            )));
+        }
         match host.sign_in(provider) {
             Some(Ok(token)) => {
                 auth::store_sign_in(store, profile_id, provider, &token)?;
@@ -965,6 +975,38 @@ mod tests {
         assert_eq!(states(&report), [("sign-in", "failed")]);
         assert!(!install.config().exists());
         assert_eq!(host.calls, ["sign-in gdrive"]);
+    }
+
+    #[test]
+    fn a_store_that_cannot_take_the_sign_in_fails_the_step_before_the_browser() {
+        let install = Install::fresh();
+        install
+            .store
+            .refuse_writes(Some("the login keychain is locked"));
+        let mut host = Scripted {
+            sign_in: Some(Ok("ya29.test".to_string())),
+            ..Scripted::default()
+        };
+        let request = InitRequest {
+            provider: Some("gdrive".to_string()),
+            ..install.flags()
+        };
+        let report = install.run(&request, None, &mut host).expect("init");
+        assert!(!report.initialized);
+        assert_eq!(states(&report), [("sign-in", "failed")]);
+        assert_eq!(
+            report.steps[0].detail.as_deref(),
+            Some(
+                "gdrive: the sign-in of profile 'default' cannot be stored now: the login keychain is locked"
+            ),
+            "the words of `vapor auth login`"
+        );
+        assert!(
+            host.calls.is_empty(),
+            "no browser and no token read: {:?}",
+            host.calls
+        );
+        assert!(!install.config().exists());
     }
 
     #[test]

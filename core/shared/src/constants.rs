@@ -916,6 +916,15 @@ pub mod secrets {
     /// CLI has no limit: a person is there to answer the program or to
     /// stop it.
     pub const COMMAND_TIME_LIMIT_SECONDS: u64 = 30;
+    /// The exit status of the daemon binary's `secret set|delete`
+    /// helper when the store did not answer (no login keychain, a
+    /// locked one, a secrets program that fails): the process that ran
+    /// it reports a store that cannot be asked, not a refusal. Standard
+    /// error then holds the reason alone.
+    pub const HELPER_EXIT_UNAVAILABLE: i32 = 3;
+    /// The exit status of the helper for any other failure. Standard
+    /// error holds what failed.
+    pub const HELPER_EXIT_FAILED: i32 = 1;
 }
 
 pub mod ipc {
