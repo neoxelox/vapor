@@ -196,9 +196,7 @@ the change found and did not build:
 
 - A count that says too much: `core.md` E-95 (a mirror revert is
   counted for an upload that sends nothing).
-- One writer that still gets a copy, or a file that comes back:
-  `core.md` E-97 (a commit inside the tick of its record, a deletion
-  after an upload with no recorded outcome), P-46 (a file changed
+- One writer that still gets a copy: `core.md` P-46 (a file changed
   after its hash was read).
 
 ### Wave 9: macOS app UX

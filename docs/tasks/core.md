@@ -463,35 +463,6 @@ and did not build:
       it and fails: `KNOWN-GAP S127: the mirror sent nothing, and
       status counts 3 reverts`. Found while the mirror comparison was
       built, 2026-11-29.
-- [ ] E-97 Close the two cases in which an upload whose outcome a stop
-      left unrecorded still costs one writer something. The engine
-      records each `two-way` upload before it goes out, and a save
-      that follows such an upload goes over it. No data is lost in
-      either case. A file that changed while its upload read it is
-      P-46.
-      - A small file on a disk whose commit landed inside the tick
-        that wrote its record, with a stop in that moment, gets a
-        conflict copy. The record is durable at the end of the tick
-        that dispatched the upload, and a commit on a disk can land
-        before that. A kill run on the `filesystem` provider (12 small
-        files, 600 saves, 60 kills, two runs) had 120 kills: none fell
-        between a commit and the end of its record's tick, and one
-        fell between a commit and its outcome (the record proved it).
-        On Google Drive a commit lasts longer than a tick. To close
-        it, the runtime sends the upload jobs of a tick right after it
-        commits the tick.
-      - A deletion does not read the record. When the user deletes the
-        file after such an upload, the cloud object is not the one the
-        index row recorded, so the planner of the deletion refuses it
-        and queues a download: the file comes back to the device, and
-        the next deletion goes through. An executor test that deletes
-        the file after a lost upload fails today (`the file stays
-        deleted on the device`). A deletion on the evidence of the
-        record changes the rule of `AGENTS.md` §4 that a deletion
-        rests on the sync index only, so it waits for the owner.
-        Found by the review of the pull request, 2026-11-30.
-
-      Found by the review of the pull request, 2026-11-29.
 
 ## Providers
 
@@ -794,7 +765,8 @@ and did not build:
       lands a mix of two versions and reports the MD5 of that mix. A
       check of the size and the time during the upload does not see a
       change made before the upload began. The record then proves
-      nothing, and one writer gets a conflict copy after a stop. To
+      nothing: one writer gets a conflict copy after a stop, and a
+      deletion of the file after the stop brings it back. To
       close it, `UploadRequest` carries the planned hash, and no
       provider commits other bytes: the upload fails as one to try
       again, and the next plan reads the file again. An executor test

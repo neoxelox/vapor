@@ -1860,25 +1860,51 @@ fn deleted_in_cloud_while_away(
 
 /// The mirror image: a synced file this device no longer has, while the
 /// cloud copy is exactly what was last synced (the remote mtime the
-/// index recorded, or its hash when the provider carries one).
+/// index recorded, or its hash when the provider carries one), or may
+/// be what an upload of this device sent with no recorded outcome.
 fn deleted_here_while_away(
     state_db: &DurableStateDb,
     local_path: &Path,
     remote: &RemoteEntry,
 ) -> Result<bool, WalkError> {
-    Ok(match state_db.sync_index(local_path)? {
+    let index = state_db.sync_index(local_path)?;
+    Ok(match &index {
         // A row from before an ignore rule hid the file says nothing
         // about a removal made under the rule.
         Some(_) if state_db.sync_index_was_hidden(local_path)? => false,
-        Some(index) => {
-            index.matches_remote(remote.size_bytes, remote.modified_at)
+        Some(index)
+            if index.matches_remote(remote.size_bytes, remote.modified_at)
                 || remote
                     .content_hash
                     .as_deref()
-                    .is_some_and(|hash| hash == index.content_hash)
+                    .is_some_and(|hash| hash == index.content_hash) =>
+        {
+            true
         }
-        None => false,
+        _ => tagged_by_an_unrecorded_upload(state_db, local_path, remote, index.as_ref())?,
     })
+}
+
+/// Whether the cloud object carries the op-id of an upload of this
+/// device from `local_path` that no index row records. The deletion
+/// planner reads its hash: it deletes only an object that holds what
+/// that upload sent, and brings any other back.
+fn tagged_by_an_unrecorded_upload(
+    state_db: &DurableStateDb,
+    local_path: &Path,
+    remote: &RemoteEntry,
+    index: Option<&crate::state_db::SyncIndexEntry>,
+) -> Result<bool, WalkError> {
+    let Some(op_id) = remote.op_id.as_deref() else {
+        return Ok(false);
+    };
+    if index.is_some_and(|index| index.last_op_id == op_id) {
+        return Ok(false);
+    }
+    Ok(state_db.upload_record(local_path)?.is_some_and(|record| {
+        index.is_none_or(|index| record.recorded_at >= index.updated_at)
+            && record.uploads.iter().any(|(recorded, _)| recorded == op_id)
+    }))
 }
 
 #[cfg(test)]

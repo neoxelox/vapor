@@ -323,23 +323,20 @@ fn contract_an_upload_lands_its_tag_with_its_content() {
         let new = vec![7_u8; 200 * 1024];
         let mut session = begin(&new, "op-new");
         let mut steps = 0;
-        loop {
-            match session
-                .step(16 * 1024)
-                .unwrap_or_else(|error| panic!("{name}: step failed: {error}"))
-            {
-                TransferStep::Progressed { .. } => {
-                    assert_eq!(seen(), before, "{name}: between the steps of an upload");
-                    steps += 1;
-                    if steps == 2 {
-                        session.abort();
-                        drop(session);
-                        assert_eq!(seen(), before, "{name}: after an aborted upload");
-                        break;
-                    }
-                }
-                TransferStep::Completed(_) => break,
+        while let TransferStep::Progressed { .. } = session
+            .step(16 * 1024)
+            .unwrap_or_else(|error| panic!("{name}: step failed: {error}"))
+        {
+            assert_eq!(seen(), before, "{name}: between the steps of an upload");
+            steps += 1;
+            if steps == 2 {
+                session.abort();
+                break;
             }
+        }
+        drop(session);
+        if steps == 2 {
+            assert_eq!(seen(), before, "{name}: after an aborted upload");
         }
 
         // A completed upload has its tag with its content.

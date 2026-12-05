@@ -457,17 +457,21 @@ enum PoolMode {
 pub(crate) struct ProviderJobPool {
     gates: Arc<TransferGates>,
     mode: PoolMode,
+    /// Uploads dispatched while a hold is on, in their order. They go
+    /// to the workers at [`Self::release_uploads`].
+    held_uploads: Option<Vec<QueuedJob>>,
 }
 
 impl ProviderJobPool {
-    /// Deterministic pool: jobs run synchronously at dispatch on the
-    /// calling thread.
+    /// Deterministic pool: jobs run synchronously on the calling
+    /// thread, at dispatch, or at the release of a held upload.
     pub fn inline() -> Self {
         Self {
             gates: Arc::new(TransferGates::new()),
             mode: PoolMode::Inline {
                 pending: VecDeque::new(),
             },
+            held_uploads: None,
         }
     }
 
@@ -490,6 +494,7 @@ impl ProviderJobPool {
                 waker,
                 in_flight: 0,
             },
+            held_uploads: None,
         }
     }
 
@@ -523,6 +528,21 @@ impl ProviderJobPool {
         }
     }
 
+    /// Keeps each upload dispatched from now on until
+    /// [`Self::release_uploads`]. The runtime holds them while the
+    /// writes of its tick are not saved, so an upload leaves only once
+    /// the record written before it is on disk.
+    pub fn hold_uploads(&mut self) {
+        self.held_uploads.get_or_insert_with(Vec::new);
+    }
+
+    /// Ends the hold and starts the uploads it kept, in their order.
+    pub fn release_uploads(&mut self) {
+        for job in self.held_uploads.take().unwrap_or_default() {
+            self.start(job);
+        }
+    }
+
     pub fn dispatch(&mut self, intent_id: i64, context: JobContext, kind: ProviderJobKind) {
         let generation = self.gates.generation.load(Ordering::SeqCst);
         let job = QueuedJob {
@@ -531,6 +551,16 @@ impl ProviderJobPool {
             context,
             kind,
         };
+        if matches!(job.kind, ProviderJobKind::Upload(_))
+            && let Some(held) = &mut self.held_uploads
+        {
+            held.push(job);
+            return;
+        }
+        self.start(job);
+    }
+
+    fn start(&mut self, job: QueuedJob) {
         match &mut self.mode {
             PoolMode::Inline { pending } => {
                 let outcome = run_job(job, &self.gates);
@@ -1166,6 +1196,7 @@ mod tests {
 
     struct StubProvider {
         delete_calls: AtomicUsize,
+        upload_calls: AtomicUsize,
         panic_on_delete: bool,
     }
 
@@ -1173,14 +1204,15 @@ mod tests {
         fn new() -> Self {
             Self {
                 delete_calls: AtomicUsize::new(0),
+                upload_calls: AtomicUsize::new(0),
                 panic_on_delete: false,
             }
         }
 
         fn panicking() -> Self {
             Self {
-                delete_calls: AtomicUsize::new(0),
                 panic_on_delete: true,
+                ..Self::new()
             }
         }
     }
@@ -1208,6 +1240,7 @@ mod tests {
             &self,
             _request: UploadRequest,
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            self.upload_calls.fetch_add(1, Ordering::SeqCst);
             Err(ProviderError::permanent("stub cannot upload"))
         }
         fn begin_download(
@@ -1341,6 +1374,66 @@ mod tests {
         }
         assert_eq!(harvested.len(), 1);
         assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_held_upload_reaches_a_worker_only_when_the_hold_ends() {
+        let provider = Arc::new(StubProvider::new());
+        let waker = Arc::new(TickWaker::default());
+        let mut pool = ProviderJobPool::threaded(1, Some(waker.clone()));
+        let harvest_one = |pool: &mut ProviderJobPool| {
+            for _ in 0..1_000 {
+                waker.wait_timeout(Duration::from_millis(50));
+                let harvested = pool.harvest();
+                if !harvested.is_empty() {
+                    return harvested;
+                }
+            }
+            Vec::new()
+        };
+        let path = RemotePath::root().join("a.txt").expect("path");
+        pool.hold_uploads();
+        pool.dispatch(
+            1,
+            context(provider.clone()),
+            ProviderJobKind::Upload(UploadRequest {
+                local_source: std::path::PathBuf::from("a.txt"),
+                remote_path: path.clone(),
+                op_id: "op-up".to_string(),
+                precondition: vapor_providers::RemotePrecondition::None,
+            }),
+        );
+        // Only the upload waits: a deletion in the same hold runs, on
+        // the one worker, and the upload has not reached it before.
+        pool.dispatch(
+            2,
+            context(provider.clone()),
+            ProviderJobKind::RemoteDelete {
+                remote_path: path,
+                op_id: "op-delete".to_string(),
+            },
+        );
+        let harvested = harvest_one(&mut pool);
+        assert_eq!(
+            harvested
+                .iter()
+                .map(|job| job.intent_id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 0);
+
+        pool.release_uploads();
+        let harvested = harvest_one(&mut pool);
+        assert_eq!(
+            harvested
+                .iter()
+                .map(|job| job.intent_id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(provider.upload_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pool.in_flight(), 0);
     }
 

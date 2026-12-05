@@ -691,6 +691,18 @@ impl StagedExecutor {
         self.jobs = crate::provider_jobs::ProviderJobPool::threaded(worker_cap, waker);
     }
 
+    /// Keeps the uploads dispatched from now on away from the worker
+    /// threads until [`Self::release_uploads`]: the runtime holds them
+    /// until the writes of its tick, the record of each upload among
+    /// them, are saved.
+    pub fn hold_uploads(&mut self) {
+        self.jobs.hold_uploads();
+    }
+
+    pub fn release_uploads(&mut self) {
+        self.jobs.release_uploads();
+    }
+
     pub fn snapshot(&self) -> StagedExecutorSnapshot {
         let mut snapshot = StagedExecutorSnapshot::default();
         for execution in self.active.values() {
@@ -3903,6 +3915,7 @@ fn plan_intent(
             state_db,
             env.move_hints,
             env.local_changes_pending,
+            env.sync_mode,
             intent,
             remote_path,
             op_id,
@@ -4059,6 +4072,7 @@ fn plan_delete(
     state_db: &mut DurableStateDb,
     move_hints: &mut MoveHints,
     local_changes_pending: bool,
+    sync_mode: vapor_shared::SyncMode,
     intent: &DurableIntentRecord,
     remote_path: RemotePath,
     op_id: String,
@@ -4110,8 +4124,13 @@ fn plan_delete(
             reason: "waiting in case a queued upload is this file renamed",
         };
     }
+    // Only a two-way deletion compares the object with its row, or
+    // with the record of an upload whose outcome was never recorded: a
+    // mirror removes the object whatever it holds.
     let hash = match &index {
+        _ if sync_mode != vapor_shared::SyncMode::TwoWay => ProbeHash::Never,
         Some(index) => probe_hash_for(index),
+        None if upload_record(state_db, &intent.path).is_some() => hash_of_any_object(),
         None => ProbeHash::Never,
     };
     PlanOutcome::Probe {
@@ -4251,6 +4270,30 @@ fn continue_plan_delete(
                 && state_db
                     .sync_index_was_hidden(&plan.local_path)
                     .unwrap_or(true);
+            let remote_hash = remote_entry
+                .content_hash
+                .clone()
+                .or_else(|| probe.content_hash_ok());
+            // An upload of this device that landed while its outcome was
+            // never recorded: the object is exactly what it sent, its
+            // op-id and its hash, so the deletion is of this content.
+            let sent_by_an_unrecorded_upload = !out_of_sight
+                && remote_hash.as_deref().is_some_and(|remote_hash| {
+                    holds_an_unrecorded_upload_of_this_install(
+                        state_db,
+                        &plan.local_path,
+                        index.as_ref(),
+                        remote_entry.op_id.as_deref(),
+                        remote_hash,
+                    )
+                });
+            if sent_by_an_unrecorded_upload {
+                crate::logging::info(
+                    "Deleting a cloud file that an upload of this device sent and never recorded",
+                    &[("path", plan.local_path.display().to_string())],
+                );
+                return PlanOutcome::RemoteDelete(plan);
+            }
             let unchanged = match &index {
                 Some(_) if out_of_sight => intent.names_path,
                 Some(index) => {
@@ -4259,10 +4302,6 @@ fn continue_plan_delete(
                     // agree, else the hash decides.
                     is_the_recorded_object(index, remote_entry)
                         || {
-                            let remote_hash = remote_entry
-                                .content_hash
-                                .clone()
-                                .or_else(|| probe.content_hash_ok());
                             let compared = known_hash(&index.content_hash).is_some()
                                 && remote_hash.as_deref() == Some(index.content_hash.as_str());
                             if compared
@@ -6880,11 +6919,11 @@ fn upload_record(
 
 /// Records an upload of `local_path` before it goes out: its op-id and
 /// the content hash of what it sends. The tick that dispatches the
-/// upload writes the record, so it is in the database before the
-/// provider commits, unless the commit lands inside that same tick (a
-/// small file on a disk). The uploads of a path that no outcome
-/// recorded stay in the record, up to a few: a later upload that
-/// failed before its commit does not hide an earlier one that landed.
+/// upload writes the record, and the upload leaves once that tick is
+/// saved, so the record is on disk before the provider commits. The
+/// uploads of a path that no outcome recorded stay in the record, up
+/// to a few: a later upload that failed before its commit does not
+/// hide an earlier one that landed.
 /// A path that a record cannot hold (a line break in it, or too long)
 /// goes with no record, and a stop after its commit keeps both
 /// versions.
@@ -10829,6 +10868,131 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_after_an_unrecorded_upload_of_this_install_reaches_the_cloud() {
+        // A save went up, the daemon stopped before it stored the
+        // outcome, and the user deleted the file. The object holds what
+        // the record says that upload sent: the deletion is of this
+        // content, and goes to the cloud as every deletion does. With
+        // no index row, the save was the first one of the file.
+        for with_a_row in [true, false] {
+            let (mut fixture, _noted, local) =
+                fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+            if with_a_row {
+                seed_synced_index(&mut fixture, &local, b"base");
+            }
+            record_the_upload(
+                &mut fixture,
+                &local,
+                &lost_op_id(),
+                b"our edit",
+                timestamp_ms(1),
+            );
+            std::fs::remove_file(&local).expect("the user deletes the file");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Delete);
+
+            let case = format!("an index row: {with_a_row}");
+            assert!(!local.exists(), "{case}: the file stays deleted");
+            assert!(
+                !fixture.cloud_root.join("doc.txt").exists(),
+                "{case}: the deletion reaches the cloud"
+            );
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index(&local)
+                    .expect("index")
+                    .is_none(),
+                "{case}"
+            );
+            assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_deletion_keeps_a_cloud_file_that_is_not_what_an_unrecorded_upload_sent() {
+        let their_tag = format!("{}9-a0-t1", own_op_id_prefix("otherdev", "default"));
+        for writer in [
+            SecondWriter::AnotherDevice,
+            SecondWriter::AProgramThatKeepsTheTag,
+            SecondWriter::NoRecord,
+            SecondWriter::AnotherPath,
+            SecondWriter::AnOlderObjectCameBack,
+        ] {
+            for with_a_row in [true, false] {
+                if matches!(writer, SecondWriter::AnOlderObjectCameBack) && !with_a_row {
+                    continue;
+                }
+                let in_the_cloud: &[u8] = match writer {
+                    SecondWriter::AnotherDevice | SecondWriter::AProgramThatKeepsTheTag => {
+                        b"their edit"
+                    }
+                    _ => b"our edit",
+                };
+                let tag = match writer {
+                    SecondWriter::AnotherDevice => their_tag.clone(),
+                    _ => lost_op_id(),
+                };
+                let (mut fixture, _noted, local) =
+                    fixture_with_the_same_content_on_both_sides(Some(&tag));
+                let object = fixture.cloud_root.join("doc.txt");
+                std::fs::write(&object, in_the_cloud).expect("the cloud content");
+                if with_a_row {
+                    let row_written_at = match writer {
+                        SecondWriter::AnOlderObjectCameBack => timestamp_ms(10),
+                        _ => timestamp_ms(0),
+                    };
+                    fixture
+                        .state_db
+                        .set_sync_index(
+                            &local,
+                            &hash_hex_of_bytes(b"base"),
+                            4,
+                            None,
+                            None,
+                            "op-mine",
+                            row_written_at,
+                        )
+                        .expect("seed index");
+                }
+                match writer {
+                    SecondWriter::NoRecord => {}
+                    SecondWriter::AnotherPath => record_the_upload(
+                        &mut fixture,
+                        &local.with_file_name("other.txt"),
+                        &lost_op_id(),
+                        b"our edit",
+                        timestamp_ms(1),
+                    ),
+                    _ => record_the_upload(
+                        &mut fixture,
+                        &local,
+                        &lost_op_id(),
+                        b"our edit",
+                        timestamp_ms(1),
+                    ),
+                }
+                std::fs::remove_file(&local).expect("the user deletes the file");
+
+                run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Delete);
+
+                let case = format!("{writer:?}, an index row: {with_a_row}");
+                assert_eq!(
+                    std::fs::read(&object).expect("the object"),
+                    in_the_cloud,
+                    "{case}: the cloud file stays"
+                );
+                assert_eq!(
+                    std::fs::read(&local).expect("the file"),
+                    in_the_cloud,
+                    "{case}: and comes back to the device"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn uploads_recorded_before_the_row_do_not_come_back_with_a_later_upload() {
         // A row written after the record (a rename moved it here, a
         // removal of the record failed) makes the uploads of the record
@@ -11160,6 +11324,22 @@ mod tests {
         run_intent(&mut fixture, &local, PendingIntentKind::Upload);
         assert_eq!(noted.uploads(), 1);
         assert_eq!(std::fs::read(&object).expect("object"), b"our edit");
+    }
+
+    #[test]
+    fn a_mirror_deletion_reads_no_hash_of_the_object_it_removes() {
+        let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+        fixture.sync_mode = vapor_shared::SyncMode::PushOnly;
+        run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+        assert_eq!(noted.hash_requests(), 1);
+        // Another program writes the object in place, so the row no
+        // longer describes it.
+        let object = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&object, b"their edit, a longer one").expect("their edit");
+        std::fs::remove_file(&local).expect("the user deletes the file");
+        run_intent(&mut fixture, &local, PendingIntentKind::Delete);
+        assert!(!object.exists(), "the mirror removes the object");
+        assert_eq!(noted.hash_requests(), 1, "a mirror deletion reads no hash");
     }
 
     #[test]

@@ -46,11 +46,13 @@ content, before it went out. The newest save goes over it, guarded, and
 holds the name on both sides (`data-flow.md` §Conflict handling). A
 copy is made when somebody else wrote (another device, or a program
 that changed or moved the file), and when no record proves the upload:
-a file that changed after its hash was read, a commit that landed in
-the moment the record was written, a state database that was set
-aside, a provider that keeps no tag (`data-flow.md` §Conflict handling
-has the list). The first upload of a new file and a file whose folder
-got another name are proved too.
+a file that changed after its hash was read, a state database that was
+set aside, a provider that keeps no tag (`data-flow.md` §Conflict
+handling has the list). The first upload of a new file and a file
+whose folder got another name are proved too. The upload leaves only
+once its record is saved. A deletion of the file after such an upload
+reaches the cloud when the object is exactly what the record says, and
+any other object stays and comes back.
 
 All of this is about the content of one file. A name is another
 matter. When both sides gave one file or one folder another name or

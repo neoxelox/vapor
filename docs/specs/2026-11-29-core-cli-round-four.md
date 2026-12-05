@@ -138,6 +138,7 @@ a default, not a ban.
 
 | # | Decision |
 |---|---|
+| D20 | A deletion can also rest on the record that this device wrote before an upload whose outcome it never recorded. The record counts only when the cloud copy is exactly what it says. The deletion then goes to the cloud as every other deletion does, into the trash of the provider. With no such record, or with a cloud copy that differs from it, the rule of the sync index holds and keeping data wins (owner, 2026-12-05). The case: a save, a daemon that is killed before it records the upload, and then a deletion of the file. Before D20 the file came back. |
 | D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
 
 ## Design
