@@ -768,6 +768,10 @@ system runs the jobs of that system: macOS, Windows, or Linux. A
 change to the core, the CLI, or anything that the systems share runs
 everything, and so does a release. Each required check still reports
 on every PR (`scripts/scope.sh`, `docs/ci/overview.md`).
+A push that keeps the code of a green run of the same PR, on a `main`
+that changed none of its files of code, does not repeat `test` and
+`build`: `lint` and the macOS `test` job compile the rebased tree, and
+`main` tests and builds it at the merge (owner, 2026-12-05).
 
 ### 9.6) Flaky-test policy
 

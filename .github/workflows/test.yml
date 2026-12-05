@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: read
+  # scripts/scope.sh lists the artifacts of earlier runs: the record
+  # that the same code passed this job.
+  actions: read
 
 # Inside a reusable-workflow call the `github` context is the caller's,
 # so the group carries this workflow's own name to stay distinct from the
@@ -49,15 +52,19 @@ jobs:
       # A job runs only what the change touches (scripts/scope.sh). It
       # always starts and reports, because the ruleset of main requires
       # this check by name; with nothing to run it passes in seconds.
+      # A push to a pull request with the same code as a green run of
+      # this job on this system gives `passed`: no test runs again.
       - name: Decide what this job runs
         id: scope
         shell: bash
         env:
           VAPOR_SCOPE_BEFORE: ${{ github.event.before }}
+          VAPOR_SCOPE_HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: ./scripts/scope.sh test "${{ matrix.os }}" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode
-        if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
+        if: (steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'passed') && matrix.scope == 'full'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest-stable
@@ -83,11 +90,20 @@ jobs:
             ${{ runner.os }}-cargo-test-
 
       - name: Cache SwiftPM dependencies
-        if: steps.scope.outputs.mode == 'full' && matrix.scope == 'full'
+        if: (steps.scope.outputs.mode == 'full' || steps.scope.outputs.mode == 'passed') && matrix.scope == 'full'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: apps/macos/.build
           key: ${{ runner.os }}-spm-test-${{ hashFiles('apps/macos/Package.swift') }}
+
+      # The same code passed, but a rebase can put code of `main` under
+      # it. Clippy in `lint` compiles every Rust target of that tree on
+      # each system. The Swift tests and the Tier VM driver compile in
+      # this job only, so it compiles them, and runs none.
+      - name: Compile the Swift tests (macOS)
+        if: steps.scope.outputs.mode == 'passed' && matrix.scope == 'full'
+        shell: bash
+        run: ./scripts/swift/test.sh build
 
       - name: Run tests
         if: steps.scope.outputs.mode == 'full'
@@ -129,3 +145,28 @@ jobs:
             .vapor/e2e/**/logs/*
             .vapor/e2e/**/*-daemon.out
           if-no-files-found: ignore
+
+      # The record that this code passed this job in full on this
+      # system (scripts/scope.sh). It is the last step, so only a run
+      # where every step passed writes it. Seven days: GitHub renews
+      # its runner images about once a week, and a pass on an older
+      # image says less about the runner of today. A pull request that
+      # is open longer runs in full again.
+      - name: Write the record of this pass
+        if: steps.scope.outputs.mode == 'full' && steps.scope.outputs.record != ''
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p .vapor/ci
+          echo "$HEAD_SHA" > .vapor/ci/passed
+
+      - name: Upload the record of this pass
+        if: steps.scope.outputs.mode == 'full' && steps.scope.outputs.record != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.scope.outputs.record }}
+          path: .vapor/ci/passed
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
