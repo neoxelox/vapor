@@ -703,20 +703,23 @@ provider, and `two-way`, on an idle device.
       look of that moment, 2026-12-05.
 - [ ] P-54 A folder that a user deletes on the device takes to the
       trash of Google Drive what the device never showed. A Google
-      Doc, a shortcut, and a file with `/` in its name are no entries
-      for the engine: no listing gives them to it, and the device has
-      no file for them. When the user deletes the folder on the
-      device, Vapor removes the folder in the cloud, and they go to
-      the trash of Drive with it. The user never saw them on the
-      device, and Vapor compared none of them (`AGENTS.md` §4). Drive
-      keeps its trash for 30 days. The other answer has a cost too: a
-      folder that stays in the cloud for them comes back on the device
-      after each deletion. The fix waits for a decision of the owner.
-      Today the provider keeps a folder that holds an entry that
-      syncs, and a test states what it does with the others
-      (`a_folder_goes_with_what_no_listing_shows_the_engine`). Found
-      by the review of the pull request for removals on a look of that
-      moment, 2026-12-05.
+      Doc, Sheet, or Slide, a shortcut, and a file with `/` in its
+      name are no entries for the engine: no listing gives them to it,
+      and the device has no file for them. When the user deletes the
+      folder on the device, Vapor removes the folder in the cloud, and
+      they go to the trash of Drive with it. The user never saw them
+      on the device, and Vapor compared none of them (`AGENTS.md` §4).
+      The owner decided what Vapor does: D24 of
+      `docs/specs/2026-11-29-core-cli-round-four.md`. To build: the
+      removal of a cloud folder keeps the folder when a listing shows
+      such a file, and the files that sync go to the trash as they do
+      today. Vapor asks one question about the folder, with two
+      answers: remove these files too, or keep them. Until the user
+      answers, the folder is back on the device, empty. The test that
+      states what the provider does today
+      (`a_folder_goes_with_what_no_listing_shows_the_engine`) changes
+      with it. Found by the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 
 ## Platform layer
 
