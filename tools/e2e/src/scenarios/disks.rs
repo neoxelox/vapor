@@ -195,7 +195,7 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
-fn staged_file_in(directory: &Path) -> bool {
+pub(crate) fn staged_file_in(directory: &Path) -> bool {
     fs::read_dir(directory)
         .into_iter()
         .flatten()

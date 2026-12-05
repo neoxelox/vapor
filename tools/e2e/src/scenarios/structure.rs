@@ -3,6 +3,7 @@
 //! watcher reports as fragments the engine has to reassemble.
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::diskimage::{DiskImage, ImageFs};
@@ -10,7 +11,9 @@ use crate::host::Need;
 use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
 };
+use crate::scenarios::disks::staged_file_in;
 use crate::scenarios::sync::start_primary;
+use crate::wait;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -140,6 +143,19 @@ pub fn scenarios() -> Vec<Scenario> {
             ],
             expect: Expect::Pass,
             run: cloud_case_rename,
+        },
+        Scenario {
+            id: "S145",
+            name: "folder-case-rename-during-an-upload",
+            proves: "a synced folder that gets a name in other capitals on this device while a large file in it uploads ends with one copy of every file under the new name on both sides: the cloud folder is the same one moved, with no conflict copy, no warning, no deletion, and nothing in a trash",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: folder_case_rename_during_an_upload,
         },
         Scenario {
             id: "S58",
@@ -354,6 +370,135 @@ fn local_case_rename(ctx: &mut Ctx) -> Result<(), Failure> {
         "payload intact"
     );
     ensure_nothing_but_a_rename(ctx)
+}
+
+fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    // On its way for about 18 seconds at the rate that a sandbox pins:
+    // the daemon has to plan the move of the folder in that time, also
+    // on a host that many scenarios load.
+    const LARGE_BYTES: usize = 48 * 1024 * 1024;
+    const NOTES: i64 = 5;
+    const SETTLES_WITHIN: Duration = Duration::from_secs(120);
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    for note in 1..=NOTES {
+        write_file(
+            &home.local.join(format!("docs/note-{note}.txt")),
+            format!("note {note}\n"),
+        )?;
+    }
+    ctx.converge_from(&mark, NOTES, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("docs/note-5.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let note_inode = inode_of(&home.cloud.join("docs/note-1.txt"))?;
+
+    let payload: Vec<u8> = (0..LARGE_BYTES).map(|index| (index % 251) as u8).collect();
+    write_file(&home.local.join("docs/big.bin"), &payload)?;
+    let cloud_docs = home.cloud.join("docs");
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload of big.bin to stage its file in the cloud folder",
+        || staged_file_in(&cloud_docs),
+    )?;
+    fs::rename(home.local.join("docs"), home.local.join("Docs"))?;
+    ensure!(
+        !home.cloud.join("docs/big.bin").exists(),
+        "the upload ended before the folder got its new name, so the run proves nothing"
+    );
+
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        SETTLES_WITHIN,
+        "the cloud folder spells the name Docs and holds big.bin",
+        || stored_names(&cloud) == ["Docs"] && cloud.join("Docs/big.bin").is_file(),
+    )?;
+    ctx.settle(SETTLES_WITHIN)?;
+
+    let mut files: Vec<String> = (1..=NOTES).map(|note| format!("note-{note}.txt")).collect();
+    files.insert(0, "big.bin".to_owned());
+    for (side, root) in [("local", &home.local), ("cloud", &home.cloud)] {
+        ensure!(
+            stored_names(root) == ["Docs"],
+            "the {side} folder must hold one folder, spelled Docs: {:?}",
+            stored_names(root)
+        );
+        ensure!(
+            stored_names(&root.join("Docs")) == files,
+            "the {side} folder Docs must hold each file one time, with no conflict copy: {:?}",
+            stored_names(&root.join("Docs"))
+        );
+    }
+    ensure!(
+        fs::read(home.cloud.join("Docs/big.bin"))? == payload,
+        "the cloud holds other bytes for big.bin than this device wrote"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("Docs/note-1.txt"))? == note_inode,
+        "the cloud folder must be the same one moved, not sent again"
+    );
+    ensure_the_index_names_the_folder_one_way(&ctx.db(), "docs", "Docs", &files)?;
+    let decisions = ctx.cli().json(&["decisions", "list", "--json"])?;
+    ensure!(
+        decisions["decisions"].as_array().is_some_and(Vec::is_empty),
+        "a rename must not ask a question: {decisions}"
+    );
+    ensure_the_move_waited_for_the_upload(&home)?;
+    ensure_the_rename_was_one_move(ctx)
+}
+
+/// The sync index must name each file under the new spelling of its
+/// folder, and none under the old one. The name of the folder is
+/// compared, not the whole path: the sandbox is under a checkout
+/// whose own path can hold any name.
+pub(crate) fn ensure_the_index_names_the_folder_one_way(
+    db: &crate::db::StateDb,
+    old: &str,
+    new: &str,
+    files: &[String],
+) -> Result<(), Failure> {
+    let names_in = |folder: &str| {
+        let mut names: Vec<String> = db
+            .rows("SELECT path_text FROM sync_index")
+            .iter()
+            .map(Path::new)
+            .filter(|path| {
+                path.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == folder)
+            })
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        names
+    };
+    ensure!(
+        names_in(old).is_empty(),
+        "the sync index still names a file under the old spelling of the folder: {:?}",
+        names_in(old)
+    );
+    ensure!(
+        names_in(new) == files,
+        "the sync index must name each file one time under the new spelling of the folder: {:?}",
+        names_in(new)
+    );
+    Ok(())
+}
+
+/// Proves that the run met the race that it is for: the daemon planned
+/// the move of the folder while the upload ran, and made it wait. With
+/// an upload that ended before the plan, a daemon with no such wait
+/// gives the same end state, and the run proves nothing.
+pub(crate) fn ensure_the_move_waited_for_the_upload(
+    home: &crate::sandbox::Home,
+) -> Result<(), Failure> {
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.contains("The move of a renamed entry to the cloud waits for the work under its name"),
+        "the daemon did not plan the move of the folder while the upload ran, so the run \
+         proves nothing"
+    );
+    Ok(())
 }
 
 fn cloud_case_rename(ctx: &mut Ctx) -> Result<(), Failure> {

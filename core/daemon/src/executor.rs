@@ -329,7 +329,8 @@ pub type ActiveStageDiagnostic = (
 
 pub struct StagedExecutor {
     active: BTreeMap<i64, ActiveExecution>,
-    active_paths: BTreeSet<PathBuf>,
+    /// The paths in work, each by its [`path_in_work_key`].
+    active_paths: BTreeSet<String>,
     clock: Arc<dyn Clock>,
     /// Runs every blocking provider call (probes, begin/step/delete)
     /// off the tick thread. Inline (synchronous) by default for
@@ -770,7 +771,8 @@ impl StagedExecutor {
         // run concurrently (a local upload racing its own remote apply
         // would corrupt the loop-prevention bookkeeping). The blocked
         // intent requeues and runs after the active one finishes.
-        if self.active_paths.contains(&intent.path) {
+        let path_key = path_in_work_key(&intent.path);
+        if self.active_paths.contains(&path_key) {
             return StartDecision::PathBusy;
         }
 
@@ -778,7 +780,7 @@ impl StagedExecutor {
             return StartDecision::AtCapacity;
         };
 
-        self.active_paths.insert(intent.path.clone());
+        self.active_paths.insert(path_key);
         let stage_started_inst = self.clock.now();
         self.active.insert(
             intent.id,
@@ -832,14 +834,14 @@ impl StagedExecutor {
             let Some(execution) = self.active.remove(intent_id) else {
                 continue;
             };
-            let path = execution.intent.path.clone();
+            let path_key = path_in_work_key(&execution.intent.path);
             let next = self.advance_one(app, state_db, env, execution, now, now_inst, report)?;
             match next {
                 Some(execution) => {
                     self.active.insert(*intent_id, execution);
                 }
                 None => {
-                    self.active_paths.remove(&path);
+                    self.active_paths.remove(&path_key);
                 }
             }
         }
@@ -873,7 +875,7 @@ impl StagedExecutor {
                     abort_outcome_session(job.outcome);
                     continue;
                 };
-                let path = execution.intent.path.clone();
+                let path_key = path_in_work_key(&execution.intent.path);
                 let next = self.apply_job_outcome(
                     app,
                     state_db,
@@ -889,7 +891,7 @@ impl StagedExecutor {
                         self.active.insert(execution.intent.id, execution);
                     }
                     None => {
-                        self.active_paths.remove(&path);
+                        self.active_paths.remove(&path_key);
                     }
                 }
             }
@@ -947,54 +949,67 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
-                    if respelling.only_this_device_renamed() {
-                        // The index rows follow the folder when its
-                        // move is back. Work that is under way at one
-                        // of the two names was planned on the rows as
-                        // they are, and records its outcome by its own
-                        // path: a deletion that lands around the move
-                        // would leave its row behind under the new
-                        // name, as evidence for a deletion that nobody
-                        // made. So that work ends first.
-                        let in_the_way = self.in_the_way_of(&respelling);
-                        if in_the_way != InTheWay::Nothing {
-                            app.release_work(permit);
-                            if in_the_way == InTheWay::AnUploadToTheNewName {
-                                self.give_up_folder_move(
-                                    state_db,
-                                    &respelling,
-                                    "a file is on its way to the new name in the cloud",
-                                    false,
-                                    now,
-                                )?;
-                            }
-                            state_db.requeue_leased(
-                                intent.id,
-                                now + RESPELL_WAIT,
-                                Some("waiting for the work under its folder to end"),
-                            )?;
-                            report.retried += 1;
-                            return Ok(None);
-                        }
-                        if !folder_is_still_the_renamed_one(state_db, &respelling)? {
-                            // Something came back under the old name
-                            // since the two folders were paired (a
-                            // download that was on its way), or the new
-                            // folder changed. The rows of the old name
-                            // would follow the folder and describe
-                            // files that are not under the new name.
-                            app.release_work(permit);
+                    // The index rows follow the entry when its move is
+                    // back. Work that is under way at one of the two
+                    // names was planned on the rows as they are, and
+                    // records its outcome by its own path. A deletion
+                    // that lands around the move would leave its row
+                    // behind under the new name, as evidence for a
+                    // deletion that nobody made. An upload would leave
+                    // its row and its echo under the old name, and
+                    // what the cloud then says of the file under the
+                    // new name would read as the write of another
+                    // device. So that work ends first, for a change of
+                    // capitals as for any other name.
+                    let in_the_way = self.in_the_way_of(&respelling);
+                    if in_the_way != InTheWay::Nothing {
+                        app.release_work(permit);
+                        if in_the_way == InTheWay::AnUploadToTheNewName
+                            && respelling.only_this_device_renamed()
+                        {
                             self.give_up_folder_move(
                                 state_db,
                                 &respelling,
-                                "the folder under the new name is no longer what the index describes",
+                                "a file is on its way to the new name in the cloud",
                                 false,
                                 now,
                             )?;
-                            state_db.requeue_leased(intent.id, now, None)?;
-                            report.retried += 1;
-                            return Ok(None);
                         }
+                        crate::logging::debug(
+                            "The move of a renamed entry to the cloud waits for the work under its name",
+                            &[
+                                ("from", respelling.old.display().to_string()),
+                                ("to", respelling.new.display().to_string()),
+                            ],
+                        );
+                        state_db.requeue_leased(
+                            intent.id,
+                            now + RESPELL_WAIT,
+                            Some("waiting for the work under its folder to end"),
+                        )?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
+                    if respelling.only_this_device_renamed()
+                        && !folder_is_still_the_renamed_one(state_db, &respelling)?
+                    {
+                        // Something came back under the old name since
+                        // the two folders were paired (a download that
+                        // was on its way), or the new folder changed.
+                        // The rows of the old name would follow the
+                        // folder and describe files that are not under
+                        // the new name.
+                        app.release_work(permit);
+                        self.give_up_folder_move(
+                            state_db,
+                            &respelling,
+                            "the folder under the new name is no longer what the index describes",
+                            false,
+                            now,
+                        )?;
+                        state_db.requeue_leased(intent.id, now, None)?;
+                        report.retried += 1;
+                        return Ok(None);
                     }
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
@@ -3040,10 +3055,13 @@ impl StagedExecutor {
         Ok(())
     }
 
-    /// What is in work at, under, or above the two names of a folder
-    /// that this device renamed. An intent that was leased and not
-    /// planned yet has done nothing, and waits for the move when it is
-    /// planned.
+    /// What is in work at, under, or above the two names of an entry
+    /// that this device renamed. Work counts when the executor has it
+    /// in hand past its plan, also while it waits for a worker or the
+    /// throttle holds it: it ends under the name that it was planned
+    /// with. An intent that waits in the queue for its next try holds
+    /// no move. An intent that was leased and not planned yet has done
+    /// nothing, and waits for the move when it is planned.
     ///
     /// The move of a single file counts by the path it takes its cloud
     /// object from too: a copy of a file of the folder, made somewhere
@@ -3543,6 +3561,16 @@ fn respelling_of(state_db: &DurableStateDb, path: &Path) -> Option<Respelling> {
         new,
         owed_from: None,
     })
+}
+
+/// The key of a path in work. Every spelling of a name has the same
+/// key, so a volume that folds names never has two intents in work on
+/// one file: each would record its outcome by its own spelling, and
+/// the second one to land would find the first as a change that it did
+/// not make. On a volume that keeps the spellings apart they are two
+/// files, which go one after the other.
+fn path_in_work_key(path: &Path) -> String {
+    crate::name_collision::fold(&path.to_string_lossy())
 }
 
 /// Whether `path` is `name`, lies under it, or is a folder above it.
@@ -9482,6 +9510,57 @@ mod tests {
     }
 
     #[test]
+    fn another_spelling_of_a_path_in_work_waits_for_its_turn() {
+        // One file on a volume that folds names. On a volume that does
+        // not, two files that go one after the other.
+        let mut fixture = Fixture::new();
+        let folder = fixture.local_root.join("docs");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("big.bin"), b"payload").expect("seed");
+
+        fixture.app.apply_throttle_inputs(ThrottleInputs::default());
+        let first = fixture.enqueue_and_lease(&folder.join("big.bin"), PendingIntentKind::Upload);
+        let other_file =
+            fixture.enqueue_and_lease(&folder.join("Big.bin"), PendingIntentKind::Upload);
+        let other_folder = fixture.enqueue_and_lease(
+            &fixture.local_root.join("Docs/big.bin"),
+            PendingIntentKind::Upload,
+        );
+
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, first, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        for other in [other_file, other_folder] {
+            let path = other.path.clone();
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, other, timestamp_ms(0)),
+                StartDecision::PathBusy,
+                "{} must not start while another spelling of it is in work",
+                path.display()
+            );
+        }
+
+        // The first one ends, and the next spelling has its turn.
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!(report.completed, 1);
+        let next = fixture.enqueue_and_lease(
+            &fixture.local_root.join("DOCS/big.bin"),
+            PendingIntentKind::Upload,
+        );
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, next, timestamp_ms(0)),
+            StartDecision::Started
+        );
+    }
+
+    #[test]
     fn staged_executor_respects_workgate_caps() {
         let mut fixture = Fixture::new();
         // User activity drives the throttle to `Throttled`: exactly one
@@ -12464,6 +12543,9 @@ mod tests {
         hold: bool,
         /// Whether a move waits too, as a deletion and an upload do.
         hold_moves: bool,
+        /// Whether each upload fails before it begins, in a way that a
+        /// later try can repair.
+        refuse_uploads: bool,
         waiting: usize,
         moves: Vec<(String, String)>,
     }
@@ -12535,6 +12617,9 @@ mod tests {
             request: UploadRequest,
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
             self.held.wait_while_held();
+            if self.held.state.lock().expect("held").refuse_uploads {
+                return Err(ProviderError::transient("the cloud took no upload"));
+            }
             self.inner.begin_upload(request)
         }
         fn begin_download(
@@ -13133,6 +13218,298 @@ mod tests {
                 .expect("read")
                 .is_some()
         );
+    }
+
+    /// The names in `directory` as the volume stores them, without the
+    /// files that Vapor keeps there for itself: where a volume has no
+    /// extended attributes, the tag of an object is a file next to it.
+    fn stored_names_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .expect("read the folder")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !vapor_providers::filesystem::is_internal_file_name(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_change_of_capitals_waits_for_an_upload_in_work_under_the_old_name() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names on this volume: a folder that is gone and a
+            // folder that is new, with no name to carry.
+            return;
+        }
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        // A new file of the folder is on its way to the cloud.
+        std::fs::write(old.join("big.bin"), b"a large file").expect("new file");
+        let upload = fixture.enqueue_and_lease(&old.join("big.bin"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        // The folder gets other capitals, and the watcher reports a
+        // file under the new spelling.
+        std::fs::rename(&old, &new).expect("local rename");
+        let carrier = fixture.enqueue_and_lease(&new.join("f00.txt"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, carrier.clone(), timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture
+            .run_on_worker_threads_until(|fixture| fixture.executor.snapshot().active_total == 1);
+
+        // The upload was planned under the old spelling, and records
+        // its row and its echo there when it ends. The rows must be
+        // there until then.
+        assert!(
+            held.moves().is_empty(),
+            "the move is not sent while the upload runs"
+        );
+        let row =
+            |fixture: &Fixture, path: PathBuf| fixture.state_db.sync_index(&path).expect("read");
+        assert!(row(&fixture, old.join("f00.txt")).is_some());
+
+        held.release();
+        fixture.run_on_worker_threads();
+        assert_eq!(stored_names_in(&fixture.cloud_root), vec!["Photos"]);
+        assert!(row(&fixture, old.join("big.bin")).is_some());
+
+        // The move is sent now, and every row follows the folder.
+        run_the_move_that_waited(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "photos".to_string())]
+        );
+        assert_eq!(stored_names_in(&fixture.cloud_root), vec!["photos"]);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("photos/big.bin")).expect("uploaded"),
+            b"a large file"
+        );
+        for file in ["big.bin", "f00.txt", "f01.txt"] {
+            assert!(row(&fixture, new.join(file)).is_some(), "{file}");
+            assert!(row(&fixture, old.join(file)).is_none(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_capitals_does_not_wait_for_an_upload_that_fails_each_time() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
+            return;
+        }
+        {
+            let mut state = held.state.lock().expect("held");
+            state.hold = false;
+            state.refuse_uploads = true;
+        }
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        // An upload under the folder fails, and waits in the queue for
+        // its next try.
+        std::fs::write(old.join("refused.bin"), b"never sent").expect("new file");
+        let refused =
+            fixture.enqueue_and_lease(&old.join("refused.bin"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, refused, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+        assert_eq!(fixture.state_db.queue_depth().expect("depth"), 1);
+
+        std::fs::rename(&old, &new).expect("local rename");
+        let carrier = fixture.enqueue_and_lease(&new.join("f00.txt"), PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, carrier, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_on_worker_threads();
+
+        // Work that waits in the queue holds no move: only work that
+        // runs can end under the old spelling.
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "photos".to_string())]
+        );
+        assert_eq!(stored_names_in(&fixture.cloud_root), vec!["photos"]);
+        assert!(
+            fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .iter()
+                .any(|intent| intent.path.ends_with("refused.bin")),
+            "the upload that fails is still in the queue"
+        );
+    }
+
+    /// Leases each intent that is in the queue or comes into it, in
+    /// its order, and runs it to its end. A comparison of a folder
+    /// stays in the queue: no walk runs in these tests.
+    fn run_the_queue_to_its_end(fixture: &mut Fixture) {
+        let later = fixture_now() + Duration::from_secs(60);
+        let mut walks = Vec::new();
+        // An intent that waits is leased again at once here. Work that
+        // never ends must fail the test, not hold it.
+        let mut leases_left = 64;
+        while let Some(intent) = fixture.state_db.lease_next_ready(later).expect("lease") {
+            leases_left -= 1;
+            assert!(leases_left > 0, "the queue does not come to an end");
+            if intent.kind == PendingIntentKind::ReconcileSubtree {
+                walks.push(intent);
+                continue;
+            }
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+                StartDecision::Started
+            );
+            fixture.run_on_worker_threads();
+        }
+        for walk in walks {
+            fixture
+                .state_db
+                .requeue_leased(walk.id, later, Some("no walk in this test"))
+                .expect("back in the queue");
+        }
+    }
+
+    #[test]
+    fn work_that_waited_under_the_old_capitals_sends_nothing_under_them() {
+        // What the queue holds when the folder gets other capitals
+        // before an upload under it started. A daemon that starts
+        // again in the middle is in the same state: nothing is in
+        // work, and each intent is planned from its start.
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
+            return;
+        }
+        held.release();
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::write(old.join("big.bin"), b"a large file").expect("new file");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &old.join("big.bin"),
+                PendingIntentKind::Upload,
+                timestamp_ms(0),
+            )
+            .expect("enqueue under the old spelling");
+        std::fs::rename(&old, &new).expect("local rename");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &new.join("big.bin"),
+                PendingIntentKind::Upload,
+                timestamp_ms(0),
+            )
+            .expect("enqueue under the new spelling");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        // One move of the folder, made by the first intent, which then
+        // sent nothing: its file is under another spelling. The second
+        // intent sent the file.
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "photos".to_string())]
+        );
+        assert_eq!(stored_names_in(&fixture.cloud_root), vec!["photos"]);
+        assert_eq!(
+            stored_names_in(&fixture.cloud_root.join("photos")),
+            vec!["big.bin", "f00.txt", "f01.txt"]
+        );
+        let row = |path: PathBuf| fixture.state_db.sync_index(&path).expect("read");
+        for file in ["big.bin", "f00.txt", "f01.txt"] {
+            assert!(row(new.join(file)).is_some(), "{file}");
+            assert!(row(old.join(file)).is_none(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_move_that_the_cloud_made_before_a_stop_leaves_no_row_under_the_old_capitals() {
+        // The daemon stopped after the cloud moved the folder and
+        // before the index rows followed.
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // Two names are two folders on this volume: there is no
+            // change of capitals to carry.
+            return;
+        }
+        held.release();
+        let (old, new) = (
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("photos"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        std::fs::rename(
+            fixture.cloud_root.join("Photos"),
+            fixture.cloud_root.join("photos"),
+        )
+        .expect("the move that the cloud made");
+        fixture
+            .state_db
+            .enqueue_intent(
+                &new.join("f00.txt"),
+                PendingIntentKind::Upload,
+                timestamp_ms(0),
+            )
+            .expect("enqueue");
+
+        run_the_queue_to_its_end(&mut fixture);
+
+        // The cloud has no folder under the old spelling to move. The
+        // rows are forgotten, which removes nothing on either side,
+        // and a comparison of the folder above writes them again.
+        assert!(held.moves().is_empty());
+        assert!(
+            !fixture
+                .state_db
+                .sync_index_has_rows_under(&old)
+                .expect("read")
+        );
+        assert!(
+            fixture
+                .state_db
+                .list_queue_intents(16)
+                .expect("queue")
+                .iter()
+                .any(|intent| intent.kind == PendingIntentKind::ReconcileSubtree
+                    && intent.path == fixture.local_root),
+            "a comparison of the folder above is in the queue"
+        );
+        for root in [&fixture.local_root, &fixture.cloud_root] {
+            assert_eq!(stored_names_in(root), vec!["photos"]);
+            assert_eq!(
+                stored_names_in(&root.join("photos")),
+                vec!["f00.txt", "f01.txt"]
+            );
+        }
     }
 
     /// Wraps the filesystem provider, and plays a program that writes
