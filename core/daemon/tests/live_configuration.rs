@@ -22,6 +22,7 @@ use vapor_shared::{SyncMode, ThrottleState, constants};
 /// A daemon composed from the configuration at `config_path`, the way
 /// the bootstrap composes it, with the profile databases under `temp`.
 fn daemon(temp: &TempDir, config_path: &Path, clock: Arc<ManualClock>) -> MultiProfileRuntime {
+    let loaded = vapor_daemon::config_reload::file_stamp(config_path);
     let load = vapor_shared::config::load_from(config_path);
     let set = vapor_daemon::profiles::resolve_profile_set(&load);
     let mut multi = MultiProfileRuntime::start_with_state_root(
@@ -35,7 +36,7 @@ fn daemon(temp: &TempDir, config_path: &Path, clock: Arc<ManualClock>) -> MultiP
         EffectiveBudgetConfig::resolve(&load.config),
     )
     .expect("multi runtime");
-    multi.watch_config(config_path, load.config);
+    multi.watch_config(config_path, load.config, loaded);
     multi
 }
 

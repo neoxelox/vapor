@@ -387,6 +387,7 @@ suite uses them. Its `README.md` says how.
 | V30 `provider-after-the-move` | shared | After the installed CLI moves a Google Drive profile from the top level of `vapor.json` into the `profiles` list, the app that starts with no daemon names the provider from the file: Google Drive, not the default. |
 | V31 `auto-launch-follows-the-key` | fresh | `vapor config set autoLaunch` removes and registers the daemon job and the supervisor job, the next start of the app removes or adds its login item to match, and after a toggle that the jobs of another install refuse, the switch shows the key. |
 | V32 `a-sandbox-never-changes-the-real-service` | fresh | No `vapor service` or `vapor config set autoLaunch` run with another `VAPOR_DIR` or another `HOME` removes, replaces, or stops the service of the real install. |
+| V41 `finder-puts-back-a-trashed-file` | shared | With `trash.useSystem` on (the default trash is Vapor's own folder), a file that a deletion in the cloud folder sends to the trash of macOS has Put Back in Finder, and the file that Put Back returns reaches the cloud folder again, with nothing else changed. |
 
 The app reads the daemon's state on a 30-second timer, so a scenario
 that waits for a state on the screen waits up to one read.
@@ -399,6 +400,28 @@ CLI with a `HOME` that is not the home of the account, and assert that
 the real jobs keep their plists, their process, and their place in
 launchd. Only a guest may run them: the commands of these scenarios
 would change the jobs of the install of a contributor's Mac.
+
+### Put Back in Finder
+
+`V41` turns on `trash.useSystem`, because the default trash is
+Vapor's own folder. The file has a name of its own in each run
+(`put-back-<time>.txt`), so a file that an earlier run left in the
+Trash is never taken for it. After the deletion in the cloud folder,
+the scenario opens the Trash, selects the file, opens Finder's File
+menu, and reads the item Put Back. Only that order proves anything: a
+closed menu reads every item as enabled, and so does an open menu with
+nothing selected. The item `Quick Look “<file>”` (with the curly
+quotes of macOS) in the same menu shows that the file is the
+selection. A file that reaches the Trash by a plain rename shows Put
+Back disabled, because Finder does not know where it came from.
+
+After Put Back, each tree holds that one file, and `vapor status` has
+no failed intent, no blocked file, and no question. Put Back opens a
+window of the folder that it returns the file to. The scenario closes
+the File menu, that window, and the Trash, also after a failure, and
+checks that each one is gone. Then it removes its file from the Trash.
+A step of this cleanup that fails does not stop the others. The
+windows that the guest had before stay.
 
 ### The contract of `ServiceInstaller`
 

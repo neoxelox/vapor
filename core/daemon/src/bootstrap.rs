@@ -92,7 +92,12 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
 
     // Persisted configuration reaches the runtime here; no environment
     // variable overrides a key (README Configuration).
-    let load = config::load_default();
+    let config_path = vapor_shared::runtime_paths::vapor_directory()
+        .join(vapor_shared::constants::runtime::CONFIGURATION_FILE_NAME);
+    // The stamp comes before the read, so a write in between costs one
+    // more read at the first poll and is never taken for the loaded file.
+    let loaded_stamp = crate::config_reload::file_stamp(&config_path);
+    let load = config::load_from(&config_path);
     // The profiles come from what the file says. A file that cannot be
     // read, or that names no sync scope, gives none: the daemon stays
     // up, syncs nothing, creates no folder, and status says what to do.
@@ -142,8 +147,6 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // Stable device identifier: persisted at first run, never
     // silently regenerated. A write failure degrades to an ephemeral id
     // for this run rather than blocking the daemon.
-    let config_path = vapor_shared::runtime_paths::vapor_directory()
-        .join(vapor_shared::constants::runtime::CONFIGURATION_FILE_NAME);
     let device_id = match vapor_shared::device_id::resolve_or_persist(&config_path) {
         Ok(device_id) => device_id,
         Err(error) => {
@@ -235,7 +238,7 @@ pub fn run_daemon() -> Result<(), BootstrapError> {
     // deterministic single-threaded ticks.
     runtime.enable_transfer_workers();
     runtime.set_config_problems(config_problems);
-    runtime.watch_config(&config_path, config.clone());
+    runtime.watch_config(&config_path, config.clone(), loaded_stamp);
     runtime.share_user_activity(
         user_activity.clone(),
         Arc::new(vapor_platform::NativeIdleNotifier::for_current_host_with(

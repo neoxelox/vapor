@@ -83,7 +83,6 @@ list of choices that wait for the owner.
 - Providers: `core.md` P-3, P-5. The owner decided P-5 for now
   (2026-11-29): the Google client stays in Testing. The verification
   path is decided again before other people use Vapor.
-- Platform: `core.md` PL-1, a check in Finder that needs the owner.
 - The open points of the spec: each one is a question with the choice
   the build made in the meantime.
 

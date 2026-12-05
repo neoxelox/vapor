@@ -807,11 +807,6 @@ provider, and `two-way`, on an idle device.
         on the Linux CI job, as the macOS test does, and
         `docs/architecture/platform-abstractions.md` no longer says
         "with no interface speed".
-- [ ] PL-1 Check in Finder that a file which Vapor moved to the macOS
-      trash offers Put Back. The move goes through
-      `NSFileManager.trashItem` now, and a contract test proves the
-      file is in the trash of its volume; only a person at Finder sees
-      the menu item. Needs the owner, in a guest window.
 
 ### Windows (deferred, optional)
 
@@ -1155,3 +1150,14 @@ is not counted as open work (`README.md`).
       of a create for a path with a row too, and the provider reads
       the later folder of a path as well. Found by the review of the
       pull request, 2026-12-05.
+- [ ] E-132 Report a `deviceId` that a person edits while the daemon
+      starts. `bootstrap.rs` resolves the id from `vapor.json` and runs
+      with it. Later, when the reloader starts to watch the file, it
+      reads the persisted id again as the id the daemon started with.
+      An edit between the two becomes that id, so no poll says that
+      the new id waits for a restart, and the daemon keeps the old
+      one. The idea: compare with the id that the process uses. A
+      daemon that could not write its id to the file needs a case of
+      its own: a plain comparison with the file would then ask for a
+      restart at every poll. Found while the first poll of the
+      reloader was fixed, 2026-12-05.

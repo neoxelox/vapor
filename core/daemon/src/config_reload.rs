@@ -99,7 +99,7 @@ pub struct ConfigReloader {
     /// The `deviceId` the daemon started with; it names conflict copies
     /// and op-ids, so a new one waits for a restart.
     started_device_id: Option<String>,
-    last_seen: Option<(SystemTime, u64)>,
+    last_seen: FileStamp,
     /// The last poll found the file gone or empty and did not act on
     /// it yet.
     saw_gone: bool,
@@ -107,11 +107,18 @@ pub struct ConfigReloader {
     poll_interval: Duration,
 }
 
+/// The modification time and the length of a file, or `None` when
+/// there is no file.
+pub type FileStamp = Option<(SystemTime, u64)>;
+
 impl ConfigReloader {
-    pub fn new(path: &Path, applied: VaporConfig) -> Self {
+    /// `loaded` is the stamp of the file taken before `applied` was read
+    /// from it. A write or a removal since then changes the stamp, and
+    /// the first poll acts on it.
+    pub fn new(path: &Path, applied: VaporConfig, loaded: FileStamp) -> Self {
         Self {
             path: path.to_path_buf(),
-            last_seen: file_stamp(path),
+            last_seen: loaded,
             started_device_id: vapor_shared::device_id::persisted(path),
             applied,
             saw_gone: false,
@@ -187,7 +194,7 @@ impl ConfigReloader {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+pub fn file_stamp(path: &Path) -> FileStamp {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))
 }
@@ -248,7 +255,8 @@ mod tests {
         // which on some hosts can equal the value already recorded.
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         write_at(&path, "{}\n", epoch);
-        let mut reloader = ConfigReloader::new(&path, VaporConfig::default());
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
         let start = Instant::now();
         assert!(reloader.poll(start).is_none(), "unchanged file");
 
@@ -285,13 +293,82 @@ mod tests {
     }
 
     #[test]
+    fn a_change_written_between_the_load_and_the_watch_applies_at_the_first_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(&path, "{}\n", epoch);
+        let (applied, stamp) = load(&path);
+
+        // The daemon loaded the file and has not watched it yet.
+        write_at(
+            &path,
+            "{\"trash\": {\"useSystem\": true}}\n",
+            epoch + Duration::from_secs(10),
+        );
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
+
+        let (change, fresh) = reloader
+            .poll(Instant::now())
+            .expect("the change written before the watch");
+        assert_eq!(change.live, vec![constants::config::KEY_TRASH]);
+        assert!(fresh.trash.use_system);
+    }
+
+    #[test]
+    fn an_unchanged_file_gives_no_change_at_the_first_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(
+            &path,
+            "{\"timelineLimit\": 42, \"trash\": {\"useSystem\": true}}\n",
+            epoch,
+        );
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
+        let start = Instant::now();
+
+        assert!(reloader.poll(start).is_none(), "the file is what applies");
+        assert!(reloader.poll(start + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_at_the_first_poll_keeps_the_applied_configuration() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(&path, "{\"timelineLimit\": 42}\n", epoch);
+        let (applied, stamp) = load(&path);
+        write_at(&path, "{ not json", epoch + Duration::from_secs(10));
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
+        let start = Instant::now();
+
+        assert!(reloader.poll(start).is_none());
+        assert_eq!(reloader.applied().timeline_limit, 42);
+
+        // As at any later poll, the next good file applies.
+        write_at(
+            &path,
+            "{\"timelineLimit\": 43}\n",
+            epoch + Duration::from_secs(20),
+        );
+        let (change, fresh) = reloader
+            .poll(start + Duration::from_secs(2))
+            .expect("the file parses again");
+        assert_eq!(change.live, vec![constants::config::KEY_TIMELINE_LIMIT]);
+        assert_eq!(fresh.timeline_limit, 43);
+    }
+
+    #[test]
     fn a_file_that_is_empty_for_one_poll_changes_nothing() {
         let temp = tempfile::TempDir::new().expect("temp");
         let path = temp.path().join("vapor.json");
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let with_roots = "{\"localRoot\": \"/a\", \"cloudRoot\": \"/b\"}\n";
         write_at(&path, with_roots, epoch);
-        let mut reloader = ConfigReloader::new(&path, load_from(&path).config);
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
         let start = Instant::now();
 
         // A writer truncated the file and has not written it yet.
@@ -327,8 +404,8 @@ mod tests {
         let path = temp.path().join("vapor.json");
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         write_at(&path, "{\"postIgnoreRules\": [\"private/\"]}\n", epoch);
-        let applied = load_from(&path).config;
-        let mut reloader = ConfigReloader::new(&path, applied);
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
         let start = Instant::now();
 
         // A leftover old key, a rule list in the old string shape, and
@@ -351,7 +428,8 @@ mod tests {
         let path = temp.path().join("vapor.json");
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         write_at(&path, "{}\n", epoch);
-        let mut reloader = ConfigReloader::new(&path, VaporConfig::default());
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
         let start = Instant::now();
 
         write_at(
@@ -388,7 +466,8 @@ mod tests {
         let path = temp.path().join("vapor.json");
         let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         write_at(&path, "{\"deviceId\": \"mac-studio\"}\n", epoch);
-        let mut reloader = ConfigReloader::new(&path, VaporConfig::default());
+        let (applied, stamp) = load(&path);
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
 
         write_at(
             &path,
@@ -398,6 +477,87 @@ mod tests {
         let (change, _) = reloader.poll(Instant::now()).expect("a change");
         assert_eq!(change.restart, vec![constants::config::KEY_DEVICE_ID]);
         assert!(change.live.is_empty());
+    }
+
+    #[test]
+    fn a_file_removed_between_the_load_and_the_watch_ends_its_profiles() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_at(
+            &path,
+            "{\"localRoot\": \"/a\", \"cloudRoot\": \"/b\"}\n",
+            epoch,
+        );
+        let (applied, stamp) = load(&path);
+        std::fs::remove_file(&path).expect("remove");
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
+        let start = Instant::now();
+
+        // As at any later poll, a file that is gone counts at the second
+        // look.
+        assert!(reloader.poll(start).is_none());
+        let (change, _) = reloader
+            .poll(start + Duration::from_secs(2))
+            .expect("the removal before the watch");
+        assert_eq!(
+            change.live,
+            vec![
+                constants::config::KEY_LOCAL_ROOT,
+                constants::config::KEY_CLOUD_ROOT
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_file_that_did_not_change_is_not_read_again_at_the_first_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let epoch = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let broken = "{\"timelineLimit\": 5,}\n";
+        let valid = "{\"timelineLimit\": 55}\n";
+        assert_eq!(broken.len(), valid.len());
+        write_at(&path, broken, epoch);
+        let load_result = load_from(&path);
+        assert!(load_result.unreadable);
+        let stamp = file_stamp(&path);
+
+        // Other bytes behind the same stamp: a read would find a change,
+        // so no change proves that the poll did not read the file, and
+        // so did not report it a second time.
+        write_at(&path, valid, epoch);
+        assert_eq!(file_stamp(&path), stamp);
+        let mut reloader = ConfigReloader::new(&path, load_result.config, stamp);
+        assert!(reloader.poll(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_file_that_appears_after_a_start_with_none_is_read_at_the_next_poll() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let path = temp.path().join("vapor.json");
+        let (applied, stamp) = load(&path);
+        assert!(stamp.is_none());
+        let mut reloader = ConfigReloader::new(&path, applied, stamp);
+        let start = Instant::now();
+        assert!(reloader.poll(start).is_none(), "still no file");
+
+        write_at(
+            &path,
+            "{\"timelineLimit\": 42}\n",
+            std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        );
+        let (change, fresh) = reloader
+            .poll(start + Duration::from_secs(2))
+            .expect("the file that appeared");
+        assert_eq!(change.live, vec![constants::config::KEY_TIMELINE_LIMIT]);
+        assert_eq!(fresh.timeline_limit, 42);
+    }
+
+    /// Loads the file as the daemon does at its start: the stamp first,
+    /// then the read.
+    fn load(path: &Path) -> (VaporConfig, FileStamp) {
+        let stamp = file_stamp(path);
+        (load_from(path).config, stamp)
     }
 
     fn write_at(path: &Path, contents: &str, modified_at: std::time::SystemTime) {
