@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # The release gate: everything a release must pass, run by hand on the
-# maintainer's machine before the version bump is committed. Format,
-# lint, the Tier 1 suite, the e2e suite once per provider the harness
-# knows, and the Tier VM suite, which installs the release's installer
-# in a macOS guest. The Google Drive leg needs the dedicated test
-# account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth client
-# (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported or in
-# .env. It never runs in CI and never against a personal account. The
-# Tier VM leg needs Tart and the guest image (./scripts/vm.sh --setup).
+# maintainer's machine on the release commit that ./scripts/version.sh
+# made, before its branch is pushed, so the tree that it tests is the
+# tree that merges. Format, lint, the Tier 1 suite, the e2e suite once
+# per provider the harness knows, and the Tier VM suite, which installs
+# the release's installer in a macOS guest. The Google Drive leg needs
+# the dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and
+# the OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
+# exported or in .env. It never runs in CI and never against a personal
+# account. The Tier VM leg needs Tart and the guest image
+# (./scripts/vm.sh --setup).
 # A missing leg fails the gate: a release is not good to go until every
 # provider and the installed app have run.
 # Process: docs/operations/release-process.md.
@@ -31,7 +33,7 @@ if ! "$ROOT_DIR/scripts/e2e.sh" --drive-check; then
 fi
 
 # check, not apply: a gate that reformats would pass on a tree that is
-# not the committed one, and leave a dirty worktree for version.sh.
+# not the release commit, which is the tree that merges.
 step "format (check)"
 "$ROOT_DIR/scripts/format.sh" check
 step "lint"

@@ -108,7 +108,7 @@ Operational notes:
 - Scripts default `VAPOR_DIR` to repo-local `./.vapor` for local dev and test ergonomics.
 - Scripts default `VAPOR_ENV` to `dev` (and `prod` for `./scripts/build.sh package`).
 - `VERSION` is the release version source-of-truth; wrapper scripts fail fast when `Cargo.toml` is out of sync with it.
-- `./scripts/version.sh` is the release-prep entrypoint: it requires a clean `main` branch except for `CHANGELOG.md`, then writes `VERSION`, syncs Cargo, creates `release: v...` commit, and creates the matching tag.
+- `./scripts/version.sh` is the release-prep entrypoint: it requires a clean `main` branch except for `CHANGELOG.md`, equal to `origin/main`, then writes `VERSION`, syncs Cargo, and creates the `release: v...` commit on a new branch, `release/v...`, for a pull request. After the merge, `./scripts/version.sh tag` tags the merged commit (`docs/operations/release-process.md`).
 - Override runtime root with `VAPOR_DIR=/path/to/vapor ./scripts/test.sh` (same for build, lint, and format).
 - A raw `cargo test` or `cargo run` in the checkout gets `VAPOR_DIR=./.vapor` and `VAPOR_ENV=dev` from `.cargo/config.toml`; a value that the shell sets wins. A debug binary run with neither variable set, outside cargo, uses the `.vapor` of the checkout that built it and never `~/.vapor`, and so do a debug build of the app and a raw `swift test`. A release binary has no such fallback, and no path of the checkout in it.
 - On a contributor's Mac, no test and no command reaches the launchd jobs of the real install from a sandbox: the CLI refuses a `HOME` that is not the home of the account, and a job whose definition names another runtime directory. A test of the real service runs in a Tier VM guest.
