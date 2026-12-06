@@ -577,23 +577,26 @@ provider, and `two-way`, on an idle device.
       listed after the upload, a check that runs late, the place of a
       late copy, the time of a slow commit (the upload reports its
       check before the commit), the order of the checks of one file
-      across a stop, and a tag that came from a move. The limits of
+      across a stop, and a tag that came from a move. Closed on
+      2026-12-05: the check knows the two versions of an upload and
+      the version under the name by their ids, so the same content in
+      the list two times is two versions; and a lost write that a
+      program which keeps the tag wrote over is checked at the content
+      that the upload sent, from the record of the engine. The limits of
       the Drive API and what a database that is set aside drops are in
       `data-flow.md` (§The check after a Google Drive overwrite) and
       `provider-onboarding.md` (§What the Drive version list says).
       What is still open:
-      - The object was written again before this device started. When
-        another device that runs Vapor wrote it, its tag replaced the
-        tag of this device: nothing marks the lost write, and no check
-        is made. When a program that keeps the tag wrote it (the Drive
-        website), the check takes the newer content for the write of
-        this device, and finds a replaced version only in the 50
-        seconds before that content. In both cases a version that the
-        lost write replaced unseen is only in the version history of
-        the file in Google Drive. The record of the upload, with the
-        hash that it sent, could tell the content of that program from
-        the write of this device and give the check the version to
-        look for.
+      - The object was written again before this device started, by
+        another device that runs Vapor. Its tag replaced the tag of
+        this device: nothing marks the lost write, and no check is
+        made. A version that the lost write replaced unseen is only in
+        the version history of the file in Google Drive. The record of
+        the upload, with the hash that it sent, names the lost write:
+        the engine would have to tell the provider from that record,
+        whatever tag the object carries. The same holds when a program
+        that keeps the tag put the content of the last sync back: the
+        object reads as unchanged, and the engine makes no call.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the
@@ -627,19 +630,12 @@ provider, and `two-way`, on an idle device.
         the copy where the file is now, finds none, and makes a
         second one there. No data is lost. Found while the place of a
         late copy was built, 2026-11-29.
-      - The check knows a version by its content, and the same
-        content can be in the list two times. When the user goes back
-        to the content of an upload later, the check takes the last
-        version with that content for the upload, and a write of the
-        moment of the first one is not found. When another program
-        puts the content of the base back in the moment of the
-        upload, the check sees no other version, and the version of
-        this device is not kept. A late check that finds the content
-        of a write of the moment under the name, written again later,
-        takes it for that write. To close it: read `headRevisionId`
-        with the answer of the commit and with the file, and compare
-        versions by their ids. Found by the review of the pull
-        request, 2026-11-29.
+      - A check with no id for the version of its upload goes by
+        content: an upload whose answer did not come, and a write
+        that left no record. When the list holds that content two
+        times, the check takes the last one for the upload, and a
+        write of the moment of the first one is not found. No answer
+        named the version of such a write.
       - After a stop the provider knows the saves of this device
         whose checks are still owed, and no others. With a base that
         carries a time its writer set, an earlier save of this device

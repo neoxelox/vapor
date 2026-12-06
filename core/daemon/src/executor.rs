@@ -6513,6 +6513,13 @@ fn displaced_file_check(
 /// so a later write of a program that keeps the tag gives no call
 /// either.
 ///
+/// The call names the content that the upload sent, which is not
+/// always what the object holds: a program that keeps the tag can have
+/// written the object again before this start. The record of the
+/// upload holds the hash that it sent, and the provider looks for that
+/// write. With no record of that upload, the hash of the object stands
+/// for it.
+///
 /// With no row, or a row with no hash, there is no base that a write
 /// could have replaced: no call. Until the row records the object, a
 /// plan that runs again makes the call again; the provider starts no
@@ -6542,12 +6549,23 @@ fn note_own_write_the_index_does_not_know(
     if base_hash == content_hash {
         return;
     }
+    let sent_hash = upload_record(state_db, &plan.local_path).and_then(|record| {
+        record
+            .uploads
+            .into_iter()
+            .find(|(op_id, _)| op_id == cloud_op_id)
+            .map(|(_, sent_hash)| sent_hash)
+    });
     crate::logging::debug(
         "The cloud holds a write of this device that the sync index did not record; telling the provider",
         &[("path", plan.local_path.display().to_string())],
     );
-    app.provider()
-        .note_unrecorded_write(&plan.remote_path, base_hash, content_hash, cloud_op_id);
+    app.provider().note_unrecorded_write(
+        &plan.remote_path,
+        base_hash,
+        sent_hash.as_deref().unwrap_or(content_hash),
+        cloud_op_id,
+    );
 }
 
 /// Tells the provider of the uploads of this device that were to make
@@ -12721,6 +12739,29 @@ mod tests {
             indexed_hash(&fixture, &local),
             hash_hex_of_bytes(b"our edit")
         );
+    }
+
+    #[test]
+    fn a_lost_upload_that_a_program_wrote_over_is_told_with_the_content_that_it_sent() {
+        // The upload of "our edit" landed in a daemon that stopped
+        // before it stored the outcome. Before the next start, a
+        // program that keeps the tag of an object wrote "their edit"
+        // over it: the object carries the tag of the lost upload, and
+        // not its content. The record of the upload names what it
+        // sent, and the provider owes its work for that write.
+        for kind in [PendingIntentKind::Upload, PendingIntentKind::Download] {
+            let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"our edit");
+            std::fs::write(fixture.cloud_root.join("doc.txt"), b"their edit").expect("the program");
+
+            run_intent_and_what_it_queued(&mut fixture, &local, kind);
+
+            let told = noted.writes();
+            assert!(!told.is_empty(), "{kind:?}: the provider is told");
+            assert!(
+                told.iter().all(|write| the_lost_write().contains(write)),
+                "{kind:?}: the content of the lost upload, not of the object: {told:?}"
+            );
+        }
     }
 
     /// Writes the record of an upload of `path` that sent `body` with

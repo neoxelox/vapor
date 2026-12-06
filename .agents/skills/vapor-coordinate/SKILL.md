@@ -56,13 +56,14 @@ every launch, and do not count on what a thread inherits.
 
 **Which thinking level.** Every worker and every reviewer runs at
 `xhigh`, or at the highest level that its model lists when the model
-has no `xhigh` (`AGENTS.md` §8.12). Put the level in each call: a
-thread or a task that starts with a model and no options runs at the
-default level of that model, which is lower. The option belongs to a
-model on an instance: the same model can have another option id
-(`effort` or `thought_level`) and other levels on another instance.
-Read both from `orchestrator_capabilities` for the instance that you
-use. The shape is `options: [{id, value}]`.
+has no `xhigh` (`AGENTS.md` §8.12). A Gemini Neon reviewer is the one
+exception: it runs at `high` (owner, 2026-12-05). Put the level in
+each call: a thread or a task that starts with a model and no options
+runs at the default level of that model, which can be lower. The
+option belongs to a model on an instance: the same model can have
+another option id (`effort` or `thought_level`) and other levels on
+another instance. Read both from `orchestrator_capabilities` for the
+instance that you use. The shape is `options: [{id, value}]`.
 
 **No usage left.** A worker that stops on a usage limit shows as
 `failed` or `interrupted` in `t3_thread_list`, and its last items name
@@ -186,6 +187,10 @@ so one commit subject must be able to describe it (`vapor-commit`).
   `core/shared/src/constants.rs` with its Swift mirror,
   `assets/locales/en.json`, and the accessibility identifiers
   (`AccessibilityID.swift`, `tools/vm/src/scenario.rs`).
+- **Changelog anchor:** two PRs that both add their line at the end of
+  one group of `CHANGELOG.md` `Unreleased` conflict. Give each stage
+  an anchor, a line that is in `Unreleased` now and that no other open
+  stage has, and the stage puts its line right after it.
 - **Numbers that two stages can both take:** a Tier E2E scenario id
   (`Sxx`), a Tier VM scenario id (`Vxx`), a task id in
   `docs/tasks/*.md`, the state schema version, the IPC schema version.
@@ -364,7 +369,7 @@ Include:
 4. the invariants of `AGENTS.md` §3 to §6 that the stage touches, and
    the decisions and contracts that it depends on;
 5. its owned files, the files that other workers own, the shared
-   files, and the numbers that you gave it;
+   files, the numbers that you gave it, and its changelog anchor;
 6. local run isolation (below);
 7. the owner's request for the PR: the sentence of the approval
    card, the owner's reply, word for word, and its date. Then: "Open
@@ -399,8 +404,10 @@ are shared, and the brief says so:
   after the launch, and check the copy with `cmp -s` and
   `git check-ignore`. Never print the file. A worker whose checkout
   has no `.env` reports it, and never puts a secret in a message.
-- `~/.vapor` and the host's launchd jobs belong to the owner. No
-  worker touches them (`AGENTS.md` §10.1).
+- `~/.vapor`, the host's launchd jobs, and the settings of the host
+  belong to the owner. No worker touches them. A worker that must
+  change a setting does it in a Tier VM guest, and asks when a guest
+  cannot do it (`AGENTS.md` §10.1).
 
 ```
 ## Coordination
