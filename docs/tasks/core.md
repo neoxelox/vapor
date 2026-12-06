@@ -984,3 +984,12 @@ is not counted as open work (`README.md`).
   idea: keep the sets of each folder apart, and match a path only
   against the sets of the folders above it, so the cost follows
   the depth of the path and not the size of the tree.
+- [ ] E-147 An answer to a conflict that is killed between its two
+      renames, on a volume with no exchange and while a daemon runs,
+      leaves the name empty until the next scan. The watcher can then
+      send the cloud file to the trash of the provider before the scan
+      puts the set-aside file back at its name and uploads it again.
+      Nothing is lost. APFS and ext4 have the exchange, so the answer
+      there never leaves the name empty. Found by the review of the
+      pull request that keeps a name from being empty while both
+      versions are kept, 2026-12-06.
