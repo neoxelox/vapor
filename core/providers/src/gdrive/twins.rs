@@ -1206,7 +1206,8 @@ impl GoogleDriveProvider {
 
     /// The changes that the work here asks the engine for: a walk of
     /// the folder that holds each path whose object is another one
-    /// now.
+    /// now. The change names that folder, because the path can name
+    /// a file.
     ///
     /// The engine walks everything under that folder, so the walks
     /// wait until the work of a burst is done: while a poll stopped at
@@ -1227,24 +1228,30 @@ impl GoogleDriveProvider {
                 "",
             )];
         }
-        let mut by_folder: BTreeMap<String, String> = BTreeMap::new();
-        for path in std::mem::take(&mut state.walks) {
-            let folder = path
-                .rsplit_once('/')
-                .map_or(String::new(), |(folder, _)| folder.to_string());
-            by_folder.entry(folder).or_insert(path);
-        }
-        // The walk of a folder covers every folder under it.
-        let folders: Vec<String> = by_folder.keys().cloned().collect();
-        by_folder.retain(|folder, _| {
-            !folders.iter().any(|above| {
-                above != folder && (above.is_empty() || folder.starts_with(&format!("{above}/")))
+        let folders: BTreeSet<String> = std::mem::take(&mut state.walks)
+            .into_iter()
+            .map(|path| {
+                path.rsplit_once('/')
+                    .map_or(String::new(), |(folder, _)| folder.to_string())
             })
-        });
-        by_folder
-            .into_values()
-            .filter_map(|path| RemotePath::new(path).ok())
-            .map(|path| bare_change(path, RemoteChangeKind::FolderMoved, now, ""))
+            .collect();
+        // The walk of a folder covers every folder under it.
+        folders
+            .iter()
+            .filter(|folder| {
+                !folders.iter().any(|above| {
+                    above != *folder
+                        && (above.is_empty() || folder.starts_with(&format!("{above}/")))
+                })
+            })
+            .filter_map(|folder| {
+                if folder.is_empty() {
+                    Some(RemotePath::root())
+                } else {
+                    RemotePath::new(folder.clone()).ok()
+                }
+            })
+            .map(|folder| bare_change(folder, RemoteChangeKind::FolderMoved, now, ""))
             .collect()
     }
 
@@ -1258,7 +1265,9 @@ impl GoogleDriveProvider {
             .path_by_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&object.id);
+            .get(&object.id)
+            .cloned();
+        self.forget_file(&object.id);
         let Some(path) = had else { return };
         if !self.path_is_bound_to(&path, &object.id) {
             return;
@@ -1297,7 +1306,9 @@ impl GoogleDriveProvider {
             .path_by_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(own_id);
+            .get(own_id)
+            .cloned();
+        self.forget_file(own_id);
         let path = known.or_else(|| self.path_in(parent_id, name))?;
         if is_a_folder {
             // What the maps hold under the folder names the folder

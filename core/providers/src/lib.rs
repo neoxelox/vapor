@@ -452,14 +452,20 @@ pub enum RemoteChangeKind {
     /// on for the files in it (Google Drive), and the backend does not
     /// know both places (it would send [`Self::Moved`] then). `path` is
     /// a path of the folder: the one it has now, or the one it had. The
-    /// engine walks the folder that holds that path, and the walk finds
-    /// what the change did. With the root as its path it says that the
-    /// place of something that changed could not be read, and the
-    /// engine walks everything. A feed that reports each file under
-    /// such a folder never sends this for a move. It sends it for a
-    /// folder whose content it left out and has in sight again with no
-    /// event for each file: a folder that a disk was mounted at, after
-    /// the disk left.
+    /// engine walks the folder at that path with what is under it, and
+    /// the walk finds what the change did. When the name can pair with
+    /// another entry (the sync index knows `id` at another path, the
+    /// device has the name in another spelling, or the change has no
+    /// id), the walk first compares that name in the folder that holds
+    /// it, and no other name there. `path` always names a folder: a
+    /// backend that needs a file compared names the folder that holds
+    /// it. With the root as its path it says that the place of
+    /// something that changed could not be read, and the engine walks
+    /// everything. A feed that reports each file under such a folder
+    /// never sends this for a move. It sends it for a folder whose
+    /// content it left out and has in sight again with no event for
+    /// each file: a folder that a disk was mounted at, after the disk
+    /// left.
     FolderMoved,
 }
 

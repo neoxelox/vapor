@@ -259,7 +259,7 @@ fn two_devices_that_make_one_new_file_end_with_one_object() {
         );
         assert_eq!(
             changes,
-            vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)],
+            vec![(String::new(), RemoteChangeKind::FolderMoved)],
             "the engine walks the folder, and a listing gives it the id of the object at the path"
         );
         assert!(
@@ -560,7 +560,7 @@ fn a_read_that_fails_takes_nothing_out_and_the_check_runs_again() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 }
@@ -659,7 +659,7 @@ fn a_read_after_the_removal_that_fails_is_made_at_the_next_poll() {
             );
             assert_eq!(
                 changes,
-                vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+                vec![(String::new(), RemoteChangeKind::FolderMoved)]
             );
             let sent = requests_from(&transport, before);
             assert!(sent[2].url.contains("/files/a-theirs?"));
@@ -719,7 +719,7 @@ fn a_removal_whose_answer_did_not_come_is_finished_by_a_read_of_the_object() {
             );
             assert_eq!(
                 changes,
-                vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+                vec![(String::new(), RemoteChangeKind::FolderMoved)]
             );
             assert!(
                 requests_from(&transport, before)
@@ -837,7 +837,7 @@ fn another_write_of_the_object_that_keeps_the_name_does_not_bring_the_own_one_ba
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     let writes = requests_from(&transport, before)
         .iter()
@@ -980,7 +980,7 @@ fn an_upload_into_the_later_object_and_its_removal_never_run_at_the_same_time() 
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 }
@@ -1164,7 +1164,7 @@ fn a_burst_is_worked_off_poll_by_poll_and_the_engine_walks_the_folder_one_time()
     let changes = poll(&provider, &transport, &answers, "", &[]);
     assert_eq!(
         changes,
-        vec![("n0.txt".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "one change stands for every path of the folder"
     );
     assert!(stored_after(&provider, stored).is_empty());
@@ -1238,7 +1238,7 @@ fn a_create_whose_answer_did_not_come_is_checked_all_the_same() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 }
@@ -1289,7 +1289,7 @@ fn a_create_whose_record_a_kill_lost_is_checked_when_the_daemon_tells_of_it() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert_eq!(requests_from(&transport, before)[1].method, "PATCH");
     assert!(stored_after(&provider, stored.clone()).is_empty());
@@ -1369,7 +1369,7 @@ fn a_removal_that_a_stop_cut_is_finished_for_a_create_that_the_daemon_told_of() 
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(
         requests_from(&transport, before)
@@ -1431,7 +1431,7 @@ fn a_record_of_four_uploads_costs_one_read_of_the_name_and_one_of_its_trash() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     let sent = requests_from(&transport, before);
     assert_eq!(
@@ -1528,7 +1528,7 @@ fn a_create_that_the_daemon_tells_of_in_a_folder_it_does_not_know_reads_the_fold
     );
     assert_eq!(
         changes,
-        vec![("docs/n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 
@@ -1570,7 +1570,7 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert_eq!(requests_from(&transport, before)[1].method, "PATCH");
     assert!(stored_after(&provider, stored.clone()).is_empty());
@@ -1595,7 +1595,7 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(
         requests_from(&transport, before)
@@ -1681,7 +1681,7 @@ fn after_a_restart_the_object_in_the_trash_is_no_removal_of_its_path() {
     let changes = poll(&provider, &transport, &[], &feed_entry, &[]);
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "a walk of the folder, and never the removal of the path"
     );
     // The next lookup of the path finds the object that keeps the name.
@@ -2113,7 +2113,7 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "the engine walks the folder that holds `docs`"
     );
     // The file that moved keeps a record: in the other folder it can
@@ -2213,7 +2213,7 @@ fn a_child_with_other_content_stays_and_its_folder_with_it() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "what moved is under the path now"
     );
     // The walk that this asks for lists the two folders. The later
@@ -2373,7 +2373,7 @@ fn a_child_that_arrives_during_the_merge_is_moved() {
     assert!(sent[5].url.contains("/files/yl?") && sent[5].url.contains("addParents=fy"));
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
 }
 
@@ -2488,7 +2488,7 @@ fn a_child_that_came_in_as_the_folder_went_moves_and_the_folder_stays_in_the_tra
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "the merge ended, and the path is walked"
     );
 }
@@ -2539,7 +2539,7 @@ fn a_pass_that_finds_the_folder_in_the_trash_moves_what_came_into_it() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(
         !stored_after(&provider, stored)
@@ -2586,7 +2586,7 @@ fn a_child_that_came_in_under_a_taken_name_brings_the_folder_back() {
     assert!(back[0].contains("/files/fx?"));
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "what moved before that is under the path"
     );
 }
@@ -2703,7 +2703,7 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
     assert!(sent[5].url.contains("/files/xw?") && sent[5].url.contains("addParents=fy"));
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
 }
 
@@ -2736,7 +2736,7 @@ fn a_first_folder_that_left_the_name_ends_the_merge() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert_eq!(
         stored_after(&provider, stored).len(),
@@ -2928,7 +2928,7 @@ fn a_child_that_moved_and_is_still_listed_does_not_keep_the_folder() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
 }
 
@@ -3535,7 +3535,7 @@ fn a_folder_inside_the_later_folder_is_merged_the_same_way() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "one walk covers both folders"
     );
     assert!(stored_after(&provider, stored).is_empty());
@@ -3748,7 +3748,7 @@ fn three_folders_one_inside_the_other_are_merged_from_the_inside_out() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        vec![(String::new(), RemoteChangeKind::FolderMoved)],
         "one walk covers the three folders"
     );
     assert!(stored_after(&provider, stored).is_empty());
@@ -3786,7 +3786,7 @@ fn a_merge_that_a_stopped_daemon_left_goes_on_after_the_start() {
     );
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     let stored = stored_after(&provider, stored);
     assert_eq!(stored.len(), 1, "the file that moved: {stored:?}");
@@ -3834,7 +3834,7 @@ fn a_removal_that_a_stopped_daemon_left_for_a_folder_is_finished_after_the_start
             );
             assert_eq!(
                 changes,
-                vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+                vec![(String::new(), RemoteChangeKind::FolderMoved)]
             );
         } else {
             let changes = poll(
@@ -3858,7 +3858,7 @@ fn a_removal_that_a_stopped_daemon_left_for_a_folder_is_finished_after_the_start
             // walk is asked for at once.
             assert_eq!(
                 changes,
-                vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+                vec![(String::new(), RemoteChangeKind::FolderMoved)]
             );
         }
     }
@@ -3924,7 +3924,7 @@ fn a_folder_removal_that_failed_after_its_request_is_finished_by_the_next_pass()
             );
             assert_eq!(
                 changes,
-                vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+                vec![(String::new(), RemoteChangeKind::FolderMoved)]
             );
         } else {
             // The folder that stays was removed meanwhile: the own one
@@ -4019,7 +4019,7 @@ fn a_child_removal_that_did_not_see_its_end_is_finished_before_the_folder_goes()
     assert!(writes[0].url.contains("/files/fx?"));
     assert_eq!(
         changes,
-        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 }
@@ -4139,7 +4139,7 @@ fn an_object_with_the_mark_that_is_not_in_the_trash_is_an_object_like_any_other(
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
 }
 
@@ -4316,7 +4316,7 @@ fn a_time_that_another_program_set_orders_the_two_objects_as_it_says() {
     );
     assert_eq!(
         changes,
-        vec![("n.txt".to_string(), RemoteChangeKind::FolderMoved)]
+        vec![(String::new(), RemoteChangeKind::FolderMoved)]
     );
     assert!(stored_after(&provider, stored).is_empty());
 
@@ -4369,8 +4369,8 @@ fn a_lookup_that_fails_leaves_a_bound_path_with_its_object_and_asks_for_a_walk()
     assert_eq!(changes.len(), 1);
     assert_eq!(
         (changes[0].path.as_str(), &changes[0].kind),
-        ("n.txt", &RemoteChangeKind::FolderMoved),
-        "no change of the path with the content of the second object: the folder is walked"
+        ("", &RemoteChangeKind::FolderMoved),
+        "no change of the path with the content of the second object: the folder that holds it is walked"
     );
     assert!(changes[0].content_hash.is_none());
 

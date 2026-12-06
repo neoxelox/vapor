@@ -96,7 +96,7 @@ decides the order; this is the order by what a user loses.
 
 - Speed: `core.md` P-9, the cases of the perf gate for Google
   Drive. They join with the Drive leg, `core.md` TR-8.
-- The rest: `core.md` P-14, P-15, P-16,
+- The rest: `core.md` P-15,
   `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
@@ -142,8 +142,8 @@ and did not build, by what a user loses:
 - A name that both sides changed and that can still end as two
   folders: P-56 in the backlog (the `filesystem` provider, for a
   rename made while the daemon is stopped).
-- Renames that still cost more than one step: `core.md` P-15 and
-  P-16 (the file-by-file path that stays).
+- Renames that still cost more than one step: `core.md` P-15 (the
+  file-by-file path that stays).
 - The rest: `core.md` E-50, E-52.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
@@ -168,6 +168,17 @@ build, by what a user loses:
 - A folder that is renamed on this device while a file in it
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).
+
+### Before the next wave: found by the removal of a large folder in one burst, 2026-12-07
+
+Status: open. A synced folder that is removed at once on this device
+is compared in the folder that holds it
+(`docs/architecture/data-flow.md`, step 4 of Local to remote). That
+change found this, by what a user loses:
+
+- A sync that does not come to rest and asks nothing: `core.md` E-150
+  (a file took the name of a synced folder, and the cloud folder holds
+  an entry that the index never saw).
 
 ### Wave 9: macOS app UX
 

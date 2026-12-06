@@ -289,10 +289,6 @@ fn the_feed_reports_an_object_that_takes_the_name_and_place_of_a_folder_of_the_r
     // What a lookup of the path never finds is no report.
     for (what, entry) in [
         (
-            "a folder Vapor in the root",
-            folder_entry_made("id-inside", "Vapor", "id-vapor", now),
-        ),
-        (
             "a folder Vapor in the trash",
             r#"{"fileId":"id-gone","file":{"id":"id-gone","name":"Vapor","mimeType":"application/vnd.google-apps.folder","parents":["id-work"],"trashed":true}}"#.to_string(),
         ),
@@ -305,6 +301,54 @@ fn the_feed_reports_an_object_that_takes_the_name_and_place_of_a_folder_of_the_r
             root_report(&provider, &transport, &entry),
             (false, 1),
             "{what}"
+        );
+    }
+    // Nor is a new folder Vapor in the root. It is a folder for the
+    // engine to walk, and its name gets the one look of a new name.
+    assert_eq!(
+        root_report(
+            &provider,
+            &transport,
+            &folder_entry_made("id-inside", "Vapor", "id-vapor", now)
+        ),
+        (false, 2),
+        "a folder Vapor in the root"
+    );
+}
+
+#[test]
+fn an_object_in_a_folder_above_the_root_is_outside_with_no_request() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_root_two_folders_deep(&transport);
+    let file = |id: &str, parent: &str| {
+        format!(
+            r#"{{"fileId":"{id}","file":{{"id":"{id}","name":"notes.txt","mimeType":"text/plain","size":"3","md5Checksum":"h","parents":["{parent}"]}}}}"#
+        )
+    };
+    // A file and a folder at the top of My Drive, and a file in the
+    // folder that holds the root: the walk up meets a folder on the
+    // way to the root, and no root.
+    for (what, entry) in [
+        ("a file at the top of My Drive", file("f1", "my-drive")),
+        ("a file next to the root", file("f2", "id-work")),
+        (
+            "a folder at the top of My Drive",
+            folder_entry_made("d1", "Photos", "my-drive", SystemTime::now()),
+        ),
+    ] {
+        assert_eq!(
+            poll_the_feed(&provider, &transport, &entry, &[]),
+            vec![],
+            "{what}"
+        );
+        assert_eq!(
+            transport
+                .recorded_requests()
+                .iter()
+                .filter(|request| request.url.contains("/files/"))
+                .count(),
+            0,
+            "{what}: no folder is read"
         );
     }
 }
@@ -2706,29 +2750,47 @@ fn a_folder_that_gets_another_name_or_place_is_reported_as_one_move_or_for_a_wal
         "the feed alone"
     );
 
-    // A folder that was never seen, made a moment ago, is a new one:
-    // its files come with entries of their own, and no request is made
-    // for it.
+    // A folder that was never seen, made a moment ago by another
+    // device, is reported for a walk. Its place is bound: the entry of
+    // a file in it reads no folder above it. Each new name costs one
+    // look, since Drive can hold two objects of one name in a folder.
     let before = transport.recorded_requests().len();
-    assert!(
+    assert_eq!(
         poll_the_feed(
             &provider,
             &transport,
             &folder_entry_made("d9", "New", "root-folder", SystemTime::now()),
-            &[]
-        )
-        .is_empty()
+            &[(200, &folder_listed("d9", "New", "root-folder"))]
+        ),
+        vec![("New".to_string(), moved())]
     );
     assert_eq!(
-        transport.recorded_requests().len() - before,
-        1,
-        "the feed alone"
+        poll_the_feed(
+            &provider,
+            &transport,
+            r#"{"fileId":"f9","file":{"id":"f9","name":"a.txt","mimeType":"text/plain","size":"3","md5Checksum":"h","parents":["d9"]}}"#,
+            &[(200, &file_listed("f9", "a.txt", "d9"))]
+        ),
+        vec![("New/a.txt".to_string(), RemoteChangeKind::CreatedOrModified)]
+    );
+    let asked: Vec<String> = transport.recorded_requests()[before..]
+        .iter()
+        .map(|request| request.url.clone())
+        .collect();
+    assert_eq!(
+        asked.len(),
+        4,
+        "two feeds and two looks at a name: {asked:?}"
+    );
+    assert!(
+        asked.iter().all(|url| !url.contains("/files/")),
+        "no folder is read by its id: {asked:?}"
     );
 
     // A folder that was never seen and that is older moved in from
     // outside the synced folder, or came back from the trash: Drive has
-    // this one entry for it and none for its files, so it is reported
-    // for a walk.
+    // this one entry for it and none for its files. It is reported for
+    // a walk too.
     let last_year = SystemTime::now() - Duration::from_secs(365 * 24 * 3600);
     assert_eq!(
         poll_the_feed(
@@ -2937,6 +2999,7 @@ fn a_provider_whose_root_is_another_folder_now_forgets_the_ids_of_the_folder_bef
         r#"{"files":[{"id":"another-root","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
     );
     provider.ensure_cloud_root("/Vapor").expect("ensure");
+    assert_the_engine_has_places_of_the_cache(&provider);
 
     // The objects of the folder before keep their ids in Drive. A
     // removal of one of them is no removal under this root: the path
@@ -3912,7 +3975,70 @@ fn a_file_judged_outside_is_judged_again_when_a_folder_comes_into_the_root() {
 }
 
 #[test]
-fn a_young_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
+fn a_folder_that_this_device_made_gives_no_change_from_its_own_echo() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    // An upload into two folders that the cloud does not have: the
+    // lookup of the file finds no folder `New`, and the provider makes
+    // each folder after a lookup that finds nothing.
+    for answer in [
+        r#"{"files":[]}"#,
+        r#"{"files":[]}"#,
+        r#"{"id":"n1"}"#,
+        r#"{"files":[]}"#,
+        r#"{"id":"n2"}"#,
+        r#"{"id":"f1","md5Checksum":"served-md5"}"#,
+    ] {
+        transport.push_response(200, answer);
+    }
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("a.txt");
+    std::fs::write(&source, b"new payload").expect("seed");
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: RemotePath::new("New/Inner/a.txt").expect("path"),
+            op_id: "dev-op1".to_string(),
+            precondition: RemotePrecondition::Absent,
+        })
+        .expect("session");
+    assert!(matches!(
+        session.step(u64::MAX).expect("step"),
+        TransferStep::Completed(_)
+    ));
+    let made: Vec<serde_json::Value> = transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "POST" && !request.url.contains("upload"))
+        .filter_map(|request| serde_json::from_slice(&request.body).ok())
+        .collect();
+    assert_eq!(made.len(), 2, "two new folders: {made:?}");
+
+    // The feed has an entry for each folder. The provider knows the
+    // place of each folder it made: neither one is a folder for the
+    // engine to walk, and no request is made.
+    let before = transport.recorded_requests().len();
+    let reported = poll_the_feed(
+        &provider,
+        &transport,
+        &format!(
+            "{},{}",
+            folder_entry_made("n1", "New", "root-folder", SystemTime::now()),
+            folder_entry_made("n2", "Inner", "n1", SystemTime::now()),
+        ),
+        &[],
+    );
+    assert!(reported.is_empty(), "{reported:?}");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+#[test]
+fn a_new_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_that_knows_two_folders(&transport);
     let moved = || RemoteChangeKind::FolderMoved;
@@ -3921,8 +4047,8 @@ fn a_young_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
         r#"{"id":"top","name":"Elsewhere","mimeType":"application/vnd.google-apps.folder"}"#;
 
     // A folder is made outside the sync root and a file is put in it.
-    // The folder is new and not ours; the file is judged outside, in
-    // that folder.
+    // Both are judged outside: the walk up from each reads the folders
+    // above it.
     let young = folder_entry_made("d7", "Fresh", "top", now);
     let file = r#"{"fileId":"f7","file":{"id":"f7","name":"a.txt","mimeType":"text/plain","size":"3","md5Checksum":"h","parents":["d7"]}}"#;
     let in_top = r#"{"id":"d7","name":"Fresh","mimeType":"application/vnd.google-apps.folder","parents":["top"]}"#;
@@ -3931,15 +4057,14 @@ fn a_young_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
             &provider,
             &transport,
             &format!("{young},{file}"),
-            &[(200, in_top), (200, outside)]
+            &[(200, outside), (200, in_top), (200, outside)]
         )
         .is_empty()
     );
 
-    // A minute later the folder is moved into the sync root. It is
-    // still young, and the feed has this one entry for it and none for
-    // the file. The provider saw a file of it outside, so it is no new
-    // folder: it gets its walk.
+    // A minute later the folder is moved into the sync root. The feed
+    // has this one entry for it and none for the file: the folder gets
+    // its walk.
     assert_eq!(
         poll_the_feed(
             &provider,
@@ -3949,8 +4074,12 @@ fn a_young_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
         ),
         vec![("Fresh".to_string(), moved())]
     );
+    // After that walk, an entry of the folder where it is says nothing
+    // new.
+    let entry = folder_entry_made("d7", "Fresh", "root-folder", now);
+    assert!(poll_the_feed(&provider, &transport, &entry, &[]).is_empty());
 
-    // A young folder of the sync root leaves it and comes back: the
+    // A new folder of the sync root leaves it and comes back: the
     // provider judged the folder itself outside in between.
     let known = folder_entry_made("d1", "Reports", "top", now);
     assert_eq!(
@@ -3966,6 +4095,580 @@ fn a_young_folder_that_was_seen_outside_is_a_folder_that_moved_in() {
         ),
         vec![("Reports".to_string(), moved())]
     );
+}
+
+#[test]
+fn a_folder_that_moved_in_is_walked_when_a_walk_under_it_found_its_place_first() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let now = SystemTime::now();
+    let trip = r#"{"id":"trip","name":"Trip","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+    let day1 = r#"{"id":"day1","name":"Day1","mimeType":"application/vnd.google-apps.folder","parents":["trip"]}"#;
+
+    // Another device made `Trip` outside, with files and the folder
+    // `Day1` in it, and moved it in. The feed has the entry of `Day1`
+    // first: the read of its parent finds `Trip` in the root already.
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry_made("day1", "Day1", "trip", now),
+            &[(200, trip), (200, &format!(r#"{{"files":[{day1}]}}"#))]
+        ),
+        vec![("Trip/Day1".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+
+    // The walk of `Day1` reads the path from the root, so the provider
+    // learns where `Trip` is.
+    transport.push_response(200, day1);
+    transport.push_response(200, format!(r#"{{"files":[{trip}]}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    provider
+        .enumerate(&RemotePath::new("Trip/Day1").expect("path"))
+        .expect("enumerate");
+
+    // The entry of `Trip` comes in the next poll. Nothing walked `Trip`,
+    // which holds files that no entry names: it gets its walk.
+    let entry = folder_entry_made("trip", "Trip", "root-folder", now);
+    assert_eq!(
+        poll_the_feed(&provider, &transport, &entry, &[]),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    // One walk is enough: a later entry of the folder where it is says
+    // nothing new.
+    assert!(poll_the_feed(&provider, &transport, &entry, &[]).is_empty());
+}
+
+#[test]
+fn a_folder_that_moved_in_is_walked_when_a_write_on_its_way_found_it_first() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    // A write of this device goes into `Trip`, which another device
+    // moved into the root a moment ago: the way to it finds the folder.
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"trip","name":"Trip","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}]}"#,
+    );
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("Trip/x.txt").expect("path"))
+            .expect("folder"),
+        "trip"
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry_made("trip", "Trip", "root-folder", SystemTime::now()),
+            &[]
+        ),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_folder_that_moved_in_is_walked_when_the_download_of_a_file_in_it_found_it_first() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let trip = r#"{"id":"trip","name":"Trip","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+    let file = r#"{"id":"a1","name":"a.txt","mimeType":"text/plain","size":"3","md5Checksum":"h","parents":["trip"]}"#;
+
+    // Another device moved `Trip` in, with files in it. The feed has
+    // the entry of one file first: the read of its folder finds `Trip`
+    // in the root.
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &file_entry("a1", "a.txt", "trip", "h"),
+            &[(200, trip), (200, &format!(r#"{{"files":[{file}]}}"#))]
+        ),
+        vec![(
+            "Trip/a.txt".to_string(),
+            RemoteChangeKind::CreatedOrModified
+        )]
+    );
+
+    // The download of the file reads the file by its id, then the
+    // folder that its path names, so the provider learns where `Trip`
+    // is.
+    transport.push_response(200, file);
+    transport.push_response(200, format!(r#"{{"files":[{trip}]}}"#));
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    provider
+        .begin_download(DownloadRequest {
+            remote_path: RemotePath::new("Trip/a.txt").expect("path"),
+            destination: scratch.path().join("a.txt"),
+        })
+        .expect("session");
+
+    // The entry of `Trip` comes next. Nothing walked `Trip`, which holds
+    // files that no entry names: it gets its walk, and the feed is the
+    // one request.
+    let before = transport.recorded_requests().len();
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry_made("trip", "Trip", "root-folder", SystemTime::now()),
+            &[]
+        ),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+#[test]
+fn the_entry_of_a_folder_that_the_index_had_at_the_start_says_nothing_new() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    // A change of something else of `Reports`, where it was, after a
+    // restart: the engine has the folder there.
+    let before = transport.recorded_requests().len();
+    let reported = poll_the_feed(
+        &provider,
+        &transport,
+        &folder_entry("d1", "Reports", "root-folder"),
+        &[],
+    );
+    assert!(reported.is_empty(), "{reported:?}");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+/// A provider of a new run of the daemon, whose index has the folder
+/// `Q1` (`q1`) in the folder `Reports` (`d1`), and `Archive` (`d2`).
+fn provider_that_got_a_folder_in_a_folder_back(
+    transport: &Arc<ScriptedHttpTransport>,
+) -> GoogleDriveProvider {
+    let provider = ensured_provider(transport.clone());
+    provider.restore_remote_ids(vec![
+        identity("Reports", RemoteEntryKind::Directory, "d1"),
+        identity("Reports/Q1", RemoteEntryKind::Directory, "q1"),
+        identity("Archive", RemoteEntryKind::Directory, "d2"),
+    ]);
+    provider
+}
+
+#[test]
+fn a_folder_that_a_listing_found_is_walked_at_its_entry() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    // A walk lists the root for the name of another folder in it, and
+    // compares that name alone: it finds `Trip`, which another device
+    // moved in a moment ago, and compares nothing of it.
+    let provider = provider_that_knows_two_folders(&transport);
+    transport.push_response(
+        200,
+        r#"{"files":[
+            {"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]},
+            {"id":"trip","name":"Trip","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}
+        ]}"#,
+    );
+    provider.enumerate(&RemotePath::root()).expect("enumerate");
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry_made("trip", "Trip", "root-folder", SystemTime::now()),
+            &[]
+        ),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_folder_that_the_engine_has_keeps_that_record_when_the_folder_above_it_moves() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_a_folder_in_a_folder_back(&transport);
+
+    // Another device renames `Reports`: the engine moves the folder with
+    // what is in it.
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Quarterly", "root-folder"),
+            &[(200, &folder_listed("d1", "Quarterly", "root-folder"))]
+        ),
+        vec![("Quarterly".to_string(), folder_moved_from("Reports"))]
+    );
+
+    // A later entry of `Q1` or of `Quarterly`, where each one is now,
+    // says nothing new.
+    let before = transport.recorded_requests().len();
+    let reported = poll_the_feed(
+        &provider,
+        &transport,
+        &format!(
+            "{},{}",
+            folder_entry("q1", "Q1", "d1"),
+            folder_entry("d1", "Quarterly", "root-folder")
+        ),
+        &[],
+    );
+    assert!(reported.is_empty(), "{reported:?}");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+#[test]
+fn a_folder_that_left_and_came_back_is_walked_when_a_write_found_it_first() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            r#"{"fileId":"d1","removed":true}"#,
+            &[]
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::Removed)]
+    );
+
+    // The folder comes back from the trash with what it held, and a
+    // write of this device into it finds it before its entry comes.
+    transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"))
+            .expect("folder"),
+        "d1"
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "root-folder"),
+            &[]
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn the_echo_of_a_folder_that_this_device_moved_says_nothing_new() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_two_folders(&transport);
+    transport.push_response(
+        200,
+        r#"{"id":"d2","name":"Archive","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"d2"}"#);
+    provider
+        .move_object(
+            &RemotePath::new("Archive").expect("path"),
+            &RemotePath::new("Old").expect("path"),
+            "dev-op-move",
+        )
+        .expect("move");
+    assert_eq!(
+        transport
+            .recorded_requests()
+            .last()
+            .expect("the move")
+            .method,
+        "PATCH"
+    );
+
+    let before = transport.recorded_requests().len();
+    let reported = poll_the_feed(
+        &provider,
+        &transport,
+        &folder_entry("d2", "Old", "root-folder"),
+        &[],
+    );
+    assert!(reported.is_empty(), "{reported:?}");
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        1,
+        "the feed alone"
+    );
+}
+
+#[test]
+fn a_folder_in_a_folder_that_left_is_walked_when_a_write_finds_it_after_it_came_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_a_folder_in_a_folder_back(&transport);
+
+    // `Reports` leaves the synced folder with `Q1` in it.
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "elsewhere"),
+            &[(
+                200,
+                r#"{"id":"elsewhere","name":"Other","mimeType":"application/vnd.google-apps.folder"}"#
+            )]
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+
+    // It comes back, and a write of this device into `Q1` finds both
+    // folders before their entries come.
+    transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
+    transport.push_response(200, folder_listed("q1", "Q1", "d1"));
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("Reports/Q1/x.txt").expect("path"))
+            .expect("folder"),
+        "q1"
+    );
+    assert_eq!(
+        poll_the_feed(&provider, &transport, &folder_entry("q1", "Q1", "d1"), &[]),
+        vec![("Reports/Q1".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_folder_that_a_look_found_under_its_new_name_is_walked_and_what_it_holds_follows_it() {
+    // Another device renames `Reports` to `reports`. A look of this
+    // device finds the folder under its new name before its entry
+    // comes. Before that, a look at the old name can have found the
+    // rename and kept the old place for the entry.
+    for kept in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        provider.restore_remote_ids(vec![
+            identity("Reports", RemoteEntryKind::Directory, "d1"),
+            identity("Reports/2024", RemoteEntryKind::Directory, "d3"),
+            identity("Reports/2024/x.pdf", RemoteEntryKind::File, "f3"),
+        ]);
+        if kept {
+            look_at_the_old_name(&provider, &transport);
+        }
+        transport.push_response(200, folder_listed("d1", "reports", "root-folder"));
+        let before = transport.recorded_requests().len();
+        assert!(
+            provider
+                .stat(&RemotePath::new("reports").expect("path"))
+                .expect("stat")
+                .is_some()
+        );
+        assert_eq!(transport.recorded_requests().len() - before, 1);
+
+        // The entry of the folder is no echo: the engine has the folder
+        // at `Reports`, and walks it where it is now.
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &folder_entry("d1", "reports", "root-folder"),
+                &[]
+            ),
+            vec![("reports".to_string(), RemoteChangeKind::FolderMoved)],
+            "kept: {kept}"
+        );
+        // So is the entry of the folder in it: the engine has it at
+        // `Reports/2024`.
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &folder_entry("d3", "2024", "d1"),
+                &[]
+            ),
+            vec![("reports/2024".to_string(), RemoteChangeKind::FolderMoved)],
+            "kept: {kept}"
+        );
+        // The entry of a file in it names the file where it is now,
+        // with the feed as the one request.
+        let before = transport.recorded_requests().len();
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &file_entry("f3", "x.pdf", "d3", "h3"),
+                &[]
+            ),
+            vec![(
+                "reports/2024/x.pdf".to_string(),
+                RemoteChangeKind::CreatedOrModified
+            )],
+            "kept: {kept}"
+        );
+        assert_eq!(
+            transport.recorded_requests().len() - before,
+            1,
+            "the feed alone (kept: {kept})"
+        );
+    }
+}
+
+#[test]
+fn a_folder_found_under_its_new_name_leaves_the_cache_under_the_folder_that_took_the_old_name() {
+    // The cloud renames `Reports` (d1), a look at the old name frees
+    // it, and a save makes a new `Reports` (d7) with a file in it. A
+    // look then finds d1 under its new name. What the cache holds under
+    // `Reports` can be d7's, so none of it goes along with d1.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    provider.restore_remote_ids(vec![
+        identity("Reports", RemoteEntryKind::Directory, "d1"),
+        identity("Reports/2024", RemoteEntryKind::Directory, "d3"),
+        identity("Reports/2024/x.pdf", RemoteEntryKind::File, "f3"),
+    ]);
+    look_at_the_old_name(&provider, &transport);
+    save_under_the_old_name(&provider, &transport);
+    // A look at the file in the new folder.
+    transport.push_response(200, folder_listed("d7", "Reports", "root-folder"));
+    transport.push_response(200, file_listed("f7", "new.pdf", "d7"));
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports/new.pdf").expect("path"))
+            .expect("stat")
+            .is_some()
+    );
+    transport.push_response(200, folder_listed("d1", "reports", "root-folder"));
+    assert!(
+        provider
+            .stat(&RemotePath::new("reports").expect("path"))
+            .expect("stat")
+            .is_some()
+    );
+    assert_eq!(
+        provider.place_of("f7").as_deref(),
+        Some("Reports/new.pdf"),
+        "the file of the new folder stays where it is"
+    );
+    assert_the_engine_has_places_of_the_cache(&provider);
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "reports", "root-folder"),
+            &[]
+        ),
+        vec![("reports".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_folder_whose_path_another_folder_took_is_walked_when_a_listing_finds_it_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    // A listing finds another folder `Reports` (z1): d1 lost the path.
+    transport.push_response(200, folder_listed("z1", "Reports", "root-folder"));
+    provider.enumerate(&RemotePath::root()).expect("enumerate");
+    assert_the_engine_has_places_of_the_cache(&provider);
+    // d1 comes back, and a listing finds it before its entry comes.
+    transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
+    provider.enumerate(&RemotePath::root()).expect("enumerate");
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "root-folder"),
+            &[]
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_folder_whose_place_ended_when_the_feed_started_again_is_walked_when_it_comes_back() {
+    for expired in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        // A look finds `Reports` (d1) outside the root, and the entry
+        // that reports the move is lost.
+        transport.push_response(200, reports_outside());
+        transport.push_response(200, r#"{"files":[]}"#);
+        assert!(
+            provider
+                .stat(&RemotePath::new("Reports").expect("path"))
+                .expect("stat")
+                .is_none()
+        );
+        if expired {
+            transport.push_response(410, "");
+            assert_eq!(
+                provider.poll_changes(Some("stale"), 100).expect("poll"),
+                ChangesPoll::CursorExpired
+            );
+        } else {
+            transport.push_response(200, r#"{"startPageToken":"fresh"}"#);
+            provider.poll_changes(None, 100).expect("baseline");
+        }
+        assert_the_engine_has_places_of_the_cache(&provider);
+        // It comes back, and a write of this device into it finds it
+        // before its entry comes.
+        transport.push_response(200, folder_listed("d1", "Reports", "root-folder"));
+        assert_eq!(
+            provider
+                .ensure_parent_id(&RemotePath::new("Reports/x.txt").expect("path"))
+                .expect("folder"),
+            "d1"
+        );
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &folder_entry("d1", "Reports", "root-folder"),
+                &[]
+            ),
+            vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)],
+            "expired: {expired}"
+        );
+    }
+}
+
+/// Each folder that the engine has is at the place that the cache
+/// holds for it: the records never outnumber the cache.
+fn assert_the_engine_has_places_of_the_cache(provider: &GoogleDriveProvider) {
+    let places = provider.path_by_id.lock().expect("lock").clone();
+    for (id, place) in provider.engine_has.lock().expect("lock").iter() {
+        assert_eq!(places.get(id), Some(place), "the record of {id}");
+    }
+}
+
+#[test]
+fn the_folders_that_the_engine_has_stay_places_of_the_cache() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    assert_eq!(provider.engine_has.lock().expect("lock").len(), 2);
+
+    // Another device moves `Archive` to `Old`, and a write of this
+    // device into `Old` finds it there before its entry comes.
+    transport.push_response(200, folder_listed("d2", "Old", "root-folder"));
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("Old/x.txt").expect("path"))
+            .expect("folder"),
+        "d2"
+    );
+    assert_the_engine_has_places_of_the_cache(&provider);
+
+    // Another folder `Reports` that Drive made first is in the root
+    // too: a listing binds the name to it, and the entry of the folder
+    // that lost the name forgets that folder.
+    transport.push_response(
+        200,
+        r#"{"files":[
+            {"id":"d0","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]},
+            {"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]},
+            {"id":"d2","name":"Old","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}
+        ]}"#,
+    );
+    provider.enumerate(&RemotePath::root()).expect("enumerate");
+    poll_the_feed(
+        &provider,
+        &transport,
+        &folder_entry("d1", "Reports", "root-folder"),
+        &[(200, &folder_listed("d0", "Reports", "root-folder"))],
+    );
+    assert_the_engine_has_places_of_the_cache(&provider);
 }
 
 #[test]

@@ -16140,8 +16140,8 @@ mod tests {
                 .iter()
                 .map(|change| change.path.as_str())
                 .collect::<Vec<_>>(),
-            ["n.txt"],
-            "the engine looks at the name again"
+            [""],
+            "the engine looks at the name again, in the folder that holds it"
         );
         // The provider learned the id of its object, so its record
         // changed on the way. None is left for the daemon to keep.

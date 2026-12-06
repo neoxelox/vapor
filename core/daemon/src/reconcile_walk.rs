@@ -246,6 +246,20 @@ pub struct ReconcileWalker {
     rows_of_held_entries: BTreeSet<PathBuf>,
     /// The walk compares the held folders again, and holds nothing more.
     second_look: bool,
+    /// The walk of a folder that moved in the cloud compares the name
+    /// of that folder in the folder that holds it first.
+    holder_pass: Option<HolderPass>,
+}
+
+/// The first step of the walk of a folder that moved in the cloud: the
+/// folder that holds it, listed one level. There the walk compares the
+/// name of the folder, under each spelling, and nothing else. Another
+/// name is not compared, not entered, and its index rows stay: the walk
+/// did not look at what is under it.
+struct HolderPass {
+    holder: PathBuf,
+    /// The name of the folder, folded.
+    folded: String,
 }
 
 impl ReconcileWalker {
@@ -287,7 +301,70 @@ impl ReconcileWalker {
             held_forgets: Vec::new(),
             rows_of_held_entries: BTreeSet::new(),
             second_look: false,
+            holder_pass: None,
         }
+    }
+
+    /// Starts the walk in the folder that holds the subtree, with the
+    /// holder pass: the subtree is a folder that moved in the cloud,
+    /// and its name there can pair with an entry by its id or by
+    /// another spelling.
+    pub fn with_holder_pass(mut self) -> Self {
+        let Some(holder) = self.subtree_root.parent() else {
+            return self;
+        };
+        let Some(name) = self.subtree_root.file_name().and_then(|name| name.to_str()) else {
+            return self;
+        };
+        if self.subtree_root == self.scope_root || !holder.starts_with(&self.scope_root) {
+            return self;
+        }
+        self.holder_pass = Some(HolderPass {
+            holder: holder.to_path_buf(),
+            folded: crate::name_collision::fold(name),
+        });
+        self.pending_dirs = VecDeque::from([holder.to_path_buf()]);
+        self
+    }
+
+    /// Whether the walk lists `folder` when it goes on: a folder that
+    /// it has still to list holds it, or is it. A listing on its way
+    /// counts when it was asked for at `since` or later: one asked
+    /// before can be older than the folder.
+    pub fn will_list(&self, folder: &Path, since: SystemTime) -> bool {
+        let covers = |directory: &Path| {
+            let Ok(rest) = folder.strip_prefix(directory) else {
+                return false;
+            };
+            match self.pass_in(directory) {
+                None => true,
+                Some(folded) => rest
+                    .components()
+                    .next()
+                    .and_then(|first| first.as_os_str().to_str())
+                    .is_some_and(|name| crate::name_collision::fold(name) == folded),
+            }
+        };
+        self.pending_dirs.iter().any(|pending| covers(pending))
+            || self
+                .pending_enumerations
+                .iter()
+                .any(|listing| listing.requested_at >= since && covers(&listing.directory))
+    }
+
+    /// The folded name that the holder pass compares in `directory`,
+    /// when `directory` is the folder of that pass.
+    fn pass_in(&self, directory: &Path) -> Option<&str> {
+        self.holder_pass
+            .as_ref()
+            .filter(|pass| pass.holder == directory)
+            .map(|pass| pass.folded.as_str())
+    }
+
+    /// Whether the holder pass leaves `name` in `directory` out.
+    fn outside_the_pass(&self, directory: &Path, name: &str) -> bool {
+        self.pass_in(directory)
+            .is_some_and(|folded| crate::name_collision::fold(name) != folded)
     }
 
     pub fn with_merge_without_deletions(mut self, merge: bool) -> Self {
@@ -778,6 +855,15 @@ impl ReconcileWalker {
         now: SystemTime,
     ) -> Result<(), WalkError> {
         for carry in state_db.name_carries()? {
+            let outside_the_pass = self.pass_in(directory).is_some()
+                && [&carry.new, &carry.cloud_at, &carry.rows_at]
+                    .into_iter()
+                    .filter(|path| path.parent() == Some(directory))
+                    .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+                    .all(|name| self.outside_the_pass(directory, name));
+            if outside_the_pass {
+                continue;
+            }
             let mut here = false;
             for path in [&carry.new, &carry.cloud_at, &carry.rows_at] {
                 if path.parent() == Some(directory)
@@ -986,7 +1072,9 @@ impl ReconcileWalker {
         // A file that is here with no rule on it is watched again: its
         // row says what this device did to it from now on.
         for name in state_db.sync_index_hidden_files_in(directory)? {
-            if !hidden.contains(&name) && pairs.get(&name).is_some_and(|pair| pair.local.is_some())
+            if !hidden.contains(&name)
+                && !self.outside_the_pass(directory, &name)
+                && pairs.get(&name).is_some_and(|pair| pair.local.is_some())
             {
                 state_db.clear_sync_index_hidden(&directory.join(&name))?;
             }
@@ -1000,6 +1088,9 @@ impl ReconcileWalker {
         names.extend(state_db.synced_folder_names_in(directory)?);
         names.extend(state_db.upload_record_names_in(directory)?);
         for name in names {
+            if self.outside_the_pass(directory, &name) {
+                continue;
+            }
             if hidden.contains(&name) {
                 state_db.mark_sync_index_hidden(&directory.join(&name), listed_at)?;
                 continue;
@@ -1153,12 +1244,13 @@ impl ReconcileWalker {
             // A name the cloud folder holds and no sync path can carry
             // is no entry of the comparison. The user is asked about
             // it, as about such a name on this device.
-            self.unsyncable_names.extend(
-                listing
-                    .unsyncable
-                    .iter()
-                    .map(|name| crate::unsyncable::UnsyncableName::in_the_cloud(&directory, name)),
-            );
+            let unsyncable: Vec<_> = listing
+                .unsyncable
+                .iter()
+                .filter(|name| !self.outside_the_pass(&directory, &name.name))
+                .map(|name| crate::unsyncable::UnsyncableName::in_the_cloud(&directory, name))
+                .collect();
+            self.unsyncable_names.extend(unsyncable);
             if left_out.directory {
                 // The provider leaves the cloud folder itself out (a
                 // disk was mounted over it, or above it, since the
@@ -1324,7 +1416,7 @@ impl ReconcileWalker {
                 false
             }
         };
-        if directory == self.subtree_root {
+        if directory == self.subtree_root || self.pass_in(&directory).is_some() {
             return Err(WalkError::Provider(error));
         }
         if stops {
@@ -1452,6 +1544,9 @@ impl ReconcileWalker {
             .map(|name| as_this_folder_reads(name))
             .collect();
         for name in &left_out_in_the_cloud {
+            if self.outside_the_pass(directory, name) {
+                continue;
+            }
             self.other_volume_dirs
                 .push((directory.join(name), DiskSide::Cloud));
             left_out.insert(name.clone());
@@ -1490,6 +1585,7 @@ impl ReconcileWalker {
                     || volumes.place_in_the_cloud_is_left_out(path))
         };
 
+        let in_the_pass = self.pass_in(directory).is_some();
         match fs::read_dir(directory) {
             Ok(entries) => {
                 for entry in entries.flatten() {
@@ -1497,10 +1593,23 @@ impl ReconcileWalker {
                         // Non-UTF-8 names are unrepresentable in the sync
                         // path model; the runtime asks about the file
                         // once instead of logging on every walk.
-                        self.unsyncable_names
-                            .push(crate::unsyncable::UnsyncableName::not_utf8(&entry.path()));
+                        if !in_the_pass {
+                            self.unsyncable_names
+                                .push(crate::unsyncable::UnsyncableName::not_utf8(&entry.path()));
+                        }
                         continue;
                     };
+                    // The ignore file of the folder holds the rules for
+                    // the name of the pass, so it is read in the pass.
+                    let outside = self.outside_the_pass(directory, &name);
+                    if outside
+                        && !self
+                            .path_filter
+                            .as_ref()
+                            .is_some_and(|filter| filter.is_ignore_file(&entry.path()))
+                    {
+                        continue;
+                    }
                     if name.contains('\\') {
                         // A name the remote path model refuses. Asked
                         // about one time, like a name that is not UTF-8;
@@ -1552,6 +1661,9 @@ impl ReconcileWalker {
                         );
                         self.dirs_waiting_for_rules.push(directory.to_path_buf());
                         return Ok(());
+                    }
+                    if outside {
+                        continue;
                     }
                     // A link is not followed: it counts as what it is,
                     // never as the folder it points at.
@@ -1659,6 +1771,9 @@ impl ReconcileWalker {
                 continue;
             };
             let name = aliases.get(&name).cloned().unwrap_or(name);
+            if self.outside_the_pass(directory, &name) {
+                continue;
+            }
             // Remote entries are judged by the local path they would
             // converge onto, so one rule set governs both directions.
             let is_folder = entry.kind == vapor_providers::RemoteEntryKind::Directory;
@@ -1686,6 +1801,9 @@ impl ReconcileWalker {
             let mut indexed = state_db.sync_index_names_in(directory)?;
             indexed.extend(state_db.synced_folder_names_in(directory)?);
             for name in indexed {
+                if self.outside_the_pass(directory, &name) {
+                    continue;
+                }
                 let path = directory.join(&name);
                 if on_another_volume.contains(&as_this_folder_reads(&name)) {
                     hidden.insert(name);
