@@ -89,8 +89,8 @@ pub fn question(mode: SyncMode, local_root: &Path, cloud_root: &str) -> String {
             "This profile is set to pull-only. Vapor makes {local} an exact copy of the cloud \
              folder {cloud_root}. It overwrites each file that differs on this device, and it \
              removes each file that is only on this device. A removed file goes to the Vapor \
-             trash for the retention time. An overwritten file has no undo. Enable pull-only \
-             for these two folders?"
+             trash for the retention time, or until a transfer needs its room. An overwritten \
+             file has no undo. Enable pull-only for these two folders?"
         ),
         SyncMode::PushOnly => format!(
             "This profile is set to push-only. Vapor makes the cloud folder {cloud_root} an \

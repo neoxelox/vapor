@@ -8803,6 +8803,7 @@ fn job_context(
         clock: clock.clone(),
         root_identity: root_identity.clone(),
         device_room: env.device_room.cloned(),
+        profile_id: env.profile_id.to_string(),
     }
 }
 

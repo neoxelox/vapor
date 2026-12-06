@@ -836,10 +836,10 @@ pub struct DaemonRuntime {
     /// How many local entries the ignore rules hid from the last
     /// whole-scope scan that finished. `None` until one has.
     ignored_paths: Option<u64>,
-    /// The cloud had no room for an upload: the provider's message and
-    /// when it last said so. Uploads wait and come back on their own;
-    /// status says why until an upload gets through again.
-    cloud_full: Option<(String, Instant)>,
+    /// The cloud had no room for an upload: the provider's message.
+    /// Uploads wait and come back on their own; status says why until
+    /// none waits any more.
+    cloud_full: Option<String>,
     /// Downloads wait for room on this device. The status says so until
     /// the last of them lands.
     device_full: Option<DeviceFullWait>,
@@ -1221,7 +1221,7 @@ impl DaemonRuntime {
         self.sweep_stale_leases_if_due(now)?;
         self.purge_trash_if_due(now);
         self.retry_cloud_root_if_needed(now)?;
-        self.clear_cloud_full_if_over(now);
+        self.clear_cloud_full_if_over(now)?;
         self.look_at_device_room(now)?;
         self.check_roots_if_due(now)?;
         self.apply_resolved_decisions(now)?;
@@ -1829,9 +1829,12 @@ impl DaemonRuntime {
         if let Some((message, size)) = &executor_report.device_full {
             self.mark_device_full(message, *size, now);
         }
+        self.tell_what_the_trash_gave(now);
         // A download that was leased waits no more. The state says so at
-        // once, not at the next read of the room.
+        // once, not at the next read of the room. An upload that went up
+        // ends the wait for room in the cloud the same way.
         self.end_device_full_wait_if_over(now)?;
+        self.clear_cloud_full_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
         if let Some(message) = &executor_report.authentication_required {
             self.mark_sign_in_required(message, now);
@@ -3209,7 +3212,7 @@ impl DaemonRuntime {
     /// failure only keeps the state alive.
     fn mark_cloud_full(&mut self, message: &str, now: SystemTime) {
         let newly_full = self.cloud_full.is_none();
-        self.cloud_full = Some((message.to_string(), self.clock.now()));
+        self.cloud_full = Some(message.to_string());
         if !newly_full {
             return;
         }
@@ -3236,17 +3239,13 @@ impl DaemonRuntime {
         self.restore_run_state_after_root_recovery("the cloud is full");
     }
 
-    /// Ends the cloud-full state when the uploads that waited have had
-    /// their next try and none of them said "full" again.
-    fn clear_cloud_full_if_over(&mut self, now: SystemTime) {
-        let Some((_, last_said)) = &self.cloud_full else {
-            return;
-        };
-        let quiet_for = self.clock.now().saturating_duration_since(*last_said);
-        // One retry interval, and time for the retried uploads to run.
-        let over = Duration::from_secs(constants::engine::CLOUD_FULL_RETRY_SECONDS + 60);
-        if quiet_for < over {
-            return;
+    /// Ends the cloud-full state when no upload waits for room in the
+    /// cloud any more: each one went up, or went. An upload that is on
+    /// its next try still waits, so a cloud that stays full says so one
+    /// time, not at each try.
+    fn clear_cloud_full_if_over(&mut self, now: SystemTime) -> Result<(), StateDbError> {
+        if self.cloud_full.is_none() || self.state_db.uploads_wait_for_cloud_room()? {
+            return Ok(());
         }
         self.cloud_full = None;
         logging::info(
@@ -3262,6 +3261,7 @@ impl DaemonRuntime {
             );
         }
         self.restore_run_state_after_root_recovery("the cloud has room again");
+        Ok(())
     }
 
     /// Holds the profile because the provider refused the sign-in (an
@@ -4086,7 +4086,7 @@ impl DaemonRuntime {
             self.app.set_run_state(RunState::Starting, reason.clone());
             return;
         }
-        if let Some((message, _)) = &self.cloud_full {
+        if let Some(message) = &self.cloud_full {
             // Downloads and deletions go on; the state says what waits.
             self.app
                 .set_run_state(RunState::Error, format!("uploads wait: {message}"));
@@ -5104,7 +5104,7 @@ impl DaemonRuntime {
     /// cloud.
     fn recall_uploads_that_wait_for_room(&mut self) -> Result<(), DaemonRuntimeError> {
         if let Some(message) = self.state_db.wait_for_cloud_room_message()? {
-            self.cloud_full = Some((message, self.clock.now()));
+            self.cloud_full = Some(message);
         }
         Ok(())
     }
@@ -5230,6 +5230,54 @@ impl DaemonRuntime {
             ));
         }
         Ok(())
+    }
+
+    /// Tells the room that the trash gave to the downloads of this
+    /// profile: an INFO line and a timeline entry for each time. Nobody
+    /// has to act, and the download went on.
+    fn tell_what_the_trash_gave(&mut self, now: SystemTime) {
+        let Some(room) = &self.device_room else {
+            return;
+        };
+        for gift in room.take_gifts_of(&self.profile_id) {
+            logging::info(
+                "Removed the oldest days of the trash to make room for a download",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("days", gift.days.to_string()),
+                    ("bytes", gift.bytes.to_string()),
+                ],
+            );
+            if !gift.room_came {
+                logging::info(
+                    "The trash gave its oldest days and the room did not come, as under a local snapshot; downloads take no room from the trash of that volume for a while",
+                    &[
+                        ("profile_id", self.profile_id.clone()),
+                        ("bytes", gift.bytes.to_string()),
+                        (
+                            "pause_seconds",
+                            constants::engine::TRASH_ROOM_PAUSE_SECONDS.to_string(),
+                        ),
+                    ],
+                );
+            }
+            if let Some(timeline) = &self.timeline {
+                timeline.push(
+                    constants::timeline::KIND_TRASH_ROOM,
+                    self.profile_id.clone(),
+                    format!(
+                        "The trash gave its oldest {} ({}) to make room for a download",
+                        if gift.days == 1 {
+                            "day".to_string()
+                        } else {
+                            format!("{} days", gift.days)
+                        },
+                        vapor_shared::size_text(gift.bytes)
+                    ),
+                    now,
+                );
+            }
+        }
     }
 
     /// Ends the wait for room on this device when no download waits in
@@ -8729,7 +8777,7 @@ mod tests {
         /// of other programs.
         fn with_device_room(&mut self, capacity: u64, others: u64) -> Arc<FixtureVolume> {
             let volume = Arc::new(FixtureVolume {
-                tree: self.watch_root.clone(),
+                trees: vec![self.watch_root.clone()],
                 capacity: std::sync::atomic::AtomicU64::new(capacity),
                 others: std::sync::atomic::AtomicU64::new(others),
             });
@@ -9085,11 +9133,12 @@ mod tests {
         }
     }
 
-    /// A volume of `capacity` bytes that holds the local tree of a
-    /// fixture and `others` bytes of other programs. What a download
-    /// writes in the tree takes its room, as on a real disk.
+    /// A volume of `capacity` bytes that holds the trees of a fixture
+    /// (its local tree, a trash) and `others` bytes of other programs.
+    /// What a download writes in a tree takes its room, as on a real
+    /// disk.
     struct FixtureVolume {
-        tree: PathBuf,
+        trees: Vec<PathBuf>,
         capacity: std::sync::atomic::AtomicU64,
         others: std::sync::atomic::AtomicU64,
     }
@@ -9099,8 +9148,10 @@ mod tests {
             &self,
             _path: &std::path::Path,
         ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
-            let tree: u64 = local_tree_state(&self.tree)
-                .values()
+            let tree: u64 = self
+                .trees
+                .iter()
+                .flat_map(|tree| local_tree_state(tree).into_values())
                 .filter(|(is_dir, _, _)| !is_dir)
                 .map(|(_, size, _)| size)
                 .sum();
@@ -20368,6 +20419,49 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_of_a_file_that_waits_for_room_in_the_cloud_goes_up_at_once() {
+        let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
+        fixture.tick(6_000);
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = fixture.watch_root.join("movie.bin");
+        std::fs::write(&local, vec![1u8; 4_000]).expect("local file");
+        fixture.record_local_event(&local, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(4);
+        assert!(!fixture.cloud_root.join("movie.bin").exists());
+        assert!(
+            fixture
+                .runtime
+                .app()
+                .snapshot()
+                .reason
+                .contains("uploads wait")
+        );
+
+        // The user puts a smaller file in its place, and the cloud has
+        // room for that one. It goes up long before the next try of the
+        // wait.
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(&local, vec![2u8; 400]).expect("smaller version");
+        fixture.record_local_event(&local, FsEventKind::Modified, fixture.now_ms);
+        let changed_at_ms = fixture.now_ms;
+        assert!(fixture.tick_until(1_000, |fixture| {
+            std::fs::read(fixture.cloud_root.join("movie.bin"))
+                .is_ok_and(|bytes| bytes == vec![2u8; 400])
+        }));
+        assert!(
+            fixture.now_ms - changed_at_ms < 60_000,
+            "went up {} ms after the change",
+            fixture.now_ms - changed_at_ms
+        );
+        // No upload waits any more once the upload is recorded, so the
+        // state says so at once.
+        fixture.tick(1_000);
+        assert!(fixture.runtime.cloud_full.is_none());
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+    }
+
+    #[test]
     fn a_request_for_sync_now_tries_the_uploads_that_wait_for_room_at_once() {
         let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
         let control = Arc::new(crate::runtime_control::RuntimeControl::new());
@@ -20434,13 +20528,11 @@ mod tests {
             .expect("recall");
         let recalled = fixture.runtime.cloud_full.as_ref().expect("recalled");
         assert!(
-            recalled.0.contains("the cloud storage is full"),
+            recalled.contains("the cloud storage is full"),
             "{recalled:?}"
         );
         assert!(
-            !recalled
-                .0
-                .contains(constants::engine::CLOUD_FULL_WAIT_PREFIX.trim_end()),
+            !recalled.contains(constants::engine::CLOUD_FULL_WAIT_PREFIX.trim_end()),
             "the state repeats the provider's message, not the mark of the queue row"
         );
 
@@ -20536,6 +20628,67 @@ mod tests {
             entries.len(),
             2,
             "one at the start, one at the end: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_download_that_does_not_fit_takes_room_from_the_oldest_day_of_the_trash() {
+        let mut fixture = BidirectionalFixture::new();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        let trash_home = fixture._temp.path().join("trash");
+        let trash = || {
+            crate::trash::LocalTrash::new(
+                "default",
+                trash_home.join("default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            )
+        };
+        fixture.runtime.attach_trash(trash());
+        fixture.tick(6_000);
+
+        // The trash holds one day: a file that the cloud removed.
+        emit_cloud_file(&fixture, "old.bin", 30_000);
+        fixture.converge(4);
+        assert_eq!(landed_size(&fixture, "old.bin"), Some(30_000));
+        let old_cloud = fixture.cloud_root.join("old.bin");
+        std::fs::remove_file(&old_cloud).expect("cloud unlink");
+        fixture
+            .feed
+            .emit_removed(old_cloud, timestamp_ms(fixture.now_ms));
+        fixture.converge(8);
+        assert_eq!(landed_size(&fixture, "old.bin"), None);
+        assert_eq!(trash().list().len(), 1);
+
+        // 80 000 bytes keep 4 000 free. Other programs take 30 000 and
+        // the trash 30 000, so a file of 30 000 bytes is 14 000 short.
+        let volume = Arc::new(FixtureVolume {
+            trees: vec![fixture.watch_root.clone(), trash_home.clone()],
+            capacity: std::sync::atomic::AtomicU64::new(80_000),
+            others: std::sync::atomic::AtomicU64::new(30_000),
+        });
+        fixture
+            .runtime
+            .attach_device_room(crate::device_room::DeviceRoom::with_trash(
+                volume,
+                Some(trash_home.clone()),
+            ));
+        emit_cloud_file(&fixture, "new.bin", 30_000);
+        fixture.converge(4);
+
+        assert_eq!(landed_size(&fixture, "new.bin"), Some(30_000));
+        assert!(trash().list().is_empty(), "the day of the trash went");
+        assert!(fixture.runtime.device_full.is_none(), "nothing waited");
+        let entries: Vec<_> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_TRASH_ROOM)
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].message.contains("oldest day (29.3 KiB)"),
+            "{entries:?}"
         );
     }
 

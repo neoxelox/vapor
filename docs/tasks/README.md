@@ -119,9 +119,7 @@ decides the order; this is the order by what a user loses.
 - Real providers in a guest: `macos.md` MT-6.
 - Left by the queue for the two guest places of Tier VM (2026-11-29):
   `macos.md` MT-9 (work with the lock of the tier that has no time
-  limit), MT-10 (the cause of Tart's internal error). Found while the
-  pace of the daemon was measured in a guest: `core.md` E-93 (an
-  upload that waited for room stayed queued; seen one time).
+  limit), MT-10 (the cause of Tart's internal error).
 
 ### Before the next wave: findings of the perf gate, 2026-11-29
 

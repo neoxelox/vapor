@@ -301,23 +301,6 @@ a task costs a user.
          renews the record, and the record counts until the next try
          ends, not for a fixed time.
 
-### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
-
-- [ ] E-93 An upload that waited for room in the cloud folder stayed
-      queued after a smaller file took its place. Seen one time, in a
-      manual Tier VM guest with the `filesystem` provider, and not
-      verified. The steps: the volume of the cloud folder had 3.7 GB
-      free; a sparse 6.4 GB file was made in the local folder; the
-      daemon hashed it, and `vapor status` said `error (uploads wait:
-      the cloud folder's volume is full)` with one queued; the file
-      was removed and a sparse 1 GB file with the same name was made;
-      for the next 190 seconds the queue stayed at one and the daemon
-      used no CPU. `resourceLimits.cpuPercent` was 50 and
-      `resourceLimits.bandwidthPercent` was 1 at that time, and no
-      `vapor reconcile` was tried. Find out whether the wait ends by
-      itself and when, and whether a new version of the file should
-      end it at once.
-
 ## Providers
 
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
@@ -435,11 +418,11 @@ a task costs a user.
       `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
       frees no room on that volume for `trash.retentionDays` (7 by
       default). On a small volume an upload then waits for room that
-      the user thinks was freed. The trash of a device has the same
-      limit. A trash that gives its oldest days up when an upload
-      finds the volume full would close it. `vapor trash` does not
-      list or restore what is in the trash of the cloud folder; the
-      user moves a file out by hand.
+      the user thinks was freed. The trash of a device gives its
+      oldest days up to a download that finds no room; the trash of
+      the cloud folder does not do that for an upload yet. `vapor
+      trash` does not list or restore what is in the trash of the
+      cloud folder; the user moves a file out by hand.
 - [ ] P-24 The purge of the trash of a cloud folder on a disk runs
       only as a part of the changes poll of the `filesystem` provider.
       A profile that does not poll (paused, held behind a question,

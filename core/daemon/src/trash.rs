@@ -216,15 +216,7 @@ impl LocalTrash {
         if let Some(pinned) = &self.pinned_volume {
             return Some(pinned.clone());
         }
-        if vapor_platform::fs_ops::same_volume(path, &self.root).ok()? {
-            return None;
-        }
-        let top = vapor_platform::fs_ops::volume_root_of(path).ok()?;
-        Some(
-            top.join(constants::runtime::VAPOR_DIRECTORY_NAME)
-                .join(constants::runtime::TRASH_DIRECTORY_NAME)
-                .join(&self.profile_id),
-        )
+        volume_trash_folder(path, &self.root).map(|folder| folder.join(&self.profile_id))
     }
 
     /// Every location that may hold entries: the home one and, when
@@ -907,33 +899,166 @@ impl LocalTrash {
     }
 }
 
-/// A purge of the home trash of every profile that is not in
-/// `running`, as a job that owns what it needs. A profile that is
-/// disabled, or that left `vapor.json`, has no runtime to purge its
-/// trash; without this its discarded files would stay for ever. The
-/// retention is the same one, counted from each discard.
+/// The folder of the trash on the volume of `path`, which holds a
+/// folder for each profile: `<volume root>/.vapor/trash`. `None` when
+/// `path` is on the volume of `home`, the trash folder of the runtime
+/// directory, or when the volume cannot be told.
+fn volume_trash_folder(path: &Path, home: &Path) -> Option<PathBuf> {
+    if fs_ops::same_volume(path, home).ok()? {
+        return None;
+    }
+    let top = fs_ops::volume_root_of(path).ok()?;
+    Some(
+        top.join(constants::runtime::VAPOR_DIRECTORY_NAME)
+            .join(constants::runtime::TRASH_DIRECTORY_NAME),
+    )
+}
+
+/// The folders that hold a trash folder for each profile: `home`, the
+/// trash folder of the runtime directory, and the one on the volume of
+/// each of `local_roots` that is on another volume.
+fn trash_folders(home: &Path, local_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut folders = vec![home.to_path_buf()];
+    for root in local_roots {
+        if let Some(folder) = volume_trash_folder(root, home)
+            && !folders.contains(&folder)
+        {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// A purge of the trash of every profile that is not in `running`, as
+/// a job that owns what it needs: in the trash folder of the runtime
+/// directory (`trash_root`), and in the one on the volume of each of
+/// `local_roots`. A profile that is disabled, or that left
+/// `vapor.json`, has no runtime to purge its trash; without this its
+/// discarded files would stay for ever. The retention is the same one,
+/// counted from each discard.
 pub fn purge_other_profiles_job(
     trash_root: PathBuf,
+    local_roots: Vec<PathBuf>,
     running: Vec<String>,
     retention: Duration,
     now: SystemTime,
 ) -> impl FnOnce() -> usize + Send + 'static {
     move || {
-        let Ok(profiles) = fs::read_dir(&trash_root) else {
-            return 0;
-        };
-        profiles
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| !running.iter().any(|id| id == name))
-            })
-            .map(|entry| purge_location(&entry.path(), retention, now))
-            .sum()
+        purge_profiles_that_do_not_run(
+            &trash_folders(&trash_root, &local_roots),
+            &running,
+            retention,
+            now,
+        )
     }
+}
+
+fn purge_profiles_that_do_not_run(
+    folders: &[PathBuf],
+    running: &[String],
+    retention: Duration,
+    now: SystemTime,
+) -> usize {
+    folders
+        .iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flat_map(|profiles| profiles.flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| !running.iter().any(|id| id == name))
+        })
+        .map(|entry| purge_location(&entry.path(), retention, now))
+        .sum()
+}
+
+/// One UTC day of Vapor's trash on one volume: what every profile
+/// discarded that day, and the bytes that it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashDay {
+    /// Days since 1970-01-01, UTC.
+    pub day: u64,
+    pub bytes: u64,
+    entries: Vec<PathBuf>,
+}
+
+/// The days of Vapor's trash on `volume`, oldest first: every entry of
+/// every profile in `home`, the trash folder of the runtime directory,
+/// and in the trash folder on the volume of `path`. A folder or an
+/// entry on another volume counts for nothing. An entry counts on the
+/// day of its discard, and with no readable metadata on the day that
+/// its folder last changed.
+pub fn days_on_volume(home: &Path, path: &Path, volume: &fs_ops::VolumeId) -> Vec<TrashDay> {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let mut days: std::collections::BTreeMap<u64, TrashDay> = std::collections::BTreeMap::new();
+    let entries = trash_folders(home, &[path.to_path_buf()])
+        .into_iter()
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flat_map(|profiles| profiles.flatten())
+        .filter_map(|profile| fs::read_dir(profile.path()).ok())
+        .flat_map(|entries| entries.flatten());
+    for entry_dir in entries.map(|entry| entry.path()) {
+        if !entry_dir.file_name().is_some_and(is_an_entry_id) {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&entry_dir) else {
+            continue;
+        };
+        if !metadata.is_dir() || fs_ops::volume_of_metadata(&metadata).as_ref() != Some(volume) {
+            continue;
+        }
+        let (discarded_at_ms, bytes) = match read_entry(&entry_dir) {
+            Some(entry) if has_payload(&entry_dir, &entry) => {
+                (entry.discarded_at_ms, entry.size_bytes)
+            }
+            _ => (
+                metadata.modified().map(millis).unwrap_or(0),
+                tree_size(&entry_dir),
+            ),
+        };
+        let day = discarded_at_ms / DAY_MS;
+        let slot = days.entry(day).or_insert_with(|| TrashDay {
+            day,
+            bytes: 0,
+            entries: Vec::new(),
+        });
+        slot.bytes = slot.bytes.saturating_add(bytes);
+        slot.entries.push(entry_dir);
+    }
+    days.into_values().collect()
+}
+
+/// The oldest of `days` that together hold `need` bytes: the fewest
+/// days, oldest first, whose sum reaches it. `None` when all of them
+/// together hold less, so that a file that cannot fit takes nothing.
+pub fn days_that_give(days: &[TrashDay], need: u64) -> Option<&[TrashDay]> {
+    if need == 0 {
+        return Some(&days[..0]);
+    }
+    let mut sum = 0u64;
+    for (index, day) in days.iter().enumerate() {
+        sum = sum.saturating_add(day.bytes);
+        if sum >= need {
+            return Some(&days[..=index]);
+        }
+    }
+    None
+}
+
+/// Removes every entry of `days`. Returns the bytes of the entries that
+/// went.
+pub fn remove_days(days: &[TrashDay]) -> u64 {
+    days.iter()
+        .flat_map(|day| day.entries.iter())
+        .filter_map(|entry_dir| {
+            let bytes = read_entry(entry_dir)
+                .map(|entry| entry.size_bytes)
+                .unwrap_or_else(|| tree_size(entry_dir));
+            remove_entry_dir(entry_dir).ok().map(|()| bytes)
+        })
+        .fold(0, u64::saturating_add)
 }
 
 fn read_entry(entry_dir: &Path) -> Option<TrashEntry> {
@@ -1448,6 +1573,114 @@ mod tests {
         assert_eq!(fs::read(root.join("b/notes.txt")).expect("b"), b"from b");
     }
 
+    fn day(day: u64, bytes: u64) -> TrashDay {
+        TrashDay {
+            day,
+            bytes,
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_fewest_oldest_days_that_make_a_file_fit_go_and_none_when_all_do_not() {
+        let days = [day(1, 100), day(2, 50), day(3, 200)];
+        assert_eq!(days_that_give(&days, 100), Some(&days[..1]));
+        assert_eq!(days_that_give(&days, 120), Some(&days[..2]));
+        assert_eq!(days_that_give(&days, 350), Some(&days[..]));
+        assert_eq!(
+            days_that_give(&days, 351),
+            None,
+            "all of them do not make it fit"
+        );
+        assert_eq!(days_that_give(&days, 0), Some(&days[..0]));
+        assert_eq!(days_that_give(&[], 1), None);
+    }
+
+    #[test]
+    fn the_days_of_the_trash_of_every_profile_on_a_volume_go_oldest_first() {
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = TempDir::new().expect("temp");
+        let home = temp.path().join("trash");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let discard = |profile: &str, name: &str, bytes: usize, at_seconds: u64| {
+            let file = root.join(name);
+            fs::write(&file, vec![1u8; bytes]).expect("seed");
+            LocalTrash::new(
+                profile,
+                home.join(profile),
+                TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            )
+            .discard(&file, "cloud-delete", at(at_seconds), &|| true)
+            .expect("discard");
+        };
+        discard("a", "old.txt", 3, 10 * DAY + 100);
+        discard("b", "newer.txt", 5, 11 * DAY + 5);
+        discard("a", "newest.txt", 7, 11 * DAY + 10);
+
+        let volume = fs_ops::volume_of(&root).expect("volume");
+        let days = days_on_volume(&home, &root, &volume);
+        assert_eq!(
+            days.iter()
+                .map(|day| (day.day, day.bytes, day.entries.len()))
+                .collect::<Vec<_>>(),
+            vec![(10, 3, 1), (11, 12, 2)]
+        );
+
+        assert_eq!(remove_days(&days[..1]), 3);
+        let left = days_on_volume(&home, &root, &volume);
+        assert_eq!(left.iter().map(|day| day.day).collect::<Vec<_>>(), vec![11]);
+        let listed = |profile: &str| {
+            LocalTrash::open(profile, home.join(profile))
+                .list()
+                .into_iter()
+                .map(|entry| entry.file_name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed("a"), vec!["newest.txt"]);
+        assert_eq!(listed("b"), vec!["newer.txt"]);
+    }
+
+    #[test]
+    fn the_purge_of_profiles_that_do_not_run_reaches_each_trash_folder() {
+        let temp = TempDir::new().expect("temp");
+        let home = temp.path().join("trash");
+        let on_volume = temp.path().join("volume/.vapor/trash");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let retention = Duration::from_secs(3_600);
+        let discard = |folder: &Path, profile: &str, name: &str| {
+            let file = root.join(name);
+            fs::write(&file, b"x").expect("seed");
+            LocalTrash::new(
+                profile,
+                folder.join(profile),
+                TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            )
+            .discard(&file, "cloud-delete", at(100), &|| true)
+            .expect("discard");
+        };
+        discard(&home, "off", "home.txt");
+        discard(&on_volume, "off", "volume.txt");
+        discard(&on_volume, "running", "kept.txt");
+
+        let purged = purge_profiles_that_do_not_run(
+            &[home.clone(), on_volume.clone()],
+            &["running".to_string()],
+            retention,
+            at(100 + 3_601),
+        );
+        assert_eq!(purged, 2, "both folders of the profile that does not run");
+        assert_eq!(
+            LocalTrash::open("running", on_volume.join("running"))
+                .list()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn the_trash_of_a_profile_that_does_not_run_is_purged_by_the_same_retention() {
         let temp = TempDir::new().expect("temp");
@@ -1477,6 +1710,7 @@ mod tests {
 
         let purge = purge_other_profiles_job(
             trash_root.clone(),
+            Vec::new(),
             vec!["running".to_string()],
             retention,
             at(100 + 3_601),

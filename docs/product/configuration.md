@@ -412,7 +412,9 @@ The managed trash lives under `<vapor_dir>/trash/<profile>/`, or
 volume, so a discard there is a rename and never a copy. `vapor trash
 list` and `vapor trash restore <id>` read it; `vapor trash empty` asks
 first, or takes `--yes`; entries older than `retentionDays` are purged,
-for every profile on disk. `useSystem: true` tries the system trash
+for every profile on disk. A download that finds the disk full takes
+the oldest days of this trash on that disk first, only as many as make
+it fit, and the timeline says so. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
 keeps the managed trash as the fallback. The version that your answer
 to a conflict replaces goes to the managed trash all the same, which

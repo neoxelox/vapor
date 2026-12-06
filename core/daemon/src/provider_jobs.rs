@@ -120,6 +120,9 @@ pub(crate) struct JobContext {
     /// Room on this device, which a download claims before it writes.
     /// `None` checks nothing: a write that finds no room is the guard.
     pub device_room: Option<Arc<crate::device_room::DeviceRoom>>,
+    /// The profile of the jobs, which the room that the trash gives is
+    /// told for.
+    pub profile_id: String,
 }
 
 /// The reads of the cloud root's identity that the workers of one pool
@@ -954,7 +957,9 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             cloud_root_if_missing,
         } => {
             let claim = match &context.device_room {
-                Some(room) => room.claim(&request.destination, size),
+                Some(room) => {
+                    room.claim_with_the_trash(&context.profile_id, &request.destination, size)
+                }
                 None => Ok(None),
             };
             match claim {
@@ -1661,6 +1666,7 @@ mod tests {
             clock: Arc::new(SystemClock),
             root_identity: Arc::default(),
             device_room: None,
+            profile_id: String::new(),
         }
     }
 
