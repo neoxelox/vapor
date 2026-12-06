@@ -83,14 +83,19 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    change that waits at a poll with no cursor is reported all the same
    when a download of it was refused.
    Google Drive does the opposite: a folder that gets another name or
-   another place is one entry of its feed, with none for the files in
-   it. For a folder or a file whose old place the provider knows, it
-   sends one `Moved` change that names both places, and the engine
-   renames the same entry on this device in one step (§A name or a
-   place that the cloud changed). The provider knows the old place
-   from what it listed in this run, and from the ids that the sync
-   index stored: a start hands them back to it, so a rename that was
-   made while no daemon ran is reported the same way. When no one
+   another place is one entry of its feed, and the entries that it can
+   send for the files in it come before or after that one. For a
+   folder or a file whose old place the provider knows, it sends one
+   `Moved` change that names both places, and the engine renames the
+   same entry on this device in one step (§A name or a place that the
+   cloud changed). The provider knows the old place from what it
+   listed in this run, and from the ids that the sync index stored: a
+   start hands them back to it, so a rename that was made while no
+   daemon ran is reported the same way. A look by path (the probe of
+   a removal on this device) can find the object under its new name
+   before the feed reports it. The look frees the path, and the
+   provider keeps the old place until the entry comes, so a file of a
+   renamed folder reads at the old place until the folder moves. When no one
    place in the synced folder names the folder afterwards (it left the
    synced folder, or another folder has the name it got), the provider
    sends a `FolderMoved` change with each path of the folder, and the
@@ -970,13 +975,14 @@ this device after its last scan (one that this device made, or one
 that the changes feed brought) is paired after the next scan. A folder
 that this device holds at the old path is the entry when one of the
 first 16 indexed files of that path at least is in it, at the same
-place, with its size and time, or when the index holds no file under
-that path. A folder that this device made again at that path, after
-the entry left it, holds none of them and keeps its name: the index
-rows and the id of the old folder can stay at the path for a time
-(item 13 of §Local to remote). A change or a removal of a file here
-leaves the other files to show it, and goes to the cloud under the
-new name. Else the engine finds the entry
+place, with any content, or when the index holds no file under that
+path. A folder that this device made again at that path, after the
+entry left it, holds none of them and keeps its name: the index rows
+and the id of the old folder can stay at the path for a time (item 13
+of §Local to remote). A change or a removal of a file here goes to
+the cloud under the new name, also when it is a change of each file.
+A new folder with a new file of an old name in it is the entry too:
+the file is a change of the old one. Else the engine finds the entry
 that this device renamed in the folder of the old path: one entry that is new to the index and holds what the
 index rows of the old path describe (for a file its size and time, for
 a folder the size and the time of its first 16 indexed files, each at

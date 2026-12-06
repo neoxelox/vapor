@@ -724,36 +724,46 @@ fn folder_holds_the_rows(
     {
         return Ok(false);
     }
-    Ok(holds_the_files_of_the_rows(candidate, rows_at, rows))
+    Ok(holds_the_files_of_the_rows(
+        candidate,
+        rows_at,
+        rows,
+        file_is_what_its_row_holds,
+    ))
 }
 
 /// Whether the folder at `folder`, where the index holds its rows, can
 /// be the folder that they describe: one of its first indexed files at
-/// least is there with its size and time, or the index holds no file
-/// under it. A folder can take the path of one that left, while the
-/// rows and the id of that one stay, and it holds none of those files.
-/// A folder that holds some of them unchanged is the synced folder,
-/// with the other files changed or removed here.
+/// least is at its place in it, with any content, or the index holds no
+/// file under it. A folder can take the path of one that left, while
+/// the rows and the id of that one stay, and it holds none of those
+/// files. A folder that holds one of them is the synced folder, with
+/// the other files changed or removed here: an edit made here while the
+/// cloud renamed the folder goes to the folder under its new name.
 fn folder_still_holds_its_rows(
     state_db: &DurableStateDb,
     folder: &Path,
 ) -> Result<bool, StateDbError> {
     let rows = state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)?;
+    let is_a_file = |file: &Path, _: &crate::state_db::SyncIndexEntry| {
+        fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file())
+    };
     Ok(rows.is_empty()
-        || rows
-            .iter()
-            .any(|row| holds_the_files_of_the_rows(folder, folder, std::slice::from_ref(row))))
+        || rows.iter().any(|row| {
+            holds_the_files_of_the_rows(folder, folder, std::slice::from_ref(row), is_a_file)
+        }))
 }
 
 /// Whether each file of `rows`, index rows under `rows_at`, is at the
-/// same place under `candidate` with the size and the time of its row.
-/// Each file is reached through folders of the candidate itself. A link
-/// on the way leads to another place, and a file behind it is no file
-/// of this folder, whatever its size and time.
+/// same place under `candidate` and passes `is_the_file`. Each file is
+/// reached through folders of the candidate itself. A link on the way
+/// leads to another place, and a file behind it is no file of this
+/// folder, whatever it holds.
 fn holds_the_files_of_the_rows(
     candidate: &Path,
     rows_at: &Path,
     rows: &[crate::state_db::SyncIndexEntry],
+    is_the_file: impl Fn(&Path, &crate::state_db::SyncIndexEntry) -> bool,
 ) -> bool {
     let mut folders_on_the_way = std::collections::BTreeSet::new();
     rows.iter().all(|row| {
@@ -771,7 +781,7 @@ fn holds_the_files_of_the_rows(
             }
             folder = on_the_way.parent();
         }
-        file_is_what_its_row_holds(&file, row)
+        is_the_file(&file, row)
     })
 }
 

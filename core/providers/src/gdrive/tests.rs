@@ -2565,8 +2565,8 @@ fn a_folder_that_gets_another_name_or_place_is_reported_as_one_move_or_for_a_wal
     let moved = || RemoteChangeKind::FolderMoved;
 
     // Drive has one entry for a folder that got another name, and none
-    // for the files in it. The provider knows where the folder was, so
-    // the one change names both places.
+    // to count on for the files in it. The provider knows where the
+    // folder was, so the one change names both places.
     assert_eq!(
         poll_the_feed(
             &provider,
@@ -2946,6 +2946,201 @@ fn a_folder_whose_old_path_another_folder_has_now_is_no_move_from_that_path() {
             RemoteChangeKind::CreatedOrModified
         )]
     );
+}
+
+/// `Reports` (`d1`) as Drive answers for it after a rename in the
+/// cloud: the same folder, now `reports`.
+fn reports_renamed() -> String {
+    r#"{"id":"d1","name":"reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#
+        .to_string()
+}
+
+/// A look at `Reports` after the cloud renamed it: the cached id names
+/// the folder under its new name, and no folder has the old one.
+fn look_at_the_old_name(provider: &GoogleDriveProvider, transport: &ScriptedHttpTransport) {
+    transport.push_response(200, reports_renamed());
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports").expect("path"))
+            .expect("stat")
+            .is_none(),
+        "no folder has the old name"
+    );
+}
+
+fn requests_by_the_old_id(transport: &ScriptedHttpTransport) -> usize {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.url.contains("files/d1"))
+        .count()
+}
+
+#[test]
+fn a_folder_that_a_look_finds_under_another_name_is_one_move_when_its_entry_comes() {
+    // This device looks at the old name of a folder that the cloud
+    // renamed (a probe for a removal or a move of the folder here)
+    // before the feed reports the rename. Drive can send entries for
+    // the files of the folder too, before or after the one of the
+    // folder.
+    let file = file_entry("f1", "q1.pdf", "d1", "h1");
+    let folder = folder_entry_made(
+        "d1",
+        "reports",
+        "root-folder",
+        SystemTime::now() - Duration::from_secs(60),
+    );
+    let folder_found = folder_listed("d1", "reports", "root-folder");
+    for file_first in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        look_at_the_old_name(&provider, &transport);
+
+        // A second look at the old name asks for the name, not for
+        // the object that had it.
+        let by_the_old_id = requests_by_the_old_id(&transport);
+        transport.push_response(200, r#"{"files":[]}"#);
+        assert!(
+            provider
+                .stat(&RemotePath::new("Reports").expect("path"))
+                .expect("stat")
+                .is_none()
+        );
+        assert_eq!(requests_by_the_old_id(&transport), by_the_old_id);
+
+        let changes = if file_first {
+            format!("{file},{folder}")
+        } else {
+            format!("{folder},{file}")
+        };
+        let reported = poll_the_feed(&provider, &transport, &changes, &[(200, &folder_found)]);
+        let file_at = if file_first {
+            "Reports/q1.pdf"
+        } else {
+            "reports/q1.pdf"
+        };
+        let mut expected = vec![
+            ("reports".to_string(), folder_moved_from("Reports")),
+            (file_at.to_string(), RemoteChangeKind::CreatedOrModified),
+        ];
+        if file_first {
+            expected.reverse();
+        }
+        assert_eq!(
+            reported, expected,
+            "one move of the folder, and the file where the folder is in the provider's view (file first: {file_first})"
+        );
+    }
+}
+
+/// A save of `Reports/new.pdf` after the look at the old name. Gives
+/// the requests that it sent.
+fn save_under_the_old_name(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+) -> Vec<crate::http::HttpRequest> {
+    // No object at the path, no folder of the old name, a new folder,
+    // and the file in it.
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"d7"}"#);
+    transport.push_response(200, r#"{"id":"f7","md5Checksum":"served"}"#);
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("new.pdf");
+    std::fs::write(&source, b"new").expect("seed");
+    let before = transport.recorded_requests().len();
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: RemotePath::new("Reports/new.pdf").expect("path"),
+            op_id: "dev-op7".to_string(),
+            precondition: RemotePrecondition::Absent,
+        })
+        .expect("session");
+    match session.step(u64::MAX).expect("step") {
+        TransferStep::Completed(outcome) => assert_eq!(outcome.remote_id.as_deref(), Some("f7")),
+        other => panic!("a small upload ends in one step, got {other:?}"),
+    }
+    transport.recorded_requests()[before..].to_vec()
+}
+
+#[test]
+fn a_write_under_the_old_name_of_a_renamed_folder_makes_a_new_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    look_at_the_old_name(&provider, &transport);
+    let by_the_old_id = requests_by_the_old_id(&transport);
+
+    let sent = save_under_the_old_name(&provider, &transport);
+    assert_eq!(
+        requests_by_the_old_id(&transport),
+        by_the_old_id,
+        "nothing goes through the id of the renamed folder: {:?}",
+        sent.iter().map(|request| &request.url).collect::<Vec<_>>()
+    );
+    let made = sent
+        .iter()
+        .find(|request| request.method == "POST" && !request.url.contains("upload"))
+        .expect("a folder is made");
+    let made = String::from_utf8_lossy(&made.body);
+    assert!(made.contains(r#""name":"Reports""#) && made.contains("root-folder"));
+    let upload = sent.last().expect("the upload");
+    let body = String::from_utf8_lossy(&upload.body);
+    assert!(
+        body.contains(r#""parents":["d7"]"#),
+        "the file goes into the new folder, never into d1: {body}"
+    );
+}
+
+#[test]
+fn a_folder_that_takes_the_old_name_first_keeps_the_feed_from_a_move_from_it() {
+    let file_moved = || RemoteChangeKind::Moved {
+        from: RemotePath::new("Reports/q1.pdf").expect("path"),
+        entry_kind: RemoteEntryKind::File,
+    };
+    for file_first in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        look_at_the_old_name(&provider, &transport);
+        // This device saves a file under the old name before the feed
+        // reports the rename: a new folder `Reports` (d7) has the name.
+        save_under_the_old_name(&provider, &transport);
+
+        // The renamed folder is no move from `Reports`: the engine
+        // walks where it is now. Its file left `Reports/q1.pdf`, and
+        // is not in the new folder.
+        let file = file_entry("f1", "q1.pdf", "d1", "h1");
+        let folder = folder_entry("d1", "reports", "root-folder");
+        let folder_found = folder_listed("d1", "reports", "root-folder");
+        let file_found = file_listed("f1", "q1.pdf", "d1");
+        let (changes, lookups, expected) = if file_first {
+            (
+                format!("{file},{folder}"),
+                vec![reports_renamed(), file_found, folder_found],
+                vec![
+                    ("reports/q1.pdf".to_string(), file_moved()),
+                    ("reports".to_string(), RemoteChangeKind::FolderMoved),
+                ],
+            )
+        } else {
+            (
+                format!("{folder},{file}"),
+                vec![folder_found, file_found],
+                vec![
+                    ("reports".to_string(), RemoteChangeKind::FolderMoved),
+                    ("reports/q1.pdf".to_string(), file_moved()),
+                ],
+            )
+        };
+        let lookups: Vec<(u16, &str)> = lookups.iter().map(|body| (200, body.as_str())).collect();
+        assert_eq!(
+            poll_the_feed(&provider, &transport, &changes, &lookups),
+            expected,
+            "file first: {file_first}"
+        );
+    }
 }
 
 #[test]

@@ -947,6 +947,18 @@ is not counted as open work (`README.md`).
       cloud copy in its trash, and this device keeps its files. The
       cost is a second upload of each file. Idea from the review of
       the scan that holds names for a second look, 2026-12-06.
+- [ ] E-148 Know a folder on this device by the identity that its
+      volume gives it. When the cloud renames a synced folder, the
+      folder at the old path on this device is the synced one when one
+      of its first 16 indexed files is still at its place. Those files
+      often lie in the first subfolder in path order, so a removal or
+      a rename of that subfolder here makes the device work file by
+      file: a removal can come back, or the folder can end as two. A
+      folder under which the index holds no file takes the cloud's
+      name, also one made new here. The full answer is the device and
+      the inode of the folder, kept with its index row and compared at
+      the rename. Idea from the review of the cloud folder rename,
+      2026-12-06.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with

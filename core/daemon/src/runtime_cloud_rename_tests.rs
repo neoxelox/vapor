@@ -2056,6 +2056,118 @@ fn a_change_or_a_removal_here_goes_to_the_folder_that_the_cloud_renamed() {
 }
 
 #[test]
+fn every_file_edited_here_while_the_cloud_renames_the_folder_goes_up_with_one_rename() {
+    // While no daemon runs, this device edits every file of `Photos`,
+    // and the cloud renames the folder. Each file is still at its place:
+    // the folder is the synced one. `two-way` gives it the cloud's name
+    // here, `push-only` moves the cloud folder back, and the edits go
+    // up under the name that stays.
+    let edited: [(&str, &[u8]); 2] = [
+        ("a.jpg", b"the first photo, edited"),
+        ("2026/b.jpg", b"the second photo, edited"),
+    ];
+    for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+        for without_ids in [false, true] {
+            let case = format!("{mode:?}, without ids: {without_ids}");
+            let mut device = Device::synced_on(mode, PHOTOS, without_ids);
+            let before = device.cloud.traffic();
+            for (name, body) in edited {
+                std::fs::write(device.local("Photos").join(name), body).expect("edited here");
+            }
+            device.cloud.rename("Photos", "Pictures");
+            device.start();
+            device.converge();
+
+            let (stays, left) = if mode == SyncMode::TwoWay {
+                ("Pictures", "Photos")
+            } else {
+                ("Photos", "Pictures")
+            };
+            let files = vec![
+                format!("{stays}/2026/b.jpg"),
+                format!("{stays}/a.jpg"),
+                "report.txt".to_string(),
+            ];
+            assert_eq!(files_under(&device.cloud.root), files, "{case}");
+            assert_eq!(files_under(&device.watch_root), files, "{case}");
+            assert!(!device.local(left).exists(), "{case}");
+            let (uploads, _, deletes, moves) = device.cloud.traffic();
+            assert_eq!(uploads - before.0, edited.len(), "{case}: the two edits");
+            assert_eq!(deletes, before.2, "{case}: nothing left the cloud");
+            let cloud_moves = if mode == SyncMode::TwoWay {
+                vec![]
+            } else {
+                one_move("Pictures", "Photos")
+            };
+            assert_eq!(moves[before.3.len()..], cloud_moves, "{case}");
+            assert!(device.trash_is_empty(), "{case}");
+            for (name, body) in edited {
+                for root in [&device.watch_root, &device.cloud.root] {
+                    assert_eq!(
+                        std::fs::read(root.join(stays).join(name)).expect("the edited file"),
+                        body,
+                        "{case}: {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_folder_with_one_file_of_an_old_name_is_the_folder_that_the_cloud_renamed() {
+    // While no daemon runs, the user removes `Photos` and makes a new
+    // one with a new `a.jpg` and a new `notes.txt`, and the cloud
+    // renames the old folder. A file of the index is at its place, so
+    // the new folder is the synced one, and it takes the cloud's name:
+    // - `a.jpg` is an edit of the synced file: its new content goes up
+    //   and replaces the old one in the cloud;
+    // - `2026/b.jpg` is gone here, with its folder, and the cloud copy
+    //   is what the index saw: both removals go to the cloud;
+    // - `notes.txt` is new: it goes up;
+    // - `report.txt` is not in the folder and stays as it is.
+    for without_ids in [false, true] {
+        let case = format!("without ids: {without_ids}");
+        let mut device = Device::synced_on(SyncMode::TwoWay, PHOTOS, without_ids);
+        let before = device.cloud.traffic();
+        std::fs::remove_dir_all(device.local("Photos")).expect("removed here");
+        std::fs::create_dir(device.local("Photos")).expect("a new folder");
+        std::fs::write(device.local("Photos/a.jpg"), b"a new photo").expect("a new file");
+        std::fs::write(device.local("Photos/notes.txt"), b"a new note").expect("a new file");
+        device.cloud.rename("Photos", "Pictures");
+        device.start();
+        device.converge();
+
+        let files = vec!["Pictures/a.jpg", "Pictures/notes.txt", "report.txt"];
+        assert_eq!(files_under(&device.cloud.root), files, "{case}");
+        assert_eq!(files_under(&device.watch_root), files, "{case}");
+        assert!(!device.local("Photos").exists(), "{case}");
+        assert_eq!(
+            folders_under(&device.cloud.root),
+            vec!["Pictures"],
+            "{case}"
+        );
+        assert_eq!(
+            folders_under(&device.watch_root),
+            vec!["Pictures"],
+            "{case}"
+        );
+        for root in [&device.watch_root, &device.cloud.root] {
+            assert_eq!(
+                std::fs::read(root.join("Pictures/a.jpg")).expect("the new photo"),
+                b"a new photo",
+                "{case}"
+            );
+        }
+        let (uploads, _, deletes, moves) = device.cloud.traffic();
+        assert_eq!(uploads - before.0, 2, "{case}: `a.jpg` and `notes.txt`");
+        assert_eq!(deletes - before.2, 2, "{case}: `2026/b.jpg` and `2026`");
+        assert_eq!(moves, before.3, "{case}: the cloud folder stays");
+        assert!(device.trash_is_empty(), "{case}");
+    }
+}
+
+#[test]
 fn a_folder_given_other_capitals_here_and_renamed_in_the_cloud_while_the_daemon_runs_is_one() {
     let probe = TempDir::new().expect("temp dir");
     if !crate::name_collision::folds_case_at(probe.path()) {
