@@ -121,6 +121,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: push_only_counts_no_revert_for_what_it_does_not_send,
         },
         Scenario {
+            id: "S153",
+            name: "pull-only-counts-no-revert-for-what-it-does-not-replace",
+            proves: "a pull-only first sync onto a local folder that holds the same files counts no mirror revert in `vapor status`; a touch of a file (the same bytes at a new time) that the mirror puts back counts none; an edit that the mirror puts back counts one",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: pull_only_counts_no_revert_for_what_it_does_not_replace,
+        },
+        Scenario {
             id: "S30",
             name: "two-profiles-isolated",
             proves: "two profiles in one daemon sync their own roots with their own durable state and never cross",
@@ -796,6 +804,76 @@ fn push_only_counts_no_revert_for_what_it_does_not_send(ctx: &mut Ctx) -> Result
         status.mirror.reverts == 1,
         "the mirror put back one file, and status counts {} reverts",
         status.mirror.reverts
+    );
+    Ok(())
+}
+
+fn pull_only_counts_no_revert_for_what_it_does_not_replace(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    fs::create_dir_all(&home.cloud)?;
+    fs::create_dir_all(&home.local)?;
+    let same = ["a.txt", "b.txt", "notes/c.txt"];
+    for name in same {
+        let body = format!("the same {name} on both sides\n");
+        write_file(&home.local.join(name), &body)?;
+        write_file(&home.cloud.join(name), &body)?;
+    }
+    ctx.configure_scope(&home)?;
+    ctx.cli().config_set("syncMode", "pull-only")?;
+    ctx.start_daemon_confirming_one_way()?;
+    let db = ctx.db();
+    ctx.wait_until(CONVERGE_TIMEOUT, "a row for each file", || {
+        db.sync_index_count().unwrap_or(0) >= same.len() as i64
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let reverts = |ctx: &Ctx| -> Result<u64, Failure> {
+        Ok(ctx
+            .cli()
+            .status()
+            .ok_or_else(|| Failure::new("status did not answer"))?
+            .mirror
+            .reverts)
+    };
+    let counted = reverts(ctx)?;
+    ensure!(
+        counted == 0,
+        "the mirror replaced nothing, and status counts {counted} reverts"
+    );
+
+    // A touch: the same bytes at a time an hour ahead. The mirror puts
+    // the cloud file back, which gives it a time of now. The wait keeps
+    // a margin: a filesystem that keeps a coarser time than the touch
+    // rounds the hour down a little, and that is no file put back.
+    let touched = home.local.join("a.txt");
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&touched)?
+        .set_modified(ahead)?;
+    let put_back_before = ahead - Duration::from_secs(60);
+    ctx.wait_until(CONVERGE_TIMEOUT, "the touched file put back", || {
+        fs::metadata(&touched)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < put_back_before)
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let counted = reverts(ctx)?;
+    ensure!(
+        counted == 0,
+        "a touch replaced no other bytes, and status counts {counted} reverts"
+    );
+
+    // An edit: the mirror puts the cloud bytes back, one revert.
+    let edited = home.local.join("b.txt");
+    write_file(&edited, "an edit on this device\n")?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the edit reverted", || {
+        read_string(&edited).is_ok_and(|body| body.starts_with("the same"))
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let counted = reverts(ctx)?;
+    ensure!(
+        counted == 1,
+        "the mirror put back one edit, and status counts {counted} reverts"
     );
     Ok(())
 }

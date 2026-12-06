@@ -96,9 +96,6 @@ pub struct StagedExecutorReport {
     pub completed: usize,
     pub retried: usize,
     pub failed: usize,
-    /// Downloads discarded at apply time because their target would
-    /// alias a differently-cased local file (`(target, existing)`).
-    pub name_collisions: Vec<(PathBuf, PathBuf)>,
     /// Strict-mirror local removals performed this advance (pull-only
     /// restore path found no remote counterpart).
     pub mirror_deletes: usize,
@@ -2364,6 +2361,8 @@ impl StagedExecutor {
                         // The walk over the folder has both listings and
                         // settles it: one file under two spellings, or
                         // two cloud objects this filesystem cannot hold.
+                        // The walk names a collision that it finds; until
+                        // then there may be none.
                         if let Some(parent) = plan.local_path.parent() {
                             state_db.enqueue_intents_coalesced(
                                 &[(
@@ -2381,9 +2380,6 @@ impl StagedExecutor {
                                 ("existing", existing.display().to_string()),
                             ],
                         );
-                        report
-                            .name_collisions
-                            .push((plan.local_path.clone(), existing));
                         self.complete(state_db, &intent, report)?;
                         return Ok(None);
                     }
@@ -2394,6 +2390,7 @@ impl StagedExecutor {
                     // divergence on the displaced file itself: a hash
                     // the download worker read counts only while that
                     // file has the size and the time the worker saw.
+                    let mut reverts_this_device = false;
                     let apply_result = if env.sync_mode == vapor_shared::SyncMode::TwoWay {
                         apply_downloaded_payload_keep_both(
                             env,
@@ -2405,6 +2402,19 @@ impl StagedExecutor {
                             now,
                         )
                     } else {
+                        // What the mirror replaces is judged before the
+                        // payload goes over it.
+                        reverts_this_device = env.sync_mode == vapor_shared::SyncMode::PullOnly
+                            && mirror_replaces_other_bytes(
+                                state_db
+                                    .sync_index(&plan.local_path)
+                                    .ok()
+                                    .flatten()
+                                    .as_ref(),
+                                &plan.local_path,
+                                &outcome.content_hash,
+                                displaced.as_ref(),
+                            );
                         apply_downloaded_payload(env, &plan)
                             .map(|()| DownloadApply::Applied)
                             .map_err(|error| {
@@ -2440,6 +2450,9 @@ impl StagedExecutor {
                         Ok(applied) => {
                             if applied == DownloadApply::KeptBoth {
                                 report.conflict_paths.push(plan.local_path.clone());
+                            }
+                            if reverts_this_device {
+                                report.mirror_reverts += 1;
                             }
                             note_own_write_the_index_does_not_know(
                                 app,
@@ -6483,13 +6496,15 @@ fn touched_file_check(
 }
 
 /// What a download worker needs to compare the local file its payload
-/// displaces. Only a two-way apply keeps both; a mirror overwrites.
+/// displaces. A two-way apply keeps both when the bytes differ; a
+/// `pull-only` mirror overwrites and counts a revert. A `push-only`
+/// profile downloads nothing.
 fn displaced_file_check(
     env: &ExecutionEnv<'_>,
     state_db: &DurableStateDb,
     plan: &TransferPlan,
 ) -> Option<DisplacedFileCheck> {
-    (env.sync_mode == vapor_shared::SyncMode::TwoWay).then(|| DisplacedFileCheck {
+    (env.sync_mode != vapor_shared::SyncMode::PushOnly).then(|| DisplacedFileCheck {
         local_path: plan.local_path.clone(),
         index: state_db.sync_index(&plan.local_path).ok().flatten(),
         algorithm: env.hash_algorithm,
@@ -7453,6 +7468,41 @@ enum DownloadApply {
     /// Nothing was applied: the payload is the content last synced, as
     /// this index row has it, and a local file is at the path.
     RemoteUnchanged(crate::state_db::SyncIndexEntry),
+}
+
+/// Whether a `pull-only` download replaces other bytes of this device
+/// than the payload: a revert of the mirror. A missing file that the
+/// index knows was removed here. A file that the quick check clears
+/// holds the bytes of the last sync, so the cloud changed. Otherwise
+/// the content decides, and a touched file that holds the payload or
+/// the last sync reverts nothing. The tick thread reads no file: the
+/// content is the hash that the download worker read, for the file
+/// that still has the size and the time that the worker saw. A file
+/// with no such hash (another size, larger than one hash step, written
+/// after the read) counts: nobody compared its bytes.
+fn mirror_replaces_other_bytes(
+    index: Option<&crate::state_db::SyncIndexEntry>,
+    local_path: &Path,
+    incoming_hash: &str,
+    displaced_hash: Option<&LocalFileHash>,
+) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(local_path) else {
+        return index.is_some();
+    };
+    if !metadata.is_file() {
+        return true;
+    }
+    let (size_bytes, modified_at) = (metadata.len(), metadata.modified().ok());
+    if index.is_some_and(|index| index.matches_local(size_bytes, modified_at)) {
+        return false;
+    }
+    match displaced_hash.and_then(|hash| hash.of_file_with(size_bytes, modified_at)) {
+        Some(hash) => {
+            hash != incoming_hash
+                && index.is_none_or(|index| known_hash(&index.content_hash) != Some(hash))
+        }
+        None => true,
+    }
 }
 
 /// Moves a fully-downloaded staging payload into place atomically and
@@ -14236,6 +14286,121 @@ mod tests {
             assert_eq!(noted.uploads(), 5, "{case}");
             assert_eq!(std::fs::read(&object).expect("object"), b"a later edit");
         }
+    }
+
+    #[test]
+    fn a_pull_only_mirror_counts_a_revert_only_for_a_download_that_replaced_other_bytes() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let local = fixture.local_root.join("doc.txt");
+        let object = fixture.cloud_root.join("doc.txt");
+        let reverts = |fixture: &mut Fixture| {
+            run_intent(fixture, &local, PendingIntentKind::Download).mirror_reverts
+        };
+        let touch = |path: &Path| {
+            let later = std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("time")
+                + Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(later))
+                .expect("touch");
+        };
+
+        // A new cloud file: nothing of this device was there.
+        std::fs::write(&object, b"canonical").expect("object");
+        assert_eq!(reverts(&mut fixture), 0, "a new file");
+
+        // A cloud change, while the file here is the last sync.
+        std::fs::write(&object, b"a cloud change").expect("their edit");
+        assert_eq!(reverts(&mut fixture), 0, "a cloud change");
+
+        // This device removed the file: the mirror brings it back.
+        std::fs::remove_file(&local).expect("removal");
+        assert_eq!(reverts(&mut fixture), 1, "a removal");
+
+        // An edit of another size than the last sync and the payload.
+        std::fs::write(&local, b"an edit").expect("edit");
+        assert_eq!(reverts(&mut fixture), 1, "an edit of another size");
+
+        // A touch: the bytes of the payload with a new time.
+        touch(&local);
+        assert_eq!(reverts(&mut fixture), 0, "a touch");
+
+        // A touch of the file that holds the last sync, while the cloud
+        // changed to bytes of the same size.
+        touch(&local);
+        std::fs::write(&object, b"A CLOUD CHANGE").expect("their edit");
+        assert_eq!(reverts(&mut fixture), 0, "the last sync, touched");
+
+        // This device made the cloud's change too: the bytes of the
+        // payload, not of the last sync. Each write of the same size
+        // gets a time of its own, so the quick check cannot clear it.
+        std::fs::write(&object, b"B CLOUD CHANGE").expect("their edit");
+        std::fs::write(&local, b"B CLOUD CHANGE").expect("the same edit");
+        touch(&local);
+        assert_eq!(reverts(&mut fixture), 0, "the payload, written here");
+
+        // An edit of the same size: other bytes than both.
+        std::fs::write(&local, b"an edit, same!").expect("edit");
+        touch(&local);
+        assert_eq!(reverts(&mut fixture), 1, "an edit of the same size");
+
+        assert_eq!(std::fs::read(&local).expect("local"), b"B CLOUD CHANGE");
+    }
+
+    #[test]
+    fn a_file_written_after_the_worker_read_it_counts_as_replaced() {
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let local = fixture.local_root.join("doc.txt");
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"canonical").expect("object");
+        run_intent(&mut fixture, &local, PendingIntentKind::Download);
+        let index = fixture
+            .state_db
+            .sync_index(&local)
+            .expect("index")
+            .expect("a row");
+        // A touch, which the worker reads as the bytes of the payload.
+        let later = std::fs::metadata(&local)
+            .and_then(|metadata| metadata.modified())
+            .expect("time")
+            + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&local)
+            .and_then(|file| file.set_modified(later))
+            .expect("touch");
+        let check = DisplacedFileCheck {
+            local_path: local.clone(),
+            index: Some(index.clone()),
+            algorithm: fixture.app.provider().content_hash_algorithm(),
+        };
+        let read = check.run(9);
+        assert!(read.is_some(), "the worker reads a touched file");
+        assert!(!mirror_replaces_other_bytes(
+            Some(&index),
+            &local,
+            &index.content_hash,
+            read.as_ref()
+        ));
+        // A write after the read: nobody compared these bytes. Its time
+        // is neither the time of the row nor the time that the worker
+        // saw, as on a filesystem whose clock steps in milliseconds.
+        std::fs::write(&local, b"Canonical").expect("a write");
+        std::fs::File::options()
+            .write(true)
+            .open(&local)
+            .and_then(|file| file.set_modified(later + Duration::from_secs(60)))
+            .expect("a time of its own");
+        assert!(mirror_replaces_other_bytes(
+            Some(&index),
+            &local,
+            &index.content_hash,
+            read.as_ref()
+        ));
     }
 
     #[test]
