@@ -27,13 +27,6 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
-- [ ] E-9 Follow a local sync root whose own spelling changes while
-      the daemon runs (`vapor` renamed to `Vapor` on a volume that
-      folds case). Names below the root compare right. On macOS the
-      watcher delivers no event for a file under the root after the
-      rename, under either spelling, so a change waits for the next
-      scan of everything. The cloud root of the `filesystem` provider
-      is followed.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -337,16 +330,6 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-62 Two Google Drive profiles on one local folder with nested
-      cloud folders run for a moment before the later one is held.
-      The pair is known only when each provider found the ids of the
-      folders on the way to its root, so a profile is composed, can
-      transfer in the ticks before that, and is then held. Each change
-      of `vapor.json` composes a held profile again, with the same
-      moment. To close it: keep the ids that a profile found in its
-      state database, and judge the pair from them before the profile
-      is composed. Open point 9 of the spec
-      `docs/specs/2026-11-26-core-runtime-round-three.md`.
 - [ ] E-75 On Linux the look for a disk inside a folder that a
       `pull-only` mirror removes still walks the folders under it on
       the tick thread. A btrfs subvolume that is not mounted on its
@@ -384,13 +367,6 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
-- [ ] E-71 A local root that is a link, and that gets another target
-      while the daemon runs, keeps syncing the folder of the start.
-      The runtime resolves the link one time, when the profile is
-      composed, and checks that folder from then on. The new target is
-      taken at the next start or the next change of the profile, where
-      it asks as a folder that the profile did not adopt. Read from
-      the code; no run showed it.
 - [ ] E-117 An answer about a root whose try fails can turn into a
       second question about the folder that the answer made. Nothing
       is deleted; the user answers twice. Two cases, each shown on

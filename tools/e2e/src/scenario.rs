@@ -244,9 +244,27 @@ impl Ctx {
     /// `vapor auth login --token -` reads. The document goes to the
     /// command on its standard input and nowhere else.
     pub fn drive_sign_in(&self, home: &Home, document: &str) -> Result<(), Failure> {
+        self.drive_sign_in_as(home, None, document)
+    }
+
+    /// Signs `profile` of `home` in, or its only profile with `None`.
+    /// Each profile of a home signs in one time.
+    pub fn drive_sign_in_as(
+        &self,
+        home: &Home,
+        profile: Option<&str>,
+        document: &str,
+    ) -> Result<(), Failure> {
         crate::secret_agent::ensure_in_use(&self.cli_for(home))?;
+        let stored_before = self
+            .secret_stores
+            .get(&home.label)
+            .map_or(0, |store| store.names().len());
         let mut command = std::process::Command::new(&self.paths.cli_bin);
         command.args(["auth", "login", "--token", "-"]);
+        if let Some(profile) = profile {
+            command.args(["--profile", profile]);
+        }
         home.apply_env(&mut command);
         let finished = crate::process::run_bounded(
             command,
@@ -270,10 +288,17 @@ impl Ctx {
         );
         // The sign-in is in the store of this sandbox and in no other
         // place: the product named the store that the harness gave it.
+        // The only profile of a home can sign in again, in place of
+        // its sign-in before.
+        let stored = if profile.is_some() {
+            stored_before + 1
+        } else {
+            1
+        };
         ensure!(
             self.secret_stores
                 .get(&home.label)
-                .is_some_and(|store| store.names().len() == 1),
+                .is_some_and(|store| store.names().len() == stored),
             "vapor auth login did not put the sign-in into the store of the sandbox"
         );
         Ok(())

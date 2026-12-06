@@ -131,6 +131,11 @@ pub mod state {
     /// between the two still takes the folder as its own at the next
     /// start. It goes when the folder is adopted.
     pub const CLOUD_ROOT_PENDING_KEY: &str = "root_identity.cloud_pending";
+    /// The ids of the folders on the way to the adopted cloud root, the
+    /// root last, with the place that they were found for. A daemon
+    /// judges from them whether two profiles on one local folder have
+    /// cloud folders that hold each other, before a provider answers.
+    pub const CLOUD_ROOT_ANCESTRY_KEY: &str = "root_identity.cloud_ancestry";
     /// The one-way mode and the pair of roots the user acknowledged.
     pub const ONE_WAY_ACKNOWLEDGED_KEY: &str = "one_way.acknowledged";
     /// Set by an answer about a sync root (`reattach`, `recreate`) and

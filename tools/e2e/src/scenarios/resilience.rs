@@ -207,6 +207,26 @@ pub fn scenarios() -> Vec<Scenario> {
             run: missing_cloud_root_under_another_spelling_waits,
         },
         Scenario {
+            id: "S157",
+            name: "local-root-link-gets-another-target",
+            proves: "a local root that is a link, and that gets another target while Vapor runs, is a folder that the profile did not adopt: a root-replaced question opens, nothing of the new folder syncs and nothing is deleted, and reattach merges the two folders",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_root_link_gets_another_target,
+        },
+        Scenario {
+            id: "S158",
+            name: "local-root-respelled",
+            proves: "a local root that gets other capitals while Vapor runs, on a volume that folds case, stays the adopted folder and is watched under its new spelling: after the one scan that the new spelling starts, a file written in it reaches the cloud through the watch, with no question, and nothing is copied twice",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: local_root_respelled,
+        },
+        Scenario {
             id: "S131",
             name: "one-way-reattach-asks-again",
             proves: "in pull-only, reattach of an empty folder at the path of the cloud root holds the profile behind the one-way question, also after a restart, and removes nothing on this device; the mirror runs over the new folder only after the user confirms pull-only again",
@@ -1749,6 +1769,126 @@ fn missing_cloud_root_under_another_spelling_waits(ctx: &mut Ctx) -> Result<(), 
 #[cfg(not(unix))]
 fn missing_cloud_root_under_another_spelling_waits(_ctx: &mut Ctx) -> Result<(), Failure> {
     Err(Failure::new("a link to a folder needs a Unix host"))
+}
+
+#[cfg(unix)]
+fn local_root_link_gets_another_target(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The question waits for a check of the root, and a few seconds
+    // more show that nothing moves while it is open.
+    const NOTHING_MOVES: Duration = Duration::from_secs(5);
+
+    let home = ctx.primary.clone();
+    let first = ctx.sandbox.root.join("first-local");
+    let second = ctx.sandbox.root.join("second-local");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    write_file(&second.join("other.txt"), "in the other folder\n")?;
+    if let Some(parent) = home.local.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    std::os::unix::fs::symlink(&first, &home.local)?;
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The link leads to another folder now.
+    fs::remove_file(&home.local)?;
+    std::os::unix::fs::symlink(&second, &home.local)?;
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-replaced", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "local",
+        "wrong side: {decision}"
+    );
+    cli.wait_run_state(constants::run_state::ERROR, Duration::from_secs(30))?;
+    wait::hold_for(
+        NOTHING_MOVES,
+        "nothing syncs while the question is open",
+        || {
+            !home.cloud.join("other.txt").exists()
+                && home.cloud.join("kept.txt").is_file()
+                && first.join("kept.txt").is_file()
+                && !second.join("kept.txt").exists()
+        },
+    )?;
+
+    // The user takes the folder: the two folders merge, with no
+    // deletion on either side.
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "reattach"])?;
+    cli.wait_run_state(constants::run_state::RUNNING, Duration::from_secs(60))?;
+    ctx.wait_exists(&home.cloud.join("other.txt"), Duration::from_secs(60))?;
+    ctx.wait_exists(&second.join("kept.txt"), Duration::from_secs(60))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        first.join("kept.txt").is_file(),
+        "the folder that the link left is untouched"
+    );
+    ctx.allow_warning("Sync root replaced");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn local_root_link_gets_another_target(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("a link to a folder needs a Unix host"))
+}
+
+fn local_root_respelled(ctx: &mut Ctx) -> Result<(), Failure> {
+    const RECONCILE_QUEUED: &str = "Queued startup whole-scope reconcile";
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder gets other capitals. The path of the configuration
+    // still names it on this volume.
+    let name = home
+        .local
+        .file_name()
+        .ok_or_else(|| Failure::new("the local folder has no name"))?
+        .to_string_lossy()
+        .to_uppercase();
+    let respelled = home.local.with_file_name(&name);
+    // The rename reports the root itself, and the reconcile that it
+    // starts finds what is in the folder at that moment. The file that
+    // shows the watcher comes after it.
+    let log = home.daemon_log();
+    let reconciles = || {
+        fs::read_to_string(&log)
+            .map(|text| text.matches(RECONCILE_QUEUED).count())
+            .unwrap_or_default()
+    };
+    let before = reconciles();
+    fs::rename(&home.local, &respelled)?;
+    ctx.wait_until(
+        Duration::from_secs(60),
+        "a reconcile after the new spelling",
+        || reconciles() > before,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    write_file(&respelled.join("after.txt"), "after the new spelling\n")?;
+    ctx.wait_exists(&home.cloud.join("after.txt"), Duration::from_secs(60))?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(open.is_empty(), "a question opened: {open:?}");
+    let names: Vec<String> = fs::read_dir(&home.cloud)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    ensure!(
+        names.len() == 2,
+        "the cloud holds a copy or a conflict: {names:?}"
+    );
+    Ok(())
 }
 
 fn replaced_cloud_root_set_back(ctx: &mut Ctx) -> Result<(), Failure> {

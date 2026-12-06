@@ -78,8 +78,8 @@ Status: open. The review (`docs/specs/2026-11-14-full-review.md`)
 fixed what it found, and left a short list that is not built and a
 list of choices that wait for the owner.
 
-- Engine: `core.md` E-7, E-9. The owner put E-7 off: no shipping
-  setup reaches it.
+- Engine: `core.md` E-7. The owner put E-7 off: no shipping setup
+  reaches it.
 - Providers: `core.md` P-3, P-5. The owner decided P-5 for now
   (2026-11-29): the Google client stays in Testing. The verification
   path is decided again before other people use Vapor.
@@ -105,16 +105,13 @@ decides the order; this is the order by what a user loses.
   walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
   Windows host).
 - Left by the profile change with no restart (2026-11-29): `core.md`
-  P-23 (the trash of a cloud folder on a disk holds its room), E-62
-  (a profile is composed one time before two nested cloud folders are
-  known).
+  P-23 (the trash of a cloud folder on a disk holds its room).
 - Left by the review of that pull request (2026-11-29): `core.md`
   P-24 (the purge
   of the trash of a cloud folder runs only with the changes poll),
   C6-14 (`vapor run` on Windows).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
-  E-71 (a local root that is a link and gets another target), P-25
-  (two devices that make one new Google Drive folder at the same
+  P-25 (two devices that make one new Google Drive folder at the same
   moment).
 - Left by the review of the reads of the local root on a worker
   (2026-12-05): `core.md` E-117 (an answer whose try fails can turn
