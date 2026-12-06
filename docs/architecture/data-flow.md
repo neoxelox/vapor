@@ -327,17 +327,20 @@ configuration names in the one on the volume of the local folder.
 Whole days go, by the UTC day of each discard, oldest first, and only
 the fewest that make the download fit with its reserve. When all of
 them together do not make it fit, nothing goes and the download waits.
-An entry with no item counts only when its folder has not changed for
-an hour, so a discard that runs keeps its entry, and a link in the
-trash is not followed. One download at a time takes from the trash, on
-its worker, so two never remove days for one shortfall. One INFO line
+An entry that a discard of the daemon still fills does not count, nor
+does an entry with no item whose folder changed in the last hour, so a
+discard that runs keeps its entry; a link in the trash is not
+followed. The purge passes over an entry that a discard fills too.
+One download at a time takes from the trash, on its worker, so two
+never remove days for one shortfall. One INFO line
 and one `trash-room` timeline entry say how many days and bytes went.
 The read of the room while a download waits counts what the trash can
 give, and that count holds for 5 minutes
-(`TRASH_ROOM_RECOUNT_SECONDS`); a take forgets it. When a take could
-remove nothing, or the volume gets back less than half of the bytes
-that it removed, as when a local snapshot of APFS keeps the blocks of
-the removed files, the trash of that volume gives no room for 24 hours
+(`TRASH_ROOM_RECOUNT_SECONDS`); a take forgets it. When the download
+still does not fit after a take that could remove nothing, or after
+which the volume got back less than half of the room that the take was
+for, as when a local snapshot of APFS keeps the blocks of the removed
+files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
 pause. The trash of the OS (`trash.useSystem`) is never touched. The trash of

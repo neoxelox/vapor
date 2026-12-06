@@ -5122,7 +5122,8 @@ impl DaemonRuntime {
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         let released = self.state_db.end_wait_for_cloud_room(now)?;
-        if self.cloud_full.take().is_none() && released == 0 {
+        let owed = self.staged_executor.try_owed_transfer_for_room_now();
+        if self.cloud_full.take().is_none() && released == 0 && !owed {
             return Ok(());
         }
         logging::info(
@@ -20565,6 +20566,8 @@ mod tests {
             BidirectionalFixture::new_owing_a_copy_with_cloud_full_switch();
         let timeline = crate::timeline::TimelineBuffer::new(64);
         fixture.runtime.attach_timeline(timeline.clone());
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
         cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
         fixture.converge(4);
         // The copy has no queue row, and the state still says that the
@@ -20602,6 +20605,19 @@ mod tests {
         assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_some()));
         owed.store(0, std::sync::atomic::Ordering::SeqCst);
         assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_none()));
+
+        // Sync now tries the copy at once, long before the 15 minutes
+        // of the next automatic try are over.
+        owed.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_some()));
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        control.request_reconcile();
+        // The copy runs on a worker. Steps of 100 ms keep the clock far
+        // below the 15 minutes, with time enough for a slow runner.
+        assert!(fixture.tick_until(100, |fixture| {
+            owed.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && fixture.runtime.cloud_full.is_none()
+        }));
     }
 
     #[test]

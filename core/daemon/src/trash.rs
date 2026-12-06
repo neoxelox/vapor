@@ -443,7 +443,7 @@ impl LocalTrash {
                 ),
             }
         }
-        let (id, entry_dir, destination) =
+        let (id, entry_dir, destination, _filling) =
             self.new_entry(path, recorded, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
         let renamed = still_the_root().and_then(|()| self.rename_into_entry(path, &destination));
@@ -494,7 +494,8 @@ impl LocalTrash {
     }
 
     /// A new entry for the item at `path`, with its metadata in it.
-    /// Returns its id, its directory, and where the item goes. The
+    /// Returns its id, its directory, where the item goes, and the mark
+    /// that the entry is filled until the discard returns. The
     /// metadata goes in first: an entry cut off after this step is
     /// listed by nothing and purged like any other, and the reverse
     /// order would leave an item that nothing names.
@@ -506,12 +507,12 @@ impl LocalTrash {
         size_bytes: u64,
         reason: &str,
         now: SystemTime,
-    ) -> io::Result<(String, PathBuf, PathBuf)> {
+    ) -> io::Result<(String, PathBuf, PathBuf, Filling)> {
         let file_name = recorded
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "item".to_string());
-        let (id, entry_dir) = self.new_entry_dir(&self.location_for(path), now)?;
+        let (id, entry_dir, filling) = self.new_entry_dir(&self.location_for(path), now)?;
         let entry = TrashEntry {
             id: id.clone(),
             profile_id: self.profile_id.clone(),
@@ -535,7 +536,7 @@ impl LocalTrash {
             return Err(error);
         }
         let destination = payload_path(&entry_dir, &file_name);
-        Ok((id, entry_dir, destination))
+        Ok((id, entry_dir, destination, filling))
     }
 
     /// Moves an item that went to the trash of the user with a disk in
@@ -544,10 +545,10 @@ impl LocalTrash {
     fn take_from_the_user_trash(
         &self,
         path: &Path,
-        entry: io::Result<(String, PathBuf, PathBuf)>,
+        entry: io::Result<(String, PathBuf, PathBuf, Filling)>,
         landed: PathBuf,
     ) -> Disposition {
-        let taken = entry.and_then(|(id, entry_dir, destination)| {
+        let taken = entry.and_then(|(id, entry_dir, destination, _filling)| {
             fs::rename(&landed, &destination)
                 .map(|()| id)
                 .inspect_err(|_| {
@@ -762,7 +763,11 @@ impl LocalTrash {
     /// millisecond's reach) can draw the same one: the directory is
     /// made with a call that fails when it exists, and the next id is
     /// tried.
-    fn new_entry_dir(&self, location: &Path, now: SystemTime) -> io::Result<(String, PathBuf)> {
+    fn new_entry_dir(
+        &self,
+        location: &Path,
+        now: SystemTime,
+    ) -> io::Result<(String, PathBuf, Filling)> {
         // Made when it is missing. A location that is there keeps the
         // mode it has: one that its owner made read-only refuses the
         // entry, and the discard fails with the item still in place.
@@ -776,10 +781,11 @@ impl LocalTrash {
                 self.sequence.fetch_add(1, Ordering::Relaxed) % 10_000
             );
             let entry_dir = location.join(&id);
+            let filling = Filling::of(&entry_dir);
             match fs::create_dir(&entry_dir) {
                 Ok(()) => {
                     vapor_shared::runtime_paths::ensure_private_directory(&entry_dir)?;
-                    return Ok((id, entry_dir));
+                    return Ok((id, entry_dir, filling));
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -1048,7 +1054,7 @@ fn days_in(folders: &[PathBuf], volume: &fs_ops::VolumeId, now: SystemTime) -> V
         .filter_map(|folder| fs::read_dir(folder).ok())
         .flat_map(|entries| entries.flatten());
     for entry_dir in entries.map(|entry| entry.path()) {
-        if !entry_dir.file_name().is_some_and(is_an_entry_id) {
+        if !entry_dir.file_name().is_some_and(is_an_entry_id) || is_filling(&entry_dir) {
             continue;
         }
         let Ok(metadata) = fs::symlink_metadata(&entry_dir) else {
@@ -1222,7 +1228,9 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
     let without_payload = Duration::from_secs(constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS);
     let mut purged = 0;
     for entry_dir in entries.flatten().map(|entry| entry.path()) {
-        if !entry_dir.file_name().is_some_and(is_an_entry_id) {
+        // With `retentionDays` at 0, an entry that a discard fills is
+        // past the retention at once.
+        if !entry_dir.file_name().is_some_and(is_an_entry_id) || is_filling(&entry_dir) {
             continue;
         }
         let Ok(metadata) = fs::symlink_metadata(&entry_dir) else {
@@ -1243,6 +1251,51 @@ fn purge_location(location: &Path, retention: Duration, now: SystemTime) -> usiz
         }
     }
     purged
+}
+
+/// The entry folders that a discard of this process fills now, each
+/// with a count. A copy into the trash writes the metadata and then the
+/// item, which can take minutes, so the metadata and a part of the item
+/// are there while the item is not whole. The room of the device reads
+/// the trash folder of the runtime directory under the same path as the
+/// trash of each profile.
+static FILLING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The mark of an entry that a discard fills, from before its folder
+/// exists until the discard returns. A take for room and a purge pass
+/// such an entry over.
+struct Filling(PathBuf);
+
+impl Filling {
+    fn of(entry_dir: &Path) -> Self {
+        *filling_entries()
+            .entry(entry_dir.to_path_buf())
+            .or_default() += 1;
+        Self(entry_dir.to_path_buf())
+    }
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        let mut filling = filling_entries();
+        if let Some(count) = filling.get_mut(&self.0) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                filling.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn filling_entries() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<PathBuf, usize>> {
+    FILLING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_filling(entry_dir: &Path) -> bool {
+    filling_entries().contains_key(entry_dir)
 }
 
 /// Whether `name` is the name that [`LocalTrash::new_entry_dir`] gives
@@ -1822,6 +1875,87 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_take_passes_over_an_entry_that_a_discard_fills() {
+        let temp = TempDir::new().expect("temp");
+        let home = temp.path().join("trash");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let now = SystemTime::now();
+        let volume = fs_ops::volume_of(&root).expect("volume");
+        let counted = |home: &Path| -> usize {
+            days_in(&profile_folders_in(home, &[], &[]), &volume, now)
+                .iter()
+                .map(|day| day.entries.len())
+                .sum()
+        };
+
+        // Each entry is marked from before its folder exists until the
+        // discard returns.
+        let marked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut watched = LocalTrash::new(
+            "p",
+            home.join("p"),
+            TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let (seen, folder) = (marked.clone(), home.join("p"));
+        watched.before_move = Some(Arc::new(move || {
+            let entries: Vec<bool> = fs::read_dir(&folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| is_filling(&entry.path()))
+                .collect();
+            seen.lock().expect("not poisoned").extend(entries);
+        }));
+        fs::write(root.join("a.txt"), b"a").expect("seed");
+        let Disposition::Managed(id) = watched
+            .discard(&root.join("a.txt"), "cloud-delete", now, &|| true)
+            .expect("discard")
+        else {
+            panic!("the managed trash holds it");
+        };
+        assert_eq!(*marked.lock().expect("not poisoned"), vec![true]);
+        assert!(!is_filling(&home.join("p").join(&id)));
+
+        // An entry whose item is still copied in: its metadata and a
+        // part of the item are there.
+        let copying = home.join("p").join("1000000000000-0001");
+        let mark = Filling::of(&copying);
+        fs::create_dir_all(&copying).expect("entry");
+        let entry = TrashEntry {
+            id: "1000000000000-0001".to_string(),
+            profile_id: "p".to_string(),
+            original_path: root.join("big.bin"),
+            file_name: "big.bin".to_string(),
+            kind: "file".to_string(),
+            reason: "cloud-delete".to_string(),
+            discarded_at_ms: 1_000_000_000_000,
+            size_bytes: 1_000_000,
+        };
+        fs::write(
+            copying.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME),
+            serde_json::to_vec(&entry).expect("meta"),
+        )
+        .expect("meta");
+        fs::write(copying.join("big.bin"), vec![0u8; 10]).expect("a part of the item");
+        assert_eq!(
+            counted(&home),
+            1,
+            "a take counts an entry that a discard fills"
+        );
+        // A purge with no retention keeps it too.
+        let later = now + Duration::from_secs(1);
+        assert_eq!(purge_location(&home.join("p"), Duration::ZERO, later), 1);
+        assert!(
+            copying.join("big.bin").is_file(),
+            "the purge removed an entry that a discard fills"
+        );
+        drop(mark);
+        assert_eq!(counted(&home), 1);
     }
 
     #[test]

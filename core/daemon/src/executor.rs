@@ -419,8 +419,8 @@ pub struct StagedExecutor {
     /// runtime holds its tick ([`Self::hold_until_saved`]). `None`
     /// while nothing is held: the rename runs at once.
     held_conflict_renames: Option<Vec<ConflictRename>>,
-    /// The last owed transfer found the cloud full, and the provider
-    /// still owes one that has not ended.
+    /// An owed transfer found the cloud full, and none ended since: the
+    /// provider still owes it. A failure of another kind keeps it.
     owed_transfer_waits_for_cloud_room: bool,
 }
 
@@ -1245,6 +1245,16 @@ impl StagedExecutor {
         self.owed_transfer_waits_for_cloud_room
     }
 
+    /// Ends the wait of an owed transfer that waits for room in the
+    /// cloud, so the next tick tries it: the user asked for a sync.
+    /// Returns whether one waited.
+    pub fn try_owed_transfer_for_room_now(&mut self) -> bool {
+        if self.owed_transfer_waits_for_cloud_room {
+            self.owed_transfer_waits_until = None;
+        }
+        self.owed_transfer_waits_for_cloud_room
+    }
+
     /// Counts a failed owed transfer and returns how long the next one
     /// waits: a full cloud as long as an upload waits for room, any
     /// other failure by the retry policy.
@@ -1254,8 +1264,9 @@ impl StagedExecutor {
         now: SystemTime,
     ) -> Duration {
         self.owed_transfer_failures = self.owed_transfer_failures.saturating_add(1);
-        self.owed_transfer_waits_for_cloud_room =
-            matches!(kind, vapor_shared::ProviderErrorKind::StorageFull);
+        if matches!(kind, vapor_shared::ProviderErrorKind::StorageFull) {
+            self.owed_transfer_waits_for_cloud_room = true;
+        }
         let wait = match kind {
             vapor_shared::ProviderErrorKind::StorageFull => {
                 Duration::from_secs(constants::engine::CLOUD_FULL_RETRY_SECONDS)
@@ -17059,6 +17070,22 @@ mod tests {
             1,
             "the disk of the path"
         );
+    }
+
+    #[test]
+    fn only_a_full_cloud_makes_the_owed_transfer_wait_for_room() {
+        let mut executor = StagedExecutor::new();
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::Transient, now);
+        assert!(!executor.owed_transfer_waits_for_cloud_room());
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::StorageFull, now);
+        assert!(executor.owed_transfer_waits_for_cloud_room());
+        // A failure of another kind says nothing of the room.
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::Transient, now);
+        assert!(executor.owed_transfer_waits_for_cloud_room());
+        assert!(executor.owed_transfer_waits_until.is_some());
+        assert!(executor.try_owed_transfer_for_room_now());
+        assert!(executor.owed_transfer_waits_until.is_none());
     }
 
     #[test]

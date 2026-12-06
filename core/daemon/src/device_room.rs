@@ -216,17 +216,22 @@ impl DeviceRoom {
         let bytes = crate::trash::remove_days(giving);
         let after = self.space.reading(&folder);
         self.forget_the_count_of(&volume);
-        // Another download, or another program, can take the room that
-        // came before the claim below: that is no reason to pause. A
-        // volume that did not get the room back is, and so is a take
-        // whose every removal failed.
-        let room_came = bytes > 0
-            && match (before, after) {
-                (Ok(before), Ok(after)) => {
-                    after.available_bytes.saturating_sub(before.available_bytes) >= bytes / 2
-                }
-                _ => true,
-            };
+        let claimed = self.claim(payload, size);
+        // A take that made the download fit needs no pause, also when a
+        // sparse file or a clone gave back less than its size. Another
+        // download, or another program, can take the room that came
+        // before the claim: that is no reason to pause either. A volume
+        // that did not get the room back is, and so is a take whose
+        // every removal failed.
+        let room_came = claimed.is_ok()
+            || bytes > 0
+                && match (before, after) {
+                    (Ok(before), Ok(after)) => {
+                        after.available_bytes.saturating_sub(before.available_bytes)
+                            >= (bytes.min(short.need()) / 2).max(1)
+                    }
+                    _ => true,
+                };
         if !room_came {
             self.no_room_from_trash
                 .lock()
@@ -242,7 +247,7 @@ impl DeviceRoom {
                 bytes,
                 room_came,
             });
-        self.claim(payload, size)
+        claimed
     }
 
     /// The days of the trash on `volume`, read now, and their count
@@ -766,6 +771,51 @@ mod tests {
         assert!(room.holds(&local, 20_000).expect("a reading"));
     }
 
+    #[test]
+    fn a_take_for_one_byte_that_brings_no_room_starts_the_pause() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        // A reading that does not change: 10 000 bytes free, 5 000 of
+        // them the reserve.
+        let space = Arc::new(InMemoryVolumeSpace::new(VolumeSpaceReading {
+            available_bytes: 10_000,
+            capacity_bytes: 100_000,
+        }));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let file = local.join("a.bin");
+        std::fs::write(&file, vec![1u8; 30_000]).expect("seed");
+        trash
+            .discard(
+                &file,
+                "cloud-delete",
+                std::time::UNIX_EPOCH + Duration::from_secs(3 * 24 * 60 * 60),
+                &|| true,
+            )
+            .expect("discard");
+
+        // 5 001 bytes need one byte more than the volume gives. Half of
+        // one byte is no byte, and no byte came back.
+        room.claim_with_the_trash("p", &local.join(".vapor-tmp-dl-p-op1"), Some(5_001))
+            .expect_err("the room did not come");
+        assert_eq!(
+            room.take_gifts_of("p"),
+            vec![TrashGift {
+                profile_id: "p".to_string(),
+                days: 1,
+                bytes: 30_000,
+                room_came: false,
+            }]
+        );
+    }
+
     /// A volume as [`TreeVolume`] reads it, where another writer takes
     /// up to `steal` bytes of the room that the files under the tree
     /// give back: a download that started on another worker.
@@ -846,6 +896,63 @@ mod tests {
         );
         assert_eq!(trash.list().len(), 1);
         assert!(room.take_gifts_of("p").iter().all(|gift| gift.room_came));
+    }
+
+    #[test]
+    fn a_take_that_makes_the_download_fit_starts_no_pause() {
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let file = local.join("a.bin");
+        std::fs::write(&file, vec![1u8; 60_000]).expect("seed");
+        trash
+            .discard(
+                &file,
+                "cloud-delete",
+                std::time::UNIX_EPOCH + Duration::from_secs(3 * DAY),
+                &|| true,
+            )
+            .expect("discard");
+        // About 39 000 bytes are free of 100 000, and 5 000 stay free.
+        // The day gives back 20 000 of its 60 000 bytes, as a sparse
+        // file or a clone does.
+        let tree = TreeVolume {
+            tree: temp.path().to_path_buf(),
+            capacity: 100_000,
+        };
+        let start = tree.reading(temp.path()).expect("a reading");
+        let room = DeviceRoom::with_trash(
+            Arc::new(TakenVolume {
+                tree,
+                used_at_start: start.capacity_bytes - start.available_bytes,
+                steal: 40_000,
+            }),
+            Some(home.clone()),
+        );
+        let payload = local.join(".vapor-tmp-dl-p-op1");
+
+        assert!(
+            room.claim_with_the_trash("p", &payload, Some(40_000))
+                .expect("fits with the day gone")
+                .is_some()
+        );
+        assert_eq!(
+            room.take_gifts_of("p"),
+            vec![TrashGift {
+                profile_id: "p".to_string(),
+                days: 1,
+                bytes: 60_000,
+                room_came: true,
+            }]
+        );
     }
 
     #[cfg(unix)]

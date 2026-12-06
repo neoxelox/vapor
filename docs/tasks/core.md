@@ -442,7 +442,12 @@ a task costs a user.
       take act only in the folders of the profile ids that the
       `vapor.json` of this install holds, so a profile that left
       `vapor.json` keeps its trash on another volume past the
-      retention. Found by the review of the pull request, 2026-12-06.
+      retention. The trash folder of the runtime directory is read
+      whole, so where the runtime directory is `<volume>/.vapor` (on
+      Linux, a home folder that is a mount of its own), the purge and
+      the take of this install reach the folders of another install
+      with a local folder on that volume. Found by the review of the
+      pull request, 2026-12-06.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

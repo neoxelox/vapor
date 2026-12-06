@@ -236,9 +236,11 @@ D22 is built as the coordinator approved it on 2026-12-05.
   trash off, the entries that it kept before still give room. One
   download at a time takes from the trash. An INFO line and a
   `trash-room` timeline entry name the days and the bytes. When the
-  volume gets back less than half of the bytes that a take removed, as
-  under a local snapshot that keeps the blocks, the trash of that
-  volume gives no room for 24 hours. On a volume, the take and the
+  download still does not fit and the volume got back less than half
+  of the room that the take was for, as under a local snapshot that
+  keeps the blocks, the trash of that volume gives no room for 24
+  hours. A take and a purge pass over an entry that a discard still
+  fills. On a volume, the take and the
   purge act only in the folders of the profile ids that `vapor.json`
   names, because the trash folder of a volume has no scope for each
   install yet. A count of the trash holds for 5 minutes while
