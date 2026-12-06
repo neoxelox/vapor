@@ -1410,7 +1410,11 @@ mod tests {
         fn ensure_cloud_root(&self, _dir: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _dir: &str) -> Result<Option<String>, ProviderError> {
+        fn take_cloud_root(
+            &self,
+            _dir: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
             Ok(None)
         }
         fn enumerate(&self, _dir: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {

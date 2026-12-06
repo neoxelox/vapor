@@ -3174,10 +3174,16 @@ impl GoogleDriveProvider {
     }
 
     /// Walks to the folder at `cloud_root` and has the provider work in
-    /// it. With `make`, a folder that is missing on the way is made;
-    /// without, the walk ends with `NotFound` there. Returns the id of
-    /// the folder, which is its identity.
-    fn take_root(&self, cloud_root: &str, make: bool) -> Result<String, ProviderError> {
+    /// it, when its id is `identity` or no identity is asked for. With
+    /// `make`, a folder that is missing on the way is made; without,
+    /// the walk ends with `NotFound` there. Returns the id of the
+    /// folder, which is its identity.
+    fn take_root(
+        &self,
+        cloud_root: &str,
+        make: bool,
+        identity: Option<&str>,
+    ) -> Result<String, ProviderError> {
         let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
@@ -3201,6 +3207,11 @@ impl GoogleDriveProvider {
             parent_id = folder.id;
         }
         self.remember_root_chain(walk, chain);
+        // Another folder at the path: the provider keeps the root and
+        // the objects that it knows, and the engine asks about it.
+        if identity.is_some_and(|identity| identity != parent_id) {
+            return Ok(parent_id);
+        }
         let was = {
             let mut root_id = self
                 .root_id
@@ -4014,11 +4025,15 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
-        self.take_root(cloud_root, true).map(|_| ())
+        self.take_root(cloud_root, true, None).map(|_| ())
     }
 
-    fn take_cloud_root(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
-        self.take_root(cloud_root, false).map(Some)
+    fn take_cloud_root(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
+        self.take_root(cloud_root, false, identity).map(Some)
     }
 
     fn move_object(

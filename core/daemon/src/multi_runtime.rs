@@ -3784,6 +3784,7 @@ mod tests {
         fn take_cloud_root(
             &self,
             _cloud_root: &str,
+            _identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             Ok(None)
         }
@@ -3860,8 +3861,9 @@ mod tests {
         fn take_cloud_root(
             &self,
             dir: &str,
+            identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.take_cloud_root(dir)
+            self.inner.take_cloud_root(dir, identity)
         }
         fn root_identity(
             &self,
@@ -4055,6 +4057,7 @@ mod tests {
         fn take_cloud_root(
             &self,
             _cloud_root: &str,
+            _identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             Ok(None)
         }

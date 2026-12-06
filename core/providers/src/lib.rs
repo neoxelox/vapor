@@ -541,16 +541,25 @@ pub trait Provider: Send + Sync {
     /// with an actionable configuration error.
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError>;
 
-    /// Has the provider work in the folder that is at `cloud_root`, and
-    /// never makes one: `NotFound` when no folder is there. The call
-    /// for a root that the profile adopted, which the user may have
-    /// removed since it was last read: a folder made at that moment
-    /// would stand, empty, where the user removed the root. Returns the
-    /// identity of the folder that the provider now works in, as
-    /// [`root_identity`](Self::root_identity) gives it: a second read
-    /// of the path could find another folder than the one taken.
-    /// Required, as [`ensure_cloud_root`](Self::ensure_cloud_root) is.
-    fn take_cloud_root(&self, cloud_root: &str) -> Result<Option<String>, ProviderError>;
+    /// Has the provider work in the folder that is at `cloud_root` when
+    /// that folder carries `identity`, and never makes one: `NotFound`
+    /// when no folder is there. The call for a root that the profile
+    /// adopted, which the user may have removed since it was last read:
+    /// a folder made at that moment would stand, empty, where the user
+    /// removed the root. Returns the identity of the folder at the
+    /// path, as [`root_identity`](Self::root_identity) gives it, from
+    /// the same read: a second read could find another folder. A folder
+    /// with another identity is not taken, and the provider keeps the
+    /// root that it works in: a call in flight, or one that starts
+    /// before the profile holds, writes nothing in that folder. With
+    /// `identity` `None` (a root known by its place alone) the folder
+    /// at the path is taken. Required, as
+    /// [`ensure_cloud_root`](Self::ensure_cloud_root) is.
+    fn take_cloud_root(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError>;
 
     /// Whether the cloud root paths `left` and `right` name one
     /// folder, also when no folder is there. A path that the user
@@ -1072,7 +1081,11 @@ impl Provider for SuspendedProvider {
         Self::refuse()
     }
 
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
         Self::refuse()
     }
 
@@ -1169,7 +1182,11 @@ impl Provider for FilesystemStubProvider {
         Ok(())
     }
 
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
 

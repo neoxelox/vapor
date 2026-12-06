@@ -260,7 +260,7 @@ impl CloudSide {
     pub fn takes_without_making(&self, cloud_root: &str) -> Result<bool, Failure> {
         self.patiently(
             &format!("take {cloud_root} in the cloud, making nothing"),
-            |_| match self.provider.take_cloud_root(cloud_root) {
+            |_| match self.provider.take_cloud_root(cloud_root, None) {
                 Ok(_) => Ok(true),
                 Err(error) if error.kind == ProviderErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error),

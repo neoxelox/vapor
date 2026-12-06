@@ -2984,8 +2984,12 @@ mod tests {
         fn ensure_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(root)
         }
-        fn take_cloud_root(&self, root: &str) -> Result<Option<String>, ProviderError> {
-            self.inner.take_cloud_root(root)
+        fn take_cloud_root(
+            &self,
+            root: &str,
+            identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
+            self.inner.take_cloud_root(root, identity)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             if let Some(error) = self.faults.lock().expect("faults").get(directory.as_str()) {
@@ -3577,7 +3581,11 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+        fn take_cloud_root(
+            &self,
+            _: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
             Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -3643,7 +3651,11 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+        fn take_cloud_root(
+            &self,
+            _: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
             Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -5016,7 +5028,11 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+        fn take_cloud_root(
+            &self,
+            _: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
             Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {

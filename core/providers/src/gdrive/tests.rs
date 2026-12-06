@@ -107,7 +107,7 @@ fn a_take_of_the_cloud_root_walks_to_it_and_never_makes_a_folder() {
     transport.push_response(200, folder("id-vapor", "Vapor"));
     transport.push_response(200, r#"{"files":[]}"#);
     let error = provider
-        .take_cloud_root("/Vapor/Docs")
+        .take_cloud_root("/Vapor/Docs", None)
         .expect_err("no folder to take");
     assert_eq!(error.kind, ProviderErrorKind::NotFound);
     let requests = transport.recorded_requests();
@@ -122,7 +122,9 @@ fn a_take_of_the_cloud_root_walks_to_it_and_never_makes_a_folder() {
     transport.push_response(200, folder("id-vapor", "Vapor"));
     transport.push_response(200, folder("id-docs", "Docs"));
     assert_eq!(
-        provider.take_cloud_root("/Vapor/Docs").expect("take"),
+        provider
+            .take_cloud_root("/Vapor/Docs", Some("id-docs"))
+            .expect("take"),
         Some("id-docs".to_string()),
         "the identity of the folder taken is its id"
     );
@@ -131,6 +133,22 @@ fn a_take_of_the_cloud_root_walks_to_it_and_never_makes_a_folder() {
         Some("id-docs")
     );
     assert_eq!(provider.root_ancestry(), ["id-vapor", "id-docs"]);
+
+    // Another folder has the path now: the take answers with its id,
+    // and the provider keeps the root that it works in.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, folder("id-other", "Docs"));
+    assert_eq!(
+        provider
+            .take_cloud_root("/Vapor/Docs", Some("id-docs"))
+            .expect("take"),
+        Some("id-other".to_string())
+    );
+    assert_eq!(
+        provider.root_id.lock().expect("lock").as_deref(),
+        Some("id-docs"),
+        "a folder with another id is not taken"
+    );
 }
 
 /// A provider whose cloud root is `/Work/Vapor`: the folder `Work`

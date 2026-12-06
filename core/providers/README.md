@@ -80,7 +80,9 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   the person removed.
 - Both take an adopted cloud root without making it
   (`take_cloud_root`), so a root that the user removed is never made
-  again by a check that read it a moment before. `ensure_cloud_root`
+  again by a check that read it a moment before. A take holds only a
+  folder with the adopted identity: for another folder at the path,
+  the provider keeps the root that it works in. `ensure_cloud_root`
   makes a missing root, for a first contact and the answer
   `recreate`. The filesystem provider also says whether two paths
   name one folder (`same_cloud_place`: a link, other capitals on a

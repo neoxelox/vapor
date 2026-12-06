@@ -47,6 +47,14 @@ use crate::{
     ChangesPoll, ProviderError, RemoteChange, RemoteChangeKind, RemoteChangesPage, RemotePath,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in a new watch, after the lock of the watch is let go
+    /// and before the old watcher stops: another poll at that moment.
+    pub(crate) static WHILE_THE_OLD_WATCH_ENDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Test hook: pushes synthetic watch events into the feed exactly the
 /// way the native watcher would, so daemon integration tests drive the
 /// remote pipeline deterministically.
@@ -769,6 +777,17 @@ impl FeedRing {
 
     /// A poll with no cursor: the engine scans everything after it, so
     /// what waits now is a change from before.
+    /// The feed reports for another root now. What waits to be
+    /// reported, and what a download refused, is about the paths of the
+    /// root before, which name other files under the new one: it goes,
+    /// and every cursor from before expires once.
+    fn start_over_for_another_root(&mut self) {
+        self.lost_events = true;
+        self.settling.clear();
+        self.refusals.clear();
+        self.mount_points = None;
+    }
+
     fn mark_baseline(&mut self) {
         for waiting in self.settling.values_mut() {
             waiting.before_baseline = true;
@@ -1143,16 +1162,25 @@ impl ChangesFeed {
                 .expect("changes feed watch mutex poisoned");
             match watch.root.as_deref() {
                 Some(watched) if watched != root => {
-                    watch.root = None;
-                    let ended = watch.watcher.take();
-                    drop(watch);
-                    // Stopped with no lock held: a watcher can wait for
-                    // its thread.
-                    drop(ended);
+                    // Under the lock of the watch: a call that starts
+                    // the next watch finds every cursor expired.
                     self.ring
                         .lock()
                         .expect("changes feed ring mutex poisoned")
-                        .lost_events = true;
+                        .start_over_for_another_root();
+                    self.folders
+                        .lock()
+                        .expect("changes feed folder mutex poisoned")
+                        .clear();
+                    watch.root = None;
+                    let ended = watch.watcher.take();
+                    drop(watch);
+                    #[cfg(test)]
+                    WHILE_THE_OLD_WATCH_ENDS
+                        .with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+                    // Stopped with no lock held: a watcher can wait for
+                    // its thread.
+                    drop(ended);
                     continue;
                 }
                 Some(_) if !native || watch.watcher.is_some() => return Ok(()),
@@ -1249,6 +1277,9 @@ impl ChangesFeed {
     }
 
     fn drain_watch_events(&self, root: &Path, tags: &OpIdTagStore, edge: &VolumeEdge) {
+        // Read before the ring is locked: a new watch locks the ring
+        // while it holds the lock of the watch.
+        let now = self.time_of_poll();
         let receiver = self
             .receiver
             .lock()
@@ -1259,7 +1290,6 @@ impl ChangesFeed {
             .lock()
             .expect("changes feed folder mutex poisoned");
         let events: Vec<WatchEvent> = receiver.try_iter().collect();
-        let now = self.time_of_poll();
         // When an object that is gone now was found gone: at this poll.
         // The newest thing the watcher said in this batch is the least
         // that time can be, for a feed with no clock.

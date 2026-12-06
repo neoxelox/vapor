@@ -1221,7 +1221,7 @@ fn contract_a_take_never_makes_a_root_and_two_spellings_of_one_are_one_place() {
             // none.
             for _ in 0..2 {
                 let error = provider
-                    .take_cloud_root(missing)
+                    .take_cloud_root(missing, None)
                     .expect_err("no folder to take");
                 assert_eq!(error.kind, ProviderErrorKind::NotFound, "{name}");
             }
@@ -1233,9 +1233,17 @@ fn contract_a_take_never_makes_a_root_and_two_spellings_of_one_are_one_place() {
             .adopt_root(&roots.root, "contract-device")
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         let taken = provider
-            .take_cloud_root(&roots.root)
+            .take_cloud_root(&roots.root, adopted.as_deref())
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
         assert_eq!(taken, adopted, "{name}");
+        // A take that asks for another identity answers with the one
+        // that the folder at the path carries.
+        if adopted.is_some() {
+            let taken = provider
+                .take_cloud_root(&roots.root, Some("another folder"))
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(taken, adopted, "{name}");
+        }
         let scratch = tempfile::TempDir::new().expect("scratch");
         upload(
             provider,
@@ -1336,7 +1344,11 @@ impl Provider for MockObjectStoreProvider {
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
 
@@ -1668,7 +1680,11 @@ impl Provider for MockIdStoreProvider {
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
         Ok(None)
     }
 

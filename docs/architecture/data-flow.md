@@ -1469,13 +1469,21 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   take the root only when the provider does not hold it: at the start
   of a profile (a new provider), after a hold (a missing or replaced
   root, a refused sign-in, a transfer that found the root gone), and
-  for each folder that it adopts. The take answers with the identity
-  of the folder that it took, and the check compares that one: a
-  second read of the path could find another folder than the one
-  taken. A root that went away between the read and the take
-  is missing for the take too, and the profile holds with a
-  `root-missing` question; another folder that took its place in that
-  moment has another identity, and the profile asks `root-replaced`.
+  for each folder that it adopts. The take gets the adopted identity,
+  and the provider takes the folder only when it carries that
+  identity. It answers with the identity of the folder at the path,
+  from the same read, and the check compares that one: a second read
+  of the path could find another folder. A root that went away
+  between the read and the take is missing for the take too, and the
+  profile holds with a `root-missing` question. Another folder that
+  took its place in that moment has another identity: the provider
+  keeps the root that it works in, so a transfer in flight, or one
+  that starts before the profile holds, writes nothing in that folder,
+  and the profile asks `root-replaced`. A folder that the user answers
+  for is taken with the identity of its adoption. When another folder
+  stands at the same path on a disk, a path names it too: a transfer
+  already in flight can write one file there, and a deletion removes
+  only a file that is what the engine compared, into the trash.
   A change of the cloud path composes the profile again, with a new
   provider. On Google Drive a check of a root that the provider holds
   costs one request for each folder of the path, and the take costs
@@ -1494,7 +1502,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   folder. The changes feed keeps the root that it watches. A poll on
   another root ends that watch, because a watch reports nothing from a
   folder after its name changed, starts one on the root of now, and
-  expires the cursor, so a scan finds what changed in between.
+  expires the cursor, so a scan finds what changed in between. The
+  changes that waited under the root before are dropped with it. A
+  call reads the held root one time and does all its work under it, so
+  a root that another call holds meanwhile never splits an upload, a
+  move, or a deletion between two folders.
 - **The check before destructive work.** Fifteen seconds is long
   enough for a swapped root to look like a tree of deletions. So the
   executor looks at the local marker again before it leases any

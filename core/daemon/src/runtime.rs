@@ -179,18 +179,20 @@ enum Taken {
 }
 
 /// Has the provider take the folder at `cloud_root` as the root that it
-/// works in, and checks that the folder it took carries `identity`. The
-/// take makes no folder: a root that went away after the last read is
-/// missing for it too. The identity is the one of the folder taken,
-/// never of a second read of the path, which another folder can answer
-/// by then. A root with no identity is known by its place alone, and
-/// is only taken.
+/// works in when that folder carries `identity`. The take makes no
+/// folder: a root that went away after the last read is missing for it
+/// too. A folder with another identity is not taken, and the provider
+/// keeps the root that it works in. The identity is the one that the
+/// take found, never of a second read of the path, which another folder
+/// can answer by then. A root with no identity is known by its place
+/// alone, and is only taken.
 fn take_the_root(
     provider: &dyn Provider,
     cloud_root: &str,
     identity: &str,
 ) -> Result<Taken, vapor_providers::ProviderError> {
-    let found = match provider.take_cloud_root(cloud_root) {
+    let expected = (!identity.is_empty()).then_some(identity);
+    let found = match provider.take_cloud_root(cloud_root, expected) {
         Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
             return Ok(Taken::Gone);
         }
@@ -8626,6 +8628,7 @@ mod tests {
         fn take_cloud_root(
             &self,
             dir: &str,
+            identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
@@ -8633,7 +8636,7 @@ mod tests {
             self.root_calls
                 .takes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.take_cloud_root(dir)
+            self.inner.take_cloud_root(dir, identity)
         }
         fn root_identity(
             &self,
@@ -8877,8 +8880,9 @@ mod tests {
         fn take_cloud_root(
             &self,
             dir: &str,
+            identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.take_cloud_root(dir)
+            self.inner.take_cloud_root(dir, identity)
         }
         fn root_identity(
             &self,
@@ -10615,8 +10619,9 @@ mod tests {
         fn take_cloud_root(
             &self,
             dir: &str,
+            identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.0.take_cloud_root(dir)?;
+            self.0.take_cloud_root(dir, identity)?;
             Ok(Some("the other folder".to_string()))
         }
         fn root_identity(
@@ -16937,8 +16942,9 @@ mod tests {
         fn take_cloud_root(
             &self,
             dir: &str,
+            identity: Option<&str>,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
-            self.inner.take_cloud_root(dir)
+            self.inner.take_cloud_root(dir, identity)
         }
         fn root_identity(
             &self,
