@@ -56,19 +56,6 @@ rename on the device now, where the provider has an id for it
 (`docs/specs/2026-11-25-cloud-folder-rename.md`). What that change
 found and did not build:
 
-- [ ] E-48 Pair a name that both sides changed when this device also
-      moved the entry into another folder. The engine looks for the
-      entry that this device renamed in the folder of the old path
-      only. An entry that this device moved elsewhere, while the cloud
-      gave it another name, is not paired: the device works file by
-      file, and the folder can end under both names, each with every
-      file, as before the change. A look by content at the upload gate
-      (the hash of a file under the new path is the hash of an index
-      row whose path is gone) finds the pair in any folder. The same
-      end when a scan has no feed entry for the move and compares the
-      folder of the old path before the folder that holds the entry in
-      the cloud: the old name is on neither side there, so its index
-      rows are forgotten before the id could pair the two names.
 - [ ] E-50 A leftover folder stays when its volume takes a copy for
       the trash. A folder that the cloud no longer has, and that holds
       only files an OS wrote by itself (`.DS_Store` and the like), is
@@ -144,18 +131,6 @@ this device changed). What that change found and did not build:
       memory holds 1 024 pairs and starts again when it is full. A
       second rename of the same folder to the same name in one run of
       the daemon goes file by file.
-- [ ] E-88 On a volume that folds case, a rename that both sides made
-      can pair a copy of the folder. The look for the entry that this
-      device renamed takes a folder as gone when it is stored under
-      another spelling. When this device changed the capitals of a
-      folder, edited a file in it, and holds a copy of the folder next
-      to it with the times of the files kept, and the cloud gives the
-      folder another name before a sync, the copy is the one entry
-      that holds what the index rows describe. The cloud folder then
-      goes to the name of the copy, and the real folder is sent as a
-      new one. No file is lost. Found by the review of the folder
-      move, 2026-11-29, in the pairing of a rename in the cloud. Read
-      from the code; no run showed it.
 - [ ] E-135 With Google Drive, a file that the user saves in a folder
       can go to the trash of this device, or make a second cloud
       folder, while the folder has other capitals in the cloud. The

@@ -79,14 +79,17 @@ impl DeviceRenames<'_> {
     /// the mirror of `to`, where the sync index holds the entry under
     /// `from`.
     ///
+    /// - The cloud is owed a move of the entry from `from` already:
+    ///   the move starts at `to` now.
     /// - The entry is still at `from` on this device: only the cloud
     ///   changed. `two-way` and `pull-only` rename it here. `push-only`
     ///   keeps the device's path and owes the cloud a move back.
-    /// - The entry is under another name in the folder of `from`: both
-    ///   sides changed. `two-way` and `push-only` keep the device's
-    ///   name and owe the cloud a move to it. `pull-only` renames the
-    ///   device's entry to the cloud's name.
-    /// - Neither: no pairing.
+    /// - The entry is under another name in the folder of `from`, or
+    ///   at a new path that the queue names: both sides changed.
+    ///   `two-way` and `push-only` keep the device's name and owe the
+    ///   cloud a move to it. `pull-only` renames the device's entry to
+    ///   the cloud's name.
+    /// - None of these: no pairing.
     pub(crate) fn settle(
         &mut self,
         from: &Path,
@@ -109,19 +112,49 @@ impl DeviceRenames<'_> {
         if from == to || self.is_synced_at(to, from, is_folder)? {
             return Ok(CloudMove::AlreadyThere);
         }
+        // This device moved the entry, and the move it owes the cloud
+        // was to start at `from`. The cloud object is at `to` now.
+        if let Some(carry) = self.state_db.name_carries()?.into_iter().find(|carry| {
+            carry.cloud_at == from && carry.new != from && is_at(&carry.new, is_folder)
+        }) {
+            if carry.new == to {
+                // The cloud gave the entry the name of this device.
+                self.state_db.remove_name_carry(&carry.new)?;
+                self.move_rows(&carry.rows_at, to, is_folder)?;
+                return Ok(CloudMove::RenamedOnDevice);
+            }
+            owe_cloud_move(self.state_db, &carry.new, &carry.rows_at, to, self.now)?;
+            return Ok(CloudMove::OwedToCloud(carry.new));
+        }
         let here = if is_at(from, is_folder) {
             Some(from.to_path_buf())
         } else if holds_what_the_index_describes(self.state_db, to, from, is_folder)? {
             // Both sides gave the entry the same name, or a rename of
             // an earlier run was made and its index write was lost.
             Some(to.to_path_buf())
-        } else {
+        } else if let Some(renamed) =
             renamed_in_its_folder(self.state_db, self.volumes, from, is_folder)?
+        {
+            Some(renamed)
+        } else if sync_mode.allows_local_to_remote() {
+            moved_on_this_device(
+                self.state_db,
+                self.volumes,
+                self.local_root,
+                from,
+                is_folder,
+            )?
+        } else {
+            // A `pull-only` profile has the work that undoes the move
+            // of this device queued under the new place, and nothing is
+            // renamed under queued work: the mirror goes file by file.
+            None
         };
         let Some(here) = here else {
             return Ok(CloudMove::FileByFile(
                 "the entry is not on this device under the path that the index holds, \
-                 and no entry next to it is the same one under another name"
+                 and no entry next to it or new in the queue is the same one under \
+                 another name"
                     .to_string(),
             ));
         };
@@ -315,14 +348,20 @@ impl DeviceRenames<'_> {
 /// under `gone`, renamed on this device. `None` when `gone` is on this
 /// device, when the index holds nothing for it, and when no entry or
 /// more than one entry could be it.
+///
+/// On a volume that folds names, an entry of the right kind whose own
+/// name is another spelling of `gone` is that entry: this device
+/// changed the capitals of the name. No other entry is looked at, also
+/// when the entry no longer holds what the index rows describe.
 pub(crate) fn renamed_in_its_folder(
     state_db: &DurableStateDb,
     volumes: Option<&crate::volumes::VolumeBoundary>,
     gone: &Path,
     is_folder: bool,
 ) -> Result<Option<PathBuf>, StateDbError> {
-    if crate::name_collision::exactly_present(gone) {
-        return Ok(None);
+    if fs::symlink_metadata(gone).is_ok() {
+        return Ok(crate::name_collision::colliding_local_path(gone)
+            .filter(|respelled| is_at(respelled, is_folder)));
     }
     let Some(folder) = gone.parent() else {
         return Ok(None);
@@ -368,6 +407,84 @@ pub(crate) fn renamed_in_its_folder(
         }
         // A disk that is mounted next to the entry is no entry of
         // the root, also when it holds a copy of the same files.
+        if volumes
+            .as_ref()
+            .is_some_and(|volumes| volumes.path_is_outside(&candidate))
+        {
+            continue;
+        }
+        let holds = if is_folder {
+            folder_holds_the_rows(state_db, &candidate, gone, &rows)?
+        } else {
+            holds_what_the_index_describes(state_db, &candidate, gone, false)?
+        };
+        if holds {
+            if twin.is_some() {
+                // Two entries could be it: nothing says which.
+                return Ok(None);
+            }
+            twin = Some(candidate);
+        }
+    }
+    Ok(twin)
+}
+
+/// The entry that the index holds under `gone`, moved on this device
+/// into another folder: one entry that is new to the index and holds
+/// what the index rows of `gone` describe, as next to the old path
+/// ([`renamed_in_its_folder`]). The look goes to the paths of the
+/// queued uploads, renames, and scans, and for a folder to each folder
+/// above them, since this device queues the new place of an entry that
+/// it moved. `None` when `gone` is on this device under any spelling,
+/// when the index holds nothing for it, and when no entry or more than
+/// one entry could be it.
+pub(crate) fn moved_on_this_device(
+    state_db: &DurableStateDb,
+    volumes: Option<&crate::volumes::VolumeBoundary>,
+    local_root: &Path,
+    gone: &Path,
+    is_folder: bool,
+) -> Result<Option<PathBuf>, StateDbError> {
+    if fs::symlink_metadata(gone).is_ok() {
+        return Ok(None);
+    }
+    let rows = if is_folder {
+        let rows = state_db.sync_index_first_rows_under(gone, TWIN_EVIDENCE_ROWS)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows
+    } else if state_db.sync_index(gone)?.is_none() {
+        return Ok(None);
+    } else {
+        Vec::new()
+    };
+    let mut candidates = std::collections::BTreeSet::new();
+    for kind in [
+        PendingIntentKind::Upload,
+        PendingIntentKind::Rename,
+        PendingIntentKind::ReconcileSubtree,
+    ] {
+        for queued in state_db.queued_paths_of_kind(kind)? {
+            // A folder that holds `gone` is not the entry, and nor is
+            // a folder above it.
+            let mut at = Some(queued.as_path());
+            while let Some(path) = at.filter(|path| {
+                *path != local_root && path.starts_with(local_root) && !gone.starts_with(path)
+            }) {
+                if !path.starts_with(gone) {
+                    candidates.insert(path.to_path_buf());
+                }
+                at = if is_folder { path.parent() } else { None };
+            }
+        }
+    }
+    let volumes = volumes.map(crate::volumes::VolumeBoundary::look);
+    let mut twin = None;
+    for (looked, candidate) in candidates.into_iter().enumerate() {
+        if looked >= TWIN_SEARCH_ENTRIES {
+            return Ok(None);
+        }
         if volumes
             .as_ref()
             .is_some_and(|volumes| volumes.path_is_outside(&candidate))
@@ -1210,6 +1327,255 @@ mod tests {
                     .expect("lease")
                     .expect("the intent that makes the move");
                 assert_eq!(intent.path, root.join("Pics"));
+            }
+        }
+    }
+
+    /// A synced folder (or file) that this device moved into another
+    /// folder: its old path and its path on this device.
+    fn moved_into_another_folder(fixture: &mut Fixture, is_folder: bool) -> (PathBuf, PathBuf) {
+        let root = fixture.root.clone();
+        let (old, moved) = if is_folder {
+            fixture.synced("Photos/a.jpg", b"aaa");
+            fixture.synced("Photos/2026/b.jpg", b"bbbb");
+            (root.join("Photos"), root.join("Albums/Pics"))
+        } else {
+            fixture.synced("report.txt", b"the report");
+            (root.join("report.txt"), root.join("Docs/final.txt"))
+        };
+        fs::create_dir_all(moved.parent().expect("folder")).expect("folder");
+        fs::rename(&old, &moved).expect("moved on this device");
+        (old, moved)
+    }
+
+    #[test]
+    fn a_move_that_this_device_owes_starts_where_the_cloud_moved_the_entry() {
+        for is_folder in [true, false] {
+            for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+                let mut fixture = Fixture::new();
+                let (old, moved) = moved_into_another_folder(&mut fixture, is_folder);
+                // The upload gate found the move of this device, and
+                // then the user edited the entry: it no longer holds
+                // what the index rows describe.
+                owe_cloud_move(&mut fixture.state_db, &moved, &old, &old, now()).expect("owe");
+                let edited = if is_folder {
+                    moved.join("a.jpg")
+                } else {
+                    moved.clone()
+                };
+                fs::write(&edited, b"edited after the move").expect("edit");
+                // The cloud gave the entry another name before the move.
+                let cloud = fixture.root.join("Pictures");
+
+                let outcome = fixture
+                    .renames(mode)
+                    .settle(&old, &cloud, is_folder)
+                    .expect("settle");
+
+                assert_eq!(outcome, CloudMove::OwedToCloud(moved.clone()), "{mode:?}");
+                assert_eq!(
+                    fixture.state_db.name_carries().expect("read"),
+                    vec![NameCarry {
+                        new: moved.clone(),
+                        rows_at: old.clone(),
+                        cloud_at: cloud,
+                    }],
+                    "the move starts at the new cloud place"
+                );
+                assert!(fixture.renamed.is_empty(), "nothing moves on this device");
+                assert!(moved.exists());
+            }
+        }
+
+        // The cloud moved the entry to the name that this device gave it.
+        let mut fixture = Fixture::new();
+        let root = fixture.root.clone();
+        fixture.synced("Photos/a.jpg", b"aaa");
+        fs::rename(root.join("Photos"), root.join("Pictures")).expect("renamed here");
+        let (old, new) = (root.join("Photos"), root.join("Pictures"));
+        owe_cloud_move(&mut fixture.state_db, &new, &old, &old, now()).expect("owe");
+
+        let outcome = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&old, &new, true)
+            .expect("settle");
+
+        assert_eq!(outcome, CloudMove::RenamedOnDevice);
+        assert!(fixture.has_row("Pictures/a.jpg"));
+        assert!(
+            fixture.state_db.name_carries().expect("read").is_empty(),
+            "no move is owed: the cloud has the name"
+        );
+    }
+
+    #[test]
+    fn an_entry_that_this_device_moved_into_another_folder_is_found_among_the_queued_uploads() {
+        for is_folder in [true, false] {
+            for mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+                let mut fixture = Fixture::new();
+                let root = fixture.root.clone();
+                let (old, moved) = moved_into_another_folder(&mut fixture, is_folder);
+                // The watcher queued the files under the new place, and
+                // a new file elsewhere that holds nothing of the entry.
+                fs::create_dir_all(root.join("Notes")).expect("folder");
+                fs::write(root.join("Notes/todo.txt"), b"a list").expect("new file");
+                let mut queued = vec![root.join("Notes/todo.txt")];
+                if is_folder {
+                    queued.push(moved.join("a.jpg"));
+                    queued.push(moved.join("2026/b.jpg"));
+                } else {
+                    queued.push(moved.clone());
+                }
+                let batch: Vec<_> = queued
+                    .into_iter()
+                    .map(|path| (path, PendingIntentKind::Upload, now()))
+                    .collect();
+                fixture
+                    .state_db
+                    .enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh)
+                    .expect("queue");
+                let cloud = root.join("Pictures");
+
+                let outcome = fixture
+                    .renames(mode)
+                    .settle(&old, &cloud, is_folder)
+                    .expect("settle");
+
+                if mode == SyncMode::PullOnly {
+                    // The queue undoes the move of this device.
+                    assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+                    assert!(moved.exists() && !cloud.exists());
+                    assert!(fixture.state_db.name_carries().expect("read").is_empty());
+                } else {
+                    assert_eq!(outcome, CloudMove::OwedToCloud(moved.clone()), "{mode:?}");
+                    assert_eq!(
+                        fixture.state_db.name_carries().expect("read"),
+                        vec![NameCarry {
+                            new: moved.clone(),
+                            rows_at: old.clone(),
+                            cloud_at: cloud,
+                        }]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_queued_entries_that_could_be_the_moved_one_pair_none() {
+        let mut fixture = Fixture::new();
+        let root = fixture.root.clone();
+        let (old, moved) = moved_into_another_folder(&mut fixture, true);
+        // A copy of the folder that keeps the times of its files.
+        let copy = root.join("Backup/Photos");
+        let mut batch = Vec::new();
+        for name in ["a.jpg", "2026/b.jpg"] {
+            let file = copy.join(name);
+            fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+            fs::copy(moved.join(name), &file).expect("copy");
+            let modified = fs::metadata(moved.join(name))
+                .and_then(|metadata| metadata.modified())
+                .expect("time");
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .and_then(|file| file.set_modified(modified))
+                .expect("time");
+            batch.push((moved.join(name), PendingIntentKind::Upload, now()));
+            batch.push((file, PendingIntentKind::Upload, now()));
+        }
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(&batch, crate::safeguards::IntentSource::Fresh)
+            .expect("queue");
+
+        let outcome = fixture
+            .renames(SyncMode::TwoWay)
+            .settle(&old, &root.join("Pictures"), true)
+            .expect("settle");
+
+        assert!(matches!(outcome, CloudMove::FileByFile(_)), "{outcome:?}");
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+    }
+
+    #[test]
+    fn a_name_that_this_device_gave_other_capitals_is_the_entry_and_a_copy_next_to_it_is_not() {
+        for is_folder in [true, false] {
+            for mode in [SyncMode::TwoWay, SyncMode::PushOnly, SyncMode::PullOnly] {
+                let mut fixture = Fixture::new();
+                if !crate::name_collision::folds_case_at(&fixture.root) {
+                    return;
+                }
+                let root = fixture.root.clone();
+                let synced_time = now() - Duration::from_secs(3_600);
+                let (old, respelled, copy, cloud) = if is_folder {
+                    synced_at(&mut fixture, "Photos/a.jpg", b"aaa", synced_time);
+                    synced_at(&mut fixture, "Photos/b.jpg", b"bbbb", synced_time);
+                    // A copy of the folder that keeps the times of its
+                    // files: what the index rows describe.
+                    for name in ["a.jpg", "b.jpg"] {
+                        let file = root.join("Photos copy").join(name);
+                        fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+                        fs::copy(root.join("Photos").join(name), &file).expect("copy");
+                        fs::File::options()
+                            .write(true)
+                            .open(&file)
+                            .and_then(|file| file.set_modified(synced_time))
+                            .expect("time");
+                    }
+                    ("Photos", "photos", "Photos copy", "Pictures")
+                } else {
+                    synced_at(&mut fixture, "report.txt", b"the report", synced_time);
+                    fs::copy(root.join("report.txt"), root.join("report copy.txt")).expect("copy");
+                    fs::File::options()
+                        .write(true)
+                        .open(root.join("report copy.txt"))
+                        .and_then(|file| file.set_modified(synced_time))
+                        .expect("time");
+                    ("report.txt", "REPORT.txt", "report copy.txt", "final.txt")
+                };
+                // This device changes the capitals and edits what is
+                // under the new spelling, then the cloud renames it.
+                fs::rename(root.join(old), root.join(respelled)).expect("other capitals");
+                let edited = if is_folder {
+                    root.join(respelled).join("a.jpg")
+                } else {
+                    root.join(respelled)
+                };
+                fs::write(&edited, b"edited here").expect("edit");
+
+                let outcome = fixture
+                    .renames(mode)
+                    .settle(&root.join(old), &root.join(cloud), is_folder)
+                    .expect("settle");
+
+                assert!(root.join(copy).exists(), "{mode:?}: the copy stays");
+                if mode == SyncMode::PullOnly {
+                    assert_eq!(outcome, CloudMove::RenamedOnDevice, "{mode:?}");
+                    assert_eq!(
+                        fs::read(if is_folder {
+                            root.join(cloud).join("a.jpg")
+                        } else {
+                            root.join(cloud)
+                        })
+                        .expect("read"),
+                        b"edited here"
+                    );
+                } else {
+                    assert_eq!(
+                        outcome,
+                        CloudMove::OwedToCloud(root.join(respelled)),
+                        "{mode:?}"
+                    );
+                    assert_eq!(
+                        fixture.state_db.name_carries().expect("read"),
+                        vec![NameCarry {
+                            new: root.join(respelled),
+                            rows_at: root.join(old),
+                            cloud_at: root.join(cloud),
+                        }]
+                    );
+                }
             }
         }
     }

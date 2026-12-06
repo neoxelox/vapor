@@ -432,7 +432,7 @@ pub mod provider {
     /// names each millisecond (release build, warm cache, a Mac with
     /// Apple silicon), so one look takes about 50 ms at most.
     pub const CHANGES_FEED_NAMES_READ_PER_LOOK: usize = 65_536;
-    /// The most folder prints that the changes feed keeps, about 33
+    /// The most folder prints that the changes feed keeps, about 43
     /// bytes each. A folder past it gets no print.
     pub const CHANGES_FEED_FOLDER_PRINTS_MAX: usize = 200_000;
     /// Per-socket read/write timeout for the native HTTP transport. A
@@ -1498,6 +1498,13 @@ pub mod engine {
     /// folder on a cloud API. The comparison still takes the folders
     /// one by one.
     pub const RECONCILE_LISTINGS_IN_FLIGHT: usize = 8;
+    /// The most names that one whole-scope reconcile walk holds for a
+    /// second look at its end: cloud entries that may be an entry that
+    /// this device moved into a folder the walk has not compared yet,
+    /// and the names that left both sides whose index rows can pair
+    /// them. Each is one path in memory. Past this number the walk
+    /// works on what it finds at once, file by file.
+    pub const RECONCILE_HELD_NAMES: usize = 1_024;
     /// The link capacity the daemon uses under
     /// `VAPOR_THROTTLE_INPUTS=static`, where nothing is measured: the
     /// test harnesses need the same transfer rate on every host. A

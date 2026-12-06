@@ -127,6 +127,27 @@ pub fn scenarios() -> Vec<Scenario> {
             run: both_sides_case_rename_keeps_this_device,
         },
         Scenario {
+            id: "S161",
+            name: "cloud-rename-meets-a-respelled-folder",
+            proves: "a synced folder that this device gives a name in other capitals, with an edit in it and a copy of it next to it, while the cloud gives it another name, ends as the same cloud folder moved to the spelling of this device: the copy goes up as a new folder, the edit reaches the cloud, and nothing goes to a trash",
+            needs: &[
+                Need::NativeWatcher,
+                Need::Filesystem,
+                Need::Unix,
+                Need::CaseInsensitiveFs,
+            ],
+            expect: Expect::Pass,
+            run: cloud_rename_meets_a_respelled_folder,
+        },
+        Scenario {
+            id: "S162",
+            name: "cloud-rename-meets-a-folder-moved-here",
+            proves: "a synced folder that this device moves into another folder while the cloud gives it another name ends as the same cloud folder moved to the place of this device: no file is sent again, no second folder is left in the cloud, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_rename_meets_a_folder_moved_here,
+        },
+        Scenario {
             id: "S48",
             name: "cloud-rename-is-a-move",
             proves: "renaming a synced file in the cloud renames the local file in place (same inode, no download) and leaves nothing in the trash",
@@ -1148,6 +1169,137 @@ fn both_sides_case_rename_keeps_this_device(ctx: &mut Ctx) -> Result<(), Failure
         read_string(&home.cloud.join("DRAFT.txt"))? == "chapter one\n"
             && read_string(&home.cloud.join("PHOTOS/a.txt"))? == "the first photo\n",
         "payload intact"
+    );
+    ensure_nothing_but_a_rename(ctx)
+}
+
+fn cloud_rename_meets_a_respelled_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("Photos/a.txt"), "the first photo\n")?;
+    write_file(&home.local.join("Photos/2026/b.txt"), "the second photo\n")?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Photos/2026/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+    let folder = inode_of(&home.cloud.join("Photos"))?;
+
+    // Vapor is paused, so the rename in the cloud reaches the daemon
+    // after the changes of this device and before it syncs them.
+    ctx.cli().pause()?;
+    fs::rename(home.cloud.join("Photos"), home.cloud.join("Pictures"))?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(6),
+        "a paused Vapor leaves the folder of this device under its name",
+        || stored_names(&local) == ["Photos"],
+    )?;
+    // A copy as a file manager makes it: the files keep their times, so
+    // the copy holds what the index rows of the folder describe.
+    for name in ["a.txt", "2026/b.txt"] {
+        let source = home.local.join("Photos").join(name);
+        let copy = home.local.join("Photos copy").join(name);
+        fs::create_dir_all(copy.parent().expect("a file in a folder"))?;
+        fs::copy(&source, &copy)?;
+        let modified = fs::metadata(&source)?.modified()?;
+        fs::File::options()
+            .write(true)
+            .open(&copy)?
+            .set_modified(modified)?;
+    }
+    fs::rename(home.local.join("Photos"), home.local.join("photos"))?;
+    let edit = "the first photo, edited on this device\n";
+    write_file(&home.local.join("photos/a.txt"), edit)?;
+    ctx.cli().resume()?;
+
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "the cloud folder holds the folder of this device and its copy",
+        || stored_names(&cloud) == ["Photos copy", "photos"],
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        stored_names(&home.local) == ["Photos copy", "photos"],
+        "this device must keep its folder and its copy: {:?}",
+        stored_names(&home.local)
+    );
+    ensure!(
+        inode_of(&home.cloud.join("photos"))? == folder,
+        "the cloud folder must be the same one moved to the spelling of this device, not the copy"
+    );
+    ensure!(
+        read_string(&home.cloud.join("photos/a.txt"))? == edit
+            && read_string(&home.cloud.join("photos/2026/b.txt"))? == "the second photo\n",
+        "the edit must reach the cloud in the folder of this device"
+    );
+    ensure!(
+        read_string(&home.cloud.join("Photos copy/a.txt"))? == "the first photo\n"
+            && read_string(&home.cloud.join("Photos copy/2026/b.txt"))? == "the second photo\n",
+        "the copy must reach the cloud as it is on this device"
+    );
+    ensure_nothing_but_a_rename(ctx)
+}
+
+fn cloud_rename_meets_a_folder_moved_here(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("Photos/a.txt"), "the first photo\n")?;
+    write_file(&home.local.join("Photos/2026/b.txt"), "the second photo\n")?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("Photos/2026/b.txt"), CONVERGE_TIMEOUT)?;
+    settle_past_the_longest_debounce(ctx)?;
+    let folder = inode_of(&home.cloud.join("Photos"))?;
+    let file = inode_of(&home.cloud.join("Photos/a.txt"))?;
+
+    // Vapor is paused, so both changes are in its hands before it syncs
+    // either: the move of this device in its queue, the rename of the
+    // cloud in the changes feed.
+    ctx.cli().pause()?;
+    fs::rename(home.cloud.join("Photos"), home.cloud.join("Pictures"))?;
+    fs::create_dir(home.local.join("Albums"))?;
+    fs::rename(home.local.join("Photos"), home.local.join("Albums/Pics"))?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(10),
+        "a paused Vapor leaves the folder of this device where it is",
+        || stored_names(&local) == ["Albums"],
+    )?;
+    ctx.cli().resume()?;
+
+    let cloud = home.cloud.clone();
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "the cloud folder holds the folder at the place of this device",
+        || stored_names(&cloud) == ["Albums"],
+    )?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        stored_names(&home.local) == ["Albums"]
+            && stored_names(&home.local.join("Albums")) == ["Pics"],
+        "this device must keep its folder where it moved it: {:?}",
+        stored_names(&home.local)
+    );
+    ensure!(
+        stored_names(&home.cloud.join("Albums")) == ["Pics"],
+        "the cloud must hold one folder: {:?}",
+        stored_names(&home.cloud.join("Albums"))
+    );
+    ensure!(
+        inode_of(&home.cloud.join("Albums/Pics"))? == folder,
+        "the cloud folder must be the same one moved to the place of this device, not a new one"
+    );
+    ensure!(
+        inode_of(&home.cloud.join("Albums/Pics/a.txt"))? == file,
+        "a file of the folder must not be sent again"
+    );
+    ensure!(
+        read_string(&home.cloud.join("Albums/Pics/a.txt"))? == "the first photo\n"
+            && read_string(&home.cloud.join("Albums/Pics/2026/b.txt"))? == "the second photo\n",
+        "the files must be in the folder at the place of this device"
     );
     ensure_nothing_but_a_rename(ctx)
 }

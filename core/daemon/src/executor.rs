@@ -224,25 +224,28 @@ impl MoveHints {
     }
 
     /// Whether a queued upload could be the new place of one of the
-    /// synced files `rows`: a new file with the name and the size of
-    /// the row. The rows are then those of a folder that may have
-    /// moved on this device.
+    /// synced files that `rows` reads: a new file with the name and the
+    /// size of the row. The rows are then those of a folder that may
+    /// have moved on this device. They are read only when the queue
+    /// holds a new file.
     fn upload_could_be_one_of(
         &mut self,
         state_db: &DurableStateDb,
-        rows: &[crate::state_db::SyncIndexEntry],
-    ) -> bool {
+        rows: impl FnOnce() -> Result<Vec<crate::state_db::SyncIndexEntry>, StateDbError>,
+    ) -> Result<bool, StateDbError> {
         let queued = self.upload_names.get_or_insert_with(|| {
             Self::new_files_in_the_queue(state_db)
                 .filter_map(|(path, size)| Some((path.file_name()?.to_os_string(), size)))
                 .collect()
         });
-        !queued.is_empty()
-            && rows.iter().any(|row| {
-                row.path
-                    .file_name()
-                    .is_some_and(|name| queued.contains(&(name.to_os_string(), row.size_bytes)))
-            })
+        if queued.is_empty() {
+            return Ok(false);
+        }
+        Ok(rows()?.iter().any(|row| {
+            row.path
+                .file_name()
+                .is_some_and(|name| queued.contains(&(name.to_os_string(), row.size_bytes)))
+        }))
     }
 
     /// The respelled folder on the way from the root down to `folder`,
@@ -400,6 +403,10 @@ pub struct StagedExecutor {
     /// What the look for a folder that this device renamed found so
     /// far, so that the files of one folder do not ask one by one.
     folder_pairs: crate::remote_move::FolderPairs,
+    /// The moves of folders that wait for the changes feed, each by the
+    /// path on this device. Memory only: a daemon that starts again
+    /// tries the move again, and gives the feed the same waits.
+    folder_moves_waiting: BTreeMap<PathBuf, FolderMoveWait>,
     /// The reads of the cloud root's identity, shared by the workers.
     root_identity: Arc<crate::provider_jobs::RootIdentityReads>,
     /// The transfer that the provider owes after a write and that runs
@@ -453,6 +460,18 @@ enum OwedTransfer {
         session: Box<dyn TransferSession>,
         resume_at: Option<Instant>,
     },
+}
+
+/// The move of a folder that only this device renamed, refused because
+/// the cloud has no folder under the old name. Another device may have
+/// given the folder another name that the changes feed has not said
+/// yet: a rename that the feed reports takes the move there.
+struct FolderMoveWait {
+    respelling: Respelling,
+    /// When the move is tried again.
+    until: SystemTime,
+    /// The refusals so far.
+    waits: u32,
 }
 
 /// What is in work at the two names of a folder whose move in the
@@ -862,6 +881,7 @@ impl StagedExecutor {
             jobs: crate::provider_jobs::ProviderJobPool::inline(),
             respells_running: BTreeMap::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
+            folder_moves_waiting: BTreeMap::new(),
             root_identity: Arc::default(),
             owed_transfer: None,
             owed_transfers_may_start: true,
@@ -1393,6 +1413,16 @@ impl StagedExecutor {
                             intent.id,
                             now + RESPELL_WAIT,
                             Some("waiting for the rename of its folder to reach the cloud"),
+                        )?;
+                        report.retried += 1;
+                        return Ok(None);
+                    }
+                    if let Some(until) = self.folder_move_waits_until(&respelling, now) {
+                        app.release_work(permit);
+                        state_db.requeue_leased(
+                            intent.id,
+                            until,
+                            Some(FOLDER_MOVE_WAITS_FOR_THE_FEED),
                         )?;
                         report.retried += 1;
                         return Ok(None);
@@ -2289,6 +2319,11 @@ impl StagedExecutor {
             } => {
                 app.release_work(permit);
                 self.respells_running.remove(&respelling.old);
+                let waits = self
+                    .folder_moves_waiting
+                    .remove(&respelling.new)
+                    .filter(|wait| wait.respelling == respelling)
+                    .map_or(0, |wait| wait.waits);
                 let result = match outcome {
                     ProviderJobOutcome::Move(result) => result,
                     ProviderJobOutcome::MoveSourceMissing {
@@ -2357,6 +2392,26 @@ impl StagedExecutor {
                             self.complete(state_db, &intent, report)?;
                             return Ok(None);
                         }
+                    }
+                    Err(error)
+                        if error.kind == vapor_shared::ProviderErrorKind::NotFound
+                            && respelling.only_this_device_renamed()
+                            && app.provider().capabilities().supports_remote_changes_feed
+                            && waits < constants::engine::MOVE_SETTLE_MAX_DEFERRALS =>
+                    {
+                        // The cloud has no folder under the old name. The
+                        // folder may have another name there that the
+                        // changes feed has not said yet, and the files of
+                        // this device would then make a second folder.
+                        // The feed is read at once, and the rename that
+                        // it reports takes the move to the new place.
+                        let until =
+                            now + Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+                        self.wait_for_the_feed(state_db, respelling, until, waits + 1)?;
+                        state_db.defer_leased(intent.id, until, FOLDER_MOVE_WAITS_FOR_THE_FEED)?;
+                        report.retried += 1;
+                        report.remote_change_expected = true;
+                        return Ok(None);
                     }
                     Err(error)
                         if matches!(
@@ -4003,6 +4058,49 @@ impl StagedExecutor {
             }
         }
         in_the_way
+    }
+
+    /// When the move of `respelling` waits for the changes feed, the
+    /// time at which it is tried again.
+    fn folder_move_waits_until(
+        &self,
+        respelling: &Respelling,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        self.folder_moves_waiting
+            .get(&respelling.new)
+            .filter(|wait| wait.respelling == *respelling && wait.until > now)
+            .map(|wait| wait.until)
+    }
+
+    /// Holds the move of `respelling` until `until`. A wait whose move
+    /// is no longer owed as it was (the feed took it to another place,
+    /// or its record went) is dropped here, so the waits are never more
+    /// than the rows of `name_carries`.
+    fn wait_for_the_feed(
+        &mut self,
+        state_db: &DurableStateDb,
+        respelling: Respelling,
+        until: SystemTime,
+        waits: u32,
+    ) -> Result<(), StateDbError> {
+        let carries = state_db.name_carries()?;
+        self.folder_moves_waiting.retain(|_, wait| {
+            carries.iter().any(|carry| {
+                carry.new == wait.respelling.new
+                    && carry.rows_at == wait.respelling.old
+                    && wait.respelling.owed_from.as_ref() == Some(&carry.cloud_at)
+            })
+        });
+        self.folder_moves_waiting.insert(
+            respelling.new.clone(),
+            FolderMoveWait {
+                respelling,
+                until,
+                waits,
+            },
+        );
+        Ok(())
     }
 
     /// A folder that this device renamed does not go to the cloud as
@@ -7876,17 +7974,11 @@ fn forget_rows_under_a_path_that_left_both_sides(
         gone = above;
     }
     let may_have_moved = (|| {
-        if state_db
-            .name_carries()?
-            .iter()
-            .any(|carry| is_at_under_or_above(&carry.rows_at, path))
-            || crate::remote_move::renamed_in_its_folder(state_db, env.volumes, gone, true)?
-                .is_some()
-        {
-            return Ok(true);
-        }
-        let rows = state_db.sync_index_rows_under(path)?;
-        Ok::<_, StateDbError>(env.move_hints.upload_could_be_one_of(state_db, &rows))
+        Ok::<_, StateDbError>(
+            rows_may_have_moved(state_db, env.move_hints, path)?
+                || crate::remote_move::renamed_in_its_folder(state_db, env.volumes, gone, true)?
+                    .is_some(),
+        )
     })();
     // Rows that cannot be judged stay.
     if !matches!(may_have_moved, Ok(false)) {
@@ -7906,6 +7998,30 @@ fn forget_rows_under_a_path_that_left_both_sides(
             &[("error", error.to_string())],
         ),
     }
+}
+
+/// Whether the index rows at or under `path`, a name that left both
+/// sides, can be those of an entry that this device moved: a move that
+/// is owed to the cloud holds them, or a queued upload of a new file
+/// could be one of their files at its new place. Such rows are what
+/// pairs the two names, and they follow the entry.
+pub(crate) fn rows_may_have_moved(
+    state_db: &DurableStateDb,
+    hints: &mut MoveHints,
+    path: &Path,
+) -> Result<bool, StateDbError> {
+    if state_db
+        .name_carries()?
+        .iter()
+        .any(|carry| is_at_under_or_above(&carry.rows_at, path))
+    {
+        return Ok(true);
+    }
+    hints.upload_could_be_one_of(state_db, || {
+        let mut rows = state_db.sync_index_rows_under(path)?;
+        rows.extend(state_db.sync_index(path)?);
+        Ok(rows)
+    })
 }
 
 /// The size and the modification time of the file at `path`; `None`
@@ -8036,6 +8152,11 @@ fn discard_on_worker(
         ))),
     }
 }
+
+/// Why an intent waits while the move of its folder waits for the
+/// changes feed. `vapor status` shows it with the intent.
+pub(crate) const FOLDER_MOVE_WAITS_FOR_THE_FEED: &str =
+    "the cloud has no folder under the old name; the move waits for the changes feed";
 
 /// Why a removal waits: a disk is mounted inside the folder it
 /// removes. `vapor status` shows it with the intent.

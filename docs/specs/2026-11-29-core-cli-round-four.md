@@ -285,7 +285,12 @@ D22 is built as the coordinator approved it on 2026-12-05.
   or with entries that cannot be read) must take the place of that
   digest, and that the moves of one poll go in an order in which a
   folder leaves a path before another takes it; folders that took each
-  other's places go file by file.
+  other's places go file by file. It also found that a folder that
+  comes back to its path joins the digests that stayed under it to the
+  chain again. The coordinator chose a placement number for that: a
+  folder that takes a path gets a new number, and a digest keeps the
+  number of the folder that held it in place of its inode. The map
+  holds 43 bytes for each folder, measured on 100 000 folders.
 - D17: one table by side and mode gives the options of a `root-missing`
   question. The cloud row of `pull-only` has none, and a `recreate`
   that still reaches the daemon is refused and opens the question

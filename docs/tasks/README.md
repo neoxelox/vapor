@@ -139,9 +139,8 @@ the cloud is one rename on the device
 and did not build, by what a user loses:
 
 - A name that both sides changed and that can still end as two
-  folders: `core.md` E-48 (this device also moved the entry), and
-  P-56 in the backlog (the `filesystem` provider, for a rename made
-  while the daemon is stopped).
+  folders: P-56 in the backlog (the `filesystem` provider, for a
+  rename made while the daemon is stopped).
 - Renames that still cost more than one step: `core.md` P-21 (a
   folder that this device made, until a scan), P-15 and P-16 (the
   file-by-file path that stays).
@@ -161,8 +160,6 @@ build, by what a user loses:
 - Files that are removed in the cloud and sent again: `core.md` E-66
   (the deletion of an old name waits 9 seconds for its upload).
 - A comparison that a folder id would save: `core.md` E-65.
-- Found by its review, in older code: `core.md` E-88 (a copy of a
-  folder is paired on a volume that folds case).
 - Found by the review of the wait of a change of capitals for the
   work under the name: `core.md` E-135 (with Google Drive, a file
   saved under a folder whose capitals changed in the cloud goes to the
