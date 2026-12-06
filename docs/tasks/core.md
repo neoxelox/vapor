@@ -987,10 +987,10 @@ is not counted as open work (`README.md`).
 - [ ] E-147 An answer to a conflict that is killed between its two
       renames, on a volume with no exchange and while a daemon runs,
       leaves the name empty. The watcher can then send the cloud file
-      to the trash of the provider. The set-aside file waits under its
-      temporary name until the next scan of the whole sync folder (at
-      a start, once each 24 hours, or on `vapor reconcile`), which puts it
-      back at its name and uploads it again. Nothing is lost. APFS and ext4 have the exchange, so the answer
-      there never leaves the name empty. Found by the review of the
-      pull request that keeps a name from being empty while both
-      versions are kept, 2026-12-06.
+      to the trash of the provider. About a minute later the daemon
+      opens the question again and walks its folder, which puts the
+      set-aside file back at its name and uploads it again. Nothing is
+      lost. APFS and ext4 have the exchange, so the answer there never
+      leaves the name empty. Found by the review of the pull request
+      that keeps a name from being empty while both versions are
+      kept, 2026-12-06.

@@ -6228,8 +6228,22 @@ impl DaemonRuntime {
                     if stale {
                         self.state_db.reopen_decision(decision.id)?;
                         self.decision_changes += 1;
+                        // A command that died between its two renames
+                        // left the file under the name aside, under an
+                        // internal name that no event reports. The walk
+                        // of its folder puts it back.
+                        if let Some(folder) = decision.path.as_deref().and_then(Path::parent) {
+                            self.state_db.enqueue_intents_coalesced(
+                                &[(
+                                    folder.to_path_buf(),
+                                    PendingIntentKind::ReconcileSubtree,
+                                    now,
+                                )],
+                                crate::safeguards::IntentSource::ReconcileBacklog,
+                            )?;
+                        }
                         logging::info(
-                            "Reopened a conflict question whose answer was never applied",
+                            "Reopened a conflict question whose answer was never applied; its folder is compared again",
                             &[("decision_id", decision.id.to_string())],
                         );
                     }
@@ -15031,6 +15045,64 @@ mod tests {
         std::fs::remove_file(&third).expect("resolve by hand");
         fixture.tick(6_000);
         assert!(conflict_questions(&fixture).is_empty());
+    }
+
+    /// A command that died between the two renames of its answer, on a
+    /// volume with no exchange, left the file under the name aside. The
+    /// reopen of the question walks its folder, and only that folder,
+    /// which puts the file back.
+    #[test]
+    fn a_conflict_answer_that_died_between_its_renames_gets_its_file_back() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000); // baseline
+        let folder = fixture.watch_root.join("docs");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let original = folder.join("report.md");
+        let copy = folder.join("report~conflict-other-mac-1750000000123.md");
+        std::fs::write(&original, b"the cloud's version").expect("seed original");
+        std::fs::write(&copy, b"the other mac's version").expect("seed copy");
+        fixture
+            .runtime
+            .state_db
+            .set_sync_index(
+                &copy,
+                "hash",
+                23,
+                None,
+                None,
+                "op",
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("index the copy");
+        fixture.tick(6_000);
+        let id = conflict_questions(&fixture)[0].id;
+        let choice = copy.file_name().unwrap().to_str().unwrap().to_string();
+        fixture
+            .runtime
+            .state_db
+            .resolve_decision(id, &choice, timestamp_ms(fixture.now_ms))
+            .expect("answer");
+        let aside = crate::conflict::aside_path(&original, "keep-1-1");
+        std::fs::rename(&original, &aside).expect("the first rename, then the kill");
+
+        fixture.tick(constants::conflict::ANSWER_GRACE_SECONDS * 1_000);
+        assert!(conflict_questions(&fixture)[0].is_open(), "asked again");
+        assert_eq!(walks_of(&fixture, &folder).len(), 1, "a walk of the folder");
+        assert!(
+            walks_of(&fixture, &fixture.watch_root).is_empty(),
+            "no walk of everything"
+        );
+        fixture.converge(12);
+
+        assert_eq!(
+            std::fs::read(&original).expect("back at its name"),
+            b"the cloud's version"
+        );
+        assert!(!aside.exists());
+        assert_eq!(
+            std::fs::read(&copy).expect("the copy stays"),
+            b"the other mac's version"
+        );
     }
 
     #[test]

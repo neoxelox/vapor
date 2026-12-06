@@ -173,9 +173,9 @@ copies from the cloud and from the other devices. The command:
    file back at its name when a stop left it there. A command killed in
    that moment while a daemon runs can still let the daemon send the
    cloud file to the trash of the provider. The file then waits under
-   the temporary name until the next scan of the whole sync folder (at
-   a start, once each 24 hours, or on `vapor reconcile`), which puts it
-   back and uploads it again. The replaced version then goes to the
+   the temporary name for about a minute, until the daemon opens the
+   question again and walks its folder, which puts the file back and
+   uploads it again. The replaced version then goes to the
    trash under the name it had, and the other copies follow. With
    `trash.useSystem` on, the replaced version goes to the trash of
    Vapor all the same: the trash of the system names an item by the
@@ -191,10 +191,12 @@ copies from the cloud and from the other devices. The command:
 An answer still recorded but not applied a minute later
 (`constants::conflict::ANSWER_GRACE_SECONDS`) belongs to a command that
 died; the daemon opens the question again rather than touching the
-files. Every file an answer touches comes from `Conflict::find`: the
-file under the name and the machine-named copies of it, never anything
-else. Manual resolution (the Finder, `rm`, the cloud web UI) remains
-fully supported and equivalent: the question closes on its own.
+files, and walks the folder of the question, which puts back a file
+that the command left aside. Every file an answer touches comes from
+`Conflict::find`: the file under the name and the machine-named copies
+of it, never anything else. Manual resolution (the Finder, `rm`, the
+cloud web UI) remains fully supported and equivalent: the question
+closes on its own.
 
 When the file under the name was deleted and copies remain, the
 question asks which copy takes the name; with a single copy left it
