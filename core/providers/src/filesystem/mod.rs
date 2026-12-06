@@ -790,6 +790,7 @@ impl FilesystemProvider {
         })?;
 
         let mut entries = Vec::new();
+        let mut first = feed::FirstEntries::default();
         for dir_entry in reader {
             let dir_entry = dir_entry.map_err(|error| {
                 ProviderError::transient(format!(
@@ -867,8 +868,19 @@ impl FilesystemProvider {
                 continue;
             }
             if let Some(entry) = self.entry_from_metadata(&child, &child_path, &metadata) {
+                first.offer(name, &metadata);
                 entries.push(entry);
             }
+        }
+        // The feed knows a folder by the spelling that the folder
+        // stores, as its events name it.
+        if !edge.folds_names()
+            || !matches!(
+                vapor_shared::paths::stored_spelling(resolved),
+                vapor_shared::paths::StoredSpelling::Other(_)
+            )
+        {
+            self.feed.note_listed_folder(directory, resolved, &first);
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));

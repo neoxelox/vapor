@@ -49,6 +49,96 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
 - `select_provider_for_profile` maps the configured kind to a provider
   and returns an error for unknown kinds, which suspends that profile.
 
+## A renamed folder on the filesystem provider
+
+The `filesystem` provider has no id for a file or a folder. Its
+changes feed still reports a folder that gets another name or place
+as one move, with both paths, when it can tell that the folder is the
+same one: the new folder has the device and the inode of a folder
+whose removal still waits in the feed (a few seconds at most), and
+the same first 16 entries by name. A file among them counts with its
+size and modification time, a folder with its inode, and the files
+that an OS writes into a folder by itself do not count.
+
+The feed keeps one digest of these for each folder that a listing or
+the feed read, with the inode of the folder and the inode of the
+folder that held it. A removed folder pairs only when each folder
+above it, up to the cloud root, still has a digest with the inode
+that the folder under it took for its parent. The chain ends at the
+cloud root, which has no digest: a folder right under the root needs
+the inode that the root had when the folder was read. A folder that
+moved, left, or was replaced breaks the chain of each digest under
+it, so a digest that is still true of its folder, and no longer of
+its path, pairs nothing. Another folder at the path of a digest, also
+under another spelling of the name or with entries that cannot be
+read, takes the place of that digest. A folder under a folder with no
+digest pairs again after the next listing of that folder; until then
+its rename goes file by file.
+
+The map holds about 33 bytes for each folder, and 200 000 digests at
+most (about 6.6 MB). Past that, a new folder gets no digest. After a
+move the feed reads the folders of the moved tree under their new
+paths. A poll with no cursor drops every digest, because the scan
+that follows it lists every folder again.
+
+The moves of one poll reach the engine in an order in which it can
+make them, one after the other: a move into a folder that another move
+makes comes after that move, a move to a path that a folder still
+holds comes after the move of that folder, and a folder that an
+earlier move carried has the path that the move gave it. Folders that
+took each other's places, as two folders that swap names, are walked
+file by file. A path that waits under an old path waits under the new
+path of the deepest folder that moved from above it, and a path of
+the new names stays where it is. A folder that got another name inside
+a folder just before that folder moved is walked under its new name.
+
+One poll reads 32 folders and 4 096 names at most for the digests:
+first a look at each folder that appeared, then the folders of a
+moved tree, then the folders whose entries changed. A look reads
+65 536 names at most, apart from the 4 096: with no look the folder is
+walked, which reads the same names and more. A batch with no removed
+folder that can pair makes no look. What the bounds leave out is
+safe:
+
+- a folder that appeared is walked file by file;
+- a folder whose entries changed loses the evidence of its entries,
+  and keeps its inode and the inode of its parent, so the folders
+  under it still pair;
+- a folder of a moved tree that the poll did not read has no digest
+  under its new path, and neither do the folders under it.
+
+Where it cannot tell, the device moves the files one by one with no
+transfer, and a folder that still holds a file of this device alone
+(an ignored file) stays under the old name. That happens for:
+
+- a file that gets another name: an upload replaces the file, so its
+  inode does not stay. The engine pairs a renamed file by its content;
+- a rename made while the daemon is stopped: the digests are in
+  memory only;
+- a folder moved to another disk, which has another device number;
+- Windows, where the provider reads no inode yet;
+- a folder that has no digest, or a folder under one, until a
+  listing or the feed reads it, at the next scan of everything at the
+  latest.
+
+Open work for these is in `docs/tasks/core.md`.
+
+A folder that moves and comes back to its old path joins the digests
+that stayed under that path to the chain again. A folder that left it
+in between, and that comes back to the cloud folder under another
+name with the same entries, can then pair with its old path. The
+device removed that path when the feed reported it gone, so the
+engine moves the files one by one, unless this device has another
+folder at that path in those seconds.
+
+A folder with no entries pairs on its inode alone. A volume can give
+the inode number of a removed folder to a new one. When a user removes
+an empty folder and makes another empty folder in the same few
+seconds, on a volume that uses the number again at once, the feed
+reports a move. The user sees the empty folder of this device take the
+new name, with what this device alone holds in it, in place of one
+folder that goes and one that comes. Nothing is lost or replaced.
+
 Every provider maps its failures onto the shared taxonomy in
 `core/shared` (`Transient`, `RateLimited`, `Authentication`,
 `PreconditionFailed`, `NotFound`, `CloudRootUnavailable`, `StorageFull`,

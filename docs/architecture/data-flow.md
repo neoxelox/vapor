@@ -60,9 +60,22 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    write that came with it or a second after it, one long window at
    most: the two halves of a rename reach the engine in one poll, also
    when two polls of the watcher split them, and that is how the
-   engine pairs them. A path that cannot be read while it waits is
-   reported as it is, and the engine looks at the object before it
-   acts. A change that waits at a poll with no cursor is left to the
+   engine pairs them. A folder that appears while the removal of a
+   folder waits there is the same folder under another name when it
+   has the device and the inode of that folder and the same first 16
+   entries (a file with its size and modification time, a folder with
+   its inode, the files that an OS writes by itself left out). The
+   feed then reports one `Moved` change with both paths in place of
+   the removal and the files of the new folder, and the engine
+   renames the folder on this device in one step. The feed keeps one
+   digest of these for each folder that a listing or the feed read,
+   in memory only, so a folder renamed while no daemon ran, or one
+   that it has no digest for, is worked file by file. A folder pairs
+   only while each folder above it is still the folder that held it. A poll reads a
+   bounded number of folders and names for the digests, and the feed
+   keeps a bounded number of them (`core/providers/README.md`). A path that
+   cannot be read while it waits is reported as it is, and the engine
+   looks at the object before it acts. A change that waits at a poll with no cursor is left to the
    scan that follows such a poll. A scan can still ask for the download
    of a file that changes: the provider refuses it while the file
    changes (`SourceChanged`, step 12 of §Local to remote), and the
@@ -300,7 +313,7 @@ mechanics and the "why":
 | Item | How Vapor treats it |
 | ---- | ------------------- |
 | Regular files | Fully synced, byte-for-byte, in both directions (following the configured sync direction). |
-| Folders | Containers, not synced objects: each side creates them automatically as the files inside them sync, and deleting a folder propagates. An empty folder does not appear on the other side. A folder that is renamed or moved on this device is one move of the cloud folder, on a provider that can move an object. A folder that is renamed in the cloud is one rename on this device where the provider has an id for it (Google Drive), and is worked file by file where it has none (`filesystem`). |
+| Folders | Containers, not synced objects: each side creates them automatically as the files inside them sync, and deleting a folder propagates. An empty folder does not appear on the other side. A folder that is renamed or moved on this device is one move of the cloud folder, on a provider that can move an object. A folder that is renamed in the cloud is one rename on this device where the provider has an id for it (Google Drive), or where the `filesystem` provider tells it by its inode and its first entries while the daemon runs; else it is worked file by file. |
 | Ignored files | Anything matching the ignore rules never syncs in either direction: it can't be pulled down from the cloud, and it never causes a conflict. |
 | Conflicting edits | When both sides change the same file, both versions are kept: the other device's version stays next to the local one as a `~conflict-` copy until resolved. Nothing is ever silently overwritten. |
 | Symlinks | Never followed and never synced: a link could pull content from outside the sync root into scope, and cloud providers can't represent them faithfully. |
@@ -787,8 +800,10 @@ A profile that takes another folder as its cloud root (an answer, or a
 cloud folder path that the user set) forgets the sync index, and with
 it every stored id and every move that the cloud was owed (§Root
 identity), and the Drive provider drops the paths it knew. The `filesystem` provider has no
-ids, so nothing is paired there and a renamed folder is worked file by
-file.
+ids. Its feed reports a folder renamed while the daemon runs as one
+`Moved` change when it can tell the folder by its inode and its first
+entries (§Remote to local); a rename that it cannot tell, and every
+file, is worked file by file.
 
 **The rename.** `remote_move::DeviceRenames` makes it, on the tick
 thread, as a metadata operation. The old path must be on this device,

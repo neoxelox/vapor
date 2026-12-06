@@ -51,6 +51,22 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_folder_rename_while_stopped_is_one_move,
         },
         Scenario {
+            id: "S154",
+            name: "cloud-folder-rename-is-one-rename",
+            proves: "a synced folder with nested folders, empty files, and more than sixteen files that gets another name in a cloud folder on a disk while Vapor runs is one rename on this device: the folder, a folder in it, and each file are the same ones under the new name (same inode), no file comes down or moves one by one, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_folder_rename_is_one_rename,
+        },
+        Scenario {
+            id: "S155",
+            name: "cloud-folder-rename-keeps-what-only-this-device-holds",
+            proves: "a synced folder that gets another name in a cloud folder on a disk while Vapor runs, and that holds a file an ignore rule keeps on this device only: one folder stays on this device, under the new name, with that file in it, and no folder is left under the old name",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_folder_rename_keeps_what_only_this_device_holds,
+        },
+        Scenario {
             id: "S73",
             name: "cloud-folder-rename-leaves-no-empty-folder",
             proves: "a synced folder that is renamed in the cloud while Vapor does not run: the next start moves its files on this device and removes the old folder, which the move left empty",
@@ -876,6 +892,96 @@ fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Fa
         "the file that changed before the rename must reach the cloud with its new content"
     );
     ensure_the_rename_was_one_move(ctx)
+}
+
+fn cloud_folder_rename_is_one_rename(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    let files = write_library(&home.local.join("library"))?;
+    ctx.converge_from(&mark, files.len() as i64, Duration::from_secs(90))?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("library"), &files)?;
+    let folder = inode_of(&home.local.join("library"))?;
+    let nested = inode_of(&home.local.join("library/photos/raw"))?;
+    let objects = inodes_of(&home.local.join("library"), &files)?;
+
+    // Another device gives the folder another name in the cloud folder.
+    fs::rename(home.cloud.join("library"), home.cloud.join("archive"))?;
+    ctx.wait_exists(
+        &home.local.join("archive/photos/raw/r5.txt"),
+        Duration::from_secs(90),
+    )?;
+    ctx.wait_absent(&home.local.join("library"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(90))?;
+
+    ensure!(
+        inode_of(&home.local.join("archive"))? == folder,
+        "the local folder must be the same one under its new name, not a new folder"
+    );
+    ensure!(
+        inode_of(&home.local.join("archive/photos/raw"))? == nested,
+        "a folder in the renamed folder must be the same one, not a new folder"
+    );
+    ensure!(
+        inodes_of(&home.local.join("archive"), &files)? == objects,
+        "each file of the renamed folder must be the same file, not a download"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    let lines = |text: &str| log.matches(text).count();
+    ensure!(
+        lines("Renamed on this device what got another name or place in the cloud") == 1,
+        "the daemon log must record one rename of the folder"
+    );
+    ensure!(
+        lines("Renamed the local file instead of downloading a moved cloud object") == 0,
+        "no file of the folder must be renamed one by one"
+    );
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a rename must not put anything in the trash: {trash}"
+    );
+    Ok(())
+}
+
+fn cloud_folder_rename_keeps_what_only_this_device_holds(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("albums/first.txt"), "the first photo\n")?;
+    write_file(
+        &home.local.join("albums/second.txt"),
+        "the second photo, a longer one\n",
+    )?;
+    ctx.converge_from(&mark, 2, CONVERGE_TIMEOUT)?;
+    let synced = ["first.txt".to_string(), "second.txt".to_string()];
+    wait_until_all_are_synced(ctx, &home.cloud.join("albums"), &synced)?;
+    // A default rule leaves `*.log` on this device.
+    let kept = "the notes of an editor\n";
+    write_file(&home.local.join("albums/edits.log"), kept)?;
+    settle_past_the_longest_debounce(ctx)?;
+
+    fs::rename(home.cloud.join("albums"), home.cloud.join("archive"))?;
+    ctx.wait_exists(
+        &home.local.join("archive/edits.log"),
+        Duration::from_secs(90),
+    )?;
+    ctx.wait_absent(&home.local.join("albums"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(60))?;
+
+    ensure!(
+        read_string(&home.local.join("archive/edits.log"))? == kept,
+        "the file that only this device holds must go with its folder"
+    );
+    ensure!(
+        read_string(&home.local.join("archive/second.txt"))? == "the second photo, a longer one\n",
+        "a synced file must be under the new folder name"
+    );
+    ensure!(
+        !home.cloud.join("archive/edits.log").exists(),
+        "an ignored file must not reach the cloud"
+    );
+    Ok(())
 }
 
 fn cloud_folder_rename_leaves_no_empty_folder(ctx: &mut Ctx) -> Result<(), Failure> {

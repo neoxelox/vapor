@@ -441,15 +441,6 @@ a task costs a user.
       them holds the other. A walk that pairs one level of names, and
       then enters only the folder that moved, would cost a few
       requests. Found by the review of the change, 2026-11-24.
-- [ ] P-20 Pair a renamed folder on the `filesystem` provider. It has
-      no id for a folder or a file, so a folder that gets another name
-      in such a cloud folder is one folder that is gone and one that
-      is new. The device moves the files one by one, with no transfer,
-      and removes the old folder when nothing of the user is left in
-      it. A name that both sides changed ends as two folders there,
-      each with every file. An id that the volume keeps for a file and
-      a folder (the inode on a local volume) would let the provider
-      report one move, where the volume keeps it across a remount.
 - [ ] P-37 A file that gets another name in a cloud folder on a disk
       reaches this device in one of two ways, and mostly in the same
       way for one start of the daemon. The perf gate on 2026-11-29,
@@ -467,7 +458,7 @@ a task costs a user.
       start, while the tool writes its first files, and the fast start
       logs neither. So a re-baseline of the changes feed is a likely
       cause, which three starts do not prove. The `filesystem` provider
-      has no id for a file (P-20), so a rename arrives as a removal
+      has no id for a file, so a rename arrives as a removal
       and a new file, and the removal waits `MOVE_SETTLE_DELAY_SECONDS`
       for its other half when the two are not paired. Make every start
       pair. The perf gate holds the figure as `rename-down`, with a
@@ -780,6 +771,13 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       is mounted at: Windows metadata carries no volume either
       (`fs_ops::volume_of_metadata`), so the two checks of the volume
       boundary are both off there.
+- [ ] PL-14 The NTFS file id of a folder on Windows, into
+      `fs_ops::node_of_metadata`. It reports none today, so the
+      `filesystem` provider pairs no folder that gets another name in
+      a cloud folder on a disk there: the device moves the files one by
+      one, with no transfer, and a folder with a file that only this
+      device holds stays under the old name. macOS and Linux read the
+      device and the inode.
 - [ ] C6-11 The Windows installers, `Vapor-windows-x64` and
       `Vapor-windows-arm64`, as a `package (windows)` entry of
       `release.yml`. One installer holds the app, `vapord.exe`, and
@@ -1024,6 +1022,14 @@ is not counted as open work (`README.md`).
       adds after that listing stays in the trash of Drive with the
       folder. Idea from the review of the pull request for removals on
       a look of that moment, 2026-12-05.
+- [ ] P-56 Pair a folder that gets another name in a cloud folder on
+      a disk while the daemon is stopped. The `filesystem` provider
+      keeps what tells a renamed folder in memory only, so the scan of
+      the next start finds a folder that is gone and one that is new:
+      the device moves the files one by one, with no transfer, and a
+      folder with a file that only this device holds stays under the
+      old name. A name that both sides changed in that time ends as
+      two folders, each with every file.
 - [ ] P-48 Check the new Google Drive objects whose record a kill
       lost and that no check reaches: a folder, and three kinds of
       file.

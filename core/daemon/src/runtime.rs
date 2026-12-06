@@ -9681,6 +9681,229 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_renamed_in_a_cloud_folder_on_a_disk_is_one_rename_of_the_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        let trash = fixture._temp.path().join("trash/default");
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            trash.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        // Another device makes a folder with two files in the cloud.
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        std::fs::write(album.join("beach.jpg"), b"sand").expect("cloud file");
+        std::fs::write(album.join("snow.jpg"), b"cold").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        // A file that only this device holds: a default rule leaves
+        // `*.log` out of sync.
+        std::fs::write(fixture.watch_root.join("album/notes.log"), b"mine").expect("local file");
+        let node_of = |path: &Path| std::fs::metadata(path).expect("entry").ino();
+        let folder_node = node_of(&fixture.watch_root.join("album"));
+        let file_node = node_of(&fixture.watch_root.join("album/beach.jpg"));
+        let cloud_node = node_of(&album.join("beach.jpg"));
+
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        for half in [album, pictures.clone()] {
+            fixture.feed.emit(
+                half,
+                vapor_platform::fs_watch::WatchEventKind::Renamed,
+                timestamp_ms(fixture.now_ms),
+            );
+        }
+        run(&mut fixture, 30);
+
+        // The folder itself got the new name, with all it holds. Moved
+        // file by file, it would be a new folder, and the old one would
+        // stay for the file that only this device holds.
+        let moved = fixture.watch_root.join("pictures");
+        assert!(!fixture.watch_root.join("album").exists());
+        assert_eq!(node_of(&moved), folder_node, "one rename of the folder");
+        assert!(moved.join("notes.log").is_file());
+        assert_eq!(
+            node_of(&moved.join("beach.jpg")),
+            file_node,
+            "not downloaded"
+        );
+        assert!(moved.join("snow.jpg").is_file());
+        assert_eq!(
+            node_of(&pictures.join("beach.jpg")),
+            cloud_node,
+            "no upload"
+        );
+        let trashed = std::fs::read_dir(&trash).map_or(0, |entries| entries.count());
+        assert_eq!(trashed, 0, "nothing went to the trash");
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_removed_in_the_cloud_just_before_its_folder_got_another_name_goes_from_this_device() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        // One file more than the entries that tell a folder apart, so
+        // the last one by name is not among them.
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        let files = constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES + 1;
+        for index in 0..files {
+            std::fs::write(album.join(format!("p{index:02}.jpg")), b"photo").expect("cloud file");
+        }
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        let last = format!("p{:02}.jpg", files - 1);
+        assert!(fixture.watch_root.join("album").join(&last).is_file());
+        let folder_node = std::fs::metadata(fixture.watch_root.join("album"))
+            .expect("folder")
+            .ino();
+
+        // Another device removes the last file and gives the folder
+        // another name in the same moment.
+        std::fs::remove_file(album.join(&last)).expect("cloud removal");
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        let at = timestamp_ms(fixture.now_ms);
+        fixture.feed.emit_removed(album.join(&last), at);
+        for half in [album, pictures.clone()] {
+            fixture
+                .feed
+                .emit(half, vapor_platform::fs_watch::WatchEventKind::Renamed, at);
+        }
+        run(&mut fixture, 30);
+
+        let moved = fixture.watch_root.join("pictures");
+        let node = std::fs::metadata(&moved).expect("moved folder").ino();
+        assert_eq!(node, folder_node, "one rename of the folder");
+        assert!(moved.join("p00.jpg").is_file());
+        assert!(
+            !moved.join(&last).exists(),
+            "the removal reached this device"
+        );
+        assert!(
+            !pictures.join(&last).exists(),
+            "no upload of what the cloud removed"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_edited_here_after_its_removal_in_a_renamed_cloud_folder_stays_and_goes_up() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        let files = constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES + 1;
+        for index in 0..files {
+            std::fs::write(album.join(format!("p{index:02}.jpg")), b"photo").expect("cloud file");
+        }
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        let last = format!("p{:02}.jpg", files - 1);
+        assert!(fixture.watch_root.join("album").join(&last).is_file());
+        let folder_node = std::fs::metadata(fixture.watch_root.join("album"))
+            .expect("folder")
+            .ino();
+
+        // Another device removes the last file and gives the folder
+        // another name in the same moment.
+        std::fs::remove_file(album.join(&last)).expect("cloud removal");
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        let at = timestamp_ms(fixture.now_ms);
+        fixture.feed.emit_removed(album.join(&last), at);
+        for half in [album, pictures.clone()] {
+            fixture
+                .feed
+                .emit(half, vapor_platform::fs_watch::WatchEventKind::Renamed, at);
+        }
+        // The move reaches this device, and the removal still waits in
+        // the feed: the user edits the file here.
+        let moved = fixture.watch_root.join("pictures");
+        for _ in 0..8 {
+            fixture
+                .feed
+                .set_poll_time(timestamp_ms(fixture.now_ms + 250));
+            fixture.tick(250);
+            if moved.exists() {
+                break;
+            }
+        }
+        assert!(moved.join(&last).is_file(), "the move came first");
+        std::fs::write(moved.join(&last), b"photo, edited here").expect("local edit");
+        // No upload can read the file until the removal is decided, so
+        // the edit is on this device only. With an upload first, the
+        // removal finds the file in the cloud again.
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(moved.join(&last), std::fs::Permissions::from_mode(mode))
+        };
+        set_mode(0o000).expect("lock");
+        for _ in 0..40 {
+            fixture
+                .feed
+                .set_poll_time(timestamp_ms(fixture.now_ms + 250));
+            fixture.tick(250);
+        }
+        set_mode(0o644).expect("the edited file is still on this device");
+        run(&mut fixture, 30);
+
+        let node = std::fs::metadata(&moved).expect("moved folder").ino();
+        assert_eq!(node, folder_node, "one rename of the folder");
+        let edited = b"photo, edited here";
+        assert_eq!(
+            std::fs::read(moved.join(&last)).expect("the edit stays"),
+            edited
+        );
+        assert_eq!(
+            std::fs::read(pictures.join(&last)).expect("the edit goes up"),
+            edited
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
     /// Makes `count` files on this device and syncs them to the cloud.
     /// Returns their names.
     fn synced_files(fixture: &mut BidirectionalFixture, count: usize) -> Vec<String> {

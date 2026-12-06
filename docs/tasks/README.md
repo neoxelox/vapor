@@ -153,8 +153,9 @@ the cloud is one rename on the device
 and did not build, by what a user loses:
 
 - A name that both sides changed and that can still end as two
-  folders: `core.md` E-48 (this device also moved the entry), P-20
-  (the `filesystem` provider, which has no ids).
+  folders: `core.md` E-48 (this device also moved the entry), and
+  P-56 in the backlog (the `filesystem` provider, for a rename made
+  while the daemon is stopped).
 - Renames that still cost more than one step: `core.md` P-21 (a
   folder that this device made, until a scan), P-15 and P-16 (the
   file-by-file path that stays).
