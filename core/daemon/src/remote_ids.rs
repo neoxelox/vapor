@@ -85,8 +85,8 @@ mod tests {
         fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+            Ok(None)
         }
         fn enumerate(&self, _directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             Ok(Vec::new())

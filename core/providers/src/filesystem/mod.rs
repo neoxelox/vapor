@@ -156,6 +156,15 @@ pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in an upload, after its target is found and before the
+    /// folder of the target is opened: another call that holds another
+    /// root at that moment.
+    static AFTER_THE_TARGET: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FeedMode {
     Native,
@@ -190,6 +199,10 @@ pub struct FilesystemProvider {
     /// name. Read when the root is ensured, on a worker: the question
     /// goes to the volume, and the tick thread asks no volume.
     root_names: Mutex<NameRule>,
+    /// The identity in the marker of the cloud root, as the provider
+    /// found it when it took the root. A new spelling of the root is
+    /// followed only to a folder with that identity.
+    held_identity: Mutex<Option<String>>,
 }
 
 /// The mount points inside the cloud root, as one reading of the
@@ -379,8 +392,11 @@ impl VolumeEdge {
 
 /// What the scope check of one remote path found.
 enum Scope {
-    /// The path is inside the cloud root, on its volume.
-    Inside(PathBuf),
+    /// The path is inside the cloud root, on its volume: the path, and
+    /// the root that it was found under. A call that works with both
+    /// keeps that root, which another call can hold under another
+    /// spelling by then.
+    Inside { path: PathBuf, root: PathBuf },
     /// The path is inside the cloud root and on another volume: at or
     /// under a folder that a disk is mounted at. It does not sync. The
     /// error is what a call for the path answers.
@@ -409,6 +425,7 @@ impl FilesystemProvider {
             mounts_max_age: Duration::from_millis(constants::provider::MOUNT_TABLE_MAX_AGE_MILLIS),
             mounts_seen: Mutex::new(None),
             root_names: Mutex::new(NameRule::Exact),
+            held_identity: Mutex::new(None),
         }
     }
 
@@ -682,8 +699,13 @@ impl FilesystemProvider {
     /// the root and live on the same device. A path on a disk that is
     /// mounted inside the root fails as transient: the disk can leave.
     fn resolve_in_scope(&self, remote: &RemotePath) -> Result<PathBuf, ProviderError> {
+        self.resolve_with_root(remote).map(|(path, _)| path)
+    }
+
+    /// [`Self::resolve_in_scope`], with the root that the path is under.
+    fn resolve_with_root(&self, remote: &RemotePath) -> Result<(PathBuf, PathBuf), ProviderError> {
         match self.scope_of(remote)? {
-            Scope::Inside(resolved) => Ok(resolved),
+            Scope::Inside { path, root } => Ok((path, root)),
             Scope::LeftOut(refusal) => Err(refusal),
         }
     }
@@ -726,10 +748,12 @@ impl FilesystemProvider {
             canonical_existing_ancestor(&resolved, &vapor_shared::paths::canonicalize)
                 .map_err(|error| scope_lookup_failure(&root, remote, &error))?;
         if !canonical_anchor.starts_with(&root) {
+            // The root can have another spelling now, held by this call
+            // or by another one: the path is looked at once more, under
+            // the root of now.
             if may_follow
-                && self
-                    .respelled_root(&root)
-                    .is_some_and(|respelled| canonical_anchor.starts_with(respelled))
+                && (self.ensured_root().as_ref() != Some(&root)
+                    || self.follow_respelled_root(&root))
             {
                 return self.scope_under_root(remote, false);
             }
@@ -753,7 +777,10 @@ impl FilesystemProvider {
                 mounts::mount_inside(&now.inside, &root, &resolved, now.names),
             )));
         }
-        Ok(Scope::Inside(resolved))
+        Ok(Scope::Inside {
+            path: resolved,
+            root,
+        })
     }
 
     /// Asked after a call found no object at `remote`, and before it
@@ -766,51 +793,91 @@ impl FilesystemProvider {
         self.resolve_in_scope(remote).map(|_| ())
     }
 
-    /// Has the provider work in the folder at `canonical`. A root that
-    /// is new to the provider gets the case rule of its volume. A root
-    /// at another path than before (the same folder under another
-    /// spelling, or another folder) gets a new watch for the changes
-    /// feed: a watch reports nothing from a folder that is no longer
-    /// at the path that it was started on.
-    fn hold_root(&self, canonical: PathBuf) {
-        // The root is taken again at every check of the root; only a
-        // root that is new to this provider is news.
-        let before = self.ensured_root();
-        if before.as_ref() == Some(&canonical) {
-            return;
-        }
-        crate::logging::info(
-            "Filesystem provider ensured cloud root",
-            &[("path", canonical.display().to_string())],
-        );
-        // Asked with no lock held: the question goes to the volume,
-        // and the tick thread reads the root.
-        let names = match self.caps.case_sensitivity_at(&canonical) {
-            CaseSensitivity::Insensitive => NameRule::Folded,
-            CaseSensitivity::Sensitive => NameRule::Exact,
-        };
-        *self
-            .root_names
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
-        *self
-            .root
-            .lock()
-            .expect("filesystem provider root mutex poisoned") = Some(canonical);
-        if before.is_some() {
-            self.feed.watch_again();
+    /// Has the provider work in the folder at `canonical`, whose marker
+    /// holds `identity`. A root that is new to the provider gets the case
+    /// rule of its volume. With `in_place_of`, the folder is held only
+    /// while the provider still holds that root: a call that read the
+    /// root before another call held a newer one does not undo it.
+    /// Returns whether the provider holds `canonical` now.
+    fn hold_root(
+        &self,
+        canonical: PathBuf,
+        identity: Option<String>,
+        in_place_of: Option<&Path>,
+    ) -> bool {
+        loop {
+            let before = self.ensured_root();
+            // Asked with no lock held: the question goes to the volume,
+            // and the tick thread reads the root.
+            let names = (before.as_ref() != Some(&canonical)).then(|| {
+                match self.caps.case_sensitivity_at(&canonical) {
+                    CaseSensitivity::Insensitive => NameRule::Folded,
+                    CaseSensitivity::Sensitive => NameRule::Exact,
+                }
+            });
+            let mut root = self
+                .root
+                .lock()
+                .expect("filesystem provider root mutex poisoned");
+            if let Some(expected) = in_place_of
+                && root.as_deref() != Some(expected)
+            {
+                return root.as_ref() == Some(&canonical);
+            }
+            // Another call held a root while the volume answered.
+            if *root != before {
+                continue;
+            }
+            *self
+                .held_identity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = identity;
+            let Some(names) = names else {
+                return true;
+            };
+            *self
+                .root_names
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = names;
+            *root = Some(canonical.clone());
+            drop(root);
+            // The root is taken again at every check of the root; only a
+            // root that is new to this provider is news.
+            crate::logging::info(
+                "Filesystem provider ensured cloud root",
+                &[("path", canonical.display().to_string())],
+            );
+            return true;
         }
     }
 
-    /// The root folder under the spelling that it has now, when that
-    /// is not `root`: its name changed while the provider held it (its
-    /// capitals, on a volume that folds case). The path held for it
-    /// still opens it, and resolves to the new spelling, as every path
-    /// under it does. The provider takes the new spelling.
-    fn respelled_root(&self, root: &Path) -> Option<PathBuf> {
-        let now = vapor_shared::paths::canonicalize(root).ok()?;
+    /// Holds the root under the spelling that it has now, when the path
+    /// held for it leads there: its name changed while the provider
+    /// held it (its capitals, on a volume that folds case). The identity
+    /// in the folder decides, never the path. A link that stands at the
+    /// path of the root and leads to a folder with another identity, or
+    /// a root with no identity, is not followed here: the check of the
+    /// root takes it, or asks about it.
+    fn follow_respelled_root(&self, root: &Path) -> bool {
+        let Ok(now) = vapor_shared::paths::canonicalize(root) else {
+            return false;
+        };
         if now == root || !now.is_dir() {
-            return None;
+            return false;
+        }
+        let Some(held) = self
+            .held_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        if marker_identity(&now).ok().flatten().as_deref() != Some(held.as_str()) {
+            return false;
+        }
+        if !self.hold_root(now.clone(), Some(held), Some(root)) {
+            return false;
         }
         crate::logging::info(
             "The cloud root has another spelling now",
@@ -819,19 +886,20 @@ impl FilesystemProvider {
                 ("to", now.display().to_string()),
             ],
         );
-        self.hold_root(now.clone());
-        Some(now)
+        true
     }
 
     /// Where `path` is, also when it is missing: the deepest folder on
     /// the way to it that exists, with its links resolved, and the
     /// names below that folder.
     fn place_of(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), ProviderError> {
-        let existing = deepest_existing_ancestor(path);
-        let anchor = vapor_shared::paths::canonicalize(&existing).map_err(|error| {
+        let cannot = |error: io::Error| {
             ProviderError::transient(format!("cannot resolve {}: {error}", path.display()))
-        })?;
-        let rest = path
+        };
+        let unlinked = without_links(path).map_err(cannot)?;
+        let existing = deepest_existing_ancestor(&unlinked);
+        let anchor = vapor_shared::paths::canonicalize(&existing).map_err(cannot)?;
+        let rest = unlinked
             .strip_prefix(&existing)
             .map(|rest| {
                 rest.components()
@@ -1090,14 +1158,6 @@ impl FilesystemProvider {
         false
     }
 
-    fn ensure_feed_started(&self) -> Result<(), ProviderError> {
-        if self.feed_mode == FeedMode::Manual {
-            return Ok(());
-        }
-        let root = self.canonical_root()?;
-        self.feed.ensure_native_watcher(&root)
-    }
-
     /// Read access for the engine's local apply path and loop
     /// prevention (shared tag semantics).
     pub fn tag_store(&self) -> &OpIdTagStore {
@@ -1151,11 +1211,12 @@ impl Provider for FilesystemProvider {
                 expanded.display()
             ))
         })?;
-        self.hold_root(canonical);
+        let identity = marker_identity(&canonical).ok().flatten();
+        self.hold_root(canonical, identity, None);
         Ok(())
     }
 
-    fn take_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+    fn take_cloud_root(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         let expanded = expand_cloud_directory(cloud_root)?;
         let canonical = match vapor_shared::paths::canonicalize(&expanded) {
             Ok(canonical) if canonical.is_dir() => canonical,
@@ -1178,8 +1239,11 @@ impl Provider for FilesystemProvider {
                 )));
             }
         };
-        self.hold_root(canonical);
-        Ok(())
+        // The identity of the folder that is held, read in that folder:
+        // the path could lead to another one by now.
+        let identity = marker_identity(&canonical)?;
+        self.hold_root(canonical, identity.clone(), None);
+        Ok(identity)
     }
 
     fn same_cloud_place(&self, left: &str, right: &str) -> Result<bool, ProviderError> {
@@ -1222,7 +1286,7 @@ impl Provider for FilesystemProvider {
             ))
         };
         let resolved_from = match self.scope_of(from)? {
-            Scope::Inside(resolved) => resolved,
+            Scope::Inside { path, .. } => path,
             Scope::LeftOut(_) => return Err(source_left_out()),
         };
         let resolved_to = self.resolve_in_scope(to)?;
@@ -1308,14 +1372,7 @@ impl Provider for FilesystemProvider {
                 )));
             }
         }
-        crate::root_marker::read_marker(&expanded)
-            .map(|marker| marker.map(|marker| marker.root_id))
-            .map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot read the root marker in {}: {error}",
-                    expanded.display()
-                ))
-            })
+        marker_identity(&expanded)
     }
 
     fn adopt_root(
@@ -1362,7 +1419,7 @@ impl Provider for FilesystemProvider {
                 },
             )
         };
-        let Scope::Inside(resolved) = self.scope_of(directory)? else {
+        let Scope::Inside { path: resolved, .. } = self.scope_of(directory)? else {
             return Ok(left_out_itself());
         };
         let listed = self.list_children(directory, &resolved);
@@ -1439,7 +1496,9 @@ impl Provider for FilesystemProvider {
         &self,
         request: UploadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let target = self.resolve_in_scope(&request.remote_path)?;
+        let (target, root) = self.resolve_with_root(&request.remote_path)?;
+        #[cfg(test)]
+        AFTER_THE_TARGET.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         if stored_under_another_spelling(&target).is_some()
             || self.folder_stored_under_another_spelling(&target)
         {
@@ -1467,7 +1526,6 @@ impl Provider for FilesystemProvider {
             }
         })?;
 
-        let root = self.canonical_root()?;
         // The folder of the target, and the same folder under the root.
         let (folder, parent) = target
             .parent()
@@ -1697,7 +1755,7 @@ impl Provider for FilesystemProvider {
         _op_id: &str,
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError> {
-        let resolved = self.resolve_in_scope(path)?;
+        let (resolved, root) = self.resolve_with_root(path)?;
         if stored_under_another_spelling(&resolved).is_some() {
             // Another spelling of the name is another object; removing
             // through this one would delete it. A disk that was just
@@ -1724,7 +1782,6 @@ impl Provider for FilesystemProvider {
         }
         let is_file = metadata.is_ok_and(|metadata| metadata.is_file());
         let removed = if is_file && (retention.is_some() || seen.is_some()) {
-            let root = self.canonical_root()?;
             self.take_out_file(&root, &resolved, seen, retention.is_some())
         } else {
             fs::remove_file(&resolved).map(|()| DeleteOutcome::Removed)
@@ -1793,8 +1850,9 @@ impl Provider for FilesystemProvider {
         cursor: Option<&str>,
         max_changes: usize,
     ) -> Result<ChangesPoll, ProviderError> {
-        self.ensure_feed_started()?;
         let root = self.canonical_root()?;
+        self.feed
+            .watch_root(&root, self.feed_mode == FeedMode::Native)?;
         self.purge_trash_when_due(&root, SystemTime::now());
         let edge = self.volume_edge(&root);
         self.feed
@@ -2109,6 +2167,60 @@ fn scope_lookup_failure(root: &Path, remote: &RemotePath, error: &io::Error) -> 
         return ProviderError::transient(message);
     }
     classify_scope_failure(root, message)
+}
+
+/// The identity that the root marker in `folder` holds, if it holds one.
+fn marker_identity(folder: &Path) -> Result<Option<String>, ProviderError> {
+    crate::root_marker::read_marker(folder)
+        .map(|marker| marker.map(|marker| marker.root_id))
+        .map_err(|error| {
+            ProviderError::transient(format!(
+                "cannot read the root marker in {}: {error}",
+                folder.display()
+            ))
+        })
+}
+
+/// `path` with each link on the way replaced by what it leads to, also
+/// a link whose target is missing (a disk that is not mounted), and with
+/// no `.` or `..`. A `..` below the folders that exist takes the name
+/// before it away, as the making of the folders would.
+fn without_links(path: &Path) -> io::Result<PathBuf> {
+    // A loop of links ends here, as it ends for the system.
+    const MOST_LINKS: usize = 40;
+    let mut unlinked = PathBuf::new();
+    let mut parts: Vec<PathBuf> = path
+        .components()
+        .rev()
+        .map(|part| PathBuf::from(part.as_os_str()))
+        .collect();
+    let mut links = 0;
+    while let Some(part) = parts.pop() {
+        match part.components().next() {
+            Some(std::path::Component::CurDir) | None => {}
+            Some(std::path::Component::ParentDir) => {
+                unlinked.pop();
+            }
+            Some(_) => {
+                unlinked.push(&part);
+                if fs::symlink_metadata(&unlinked).is_ok_and(|metadata| metadata.is_symlink()) {
+                    links += 1;
+                    if links > MOST_LINKS {
+                        return Err(io::Error::other("too many links on the way"));
+                    }
+                    let target = fs::read_link(&unlinked)?;
+                    unlinked.pop();
+                    parts.extend(
+                        target
+                            .components()
+                            .rev()
+                            .map(|part| PathBuf::from(part.as_os_str())),
+                    );
+                }
+            }
+        }
+    }
+    Ok(unlinked)
 }
 
 fn deepest_existing_ancestor(path: &Path) -> PathBuf {
@@ -5893,12 +6005,20 @@ mod tests {
 
         let cloud = dir.path().join("cloud");
         std::fs::create_dir_all(&cloud).expect("cloud");
-        provider
-            .take_cloud_root(&cloud.to_string_lossy())
-            .expect("take");
+        let cloud_root = cloud.to_string_lossy();
+        assert_eq!(provider.take_cloud_root(&cloud_root).expect("take"), None);
         assert_eq!(
             provider.canonical_root().expect("held"),
             vapor_shared::paths::canonicalize(&cloud).expect("canonical")
+        );
+        // The take answers with the identity of the folder that it took.
+        let adopted = provider
+            .adopt_root(&cloud_root, "device-a")
+            .expect("adopt")
+            .expect("an identity");
+        assert_eq!(
+            provider.take_cloud_root(&cloud_root).expect("take"),
+            Some(adopted)
         );
     }
 
@@ -5924,6 +6044,10 @@ mod tests {
             assert!(same(provider, "disk/cloud", "disk/./cloud"));
             assert!(!same(provider, "disk/cloud", "disk/other"));
             assert!(!same(provider, "disk/cloud", "disk/cloud/inner"));
+            // A `..` after a folder that is missing: making the folders
+            // of the path would make the folder that it names.
+            assert!(same(provider, "disk/cloud", "disk/sub/../cloud"));
+            assert!(!same(provider, "disk/cloud", "disk/sub/../other"));
         }
         // The folder is missing: below the deepest folder that exists,
         // the names compare by the case rule of its volume.
@@ -5938,6 +6062,15 @@ mod tests {
             std::os::unix::fs::symlink(disk.join("cloud"), dir.path().join("cloud-link"))
                 .expect("link");
             assert!(same(&exact, "disk/cloud", "cloud-link"));
+            // A link whose target is missing, as for a disk that is not
+            // mounted, still leads there.
+            std::os::unix::fs::symlink(
+                dir.path().join("mounts/disk"),
+                dir.path().join("unmounted"),
+            )
+            .expect("link");
+            assert!(same(&exact, "mounts/disk/cloud", "unmounted/cloud"));
+            assert!(!same(&exact, "mounts/other/cloud", "unmounted/cloud"));
         }
         let error = exact
             .same_cloud_place("relative/cloud", &path("disk/cloud"))
@@ -5980,6 +6113,9 @@ mod tests {
             Arc::new(InMemoryFilesystemCapabilities::default()),
         )
         .expect("provider");
+        let root_text = root.to_string_lossy();
+        provider.adopt_root(&root_text, "device-a").expect("adopt");
+        provider.take_cloud_root(&root_text).expect("take");
         let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
         else {
             panic!("a baseline page");
@@ -6001,5 +6137,120 @@ mod tests {
             ),
             "the watch on the spelling before saw nothing after it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_path_of_the_root_to_another_folder_is_not_followed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+        let root = base.join("cloud");
+        let other = base.join("other");
+        for (folder, content) in [(&root, "the root"), (&other, "another folder")] {
+            std::fs::create_dir_all(folder).expect("folder");
+            std::fs::write(folder.join("a.txt"), content).expect("file");
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        let provider = provider_at(&root);
+        provider.adopt_root(&root_text, "device-a").expect("adopt");
+        provider.take_cloud_root(&root_text).expect("take");
+
+        // The root goes, and a link at its path leads to another folder:
+        // one with no identity, then one with an identity of its own.
+        std::fs::rename(&root, base.join("away")).expect("the root goes");
+        std::os::unix::fs::symlink(&other, &root).expect("a link at its path");
+        let a = RemotePath::new("a.txt").expect("path");
+        for _ in 0..2 {
+            assert!(
+                provider.stat(&a).is_err(),
+                "nothing is read in the other folder"
+            );
+            assert_eq!(provider.canonical_root().expect("held"), root);
+            provider_at(&other)
+                .adopt_root(&other.to_string_lossy(), "device-b")
+                .expect("another identity");
+        }
+    }
+
+    #[test]
+    fn an_upload_keeps_the_root_that_its_target_is_under() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).expect("first");
+        std::fs::create_dir_all(&second).expect("second");
+        let provider = Arc::new(provider_at(&first));
+        let source = dir.path().join("a.txt");
+        std::fs::write(&source, b"a").expect("source");
+
+        // Another call holds another root while the upload finds the
+        // folder of its target.
+        let other_call = Arc::clone(&provider);
+        let second_root = second.to_string_lossy().into_owned();
+        AFTER_THE_TARGET.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                other_call.take_cloud_root(&second_root).expect("take");
+            }));
+        });
+        let session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: RemotePath::new("a.txt").expect("path"),
+                op_id: "op-a".to_string(),
+                precondition: RemotePrecondition::None,
+            })
+            .expect("the upload goes on under the root that it found");
+        drive_to_completion(session);
+        assert!(first.join("a.txt").is_file());
+        assert!(!second.join("a.txt").exists());
+    }
+
+    #[test]
+    fn the_feed_follows_the_root_that_is_held_at_each_poll() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let base = vapor_shared::paths::canonicalize(dir.path()).expect("canonical");
+        let (first, second) = (base.join("first"), base.join("second"));
+        std::fs::create_dir_all(&first).expect("first");
+        std::fs::create_dir_all(&second).expect("second");
+        let (provider, _feed) = FilesystemProvider::with_manual_feed(
+            &first,
+            Arc::new(InMemoryFilesystemCapabilities::default()),
+        )
+        .expect("provider");
+        let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
+        else {
+            panic!("a baseline page");
+        };
+        assert_eq!(provider.feed.watched_root(), Some(first.clone()));
+
+        // The provider holds another root, and a call that read the root
+        // before that starts its watch on the root before.
+        provider
+            .take_cloud_root(&second.to_string_lossy())
+            .expect("take");
+        provider
+            .feed
+            .watch_root(&first, false)
+            .expect("a watch on the root before");
+
+        // The next poll watches the root that is held, and the cursor
+        // from before expires once.
+        assert!(matches!(
+            provider
+                .poll_changes(Some(&baseline.next_cursor), 100)
+                .expect("poll"),
+            ChangesPoll::CursorExpired
+        ));
+        assert_eq!(provider.feed.watched_root(), Some(second));
+        let ChangesPoll::Page(again) = provider.poll_changes(None, 100).expect("baseline") else {
+            panic!("a baseline page");
+        };
+        assert!(matches!(
+            provider
+                .poll_changes(Some(&again.next_cursor), 100)
+                .expect("poll"),
+            ChangesPoll::Page(_)
+        ));
     }
 }

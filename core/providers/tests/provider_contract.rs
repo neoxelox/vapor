@@ -1227,10 +1227,15 @@ fn contract_a_take_never_makes_a_root_and_two_spellings_of_one_are_one_place() {
             }
         }
 
-        // A take of the root that is there: the provider works in it.
-        provider
+        // A take of the root that is there: the provider works in it,
+        // and answers with the identity that the root carries.
+        let adopted = provider
+            .adopt_root(&roots.root, "contract-device")
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let taken = provider
             .take_cloud_root(&roots.root)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(taken, adopted, "{name}");
         let scratch = tempfile::TempDir::new().expect("scratch");
         upload(
             provider,
@@ -1331,8 +1336,8 @@ impl Provider for MockObjectStoreProvider {
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
-        Ok(())
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+        Ok(None)
     }
 
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -1663,8 +1668,8 @@ impl Provider for MockIdStoreProvider {
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
-        Ok(())
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+        Ok(None)
     }
 
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {

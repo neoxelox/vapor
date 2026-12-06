@@ -96,7 +96,9 @@ impl ManualFeedHandle {
 pub(crate) struct ChangesFeed {
     sender: Sender<WatchEvent>,
     receiver: Mutex<Receiver<WatchEvent>>,
-    watcher: Mutex<Option<Box<dyn FsWatcher>>>,
+    /// The root that the feed reports for, and the watcher on it when
+    /// the feed is native.
+    watch: Mutex<RootWatch>,
     ring: Mutex<FeedRing>,
     /// The time of a poll, when a test drives the feed by hand.
     poll_time: Arc<Mutex<Option<SystemTime>>>,
@@ -988,13 +990,22 @@ impl FeedRing {
     }
 }
 
+/// The root of the cloud folder that the feed watches.
+#[derive(Default)]
+struct RootWatch {
+    /// The path of the root at the start of the watch.
+    root: Option<PathBuf>,
+    /// The watcher of a native feed.
+    watcher: Option<Box<dyn FsWatcher>>,
+}
+
 impl ChangesFeed {
     pub(crate) fn new() -> Self {
         let (sender, receiver) = channel();
         Self {
             sender,
             receiver: Mutex::new(receiver),
-            watcher: Mutex::new(None),
+            watch: Mutex::new(RootWatch::default()),
             ring: Mutex::new(FeedRing {
                 entries: VecDeque::new(),
                 next_sequence: 1,
@@ -1064,9 +1075,10 @@ impl ChangesFeed {
             .lock()
             .expect("changes feed poll time mutex poisoned");
         set.or_else(|| {
-            self.watcher
+            self.watch
                 .lock()
-                .expect("changes feed watcher mutex poisoned")
+                .expect("changes feed watch mutex poisoned")
+                .watcher
                 .is_some()
                 .then(SystemTime::now)
         })
@@ -1107,53 +1119,72 @@ impl ChangesFeed {
             .insert(remote_path.as_str().to_string());
     }
 
-    /// Ends the watch, so that the next poll starts one on the root
-    /// that the provider holds now, and expires the cursor: the watch
-    /// that ends saw nothing of that root.
-    pub(crate) fn watch_again(&self) {
-        let ended = self
-            .watcher
+    /// The root that the feed reports for now.
+    #[cfg(test)]
+    pub(crate) fn watched_root(&self) -> Option<PathBuf> {
+        self.watch
             .lock()
-            .expect("changes feed watcher mutex poisoned")
-            .take();
-        // Stopped with no lock held: a watcher can wait for its thread.
-        drop(ended);
-        self.ring
-            .lock()
-            .expect("changes feed ring mutex poisoned")
-            .lost_events = true;
+            .expect("changes feed watch mutex poisoned")
+            .root
+            .clone()
     }
 
-    pub(crate) fn ensure_native_watcher(&self, root: &Path) -> Result<(), ProviderError> {
-        let mut watcher = self
-            .watcher
-            .lock()
-            .expect("changes feed watcher mutex poisoned");
-        if watcher.is_some() {
+    /// Has the feed report for the cloud root at `root`, with a native
+    /// watcher on it when `native`. A root at another path than at the
+    /// start of the watch (the same folder under another spelling, or
+    /// another folder) ends that watch, which reports nothing from a
+    /// folder that is no longer at its path, and expires every cursor
+    /// from before once: they name paths of the root before.
+    pub(crate) fn watch_root(&self, root: &Path, native: bool) -> Result<(), ProviderError> {
+        loop {
+            let mut watch = self
+                .watch
+                .lock()
+                .expect("changes feed watch mutex poisoned");
+            match watch.root.as_deref() {
+                Some(watched) if watched != root => {
+                    watch.root = None;
+                    let ended = watch.watcher.take();
+                    drop(watch);
+                    // Stopped with no lock held: a watcher can wait for
+                    // its thread.
+                    drop(ended);
+                    self.ring
+                        .lock()
+                        .expect("changes feed ring mutex poisoned")
+                        .lost_events = true;
+                    continue;
+                }
+                Some(_) if !native || watch.watcher.is_some() => return Ok(()),
+                _ => {}
+            }
+            if native {
+                // The feed re-derives change kinds by stat, so a lost
+                // event only delays convergence until the next
+                // reconcile, but a watcher backend error should still be
+                // visible in the logs.
+                let on_error = std::sync::Arc::new(|description: &str| {
+                    logging::warning(
+                        "Filesystem changes-feed watcher reported an error",
+                        &[("error", description.to_string())],
+                    );
+                });
+                let started = start_native_watcher_with_error_handler(
+                    root.to_path_buf(),
+                    self.sender.clone(),
+                    Some(on_error),
+                )
+                .map_err(|error| {
+                    ProviderError::transient(format!(
+                        "cannot start remote changes watcher on {}: {error}",
+                        root.display()
+                    ))
+                })?;
+                watch.watcher = Some(started);
+            }
+            watch.root = Some(root.to_path_buf());
             return Ok(());
         }
-        // The feed re-derives change kinds by stat, so a lost event only
-        // delays convergence until the next reconcile, but a watcher
-        // backend error should still be visible in the logs.
-        let on_error = std::sync::Arc::new(|description: &str| {
-            logging::warning(
-                "Filesystem changes-feed watcher reported an error",
-                &[("error", description.to_string())],
-            );
-        });
-        let started = start_native_watcher_with_error_handler(
-            root.to_path_buf(),
-            self.sender.clone(),
-            Some(on_error),
-        )
-        .map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot start remote changes watcher on {}: {error}",
-                root.display()
-            ))
-        })?;
-        *watcher = Some(started);
-        Ok(())
     }
 
     pub(crate) fn poll_within(

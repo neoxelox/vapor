@@ -121,7 +121,11 @@ fn a_take_of_the_cloud_root_walks_to_it_and_never_makes_a_folder() {
     // The folders are there: the provider works in the last one.
     transport.push_response(200, folder("id-vapor", "Vapor"));
     transport.push_response(200, folder("id-docs", "Docs"));
-    provider.take_cloud_root("/Vapor/Docs").expect("take");
+    assert_eq!(
+        provider.take_cloud_root("/Vapor/Docs").expect("take"),
+        Some("id-docs".to_string()),
+        "the identity of the folder taken is its id"
+    );
     assert_eq!(
         provider.root_id.lock().expect("lock").as_deref(),
         Some("id-docs")

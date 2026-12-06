@@ -545,9 +545,12 @@ pub trait Provider: Send + Sync {
     /// never makes one: `NotFound` when no folder is there. The call
     /// for a root that the profile adopted, which the user may have
     /// removed since it was last read: a folder made at that moment
-    /// would stand, empty, where the user removed the root. Required,
-    /// as [`ensure_cloud_root`](Self::ensure_cloud_root) is.
-    fn take_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError>;
+    /// would stand, empty, where the user removed the root. Returns the
+    /// identity of the folder that the provider now works in, as
+    /// [`root_identity`](Self::root_identity) gives it: a second read
+    /// of the path could find another folder than the one taken.
+    /// Required, as [`ensure_cloud_root`](Self::ensure_cloud_root) is.
+    fn take_cloud_root(&self, cloud_root: &str) -> Result<Option<String>, ProviderError>;
 
     /// Whether the cloud root paths `left` and `right` name one
     /// folder, also when no folder is there. A path that the user
@@ -1069,7 +1072,7 @@ impl Provider for SuspendedProvider {
         Self::refuse()
     }
 
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
         Self::refuse()
     }
 
@@ -1166,8 +1169,8 @@ impl Provider for FilesystemStubProvider {
         Ok(())
     }
 
-    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
-        Ok(())
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
+        Ok(None)
     }
 
     fn root_identity(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {

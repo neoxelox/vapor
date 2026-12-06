@@ -85,7 +85,8 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   `recreate`. The filesystem provider also says whether two paths
   name one folder (`same_cloud_place`: a link, other capitals on a
   volume that folds case), and follows a cloud root whose name gets
-  other capitals while it runs.
+  other capitals while it runs, to a folder with the identity of the
+  root that it took and to no other.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.

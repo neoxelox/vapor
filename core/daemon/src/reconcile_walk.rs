@@ -2984,7 +2984,7 @@ mod tests {
         fn ensure_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(root)
         }
-        fn take_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
+        fn take_cloud_root(&self, root: &str) -> Result<Option<String>, ProviderError> {
             self.inner.take_cloud_root(root)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -3577,8 +3577,8 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+            Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             Ok(if directory.is_root() {
@@ -3643,8 +3643,8 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+            Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             use std::sync::atomic::Ordering;
@@ -5016,8 +5016,8 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn take_cloud_root(&self, _: &str) -> Result<Option<String>, ProviderError> {
+            Ok(None)
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             Ok(if directory.is_root() {

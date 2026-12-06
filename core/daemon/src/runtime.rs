@@ -171,6 +171,8 @@ enum AnswerToCarry {
 enum Taken {
     /// The provider works in the folder that carries the identity.
     Yes,
+    /// No folder is at the path.
+    Gone,
     /// The folder at the path is another one now; carries what it
     /// holds.
     Another(Option<String>),
@@ -179,30 +181,25 @@ enum Taken {
 /// Has the provider take the folder at `cloud_root` as the root that it
 /// works in, and checks that the folder it took carries `identity`. The
 /// take makes no folder: a root that went away after the last read is
-/// missing for it too. A root with no identity is known by its place
-/// alone, and is only taken.
+/// missing for it too. The identity is the one of the folder taken,
+/// never of a second read of the path, which another folder can answer
+/// by then. A root with no identity is known by its place alone, and
+/// is only taken.
 fn take_the_root(
     provider: &dyn Provider,
     cloud_root: &str,
     identity: &str,
 ) -> Result<Taken, vapor_providers::ProviderError> {
-    let gone = |error: &vapor_providers::ProviderError| {
-        error.kind == vapor_shared::ProviderErrorKind::NotFound
-    };
-    match provider.take_cloud_root(cloud_root) {
-        Err(error) if gone(&error) => return Ok(Taken::Another(None)),
+    let found = match provider.take_cloud_root(cloud_root) {
+        Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+            return Ok(Taken::Gone);
+        }
         taken => taken?,
-    }
-    if identity.is_empty() {
+    };
+    if identity.is_empty() || found.as_deref() == Some(identity) {
         return Ok(Taken::Yes);
     }
-    match provider.root_identity(cloud_root) {
-        Ok(Some(found)) if found == identity => Ok(Taken::Yes),
-        Ok(found) => Ok(Taken::Another(found)),
-        // The folder that was taken a moment ago is gone again.
-        Err(error) if gone(&error) => Ok(Taken::Another(None)),
-        Err(error) => Err(error),
-    }
+    Ok(Taken::Another(found))
 }
 
 /// What a runtime does on its own while it is built.
@@ -367,7 +364,7 @@ fn probe_cloud_root(
                 );
                 Ok(identity)
             }
-            Taken::Another(_) => Err(CloudRootOutcome::Unreachable(format!(
+            Taken::Gone | Taken::Another(_) => Err(CloudRootOutcome::Unreachable(format!(
                 "the cloud folder {cloud_root} changed while it was adopted"
             ))),
         }
@@ -416,7 +413,7 @@ fn probe_cloud_root(
             match take_the_root(provider.as_ref(), cloud_root, &adopted.identity) {
                 Ok(Taken::Yes) => CloudRootOutcome::Ready { adopted: None },
                 // The root went away between the read and the take.
-                Ok(Taken::Another(None)) => CloudRootOutcome::Missing,
+                Ok(Taken::Gone) => CloudRootOutcome::Missing,
                 // Another folder took its place in that moment.
                 Ok(Taken::Another(found)) => CloudRootOutcome::Replaced { found },
                 Err(error) => unreachable(error),
@@ -8626,7 +8623,10 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.root_calls.store_answers()?;
             self.gate()?;
             self.root_calls.enter();
@@ -8874,7 +8874,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn root_identity(
@@ -10591,6 +10594,116 @@ mod tests {
                 .open_decision(crate::root_identity::MISSING_DECISION_KIND, None)
                 .expect("query")
                 .is_none()
+        );
+    }
+
+    /// A cloud folder that another folder takes the place of while the
+    /// provider takes it, and that is back at its path when the path is
+    /// read again: the provider works in the other folder.
+    struct SwappedDuringTheTake(vapor_providers::FilesystemProvider);
+
+    impl Provider for SwappedDuringTheTake {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.0.capabilities()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.0.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.0.take_cloud_root(dir)?;
+            Ok(Some("the other folder".to_string()))
+        }
+        fn root_identity(
+            &self,
+            _dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            Ok(Some("adopted".to_string()))
+        }
+        fn enumerate(
+            &self,
+            directory: &vapor_providers::RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            self.0.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            self.0.stat(path)
+        }
+        fn content_hash(
+            &self,
+            path: &vapor_providers::RemotePath,
+        ) -> Result<String, vapor_providers::ProviderError> {
+            self.0.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.0.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
+        {
+            self.0.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &vapor_providers::RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
+            self.0.delete(path, op_id, seen)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max_changes: usize,
+        ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            self.0.poll_changes(cursor, max_changes)
+        }
+    }
+
+    #[test]
+    fn a_take_that_lands_in_another_folder_is_another_folder() {
+        use crate::root_identity::AdoptedCloudRoot;
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("cloud");
+        std::fs::create_dir_all(&root).expect("root");
+        // A read of the path finds the adopted folder, and the take lands
+        // in another one: the identity of the folder taken decides.
+        let outcome = probe_cloud_root(
+            Arc::new(SwappedDuringTheTake(
+                vapor_providers::FilesystemProvider::new(),
+            )),
+            &root.to_string_lossy(),
+            Some(AdoptedCloudRoot {
+                identity: "adopted".to_string(),
+                elsewhere: false,
+                adopted_at: None,
+                creation_recorded: false,
+            }),
+            true,
+            false,
+            None,
+            "testdev",
+        );
+        assert!(
+            matches!(
+                outcome,
+                CloudRootOutcome::Replaced { found: Some(ref found) } if found == "the other folder"
+            ),
+            "{outcome:?}"
         );
     }
 
@@ -16821,7 +16934,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn root_identity(

@@ -1469,8 +1469,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   take the root only when the provider does not hold it: at the start
   of a profile (a new provider), after a hold (a missing or replaced
   root, a refused sign-in, a transfer that found the root gone), and
-  for each folder that it adopts. Then it reads the identity again
-  after the take. A root that went away between the read and the take
+  for each folder that it adopts. The take answers with the identity
+  of the folder that it took, and the check compares that one: a
+  second read of the path could find another folder than the one
+  taken. A root that went away between the read and the take
   is missing for the take too, and the profile holds with a
   `root-missing` question; another folder that took its place in that
   moment has another identity, and the profile asks `root-replaced`.
@@ -1484,12 +1486,15 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   other capitals on a volume that folds case (`vapor` to `Vapor`), the
   path that the provider holds still opens it, and every path under it
   resolves to the new spelling. A call whose path resolves outside the
-  held root resolves the root again: when it is the same folder under
-  a new spelling, the provider holds the new spelling and the call
-  goes on. The watch of the changes feed then starts again on the new
-  spelling, because a watch reports nothing from a folder after its
-  name changed, and the next poll expires the cursor, so a scan finds
-  what changed in between.
+  held root resolves the root again. When it leads to a folder with
+  the identity of the root that the provider took, the provider holds
+  the new spelling and the call goes on. The identity decides, never
+  the path: a link at the path of the root that leads to another
+  folder is not followed, and the check of the root asks about that
+  folder. The changes feed keeps the root that it watches. A poll on
+  another root ends that watch, because a watch reports nothing from a
+  folder after its name changed, starts one on the root of now, and
+  expires the cursor, so a scan finds what changed in between.
 - **The check before destructive work.** Fifteen seconds is long
   enough for a swapped root to look like a tree of deletions. So the
   executor looks at the local marker again before it leases any

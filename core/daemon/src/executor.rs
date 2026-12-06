@@ -9109,7 +9109,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(
@@ -9643,8 +9646,11 @@ mod tests {
         fn ensure_cloud_root(&self, _dir: &str) -> Result<(), vapor_providers::ProviderError> {
             Ok(())
         }
-        fn take_cloud_root(&self, _dir: &str) -> Result<(), vapor_providers::ProviderError> {
-            Ok(())
+        fn take_cloud_root(
+            &self,
+            _dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            Ok(None)
         }
         fn enumerate(
             &self,
@@ -11274,7 +11280,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(
@@ -11835,7 +11844,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(
@@ -13163,7 +13175,10 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(
@@ -15849,7 +15864,7 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+        fn take_cloud_root(&self, dir: &str) -> Result<Option<String>, ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(
@@ -17326,7 +17341,7 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
-        fn take_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+        fn take_cloud_root(&self, dir: &str) -> Result<Option<String>, ProviderError> {
             self.inner.take_cloud_root(dir)
         }
         fn enumerate(

@@ -3175,8 +3175,9 @@ impl GoogleDriveProvider {
 
     /// Walks to the folder at `cloud_root` and has the provider work in
     /// it. With `make`, a folder that is missing on the way is made;
-    /// without, the walk ends with `NotFound` there.
-    fn take_root(&self, cloud_root: &str, make: bool) -> Result<(), ProviderError> {
+    /// without, the walk ends with `NotFound` there. Returns the id of
+    /// the folder, which is its identity.
+    fn take_root(&self, cloud_root: &str, make: bool) -> Result<String, ProviderError> {
         let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
@@ -3209,13 +3210,13 @@ impl GoogleDriveProvider {
             // for the first answer and for a root that is another
             // folder now.
             if root_id.as_deref() == Some(parent_id.as_str()) {
-                return Ok(());
+                return Ok(parent_id);
             }
             logging::info(
                 "Google Drive sync root is ready",
                 &[("cloud_root", cloud_root.to_string())],
             );
-            root_id.replace(parent_id)
+            root_id.replace(parent_id.clone())
         };
         if was.is_some() {
             // Another folder is the cloud root now. Every path that
@@ -3224,7 +3225,7 @@ impl GoogleDriveProvider {
             // of this root.
             self.forget_the_objects_it_knows();
         }
-        Ok(())
+        Ok(parent_id)
     }
 
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
@@ -4013,11 +4014,11 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
-        self.take_root(cloud_root, true)
+        self.take_root(cloud_root, true).map(|_| ())
     }
 
-    fn take_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
-        self.take_root(cloud_root, false)
+    fn take_cloud_root(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
+        self.take_root(cloud_root, false).map(Some)
     }
 
     fn move_object(

@@ -261,7 +261,7 @@ impl CloudSide {
         self.patiently(
             &format!("take {cloud_root} in the cloud, making nothing"),
             |_| match self.provider.take_cloud_root(cloud_root) {
-                Ok(()) => Ok(true),
+                Ok(_) => Ok(true),
                 Err(error) if error.kind == ProviderErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error),
             },
