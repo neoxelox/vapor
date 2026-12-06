@@ -244,9 +244,23 @@ D22 is built as the coordinator approved it on 2026-12-05.
   purge act only in the folders of the profile ids that `vapor.json`
   names, because the trash folder of a volume has no scope for each
   install yet. A count of the trash holds for 5 minutes while
-  downloads wait. The trash of a cloud folder on a disk, and the three commands
-  for it, come in a second pull request: there, "fits" is the payload
-  alone, the bar that the upload has to pass.
+  downloads wait.
+  Built 2026-12-06 for the trash of a cloud folder on a disk. Choices
+  of the build, not rulings of the owner: "fits" is the payload alone,
+  the bar that the upload has to pass. The upload reads the room before
+  it writes and takes from the trash of its own cloud folder only. A
+  day that holds the file of a deletion whose comparison did not end
+  stays and counts for nothing; no take removes part of a day. A take
+  and a compared deletion share one lock, so a take never removes a
+  file whose place is not in its record yet. When the other days do not
+  make the file fit, nothing goes, and the upload fails as a full cloud
+  before it writes. A file whose size cannot be read gets no check. The
+  same 24-hour pause holds. The purge of that trash runs with the purge
+  of the local trash: through the provider for a profile with a
+  runtime, and from the records in its state database for a disk
+  profile with no runtime, only in the cloud root that the profile
+  adopted. The three commands for the trash of a cloud
+  folder come in a third pull request.
 - D5: the provider reads where the file is at the time of the copy.
 - D6: the contract body is built as a test program that the Tier VM
   harness runs inside a guest.

@@ -30,6 +30,7 @@
 
 mod deletions;
 mod feed;
+mod trash_room;
 
 pub use feed::ManualFeedHandle;
 
@@ -45,13 +46,15 @@ use vapor_platform::fs_caps::{
 };
 use vapor_platform::fs_ops::{self, VolumeId};
 use vapor_platform::mounts::{self, MountTable, NameRule, NativeMountTable};
+use vapor_platform::{NativeVolumeSpace, VolumeSpace};
 use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
 use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, LeftOut,
     LeftOutUnder, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
+    RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep, TrashGift,
+    UploadRequest,
 };
 
 /// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
@@ -185,8 +188,10 @@ pub struct FilesystemProvider {
     /// How long a deleted file stays in the trash of the cloud root;
     /// `None` removes it for good. Off until the engine says how long.
     deleted_retention: Mutex<Option<std::time::Duration>>,
-    /// When the trash was last looked through for days to purge.
-    last_trash_purge: Mutex<Option<std::time::Instant>>,
+    /// The room of the volume of the cloud root, read before an upload.
+    space: Arc<dyn VolumeSpace>,
+    /// The room that the trash of the cloud root gives to uploads.
+    trash_room: trash_room::TrashRoom,
     /// The mounts of the host: where a disk is mounted inside the
     /// cloud folder, with no folder read.
     mounts: Arc<dyn MountTable>,
@@ -425,7 +430,8 @@ impl FilesystemProvider {
             feed_mode: FeedMode::Native,
             reported_names: Mutex::new(std::collections::BTreeSet::new()),
             deleted_retention: Mutex::new(None),
-            last_trash_purge: Mutex::new(None),
+            space: Arc::new(NativeVolumeSpace),
+            trash_room: trash_room::TrashRoom::default(),
             mounts: Arc::new(NativeMountTable::for_current_host()),
             mounts_max_age: Duration::from_millis(constants::provider::MOUNT_TABLE_MAX_AGE_MILLIS),
             mounts_seen: Mutex::new(None),
@@ -433,6 +439,13 @@ impl FilesystemProvider {
             held_identity: Mutex::new(None),
             deletions: Arc::default(),
         }
+    }
+
+    /// Reads the room of the volume of the cloud root from `space`, not
+    /// from the host.
+    pub fn with_volume_space(mut self, space: Arc<dyn VolumeSpace>) -> Self {
+        self.space = space;
+        self
     }
 
     /// Reads the mounts from `mounts`, not from the host, and lets one
@@ -529,6 +542,9 @@ impl FilesystemProvider {
         seen: Option<&RemoteEntry>,
         keep: bool,
     ) -> io::Result<DeleteOutcome> {
+        // A take from the trash waits until the file is back or its
+        // place is in the record.
+        let _deleting = self.trash_room.deletion_runs();
         let mut check = seen
             .map(|seen| self.open_deletion_check(root, path, seen, keep))
             .transpose()?;
@@ -568,35 +584,6 @@ impl FilesystemProvider {
             check.done();
         }
         Ok(outcome)
-    }
-
-    /// Removes the day folders of the trash that are past the
-    /// retention, at most one time in
-    /// `CLOUD_TRASH_PURGE_INTERVAL_SECONDS`, but not a day that holds
-    /// a file whose comparison did not end. Best effort: a day that
-    /// cannot be removed is tried again at the next look.
-    fn purge_trash_when_due(&self, root: &Path, now: SystemTime) {
-        let Some(retention) = *self
-            .deleted_retention
-            .lock()
-            .expect("filesystem provider retention mutex poisoned")
-        else {
-            return;
-        };
-        {
-            let mut last = self
-                .last_trash_purge
-                .lock()
-                .expect("filesystem provider purge mutex poisoned");
-            let interval = std::time::Duration::from_secs(
-                constants::provider::CLOUD_TRASH_PURGE_INTERVAL_SECONDS,
-            );
-            if last.is_some_and(|last| last.elapsed() < interval) {
-                return;
-            }
-            *last = Some(std::time::Instant::now());
-        }
-        purge_cloud_trash(root, retention, now, &self.trash_days_in_use(root));
     }
 
     fn canonical_root(&self) -> Result<PathBuf, ProviderError> {
@@ -1560,6 +1547,9 @@ impl Provider for FilesystemProvider {
             }
         })?;
 
+        if let Ok(metadata) = source.metadata() {
+            self.make_room_for(&root, metadata.len(), &request.remote_path)?;
+        }
         // The folder of the target, and the same folder under the root.
         let (folder, parent) = target
             .parent()
@@ -1883,7 +1873,6 @@ impl Provider for FilesystemProvider {
         let root = self.canonical_root()?;
         self.feed
             .watch_root(&root, self.feed_mode == FeedMode::Native)?;
-        self.purge_trash_when_due(&root, SystemTime::now());
         self.settle_deletion_checks(&root);
         let edge = self.volume_edge(&root);
         self.feed
@@ -1895,6 +1884,28 @@ impl Provider for FilesystemProvider {
             .deleted_retention
             .lock()
             .expect("filesystem provider retention mutex poisoned") = retention;
+    }
+
+    /// Removes the days of the trash of the cloud root that are past
+    /// the retention, but not a day that holds a file whose comparison
+    /// did not end. Best effort: a day that cannot be removed is tried
+    /// again at the next purge.
+    fn purge_trash(&self, now: SystemTime) -> usize {
+        let Some(retention) = *self
+            .deleted_retention
+            .lock()
+            .expect("filesystem provider retention mutex poisoned")
+        else {
+            return 0;
+        };
+        let Ok(root) = self.canonical_root() else {
+            return 0;
+        };
+        purge_cloud_trash(&root, retention, now, &self.trash_days_in_use(&root))
+    }
+
+    fn take_trash_gifts(&self) -> Vec<TrashGift> {
+        self.trash_room.take_gifts()
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
@@ -1980,31 +1991,66 @@ fn cloud_trash_day(at: SystemTime) -> String {
 /// `retention` before `now`, except the days `in_use`. A folder that
 /// is no day of this trash is left alone, and so is a day after `now`:
 /// a wall clock that went back says nothing about the age of what is
-/// in it.
+/// in it. Returns how many days went.
 fn purge_cloud_trash(
     root: &Path,
     retention: std::time::Duration,
     now: SystemTime,
     in_use: &std::collections::BTreeSet<String>,
-) {
+) -> usize {
     // The oldest day that may still hold a file inside the retention.
     let Some(oldest_kept) = now.checked_sub(retention).map(cloud_trash_day) else {
-        return;
+        return 0;
     };
     let Ok(days) = fs::read_dir(cloud_trash_root(root)) else {
-        return;
+        return 0;
     };
-    for day in days.flatten() {
-        let name = day.file_name().to_string_lossy().into_owned();
-        let is_a_day = name.len() == 10
-            && name.bytes().enumerate().all(|(index, byte)| match index {
-                4 | 7 => byte == b'-',
-                _ => byte.is_ascii_digit(),
-            });
-        if is_a_day && name < oldest_kept && !in_use.contains(&name) {
-            let _ = fs::remove_dir_all(day.path());
-        }
+    days.flatten()
+        .filter(|day| {
+            let name = day.file_name().to_string_lossy().into_owned();
+            is_a_trash_day(&name) && name < oldest_kept && !in_use.contains(&name)
+        })
+        .filter(|day| fs::remove_dir_all(day.path()).is_ok())
+        .count()
+}
+
+/// Purges the trash of the cloud folder `root` of a profile that has
+/// no runtime, as [`Provider::purge_trash`] does. `adopted_identity` is
+/// the identity that the profile recorded for the root it adopted,
+/// empty for a root known by its place alone: a folder whose marker
+/// holds another identity is not the root of the profile, and keeps
+/// its trash. `records` are the follow-up records that the engine
+/// stored for the profile: a day that holds the file of one of them
+/// stays. Returns how many days went. A root or a root marker that
+/// cannot be read purges nothing.
+pub fn purge_trash_of_stored(
+    root: &Path,
+    adopted_identity: &str,
+    retention: std::time::Duration,
+    now: SystemTime,
+    records: &[String],
+) -> usize {
+    let Ok(root) = vapor_shared::paths::canonicalize(root) else {
+        return 0;
+    };
+    let Ok(identity) = marker_identity(&root) else {
+        return 0;
+    };
+    if !adopted_identity.is_empty() && identity.as_deref() != Some(adopted_identity) {
+        return 0;
     }
+    let in_use = deletions::trash_days_in_use_of_records(&root, identity.as_deref(), records);
+    purge_cloud_trash(&root, retention, now, &in_use)
+}
+
+/// Whether `name` is the name of a day folder of the trash:
+/// `2026-11-29`.
+fn is_a_trash_day(name: &str) -> bool {
+    name.len() == 10
+        && name.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 /// Removes Vapor's internal files (staging temps, op-id side-files)
@@ -2490,12 +2536,18 @@ fn not_the_planned_bytes(path: &str) -> ProviderError {
 /// burn its retries.
 fn upload_write_error(remote_path: &RemotePath, action: &str, error: &io::Error) -> ProviderError {
     if error.kind() == io::ErrorKind::StorageFull {
-        return ProviderError::storage_full(format!(
-            "the cloud folder's volume is full ({remote_path}); free space, then uploads resume"
-        ));
+        return cloud_full(remote_path);
     }
     ProviderError::transient(format!(
         "cannot {action} temp file for {remote_path}: {error}"
+    ))
+}
+
+/// The volume of the cloud folder has no room for an upload to
+/// `remote_path`.
+fn cloud_full(remote_path: &RemotePath) -> ProviderError {
+    ProviderError::storage_full(format!(
+        "the cloud folder's volume is full ({remote_path}); free space, then uploads resume"
     ))
 }
 
@@ -4795,7 +4847,10 @@ mod tests {
         fs::create_dir_all(&tomorrow).expect("tomorrow");
         fs::create_dir_all(trash.join("notes")).expect("another folder");
 
-        purge_cloud_trash(root, day * 7, now, &std::collections::BTreeSet::new());
+        assert_eq!(
+            purge_cloud_trash(root, day * 7, now, &std::collections::BTreeSet::new()),
+            2
+        );
 
         for days_ago in [0, 6, 7] {
             assert!(folder_of(days_ago).is_dir(), "{days_ago} days ago is kept");

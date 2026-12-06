@@ -395,9 +395,6 @@ pub mod provider {
     /// How many folders of its own a deleted file is tried in when its
     /// place under the day of the cloud trash is taken.
     pub const CLOUD_TRASH_PLACE_ATTEMPTS: u8 = 8;
-    /// The least time between two looks for day folders of the cloud
-    /// trash that are past the retention.
-    pub const CLOUD_TRASH_PURGE_INTERVAL_SECONDS: u64 = 3_600;
     /// For how long one reading of the mounts of the host says that a
     /// path of a cloud folder on a disk is on no disk mounted inside
     /// it. The engine asks for each intent on its tick thread; the

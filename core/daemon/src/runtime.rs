@@ -1016,7 +1016,7 @@ pub struct DaemonRuntime {
     trash: Option<Arc<crate::trash::LocalTrash>>,
     last_trash_purge_inst: Option<Instant>,
     /// The trash purge in flight, if any.
-    trash_purge: Option<crate::provider_jobs::ProviderCall<usize>>,
+    trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     last_conflict_sync_inst: Option<Instant>,
     /// Bumped whenever this runtime opens or closes a decision, so the
     /// status publisher knows the open count moved without querying it
@@ -2152,19 +2152,22 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// Drops managed-trash entries past their retention, at startup and
-    /// then on a slow cadence. A directory scan of the trash, cheap at
-    /// the cadence and only while the daemon is otherwise ticking.
+    /// Drops managed-trash entries past their retention, and the days
+    /// of the trash that the provider keeps for Vapor, at startup and
+    /// then on a slow cadence. A directory scan of each trash, cheap at
+    /// the cadence and only while the daemon is otherwise ticking. A
+    /// paused profile, and one held behind a question, purge too.
     fn purge_trash_if_due(&mut self, now: SystemTime) {
         if let Some(purged) = self.trash_purge.as_mut().and_then(|call| call.take()) {
             self.trash_purge = None;
             match purged {
-                Ok(0) => {}
-                Ok(purged) => logging::info(
+                Ok((0, 0)) => {}
+                Ok((purged, cloud_days)) => logging::info(
                     "Purged expired trash entries",
                     &[
                         ("profile_id", self.profile_id.clone()),
                         ("purged", purged.to_string()),
+                        ("cloud_days", cloud_days.to_string()),
                     ],
                 ),
                 Err(panic) => logging::warning(
@@ -2188,10 +2191,12 @@ impl DaemonRuntime {
         self.last_trash_purge_inst = Some(now_inst);
         // Removing a discarded tree is disk work that grows with the
         // tree: it runs on a worker, and a later tick logs the count.
+        let local = trash.purge_job(now);
+        let provider = self.app.provider_arc();
         self.trash_purge = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "trash-purge",
-            trash.purge_job(now),
+            move || (local(), provider.purge_trash(now)),
         ));
     }
 
@@ -5446,28 +5451,52 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// Tells the room that the trash gave to the downloads of this
-    /// profile: an INFO line and a timeline entry for each time. Nobody
-    /// has to act, and the download went on.
+    /// Tells the room that a trash gave to the transfers of this
+    /// profile: the trash of this device to a download, the trash of
+    /// the cloud folder to an upload. An INFO line and a timeline entry
+    /// for each time. Nobody has to act, and the transfer went on.
     fn tell_what_the_trash_gave(&mut self, now: SystemTime) {
-        let Some(room) = &self.device_room else {
-            return;
-        };
-        for gift in room.take_gifts_of(&self.profile_id) {
+        let mut gifts: Vec<(bool, usize, u64, bool)> = Vec::new();
+        if let Some(room) = &self.device_room {
+            gifts.extend(
+                room.take_gifts_of(&self.profile_id)
+                    .into_iter()
+                    .map(|gift| (false, gift.days, gift.bytes, gift.room_came)),
+            );
+        }
+        gifts.extend(
+            self.app
+                .provider()
+                .take_trash_gifts()
+                .into_iter()
+                .map(|gift| (true, gift.days, gift.bytes, gift.room_came)),
+        );
+        for (cloud, days, bytes, room_came) in gifts {
+            let (trash, the_trash, transfer) = if cloud {
+                (
+                    "The trash of the cloud folder",
+                    "the trash of the cloud folder",
+                    "an upload",
+                )
+            } else {
+                ("The trash", "the trash", "a download")
+            };
             logging::info(
-                "Removed the oldest days of the trash to make room for a download",
+                &format!("Removed the oldest days of {the_trash} to make room for {transfer}"),
                 &[
                     ("profile_id", self.profile_id.clone()),
-                    ("days", gift.days.to_string()),
-                    ("bytes", gift.bytes.to_string()),
+                    ("days", days.to_string()),
+                    ("bytes", bytes.to_string()),
                 ],
             );
-            if !gift.room_came {
+            if !room_came {
                 logging::info(
-                    "The trash gave its oldest days and the room did not come, as under a local snapshot; downloads take no room from the trash of that volume for a while",
+                    &format!(
+                        "{trash} gave its oldest days and the room did not come, as under a snapshot; it gives no room for a while"
+                    ),
                     &[
                         ("profile_id", self.profile_id.clone()),
-                        ("bytes", gift.bytes.to_string()),
+                        ("bytes", bytes.to_string()),
                         (
                             "pause_seconds",
                             constants::engine::TRASH_ROOM_PAUSE_SECONDS.to_string(),
@@ -5480,13 +5509,13 @@ impl DaemonRuntime {
                     constants::timeline::KIND_TRASH_ROOM,
                     self.profile_id.clone(),
                     format!(
-                        "The trash gave its oldest {} ({}) to make room for a download",
-                        if gift.days == 1 {
+                        "{trash} gave its oldest {} ({}) to make room for {transfer}",
+                        if days == 1 {
                             "day".to_string()
                         } else {
-                            format!("{} days", gift.days)
+                            format!("{days} days")
                         },
-                        vapor_shared::size_text(gift.bytes)
+                        vapor_shared::size_text(bytes)
                     ),
                     now,
                 );
@@ -22974,6 +23003,99 @@ mod tests {
         attach(&mut fixture, false);
         sync_then_delete(&mut fixture, "gone.txt");
         assert_eq!(trashed(&fixture), vec![b"kept.txt".to_vec()]);
+    }
+
+    /// A volume of `capacity` bytes that holds the files under the
+    /// folder it is read for and `others` bytes of other programs.
+    struct FolderVolume {
+        capacity: u64,
+        others: u64,
+    }
+
+    impl vapor_platform::VolumeSpace for FolderVolume {
+        fn reading(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
+            let tree: u64 = local_tree_state(path)
+                .into_values()
+                .filter(|(is_dir, _, _)| !is_dir)
+                .map(|(_, size, _)| size)
+                .sum();
+            Ok(vapor_platform::VolumeSpaceReading {
+                available_bytes: self.capacity.saturating_sub(tree + self.others),
+                capacity_bytes: self.capacity,
+            })
+        }
+    }
+
+    #[test]
+    fn an_upload_that_does_not_fit_takes_room_from_the_oldest_day_of_the_trash_of_the_cloud_folder()
+    {
+        // 80 000 bytes hold 30 000 of other programs and a day of the
+        // trash of 30 000: a file of 30 000 bytes is 10 000 short.
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                Box::new(provider.with_volume_space(Arc::new(FolderVolume {
+                    capacity: 80_000,
+                    others: 30_000,
+                })))
+            });
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        let day =
+            vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root).join("1970-01-01");
+        std::fs::create_dir_all(&day).expect("day");
+        std::fs::write(day.join("old.bin"), vec![1u8; 30_000]).expect("old");
+        fixture.tick(6_000);
+
+        fixture.write_local("new.bin", &[2u8; 30_000]);
+        fixture.converge(24);
+
+        assert_eq!(
+            std::fs::metadata(fixture.cloud_root.join("new.bin"))
+                .map(|metadata| metadata.len())
+                .ok(),
+            Some(30_000)
+        );
+        assert!(!day.exists(), "the day of the trash went");
+        let entries: Vec<_> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_TRASH_ROOM)
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].message,
+            "The trash of the cloud folder gave its oldest day (29.3 KiB) to make room for an upload"
+        );
+    }
+
+    #[test]
+    fn the_purge_of_the_trash_takes_the_old_days_of_the_trash_of_the_cloud_folder() {
+        let mut fixture = BidirectionalFixture::new();
+        let trash_root = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        for day in ["1969-11-01", "1970-01-01"] {
+            std::fs::create_dir_all(trash_root.join(day)).expect("day");
+            std::fs::write(trash_root.join(day).join("f.bin"), b"f").expect("file");
+        }
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        // The clock of the fixture starts at 1970-01-01.
+        fixture.converge(4);
+
+        assert!(
+            !trash_root.join("1969-11-01").exists(),
+            "past the retention"
+        );
+        assert!(
+            trash_root.join("1970-01-01").exists(),
+            "inside the retention"
+        );
     }
 
     #[test]

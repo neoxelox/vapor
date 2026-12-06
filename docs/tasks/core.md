@@ -373,25 +373,9 @@ a task costs a user.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-23 The trash of a cloud folder on a disk holds its room until
-      the retention ends. A deletion there moves the file into
-      `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
-      frees no room on that volume for `trash.retentionDays` (7 by
-      default). On a small volume an upload then waits for room that
-      the user thinks was freed. The trash of a device gives its
-      oldest days up to a download that finds no room; the trash of
-      the cloud folder does not do that for an upload yet. `vapor
-      trash` does not list or restore what is in the trash of the
-      cloud folder; the user moves a file out by hand.
-- [ ] P-24 The purge of the trash of a cloud folder on a disk runs
-      only as a part of the changes poll of the `filesystem` provider.
-      A profile that does not poll (paused, held behind a question,
-      disabled) keeps the days that are past the retention until it
-      polls again, and the purge shares the worker of the poll, so a
-      trash with many files makes one poll late. The local trash is
-      purged by the daemon for the profiles that do not run; the cloud
-      trash has no such caller. Found by the review of the pull
-      request, 2026-11-29.
+- [ ] P-23 `vapor trash` does not list, restore, or empty what is in
+      the trash of a cloud folder on a disk (`.vapor/cloud-trash` of
+      the cloud folder); the user moves a file out by hand.
 - [ ] E-146 Give the trash folder of a volume a scope for each
       install. The trash of a local folder on another volume is
       `<volume>/.vapor/trash/<profile id>`, so two installs (two users

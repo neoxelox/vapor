@@ -427,7 +427,10 @@ to `.vapor/cloud-trash/<day>/<its path>` inside the cloud folder, where
 place under the day is taken (the same file, deleted two times in one
 day) keeps its path under a folder of its own in that day, named `~`
 and a number. Vapor never syncs that folder, and removes a day that is
-older than `retentionDays`. To get a file back, move it out of the trash into the
+older than `retentionDays`, also for a profile that is paused or
+disabled. An upload that finds that disk full takes the oldest days of
+this trash first, only as many as make it fit, and the timeline says
+so. To get a file back, move it out of the trash into the
 cloud folder: it syncs as a new file. With `enabled: false` a deletion
 there is for good. Google Drive has its own trash and keeps a deleted
 file there.

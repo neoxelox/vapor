@@ -9,7 +9,8 @@ use std::time::Duration;
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{
-    CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string, write_file,
+    CONVERGE_TIMEOUT, Ctx, Expect, OracleMode, Scenario, conflict_copy_exists, read_string,
+    write_file,
 };
 use crate::scenarios::disks::staged_file_in;
 use crate::scenarios::sync::start_primary;
@@ -89,6 +90,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_folder_on_a_disk_keeps_deleted_files,
+        },
+        Scenario {
+            id: "S173",
+            name: "cloud-trash-of-a-disabled-profile-ages-out",
+            proves: "the trash of a cloud folder on a disk loses its days past the retention also while its profile is disabled, with the cloud folder written with ~ in vapor.json: at the start of the daemon the old day goes, a day inside the retention stays, and the daemon log counts the day",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_trash_of_a_disabled_profile_ages_out,
         },
         Scenario {
             id: "S88",
@@ -1750,5 +1759,86 @@ fn cloud_folder_on_a_disk_keeps_deleted_files(ctx: &mut Ctx) -> Result<(), Failu
     );
     ensure!(!local.exists(), "the scan brought the deleted file back");
     ensure!(kept(), "the scan removed the file from the trash");
+    Ok(())
+}
+
+fn cloud_trash_of_a_disabled_profile_ages_out(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let user_home = home
+        .user_home
+        .clone()
+        .ok_or_else(|| Failure::new("the sandbox gives the daemon no home directory"))?;
+    let alpha_local = ctx.sandbox.root.join("alpha-local");
+    let alpha_cloud = ctx.sandbox.root.join("alpha-cloud");
+    let beta_local = ctx.sandbox.root.join("beta-local");
+    // Written with `~`, as a user can write it in vapor.json.
+    let beta_cloud = user_home.join("beta-cloud");
+    let profiles = serde_json::json!([
+        {
+            "id": "alpha",
+            "enabled": true,
+            "localRoot": alpha_local.to_string_lossy(),
+            "cloudRoot": alpha_cloud.to_string_lossy(),
+        },
+        {
+            "id": "beta",
+            "enabled": true,
+            "localRoot": beta_local.to_string_lossy(),
+            "cloudRoot": "~/beta-cloud",
+        }
+    ]);
+    let cli = ctx.cli();
+    cli.config_set("profiles", &profiles.to_string())?;
+    let daemon = ctx.start_daemon()?;
+    let runs = |id: &str| {
+        cli.status().is_some_and(|status| {
+            status
+                .profiles
+                .iter()
+                .any(|profile| profile.id == id && profile.run.state == "running")
+        })
+    };
+    ctx.wait_until(CONVERGE_TIMEOUT, "beta to run", || runs("beta"))?;
+    write_file(&beta_local.join("b1.txt"), "beta one\n")?;
+    ctx.wait_exists(&beta_cloud.join("b1.txt"), CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(daemon)?;
+
+    // A day long past the retention, and the day of today.
+    let trash = vapor_providers::filesystem::cloud_trash_root(&beta_cloud);
+    let today = vapor_platform::time::utc_time(std::time::SystemTime::now());
+    let today = format!("{:04}-{:02}-{:02}", today.year, today.month, today.day);
+    write_file(&trash.join("2000-01-01/old.txt"), "old\n")?;
+    write_file(&trash.join(&today).join("new.txt"), "new\n")?;
+    cli.ok(&["profiles", "disable", "beta"])?;
+    ctx.start_daemon()?;
+
+    ctx.wait_absent(&trash.join("2000-01-01"), CONVERGE_TIMEOUT)?;
+    ensure!(
+        trash.join(&today).join("new.txt").is_file(),
+        "a day inside the retention went with the old one"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.lines().any(|line| {
+            line.contains("Purged expired trash entries of profiles that do not run")
+                && line.contains("cloud_days=1")
+        }),
+        "the daemon log must count the day of the trash of the cloud folder that went"
+    );
+
+    let oracle = crate::oracle::TreeOracle::new(&crate::oracle::OracleOptions {
+        extra_ignore_rules: Vec::new(),
+        compare_mode: cfg!(unix),
+    })?;
+    for (label, local, cloud) in [
+        ("alpha", &alpha_local, &alpha_cloud),
+        ("beta", &beta_local, &beta_cloud),
+    ] {
+        let report = oracle.compare(local, cloud)?;
+        ensure!(report.is_clean(), "profile {label}: {}", report.summary(10));
+    }
+    ctx.set_oracle(OracleMode::Skip(
+        "profiles use their own roots; compared explicitly above".to_string(),
+    ));
     Ok(())
 }

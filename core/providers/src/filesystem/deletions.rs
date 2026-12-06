@@ -184,20 +184,11 @@ impl FilesystemProvider {
     /// keeps them until it ends: the file can be a version that goes
     /// back.
     pub(super) fn trash_days_in_use(&self, root: &Path) -> BTreeSet<String> {
-        let trash = cloud_trash_root(root);
         let checks = deletion_checks::lock(&self.deletions);
         checks
             .records()
-            .filter_map(|DiskDeletion::DeletionCheck(taken_out)| {
-                if !self.is_of_the_root(taken_out, root) {
-                    return None;
-                }
-                let place = root.join(taken_out.place.as_ref()?);
-                match place.strip_prefix(&trash).ok()?.components().next()? {
-                    Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
-                    _ => None,
-                }
-            })
+            .filter(|DiskDeletion::DeletionCheck(taken_out)| self.is_of_the_root(taken_out, root))
+            .filter_map(|DiskDeletion::DeletionCheck(taken_out)| trash_day_of(root, taken_out))
             .collect()
     }
 
@@ -215,17 +206,12 @@ impl FilesystemProvider {
     /// capitals, so one folder can have two spellings: when the paths
     /// differ, the identity in the root marker decides.
     fn is_of_the_root(&self, taken_out: &TakenOut, root: &Path) -> bool {
-        if taken_out.root == root.to_string_lossy() {
-            return true;
-        }
-        let Some(root_id) = &taken_out.root_id else {
-            return false;
-        };
-        self.held_identity
+        let held = self
+            .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_deref()
-            == Some(root_id.as_str())
+            .clone();
+        is_of_the_root(taken_out, root, held.as_deref())
     }
 
     fn end_a_lost_comparison(
@@ -323,6 +309,50 @@ fn lost_end_error(root: &Path, path: &str, error: &io::Error) -> ProviderError {
             ProviderError::transient(message)
         }
         _ => ProviderError::permanent(message),
+    }
+}
+
+/// [`FilesystemProvider::trash_days_in_use`] for the records that the
+/// engine stored for a profile with no runtime. No provider holds the
+/// root, so `identity` is the one in the root marker of `root` now. A
+/// record of another provider is none of these.
+pub(super) fn trash_days_in_use_of_records(
+    root: &Path,
+    identity: Option<&str>,
+    records: &[String],
+) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter_map(|text| serde_json::from_str::<DiskDeletion>(text).ok())
+        .filter(|DiskDeletion::DeletionCheck(taken_out)| is_of_the_root(taken_out, root, identity))
+        .filter_map(|DiskDeletion::DeletionCheck(taken_out)| trash_day_of(root, &taken_out))
+        .collect()
+}
+
+/// Whether the deletion of `taken_out` was in the cloud folder at
+/// `root`, whose root marker holds `identity`. One folder can have two
+/// spellings when its name got other capitals: when the paths differ,
+/// the identity decides.
+fn is_of_the_root(taken_out: &TakenOut, root: &Path, identity: Option<&str>) -> bool {
+    taken_out.root == root.to_string_lossy()
+        || taken_out
+            .root_id
+            .as_deref()
+            .is_some_and(|root_id| identity == Some(root_id))
+}
+
+/// The day folder of the trash of the cloud folder `root` that holds
+/// the file of `taken_out`, when the record has its place.
+fn trash_day_of(root: &Path, taken_out: &TakenOut) -> Option<String> {
+    let place = root.join(taken_out.place.as_ref()?);
+    match place
+        .strip_prefix(cloud_trash_root(root))
+        .ok()?
+        .components()
+        .next()?
+    {
+        Component::Normal(day) => Some(day.to_string_lossy().into_owned()),
+        _ => None,
     }
 }
 
@@ -622,12 +652,13 @@ mod tests {
         );
 
         let next = provider_on(&cloud.root);
-        // A purge of the day of the record comes first in the poll.
         next.set_deleted_retention(Some(Duration::from_secs(86_400)));
         assert_eq!(
             next.resume_follow_ups(vec![respelled.clone()]),
             Vec::<String>::new()
         );
+        // The day of the record is past the retention, and stays.
+        assert_eq!(next.purge_trash(SystemTime::now()), 0);
         poll(&next);
 
         assert_eq!(fs::read(cloud.root.join("a.txt")).expect("back"), b"two");

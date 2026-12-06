@@ -243,7 +243,7 @@ pub struct MultiProfileRuntime {
     /// When the trash of the profiles that do not run was last purged,
     /// and the purge in flight.
     last_other_trash_purge_inst: Option<Instant>,
-    other_trash_purge: Option<crate::provider_jobs::ProviderCall<usize>>,
+    other_trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     /// Whether the previous tick reported pending work: publishes one
     /// trailing snapshot after work quiets so final counts land.
     last_any_pending_work: bool,
@@ -301,6 +301,10 @@ pub struct MultiProfileRuntime {
     /// The ids of every profile that the configuration names, enabled
     /// or not: on a volume, the purge reaches the trash of these alone.
     profile_ids: Vec<String>,
+    /// The id and the cloud folder of every profile on a disk that the
+    /// configuration names, enabled or not: the purge reaches the trash
+    /// of the cloud folder of one that has no runtime.
+    cloud_folders: Vec<(String, PathBuf)>,
     /// The `userActivity` setting that the idle sources of this host
     /// read; a live change of the key sets it.
     user_activity: Arc<vapor_platform::SharedUserActivity>,
@@ -533,6 +537,7 @@ impl MultiProfileRuntime {
         let local_roots = local_roots_of(&profiles);
         let profile_ids = profile_ids_of(&profiles);
         composer.device_room.know_profiles(profile_ids.clone());
+        let cloud_folders = cloud_folders_on_a_disk(&profiles);
         for profile in profiles.into_iter().filter(|profile| profile.enabled) {
             profile_order.push(profile.id.clone());
             slots.push(compose_slot(&mut composer, profile, now));
@@ -578,6 +583,7 @@ impl MultiProfileRuntime {
             disabled_profiles,
             local_roots,
             profile_ids,
+            cloud_folders,
             user_activity: Arc::default(),
         })
     }
@@ -989,6 +995,7 @@ impl MultiProfileRuntime {
         self.composer
             .device_room
             .know_profiles(self.profile_ids.clone());
+        self.cloud_folders = cloud_folders_on_a_disk(&set.profiles);
         let wanted: Vec<ResolvedProfile> = set
             .profiles
             .into_iter()
@@ -1738,10 +1745,13 @@ impl MultiProfileRuntime {
         if let Some(purged) = self.other_trash_purge.as_mut().and_then(|call| call.take()) {
             self.other_trash_purge = None;
             match purged {
-                Ok(0) => {}
-                Ok(purged) => logging::info(
+                Ok((0, 0)) => {}
+                Ok((purged, cloud_days)) => logging::info(
                     "Purged expired trash entries of profiles that do not run",
-                    &[("purged", purged.to_string())],
+                    &[
+                        ("purged", purged.to_string()),
+                        ("cloud_days", cloud_days.to_string()),
+                    ],
                 ),
                 Err(panic) => logging::warning(
                     "The trash purge failed; it runs again at the next interval",
@@ -1769,18 +1779,31 @@ impl MultiProfileRuntime {
             .filter(|slot| slot.failed.is_none())
             .map(|slot| slot.profile.id.clone())
             .collect();
-        let mode = self.provider_call_mode();
+        // A slot that waits for its local folder can run an inert
+        // runtime, whose provider purges nothing.
+        let cloud_folders: Vec<(PathBuf, PathBuf)> = self
+            .cloud_folders
+            .iter()
+            .filter(|(id, _)| {
+                !self.slots.iter().any(|slot| {
+                    slot.profile.id == *id && slot.failed.is_none() && slot.missing_root.is_none()
+                })
+            })
+            .map(|(id, cloud_folder)| (cloud_folder.clone(), self.composer.database_path(id)))
+            .collect();
+        let local = crate::trash::purge_other_profiles_job(
+            self.composer.trash_directory(),
+            self.local_roots.clone(),
+            self.profile_ids.clone(),
+            running,
+            settings.retention,
+            now,
+        );
+        let retention = settings.retention;
         self.other_trash_purge = Some(crate::provider_jobs::ProviderCall::start(
-            &mode,
+            &self.provider_call_mode(),
             "trash-purge",
-            crate::trash::purge_other_profiles_job(
-                self.composer.trash_directory(),
-                self.local_roots.clone(),
-                self.profile_ids.clone(),
-                running,
-                settings.retention,
-                now,
-            ),
+            move || (local(), purge_cloud_trashes(&cloud_folders, retention, now)),
         ));
     }
 
@@ -2467,6 +2490,57 @@ struct SlotComposer {
 
 fn profile_ids_of(profiles: &[ResolvedProfile]) -> Vec<String> {
     profiles.iter().map(|profile| profile.id.clone()).collect()
+}
+
+/// The id and the cloud folder of each profile of `profiles` whose
+/// cloud folder is on a disk.
+fn cloud_folders_on_a_disk(profiles: &[ResolvedProfile]) -> Vec<(String, PathBuf)> {
+    profiles
+        .iter()
+        .filter(|profile| {
+            profile.provider_kind == constants::provider::FILESYSTEM
+                && !profile.scope.cloud_root.is_empty()
+        })
+        .map(|profile| (profile.id.clone(), PathBuf::from(&profile.scope.cloud_root)))
+        .collect()
+}
+
+/// Purges the trash of each cloud folder of `profiles`, each with the
+/// path of the state database of its profile, as the runtime of a disk
+/// profile does: only in the cloud root that the profile adopted, and
+/// a day that holds the file of a record stored in that database
+/// stays. A profile with no database, or with no adopted cloud root,
+/// never put a file in that trash, and a database that cannot be read
+/// says nothing: each keeps the trash whole. Returns how many days
+/// went.
+fn purge_cloud_trashes(
+    profiles: &[(PathBuf, PathBuf)],
+    retention: Duration,
+    now: SystemTime,
+) -> usize {
+    profiles
+        .iter()
+        .filter(|(_, database)| database.is_file())
+        .filter_map(|(cloud_folder, database)| {
+            let db = DurableStateDb::open(database).ok()?;
+            let identity =
+                crate::root_identity::recorded_identity(&db, crate::root_identity::RootSide::Cloud)
+                    .ok()??;
+            let records: Vec<String> = db
+                .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
+                .ok()?
+                .into_iter()
+                .map(|entry| entry.value)
+                .collect();
+            Some(vapor_providers::filesystem::purge_trash_of_stored(
+                cloud_folder,
+                &identity,
+                retention,
+                now,
+                &records,
+            ))
+        })
+        .sum()
 }
 
 /// The local folders of `profiles`, each one time.
@@ -8164,6 +8238,178 @@ mod tests {
                 .count(),
             2,
             "no copy and no conflict"
+        );
+    }
+
+    #[test]
+    fn the_cloud_trash_of_a_disabled_profile_loses_the_days_past_the_retention() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let cloud = temp.path().join("off-cloud");
+        let old_day = vapor_providers::filesystem::cloud_trash_root(&cloud).join("2000-01-01");
+        std::fs::create_dir_all(&old_day).expect("day");
+        std::fs::write(old_day.join("f.bin"), b"f").expect("file");
+        // The profile ran before, and adopted that folder.
+        let identity = vapor_providers::root_marker::adopt(&cloud, "testdev", SystemTime::now())
+            .expect("marker")
+            .root_id;
+        let mut db =
+            DurableStateDb::open(temp.path().join("state/profiles/off/vapor.sqlite")).expect("db");
+        crate::root_identity::adopt_cloud(
+            &mut db,
+            constants::provider::FILESYSTEM,
+            &cloud.to_string_lossy(),
+            &identity,
+            SystemTime::now(),
+        )
+        .expect("adopted");
+        drop(db);
+        let profiles = vec![ResolvedProfile {
+            id: "off".to_string(),
+            name: "off".to_string(),
+            provider_kind: constants::provider::FILESYSTEM.to_string(),
+            scope: SyncScope {
+                local_root: Some(temp.path().join("off-local")),
+                cloud_root: cloud.to_string_lossy().into_owned(),
+                sync_mode: SyncMode::TwoWay,
+            },
+            enabled: false,
+            invalid: None,
+        }];
+        let mut multi = MultiProfileRuntime::start_with_state_root(
+            profiles,
+            EventPathFilterOptions::default(),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            "testdev",
+            false,
+            Some(temp.path().join("state")),
+            crate::resource_budget::EffectiveBudgetConfig::resolve(
+                &vapor_shared::config::VaporConfig::default(),
+            ),
+        )
+        .expect("multi runtime");
+
+        multi.tick_all(clock.now_system());
+        multi.tick_all(clock.now_system());
+
+        assert!(!old_day.exists(), "the day past the retention went");
+    }
+
+    #[test]
+    fn the_cloud_trash_of_a_profile_with_no_runtime_is_purged_only_in_the_folder_that_it_adopted() {
+        use crate::root_identity::{RootSide, record_identity};
+        let temp = TempDir::new().expect("temp dir");
+        let day = 86_400;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(20_600 * day);
+        let retention = Duration::from_secs(7 * day);
+        let cloud_with_days = |name: &str| {
+            let cloud = temp.path().join(name);
+            for day in ["2026-01-01", "2026-01-02"] {
+                let folder = vapor_providers::filesystem::cloud_trash_root(&cloud).join(day);
+                std::fs::create_dir_all(&folder).expect("day");
+                std::fs::write(folder.join("f.bin"), b"f").expect("file");
+            }
+            vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud folder")
+        };
+        let marker_of = |cloud: &Path| {
+            vapor_providers::root_marker::adopt(cloud, "testdev", SystemTime::now())
+                .expect("marker")
+                .root_id
+        };
+        // The database of a profile that adopted a cloud root with
+        // `identity` and stored `records`.
+        let database = |name: &str, identity: Option<&str>, records: &[String]| {
+            let path = temp.path().join(format!("{name}.sqlite"));
+            let mut db = DurableStateDb::open(&path).expect("state db");
+            if let Some(identity) = identity {
+                record_identity(&mut db, RootSide::Cloud, identity, now).expect("identity");
+            }
+            for (index, record) in records.iter().enumerate() {
+                db.set_state(
+                    &format!(
+                        "{}op-{index}",
+                        constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
+                    ),
+                    record,
+                    now,
+                )
+                .expect("record");
+            }
+            path
+        };
+        let days_left = |cloud: &Path| -> Vec<String> {
+            let mut days: Vec<String> =
+                std::fs::read_dir(vapor_providers::filesystem::cloud_trash_root(cloud))
+                    .expect("trash")
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+            days.sort();
+            days
+        };
+
+        // The adopted folder, with a deletion whose comparison did not
+        // end: its file is in the first day.
+        let stored = cloud_with_days("stored");
+        let record = serde_json::json!({
+            "deletionCheck": {
+                "root": stored.to_string_lossy(),
+                "path": "f.bin",
+                "place": ".vapor/cloud-trash/2026-01-01/f.bin",
+                "size": 1,
+                "modifiedS": 0,
+                "modifiedNs": 0,
+                "keep": true,
+                "notedAtMs": 0,
+            }
+        });
+        let stored_db = database("stored", Some(&marker_of(&stored)), &[record.to_string()]);
+        // A profile that holds for a replaced cloud root: the folder at
+        // its path has a marker with another identity.
+        let replaced = cloud_with_days("replaced");
+        marker_of(&replaced);
+        let replaced_db = database("replaced", Some("the-folder-it-adopted"), &[]);
+        // A profile that never ran has no database.
+        let never_ran = cloud_with_days("never-ran");
+        // A profile that ran and never adopted its cloud root.
+        let not_adopted = cloud_with_days("not-adopted");
+        let not_adopted_db = database("not-adopted", None, &[]);
+        // A database that cannot be read keeps its trash whole.
+        let unreadable = cloud_with_days("unreadable");
+        let unreadable_db = temp.path().join("unreadable.sqlite");
+        std::fs::write(&unreadable_db, b"not a database").expect("damaged");
+        // A root that the profile knows by its place alone.
+        let by_place = cloud_with_days("by-place");
+        let by_place_db = database("by-place", Some(""), &[]);
+
+        let purged = purge_cloud_trashes(
+            &[
+                (stored.clone(), stored_db),
+                (replaced.clone(), replaced_db),
+                (never_ran.clone(), temp.path().join("none.sqlite")),
+                (not_adopted.clone(), not_adopted_db),
+                (unreadable.clone(), unreadable_db),
+                (by_place.clone(), by_place_db),
+            ],
+            retention,
+            now,
+        );
+
+        assert_eq!(purged, 3);
+        assert_eq!(days_left(&stored), vec!["2026-01-01"]);
+        assert!(days_left(&by_place).is_empty());
+        for kept in [&replaced, &never_ran, &not_adopted, &unreadable] {
+            assert_eq!(
+                days_left(kept),
+                vec!["2026-01-01", "2026-01-02"],
+                "{} keeps its trash",
+                kept.display()
+            );
+        }
+        assert!(
+            !temp.path().join("none.sqlite").exists(),
+            "the purge makes no database"
         );
     }
 }
