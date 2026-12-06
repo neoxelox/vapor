@@ -240,6 +240,10 @@ pub struct ReconcileWalker {
     /// with the time of the listing that found them gone. Those rows
     /// pair a held entry; they are forgotten when the walk ends.
     held_forgets: Vec<(PathBuf, SystemTime)>,
+    /// The names of the rows of each held entry, until the step that
+    /// holds the names that left both sides reaches them. Each has its
+    /// place in the bound from the moment its entry is held.
+    rows_of_held_entries: BTreeSet<PathBuf>,
     /// The walk compares the held folders again, and holds nothing more.
     second_look: bool,
 }
@@ -281,6 +285,7 @@ impl ReconcileWalker {
             device_id: String::new(),
             held_entries: BTreeMap::new(),
             held_forgets: Vec::new(),
+            rows_of_held_entries: BTreeSet::new(),
             second_look: false,
         }
     }
@@ -843,12 +848,12 @@ impl ReconcileWalker {
                         && known_at.starts_with(&self.scope_root)
                         && !self.ignores(&known_at, is_folder)
                     {
-                        moved.push((name.clone(), known_at, is_folder));
+                        moved.push((name.clone(), known_at, is_folder, id.to_string()));
                     }
                 }
             }
         }
-        for (name, known_at, is_folder) in moved {
+        for (name, known_at, is_folder, id) in moved {
             let here = directory.join(&name);
             let mut renamed = Vec::new();
             let settled = crate::remote_move::DeviceRenames {
@@ -860,7 +865,7 @@ impl ReconcileWalker {
                 now,
                 volumes: Some(&self.volumes),
             }
-            .settle(&known_at, &here, is_folder)?;
+            .settle(&known_at, &here, is_folder, Some(&id))?;
             // An entry of this folder that was renamed away is no entry
             // of the comparison any more.
             let leaves_the_comparison = |pairs: &mut BTreeMap<String, EntryPair>, path: &Path| {
@@ -928,6 +933,7 @@ impl ReconcileWalker {
                         .entry(directory.to_path_buf())
                         .or_default()
                         .insert(name);
+                    self.rows_of_held_entries.insert(known_at);
                 }
                 crate::remote_move::CloudMove::FileByFile(reason) => {
                     crate::logging::info(
@@ -1014,13 +1020,13 @@ impl ReconcileWalker {
             }
             // Rows with an id pair the cloud entry of that id, which can
             // be in a folder that the walk compares later. They stay
-            // until the walk ends.
-            if self.can_hold(sync_mode, 1)
-                && (state_db.synced_folder_id(&path)?.is_some()
-                    || state_db
-                        .sync_index(&path)?
-                        .is_some_and(|row| row.remote_id.is_some()))
-            {
+            // until the walk ends. The rows that a held entry needs, at
+            // or under the name, have their place in the bound already.
+            let held_before = self.rows_of_held_entries.len();
+            self.rows_of_held_entries
+                .retain(|rows| !rows.starts_with(&path));
+            let reserved = self.rows_of_held_entries.len() < held_before;
+            if reserved || (self.can_hold(sync_mode, 1) && rows_hold_an_id(state_db, &path)?) {
                 self.held_forgets.push((path, listed_at));
                 continue;
             }
@@ -1222,9 +1228,10 @@ impl ReconcileWalker {
     }
 
     /// Forgets the rows of the names that left both sides and that the
-    /// walk held, unless they may be the rows of an entry that this
-    /// device moved: a move that is owed to the cloud holds them, or a
-    /// queued upload of a new file can be one of their files.
+    /// walk held, unless this device has an entry at the name again, or
+    /// they may be the rows of an entry that this device moved: a move
+    /// that is owed to the cloud holds them, or a queued upload of a new
+    /// file can be one of their files.
     fn forget_what_the_walk_held(
         &mut self,
         state_db: &mut DurableStateDb,
@@ -1232,7 +1239,13 @@ impl ReconcileWalker {
         let mut move_hints = crate::executor::MoveHints::default();
         let mut removed = 0usize;
         for (path, listed_at) in std::mem::take(&mut self.held_forgets) {
-            if crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)? {
+            // An entry that is at the name again took the rows with it,
+            // or holds them: a move of this device or of the cloud that
+            // ended while the walk went on keeps the time that the rows
+            // were written at.
+            if fs::symlink_metadata(&path).is_ok()
+                || crate::executor::rows_may_have_moved(state_db, &mut move_hints, &path)?
+            {
                 continue;
             }
             removed += state_db.remove_sync_index_tree_written_before(&path, listed_at)?;
@@ -1249,8 +1262,10 @@ impl ReconcileWalker {
     /// Whether a cloud entry that is not paired with its index rows at
     /// `known_at` may still be an entry that this device moved, into a
     /// folder that the walk has not compared yet. The entry is not on
-    /// this device at `known_at`, and the walk has room to hold it and
-    /// those rows.
+    /// this device at `known_at`, this device has no entry at `here`
+    /// under any spelling (the comparison of the two goes now, with the
+    /// spellings settled), and the walk has room to hold it and those
+    /// rows.
     fn may_be_moved_into_a_folder_not_compared_yet(
         &self,
         sync_mode: SyncMode,
@@ -1261,6 +1276,7 @@ impl ReconcileWalker {
         // The entry and the name of its rows.
         self.can_hold(sync_mode, 2)
             && fs::symlink_metadata(known_at).is_err()
+            && fs::symlink_metadata(here).is_err()
             && !look.path_is_outside(known_at)
             && !look.path_is_outside(here)
     }
@@ -1276,6 +1292,7 @@ impl ReconcileWalker {
             && self.is_whole_scope()
             && self.held_entries.values().map(BTreeSet::len).sum::<usize>()
                 + self.held_forgets.len()
+                + self.rows_of_held_entries.len()
                 + names
                 <= vapor_shared::constants::engine::RECONCILE_HELD_NAMES
     }
@@ -1540,9 +1557,13 @@ impl ReconcileWalker {
                     // never as the folder it points at.
                     let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
                     if self.ignores(&entry.path(), is_folder) {
-                        if self.path_filter.as_ref().is_some_and(|filter| {
-                            filter.is_ignored_by_rule(&entry.path(), is_folder)
-                        }) {
+                        // The second look lists a folder that the first
+                        // look counted.
+                        if !self.second_look
+                            && self.path_filter.as_ref().is_some_and(|filter| {
+                                filter.is_ignored_by_rule(&entry.path(), is_folder)
+                            })
+                        {
                             self.stats.ignored_local_entries += 1;
                         }
                         hidden.insert(name);
@@ -2127,6 +2148,22 @@ impl ReconcileWalker {
 /// that wait is not a second or two.
 const SPELLING_WAIT_SHORTEST: std::time::Duration = std::time::Duration::from_secs(10);
 const SPELLING_WAIT_LONGEST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether the index rows of the name `path` hold the id of a cloud
+/// object: the row of the name, its folder row, or the first row under
+/// it. A provider gives an id to every object or to none, so the first
+/// row answers for the rest, and the look is three seeks whatever the
+/// size of the folder.
+fn rows_hold_an_id(state_db: &DurableStateDb, path: &Path) -> Result<bool, StateDbError> {
+    Ok(state_db.synced_folder_id(path)?.is_some()
+        || state_db
+            .sync_index(path)?
+            .is_some_and(|row| row.remote_id.is_some())
+        || state_db
+            .sync_index_first_rows_under(path, 1)?
+            .first()
+            .is_some_and(|row| row.remote_id.is_some()))
+}
 
 /// Sets aside a name that the walk cannot judge now: the provider
 /// cannot tell whether the cloud folder of the name holds what it
@@ -4462,6 +4499,160 @@ mod tests {
             walker.take_entries_left_out(),
             vec![root.join("Pictures"), root.join("Photos")],
             "nothing under the two names is looked at"
+        );
+    }
+
+    #[test]
+    fn a_cloud_name_that_this_device_holds_with_other_capitals_is_compared_at_once() {
+        // The cloud renamed the synced folder `Photos` to `Pictures`.
+        // This device removed it and made a new folder `pictures`. Where
+        // the volume folds names, the two are one name: the walk settles
+        // their spellings now and holds nothing for a second look.
+        for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+            let mut fixture = Fixture::new();
+            let root = fixture.local_root.clone();
+            if !crate::name_collision::folds_case_at(&root) {
+                return;
+            }
+            seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+            fixture
+                .state_db
+                .record_synced_folder(&root.join("Photos"), "id-photos", ts(0))
+                .expect("folder row");
+            std::fs::remove_dir_all(root.join("Photos")).expect("removed here");
+            std::fs::create_dir(root.join("pictures")).expect("new folder");
+            std::fs::write(root.join("pictures/new.txt"), b"new").expect("new file");
+
+            let mut walker = walk_listing(
+                &mut fixture,
+                vec![remote_entry_with_id(
+                    "Pictures",
+                    RemoteEntryKind::Directory,
+                    0,
+                    "id-photos",
+                )],
+                mode,
+            );
+
+            assert!(walker.take_name_collisions().is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_held_entry_keep_their_place_when_the_walk_is_near_its_bound() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let earlier = ts(0) - std::time::Duration::from_secs(60);
+        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", earlier)
+            .expect("folder row");
+        // A file that left both sides, with an id, under a name that the
+        // walk meets before `Photos`.
+        seed_synced(&mut fixture, "Old.txt", b"old", Some("id-old"));
+        std::fs::remove_file(root.join("Old.txt")).expect("removed here");
+        // This device moved the folder into a new one, and the cloud
+        // renamed it.
+        std::fs::create_dir(root.join("Albums")).expect("folder");
+        std::fs::rename(root.join("Photos"), root.join("Albums/Pics")).expect("moved here");
+        let provider: Arc<dyn Provider> = Arc::new(ListingProvider {
+            entries: vec![remote_entry_with_id(
+                "Pictures",
+                RemoteEntryKind::Directory,
+                0,
+                "id-photos",
+            )],
+        });
+        let mut walker = ReconcileWalker::new(&root, &root, None);
+        // Names that the walk holds from folders that it compared
+        // before: two places are left.
+        walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
+            .map(|index| (root.join(format!("gone{index:04}")), ts(0)))
+            .collect();
+        for _ in 0..64 {
+            if walker
+                .process(
+                    provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+            {
+                break;
+            }
+        }
+
+        assert_eq!(
+            fixture.state_db.name_carries().expect("read"),
+            vec![crate::state_db::NameCarry {
+                new: root.join("Albums/Pics"),
+                rows_at: root.join("Photos"),
+                cloud_at: root.join("Pictures"),
+            }],
+            "the second look pairs the cloud folder with the folder of this device"
+        );
+    }
+
+    #[test]
+    fn the_rows_of_a_held_entry_stay_when_the_folder_above_them_left_both_sides_near_the_bound() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        let earlier = ts(0) - std::time::Duration::from_secs(60);
+        seed_synced(&mut fixture, "Archive/Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Archive/Photos"), "id-photos", earlier)
+            .expect("folder row");
+        // This device moved the folder out of `Archive` into a new one,
+        // and the cloud moved it to the root under another name. Both
+        // removed `Archive`.
+        std::fs::create_dir(root.join("Albums")).expect("folder");
+        std::fs::rename(root.join("Archive/Photos"), root.join("Albums/Pics")).expect("moved here");
+        std::fs::remove_dir(root.join("Archive")).expect("removed here");
+        let provider: Arc<dyn Provider> = Arc::new(ListingProvider {
+            entries: vec![remote_entry_with_id(
+                "Pictures",
+                RemoteEntryKind::Directory,
+                0,
+                "id-photos",
+            )],
+        });
+        let mut walker = ReconcileWalker::new(&root, &root, None);
+        // Names that the walk holds from folders that it compared
+        // before: two places are left, for the cloud entry and its rows.
+        walker.held_forgets = (0..vapor_shared::constants::engine::RECONCILE_HELD_NAMES - 2)
+            .map(|index| (root.join(format!("gone{index:04}")), ts(0)))
+            .collect();
+        for _ in 0..64 {
+            if walker
+                .process(
+                    provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+            {
+                break;
+            }
+        }
+
+        assert_eq!(
+            fixture.state_db.name_carries().expect("read"),
+            vec![crate::state_db::NameCarry {
+                new: root.join("Albums/Pics"),
+                rows_at: root.join("Archive/Photos"),
+                cloud_at: root.join("Pictures"),
+            }],
+            "the second look pairs the cloud folder with the folder of this device"
         );
     }
 

@@ -295,14 +295,30 @@ file is kept and not sent.
 - A cloud rename of a folder that this device removed brings the
   folder back under its new name, as before. The index row of the old
   path is no evidence for a deletion at the new path.
+- A folder that this device holds at the old path of a cloud rename
+  is the entry when one of the first 16 indexed files of the path at
+  least is in it, unchanged at its place, or when the index holds no
+  file under the path (coordinator, 2026-12-06). The path is the
+  evidence there, and the check only excludes a folder that holds
+  nothing of the old one: a folder that this device removed and made
+  again while the cloud renamed the old one. That folder keeps its
+  name, and the cloud folder comes down under its new name, as for a
+  folder that this device removed. A folder that holds some of the old
+  files unchanged is the synced folder with the other files changed or
+  removed here, and those changes go to the cloud under the new name.
+  A folder that this device renamed needs the stronger evidence of
+  "Priority" above: the engine picks it among the entries that are new
+  to the index.
 - A rename in the cloud to a name that an ignore rule hides, or from
   one, is not applied as a rename. It is a removal or a new entry, as
   before.
-- A folder that this device made in the cloud gets its id in the index
-  at the next scan that lists it. Until then a stop of the daemon
-  loses the id, and a rename of that folder made while the daemon is
-  stopped is applied file by file, by the ids of its files
-  (`docs/tasks/core.md` P-21).
+- A folder that came to this device after its last scan (one that
+  this device made in the cloud, or one that the changes feed brought)
+  gets its id in the index at the next scan that lists it on both
+  sides. A cloud move that gives an id pairs only with the same id in
+  the index (coordinator, 2026-12-06), so until that scan a rename of
+  the folder in the cloud is applied file by file, by the ids of its
+  files (`docs/tasks/core.md` P-21, E-140).
 - A folder that is renamed on this device still went to the cloud
   file by file when this was built. The decisions are about a rename
   in the cloud. The other direction was built on 2026-11-29, with the

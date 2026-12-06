@@ -1038,7 +1038,7 @@ fn settle_move(
             now,
             volumes: env.volumes,
         }
-        .settle(&from_local, &to_local, is_folder)?;
+        .settle(&from_local, &to_local, is_folder, change.id.as_deref())?;
         for (old_path, new_path) in renamed {
             env.local_echoes.record_rename(&old_path, &new_path, now);
         }

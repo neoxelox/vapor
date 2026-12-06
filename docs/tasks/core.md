@@ -197,6 +197,31 @@ this device changed). What that change found and did not build:
       on a volume that folds case, because the old path still names
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
+- [ ] E-140 A move that the cloud is owed moves the object that is at
+      `cloud_at`, with no compare of its id. A cloud that replaced the
+      entry at that path before the move runs gets the other entry
+      moved, and the files of this device can then read as removed in
+      the cloud. An example: this device renames `Photos` to `Pics`,
+      and before the move runs, the cloud removes `Photos` and makes
+      another folder `Photos`. The move takes that folder to `Pics`.
+      The close is a look at the id on a worker before the move, or a
+      precondition on `move_object`, with a provider review. Found by
+      the review of the pairing of a folder that both sides renamed,
+      2026-12-06. Read from the code; no run showed it.
+      The same look lifts a limit of the pairing. A cloud rename pairs
+      only when the index holds the id of the entry to compare, and
+      the index holds the id of a folder only after a scan saw the
+      folder on both sides. A folder that came to this device after
+      its last scan, made here or brought by the changes feed, goes
+      file by file until then, and ends as two folders when this
+      device moved it too. With no such rule, a
+      folder that the cloud made again at the old path and renamed
+      took the files of this device to the trash (a runtime test
+      shows it). The look lists the cloud folder on a worker before an
+      owed folder move, and compares the id of the folder, or, when
+      the index has no id for the folder, the ids of its files with
+      the index rows. Proof: S167 with its `vapor reconcile` step
+      removed fails before and passes after.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -913,6 +938,15 @@ is not counted as open work (`README.md`).
       sets the pause again; the rule belongs to the design of the
       status of the Mac app. Found by the review of a fix to the
       sign-in reason, 2026-12-05.
+- [ ] E-139 Pair a cloud move into a new cloud folder in a `push-only`
+      scan. A `push-only` scan removes a folder that only the cloud
+      holds as a whole, and does not look into it. When the cloud moved
+      a synced folder into a new folder while no daemon ran, the scan
+      removes the new folder with what it holds, and sends the folder
+      of this device again. Nothing is lost: the provider keeps the
+      cloud copy in its trash, and this device keeps its files. The
+      cost is a second upload of each file. Idea from the review of
+      the scan that holds names for a second look, 2026-12-06.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with

@@ -113,8 +113,10 @@ that an OS writes into a folder by itself do not count.
 The feed keeps one digest of these for each folder that a listing or
 the feed read, with the inode of the folder and a placement number:
 a folder that takes a path gets a new number, and keeps it while it
-stays there. The digest of a folder also keeps the number of the
-folder that held it. A removed folder pairs only when each folder
+stays there and the folder that holds it keeps its own. The digest of
+a folder also keeps the number of the folder that held it, and the
+feed notes a folder before the folders in it, so a tree that comes
+into the cloud folder pairs at its next rename. A removed folder pairs only when each folder
 above it, up to the cloud root, still has a digest with the number
 that the folder under it took for its parent. The chain ends at the
 cloud root, which has no digest: a folder right under the root needs

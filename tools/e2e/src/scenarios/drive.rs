@@ -196,6 +196,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(take_of_a_missing_root_makes_no_folder(ctx)),
         },
+        Scenario {
+            id: "S167",
+            name: "drive-folder-moved-here-and-renamed-in-the-cloud",
+            proves: "with Google Drive, a synced folder that a scan saw on both sides, and that this device moves into another folder while the cloud gives it another name, both while Vapor is paused, ends as the same cloud folder moved to the place of this device: the folder and each file in it keep their ids and their content, and no second folder is left in the cloud; a folder sent up after the scan, moved and renamed the same way, goes file by file and keeps each file; nothing goes to the trash of this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_moved_here_and_renamed_in_the_cloud(ctx)),
+        },
     ]
 }
 
@@ -965,6 +973,140 @@ fn folder_renamed_here_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
             == 1,
         "the daemon log does not record one move of the folder"
     );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a rename of a folder put something in the trash of this device"
+    );
+    Ok(())
+}
+
+fn folder_moved_here_and_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // In the order of the listing: `2` sorts before `a`.
+    let files = ["photos/2026/b.txt", "photos/a.txt"];
+    for file in files {
+        write_file(&home.local.join(file), document(file))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut sent = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "every file of the folder in the cloud",
+        || {
+            sent = cloud.listing()?;
+            Ok(sent.files.keys().map(String::as_str).collect::<Vec<_>>() == files)
+        },
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_id = sent.folders.get("photos").cloned().flatten();
+    let Some(id) = folder_id.clone() else {
+        return Err(Failure::new("the cloud gives the folder no id to compare"));
+    };
+
+    // The pairing compares the id of the cloud folder with the id that
+    // the index holds for the folder, and the index holds one only
+    // after a scan saw the folder on both sides. A folder that this
+    // device sent up has none until then, and goes file by file.
+    ctx.cli().reconcile()?;
+    let db = ctx.db_for(&home);
+    wait::wait_until(
+        TO_THE_CLOUD,
+        "a scan that gives the index the id of the folder",
+        || {
+            db.scalar_i64(&format!(
+                "SELECT COUNT(*) FROM sync_folders WHERE remote_id = '{}'",
+                id.replace('\'', "''")
+            )) == Some(1)
+        },
+    )?;
+    // A second folder, sent up after the scan, has no id in the index.
+    let notes = ["notes/n1.txt", "notes/n2.txt"];
+    for note in notes {
+        write_file(&home.local.join(note), document(note))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "every file of the second folder in the cloud",
+        || {
+            before = cloud.listing()?;
+            Ok(notes.iter().all(|note| before.files.contains_key(*note)))
+        },
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // Vapor is paused, so both changes are in its hands before it syncs
+    // either: the move of this device in its queue, the rename of the
+    // cloud in the changes feed.
+    ctx.cli().pause()?;
+    cloud.rename("photos", "pictures")?;
+    cloud.rename("notes", "memos")?;
+    fs::create_dir(home.local.join("albums"))?;
+    fs::rename(home.local.join("photos"), home.local.join("albums/pics"))?;
+    fs::rename(home.local.join("notes"), home.local.join("albums/notes"))?;
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(10),
+        "a paused Vapor leaves the folder of this device where it is",
+        || local.join("albums/pics/a.txt").exists() && !local.join("pictures").exists(),
+    )?;
+    let started = Instant::now();
+    ctx.cli().resume()?;
+
+    let moved = ["albums/pics/2026/b.txt", "albums/pics/a.txt"];
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "the cloud folder at the place of this device, and no folder under either old name",
+        || {
+            after = cloud.listing()?;
+            Ok(after
+                .files
+                .keys()
+                .filter(|path| path.starts_with("albums/pics/"))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                == moved
+                && !after.folders.contains_key("photos")
+                && !after.folders.contains_key("pictures"))
+        },
+    )?;
+    measured(ctx, "a folder moved here and renamed in the cloud", started);
+    ctx.settle(TO_THE_CLOUD)?;
+
+    ensure!(
+        after.folders.get("albums/pics").cloned().flatten() == folder_id,
+        "the cloud folder at the place of this device is another folder: it was made again, not moved"
+    );
+    for (file, now_at) in files.into_iter().zip(moved) {
+        let (was, is) = (before.files.get(file), after.files.get(now_at));
+        ensure!(
+            is.map(|entry| &entry.id) == was.map(|entry| &entry.id),
+            "{now_at} is another object than {file} was: the file was sent again"
+        );
+        ensure!(
+            is.map(|entry| entry.modified) == was.map(|entry| entry.modified),
+            "the content of {now_at} changed in the cloud: the file was sent again"
+        );
+        ensure!(
+            file_holds(&home.local.join(now_at), &document(file)),
+            "{now_at} on this device does not hold what {file} held"
+        );
+    }
+    ensure!(
+        !home.local.join("pictures").exists() && !home.local.join("photos").exists(),
+        "this device holds the folder under an old name too"
+    );
+    // The second folder goes file by file, and each file stays.
+    for note in notes {
+        let here = home.local.join("albums").join(note);
+        ensure!(
+            file_holds(&here, &document(note)),
+            "{} on this device does not hold what {note} held",
+            here.display()
+        );
+    }
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
