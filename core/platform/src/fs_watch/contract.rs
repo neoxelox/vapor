@@ -183,11 +183,15 @@ pub fn run(harness: ContractHarness<'_>) {
         harness.delivery,
     );
 
-    // Dropping the watcher closes the channel: a consumer blocked on
-    // it wakes with a disconnect instead of hanging.
     drop(mirror);
     drop(watcher);
-    let until = Instant::now() + harness.delivery;
+    assert_disconnects(&receiver, harness.delivery);
+}
+
+/// Dropping the watcher closes the channel: a consumer blocked on it
+/// wakes with a disconnect instead of hanging.
+fn assert_disconnects(receiver: &Receiver<WatchEvent>, delivery: Duration) {
+    let until = Instant::now() + delivery;
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -200,31 +204,162 @@ pub fn run(harness: ContractHarness<'_>) {
     }
 }
 
+/// Every permission taken off a folder, until the guard goes, so the
+/// temporary tree can be removed.
+#[cfg(unix)]
+struct LockedFolders(Vec<PathBuf>);
+
+#[cfg(unix)]
+impl LockedFolders {
+    /// `None` when the test runs as a user that permissions do not stop.
+    fn lock(folders: &[PathBuf]) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = Self(folders.to_vec());
+        for folder in folders {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        }
+        folders
+            .iter()
+            .all(|folder| std::fs::read_dir(folder).is_err())
+            .then_some(locked)
+    }
+
+    fn unlock(folder: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedFolders {
+    fn drop(&mut self) {
+        for folder in &self.0 {
+            Self::unlock(folder);
+        }
+    }
+}
+
+/// A folder that the user may not read does not stop the watcher: what
+/// happens in the folders next to it, and under them, is reported. When
+/// the folder can be read again, what happens in it is reported too.
+#[cfg(unix)]
+pub fn run_with_folders_that_may_not_be_read(harness: ContractHarness<'_>) {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let root = vapor_shared::paths::canonicalize(temp.path()).expect("canonical root");
+    // Folders on both sides of the locked one, made before it and after
+    // it, so the order in which the directory lists them does not
+    // matter; and a locked folder one level down.
+    let watched: Vec<PathBuf> = (0..8)
+        .map(|index| root.join(format!("folder-{index}")))
+        .chain([root.join("folder-0").join("inner")])
+        .collect();
+    let locked = root.join("locked");
+    let locked_below = root.join("folder-0").join("locked");
+    let (before, after) = watched.split_at(4);
+    for folder in before.iter().chain([&locked, &locked_below]).chain(after) {
+        std::fs::create_dir_all(folder).expect("folder");
+    }
+    let Some(guard) = LockedFolders::lock(&[locked.clone(), locked_below.clone()]) else {
+        return;
+    };
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mirror = sender.clone();
+    let watcher = (harness.start)(root.clone(), sender)
+        .expect("a folder that may not be read does not stop the watcher");
+    wait_until_armed(&harness, &receiver, &mirror, &root);
+
+    for folder in &watched {
+        let file = folder.join("next-to-a-locked-folder.txt");
+        let started = SystemTime::now();
+        std::fs::write(&file, b"seen").expect("write");
+        (harness.reflect)(&mirror, &file, Action::Create);
+        wait_for(
+            &receiver,
+            &root,
+            &file,
+            &[WatchEventKind::Created, WatchEventKind::Modified],
+            started,
+            harness.delivery,
+        );
+    }
+
+    // The watch of the folder follows the change of its permissions on
+    // a thread of its own, so a new file is written until one of them,
+    // whichever, is reported.
+    LockedFolders::unlock(&locked);
+    let until = Instant::now() + harness.delivery;
+    'tries: for attempt in 0.. {
+        let file = locked.join(format!("readable-again-{attempt}.txt"));
+        std::fs::write(&file, b"seen").expect("write");
+        (harness.reflect)(&mirror, &file, Action::Create);
+        let next_try = (Instant::now() + Duration::from_millis(200)).min(until);
+        while let Some(left) = next_try.checked_duration_since(Instant::now()) {
+            let Ok(event) = receiver.recv_timeout(left) else {
+                break;
+            };
+            if event.path.parent() == Some(locked.as_path())
+                && matches!(
+                    event.kind,
+                    WatchEventKind::Created | WatchEventKind::Modified
+                )
+            {
+                break 'tries;
+            }
+        }
+        assert!(
+            Instant::now() < until,
+            "no event from a folder that can be read again within {:?}",
+            harness.delivery
+        );
+    }
+
+    drop(mirror);
+    drop(watcher);
+    assert_disconnects(&receiver, harness.delivery);
+    drop(guard);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fs_watch::InMemoryFsWatcher;
 
+    fn start_fake(
+        root: PathBuf,
+        sender: Sender<WatchEvent>,
+    ) -> Result<Box<dyn FsWatcher>, FsWatcherError> {
+        InMemoryFsWatcher::start(root, sender).map(|w| Box::new(w) as Box<dyn FsWatcher>)
+    }
+
+    fn reflect_for_the_fake(mirror: &Sender<WatchEvent>, path: &Path, action: Action) {
+        let kind = match action {
+            Action::Create | Action::RenameIn => WatchEventKind::Created,
+            Action::Modify => WatchEventKind::Modified,
+            Action::RenameAway | Action::Remove => WatchEventKind::Removed,
+        };
+        let _ = mirror.send(WatchEvent {
+            path: path.to_path_buf(),
+            kind,
+            observed_at: SystemTime::now(),
+        });
+    }
+
     #[test]
     fn the_fake_watcher_keeps_the_contract() {
-        let start = |root: PathBuf, sender: Sender<WatchEvent>| {
-            InMemoryFsWatcher::start(root, sender).map(|w| Box::new(w) as Box<dyn FsWatcher>)
-        };
-        let reflect = |mirror: &Sender<WatchEvent>, path: &Path, action: Action| {
-            let kind = match action {
-                Action::Create | Action::RenameIn => WatchEventKind::Created,
-                Action::Modify => WatchEventKind::Modified,
-                Action::RenameAway | Action::Remove => WatchEventKind::Removed,
-            };
-            let _ = mirror.send(WatchEvent {
-                path: path.to_path_buf(),
-                kind,
-                observed_at: SystemTime::now(),
-            });
-        };
         run(ContractHarness {
-            start: &start,
-            reflect: &reflect,
+            start: &start_fake,
+            reflect: &reflect_for_the_fake,
+            delivery: Duration::from_millis(500),
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fake_watcher_reports_the_folders_next_to_one_that_may_not_be_read() {
+        run_with_folders_that_may_not_be_read(ContractHarness {
+            start: &start_fake,
+            reflect: &reflect_for_the_fake,
             delivery: Duration::from_millis(500),
         });
     }
@@ -237,6 +372,20 @@ mod tests {
         };
         let reflect = |_: &Sender<WatchEvent>, _: &Path, _: Action| {};
         run(ContractHarness {
+            start: &start,
+            reflect: &reflect,
+            delivery: Duration::from_secs(10),
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_native_watcher_reports_the_folders_next_to_one_that_may_not_be_read() {
+        let start = |root: PathBuf, sender: Sender<WatchEvent>| {
+            crate::fs_watch::start_native_watcher(root, sender)
+        };
+        let reflect = |_: &Sender<WatchEvent>, _: &Path, _: Action| {};
+        run_with_folders_that_may_not_be_read(ContractHarness {
             start: &start,
             reflect: &reflect,
             delivery: Duration::from_secs(10),

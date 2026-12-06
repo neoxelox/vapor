@@ -335,7 +335,10 @@ no OS events, so the harness mirrors each action through a clone of
 the watcher's channel; the native watcher gets nothing mirrored and
 the OS is the source. Before its first action the body waits for an
 event about a probe file, which proves the backend is live; it does not
-sleep.
+sleep. A second body takes every permission off two folders of the
+tree (Unix only) and asserts that the folders next to them still
+report events, and that a folder that can be read again reports
+events too.
 
 Trait-specific invariants:
 
