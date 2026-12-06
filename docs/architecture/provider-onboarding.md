@@ -77,7 +77,11 @@ it never reads one.
 - There is no capability flag: an entry with an id is the signal.
 - A backend without ids (`filesystem`) reports none. A folder that is
   renamed in such a cloud is one folder that is gone and one that is
-  new, and the device works file by file.
+  new, and the device works file by file, unless the feed can tell
+  that the two are one folder. A `Moved` change needs no id: the
+  filesystem provider sends one for a folder that has the inode and
+  the first entries of a folder whose removal waits in its feed
+  (`core/providers/README.md`).
 
 ## Capability flags
 

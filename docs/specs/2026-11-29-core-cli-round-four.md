@@ -235,6 +235,18 @@ D22 is built as the coordinator approved it on 2026-12-05.
   tiers.
 - D8: a pair needs the inode and the content to agree, so a reused
   inode number pairs nothing.
+  Built 2026-12-06 as the coordinator approved it. The changes feed
+  keeps one digest for each folder that a listing or the feed read:
+  the path, the device and the inode of the folder, and its first 16
+  entries by name, the number that the engine reads on the local side.
+  A file counts with its size and modification time, a folder with
+  its inode, and a file that an OS writes by itself does not count. A
+  folder that appears while the removal of a folder still waits in
+  the feed, and that has the digest of that folder at its path, is
+  one move. A folder with no entry pairs on its inode alone. The map
+  holds two 64-bit numbers for each folder, 22 bytes measured on
+  100 000 folders. Windows reads no inode yet (`core.md` PL-14), and a
+  rename made while the daemon is stopped stays file by file (P-56).
 - D17: one table by side and mode gives the options of a `root-missing`
   question. The cloud row of `pull-only` has none, and a `recreate`
   that still reaches the daemon is refused and opens the question

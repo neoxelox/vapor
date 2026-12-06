@@ -790,6 +790,7 @@ impl FilesystemProvider {
         })?;
 
         let mut entries = Vec::new();
+        let mut first = feed::FirstEntries::default();
         for dir_entry in reader {
             let dir_entry = dir_entry.map_err(|error| {
                 ProviderError::transient(format!(
@@ -867,9 +868,11 @@ impl FilesystemProvider {
                 continue;
             }
             if let Some(entry) = self.entry_from_metadata(&child, &child_path, &metadata) {
+                first.offer(name, &metadata);
                 entries.push(entry);
             }
         }
+        self.feed.note_listed_folder(directory, resolved, &first);
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
         left_out.sort();

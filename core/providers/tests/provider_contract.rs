@@ -18,12 +18,13 @@
 //! no-op.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_platform::fs_caps::{CaseSensitivity, InMemoryFilesystemCapabilities};
-use vapor_providers::filesystem::hash_hex_of_bytes;
+use vapor_platform::fs_watch::WatchEventKind;
+use vapor_providers::filesystem::{ManualFeedHandle, hash_hex_of_bytes};
 use vapor_providers::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder,
     PlannedHash, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
@@ -48,6 +49,9 @@ struct ProviderUnderTest {
     /// in place of the bytes that it was sent. The filesystem provider
     /// writes the bytes itself, so it has no such store.
     kept_instead: Option<KeptInstead>,
+    /// For a provider whose feed a test drives: its handle, and the
+    /// folder where a tool that is not Vapor changes the cloud.
+    manual_feed: Option<(ManualFeedHandle, PathBuf)>,
     _sandbox: Option<tempfile::TempDir>,
 }
 
@@ -66,6 +70,8 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         stores_op_ids: true,
         has_ids: false,
         kept_instead: None,
+        manual_feed: None,
+
         _sandbox: Some(sandbox),
     });
 
@@ -78,7 +84,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         false,
         CaseSensitivity::Sensitive,
     ));
-    let (provider, _feed) =
+    let (provider, feed) =
         FilesystemProvider::with_manual_feed(&cloud, no_xattr_caps).expect("no-xattr provider");
     providers.push(ProviderUnderTest {
         name: "filesystem-no-xattr",
@@ -86,6 +92,11 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         stores_op_ids: true,
         has_ids: false,
         kept_instead: None,
+        // The provider watches the canonical path of its root.
+        manual_feed: Some((
+            feed,
+            vapor_shared::paths::canonicalize(&cloud).expect("cloud root"),
+        )),
         _sandbox: Some(sandbox),
     });
 
@@ -96,6 +107,8 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(object_store),
         stores_op_ids: false,
         has_ids: false,
+        manual_feed: None,
+
         _sandbox: None,
     });
 
@@ -106,6 +119,8 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(id_store),
         stores_op_ids: true,
         has_ids: true,
+        manual_feed: None,
+
         _sandbox: None,
     });
 
@@ -739,6 +754,74 @@ fn contract_changes_feed_reports_new_writes_or_is_unadvertised() {
                 panic!("{name}: a baseline poll must never expire")
             }
             Err(error) => panic!("{name}: baseline poll failed: {error}"),
+        }
+    }
+}
+
+/// A folder that a tool renamed in the cloud, and that the provider
+/// listed before, comes as one move that names both of its paths and
+/// nothing of what is in it. A backend without ids sends it with no id:
+/// the move needs no id on the entries.
+#[test]
+fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths() {
+    for under_test in providers_under_test() {
+        let Some((feed, cloud)) = under_test.manual_feed.as_ref() else {
+            continue;
+        };
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let path = |text: &str| RemotePath::new(text).expect("path");
+        upload(
+            provider,
+            scratch.path(),
+            "album/cover.jpg",
+            b"cover",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        provider
+            .enumerate(&path("album"))
+            .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
+        let start = SystemTime::now();
+        feed.set_poll_time(start);
+        let cursor = match provider.poll_changes(None, 100) {
+            Ok(ChangesPoll::Page(page)) => page.next_cursor,
+            other => panic!("{name}: baseline poll: {other:?}"),
+        };
+
+        std::fs::rename(cloud.join("album"), cloud.join("pictures")).expect("rename");
+        let renamed_at = start + Duration::from_millis(100);
+        feed.emit(cloud.join("album"), WatchEventKind::Renamed, renamed_at);
+        feed.emit(cloud.join("pictures"), WatchEventKind::Renamed, renamed_at);
+        feed.set_poll_time(renamed_at);
+        let page = match provider.poll_changes(Some(&cursor), 100) {
+            Ok(ChangesPoll::Page(page)) => page,
+            other => panic!("{name}: poll: {other:?}"),
+        };
+        let changes: Vec<_> = page
+            .changes
+            .iter()
+            .map(|change| (change.path.clone(), change.kind.clone(), change.id.clone()))
+            .collect();
+        assert_eq!(
+            changes,
+            vec![(
+                path("pictures"),
+                vapor_providers::RemoteChangeKind::Moved {
+                    from: path("album"),
+                    entry_kind: RemoteEntryKind::Directory,
+                },
+                None
+            )],
+            "{name}"
+        );
+        feed.set_poll_time(renamed_at + Duration::from_secs(10));
+        match provider.poll_changes(Some(&page.next_cursor), 100) {
+            Ok(ChangesPoll::Page(page)) => {
+                assert!(page.changes.is_empty(), "{name}: {:?}", page.changes)
+            }
+            other => panic!("{name}: later poll: {other:?}"),
         }
     }
 }

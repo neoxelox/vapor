@@ -1341,6 +1341,11 @@ pub mod engine {
     /// it proceeds as a deletion.
     pub const MOVE_SETTLE_DELAY_SECONDS: u64 = 3;
     pub const MOVE_SETTLE_MAX_DEFERRALS: u32 = 3;
+    /// How many entries of a folder say that a folder under another
+    /// path is the same one: the first index rows of the folder for
+    /// the engine, and the first entries of a folder of a cloud folder
+    /// on a disk for its changes feed. Each one must be unchanged.
+    pub const SAME_FOLDER_EVIDENCE_ENTRIES: usize = 16;
     /// A wait of the planner for something else (the entries of a
     /// removed folder that have to leave, the files of a folder that
     /// the cloud replaced) keeps its delay for this many looks. Each

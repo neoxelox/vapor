@@ -939,6 +939,36 @@ fn volume_in_metadata(_metadata: &std::fs::Metadata) -> Option<VolumeId> {
     None
 }
 
+/// The identity of an entry on its volume: the device number and the
+/// inode on Unix. It stays with a folder that gets another name on the
+/// same volume. `None` where the metadata does not carry one (Windows).
+pub fn node_of_metadata(metadata: &std::fs::Metadata) -> Option<NodeId> {
+    node_in_metadata(metadata)
+}
+
+/// See [`node_of_metadata`]. A volume can give the number of a removed
+/// entry to a new one, so a caller never takes it alone for "the same
+/// entry".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn node_in_metadata(metadata: &std::fs::Metadata) -> Option<NodeId> {
+    use std::os::unix::fs::MetadataExt;
+    Some(NodeId {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(windows)]
+fn node_in_metadata(_metadata: &std::fs::Metadata) -> Option<NodeId> {
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeId(VolumeIdInner);
 
@@ -987,6 +1017,21 @@ mod volume_tests {
         let root = volume_root_of(&file).expect("root");
         assert!(temp.path().starts_with(&root), "{root:?}");
         assert_eq!(volume_root_of(&root).expect("idempotent"), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_keeps_its_node_under_another_name_and_a_second_folder_has_its_own() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let node = |path: &Path| {
+            node_of_metadata(&std::fs::symlink_metadata(path).expect("metadata")).expect("node")
+        };
+        std::fs::create_dir(temp.path().join("before")).expect("folder");
+        std::fs::create_dir(temp.path().join("other")).expect("folder");
+        let before = node(&temp.path().join("before"));
+        std::fs::rename(temp.path().join("before"), temp.path().join("after")).expect("rename");
+        assert_eq!(node(&temp.path().join("after")), before);
+        assert_ne!(node(&temp.path().join("other")), before);
     }
 
     #[cfg(unix)]

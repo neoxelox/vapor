@@ -9681,6 +9681,79 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_renamed_in_a_cloud_folder_on_a_disk_is_one_rename_of_the_folder() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        let trash = fixture._temp.path().join("trash/default");
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            trash.clone(),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        // Another device makes a folder with two files in the cloud.
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        std::fs::write(album.join("beach.jpg"), b"sand").expect("cloud file");
+        std::fs::write(album.join("snow.jpg"), b"cold").expect("cloud file");
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        // A file that only this device holds: a default rule leaves
+        // `*.log` out of sync.
+        std::fs::write(fixture.watch_root.join("album/notes.log"), b"mine").expect("local file");
+        let node_of = |path: &Path| std::fs::metadata(path).expect("entry").ino();
+        let folder_node = node_of(&fixture.watch_root.join("album"));
+        let file_node = node_of(&fixture.watch_root.join("album/beach.jpg"));
+        let cloud_node = node_of(&album.join("beach.jpg"));
+
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        for half in [album, pictures.clone()] {
+            fixture.feed.emit(
+                half,
+                vapor_platform::fs_watch::WatchEventKind::Renamed,
+                timestamp_ms(fixture.now_ms),
+            );
+        }
+        run(&mut fixture, 30);
+
+        // The folder itself got the new name, with all it holds. Moved
+        // file by file, it would be a new folder, and the old one would
+        // stay for the file that only this device holds.
+        let moved = fixture.watch_root.join("pictures");
+        assert!(!fixture.watch_root.join("album").exists());
+        assert_eq!(node_of(&moved), folder_node, "one rename of the folder");
+        assert!(moved.join("notes.log").is_file());
+        assert_eq!(
+            node_of(&moved.join("beach.jpg")),
+            file_node,
+            "not downloaded"
+        );
+        assert!(moved.join("snow.jpg").is_file());
+        assert_eq!(
+            node_of(&pictures.join("beach.jpg")),
+            cloud_node,
+            "no upload"
+        );
+        let trashed = std::fs::read_dir(&trash).map_or(0, |entries| entries.count());
+        assert_eq!(trashed, 0, "nothing went to the trash");
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
     /// Makes `count` files on this device and syncs them to the cloud.
     /// Returns their names.
     fn synced_files(fixture: &mut BidirectionalFixture, count: usize) -> Vec<String> {

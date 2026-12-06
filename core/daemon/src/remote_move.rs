@@ -32,7 +32,7 @@ use crate::state_db::{DurableStateDb, NameCarry, StateDbError};
 
 /// How many index rows of a folder say whether a local folder is the
 /// one that the index holds under another path.
-const TWIN_EVIDENCE_ROWS: usize = 16;
+const TWIN_EVIDENCE_ROWS: usize = vapor_shared::constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES;
 
 /// The most entries of one folder that the look for a renamed entry
 /// reads. A folder with more gets no pairing: the look runs on the

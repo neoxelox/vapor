@@ -49,6 +49,39 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
 - `select_provider_for_profile` maps the configured kind to a provider
   and returns an error for unknown kinds, which suspends that profile.
 
+## A renamed folder on the filesystem provider
+
+The `filesystem` provider has no id for a file or a folder. Its
+changes feed still reports a folder that gets another name or place
+as one move, with both paths, when it can tell that the folder is the
+same one: the new folder has the device and the inode of a folder
+whose removal still waits in the feed (a few seconds at most), and
+the same first 16 entries, each with its size and modification time.
+The feed keeps one digest of these for each folder that a listing or
+the feed read: two 64-bit numbers, about 22 bytes for each folder.
+Where it cannot tell, the device moves the files one by one with no
+transfer, and a folder that still holds a file of this device alone
+(an ignored file) stays under the old name. That happens for:
+
+- a file that gets another name: an upload replaces the file, so its
+  inode does not stay. The engine pairs a renamed file by its content;
+- a rename made while the daemon is stopped: the digests are in
+  memory only;
+- a folder moved to another disk, which has another device number;
+- Windows, where the provider reads no inode yet;
+- a folder inside a renamed folder, until a listing or the feed reads
+  it under its new path, at the next scan of everything at the latest.
+
+Open work for these is in `docs/tasks/core.md`.
+
+A folder with no entries pairs on its inode alone. A volume can give
+the inode number of a removed folder to a new one. When a user removes
+an empty folder and makes another empty folder in the same few
+seconds, on a volume that uses the number again at once, the feed
+reports a move. The user sees the empty folder of this device take the
+new name, with what this device alone holds in it, in place of one
+folder that goes and one that comes. Nothing is lost or replaced.
+
 Every provider maps its failures onto the shared taxonomy in
 `core/shared` (`Transient`, `RateLimited`, `Authentication`,
 `PreconditionFailed`, `NotFound`, `CloudRootUnavailable`, `StorageFull`,
