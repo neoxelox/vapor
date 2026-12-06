@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use vapor_providers::{
     DeleteOutcome, DownloadRequest, HashAlgorithm, PlannedHash, Provider, ProviderError,
-    RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, TransferStep, UploadRequest,
+    RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, RemovalLook, TransferStep,
+    UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -258,6 +259,23 @@ impl CloudSide {
         let remote_path = Self::path(path)?;
         self.patiently(&format!("look at {path} in the cloud"), |_| {
             self.provider.stat(&remote_path)
+        })
+    }
+
+    /// The look that the engine makes before it removes a file that the
+    /// cloud shows no more. When the cloud hides the object with no
+    /// removal behind it, the look brings it back and says so with
+    /// `true`.
+    pub fn bring_back_if_hidden(&self, path: &str) -> Result<bool, Failure> {
+        let remote_path = Self::path(path)?;
+        self.patiently(&format!("look for a removal of {path}"), |_| {
+            match self.provider.look_for_removal(&remote_path)? {
+                RemovalLook::Hidden(_) => {
+                    self.provider.restore_hidden(&remote_path)?;
+                    Ok(true)
+                }
+                RemovalLook::Present(_) | RemovalLook::Absent => Ok(false),
+            }
         })
     }
 

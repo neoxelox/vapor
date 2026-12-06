@@ -28,7 +28,7 @@ use vapor_providers::filesystem::{ManualFeedHandle, hash_hex_of_bytes};
 use vapor_providers::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder,
     PlannedHash, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
-    RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, TransferOutcome,
+    RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, RemovalLook, TransferOutcome,
     TransferSession, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
@@ -711,6 +711,46 @@ fn contract_a_completed_upload_reports_the_hash_of_what_the_backend_holds() {
 
 /// A provider that owes nothing after a create takes the note of a
 /// create with no recorded outcome and starts no work for it.
+#[test]
+fn contract_a_look_for_a_removal_answers_as_stat_where_the_backend_hides_nothing() {
+    for under_test in providers_under_test() {
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        upload(
+            provider,
+            scratch.path(),
+            "docs/there.txt",
+            b"there",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        let there = RemotePath::new("docs/there.txt").expect("path");
+        let gone = RemotePath::new("docs/gone.txt").expect("path");
+
+        let entry = provider
+            .stat(&there)
+            .expect("stat")
+            .unwrap_or_else(|| panic!("{name}: the file is there"));
+        assert_eq!(
+            provider.look_for_removal(&there).expect("look"),
+            RemovalLook::Present(entry),
+            "{name}"
+        );
+        assert_eq!(
+            provider.look_for_removal(&gone).expect("look"),
+            RemovalLook::Absent,
+            "{name}"
+        );
+        for path in [&there, &gone] {
+            let refused = provider
+                .restore_hidden(path)
+                .expect_err("nothing is hidden, so nothing comes back");
+            assert_eq!(refused.kind, ProviderErrorKind::Permanent, "{name}: {path}");
+        }
+    }
+}
+
 #[test]
 fn contract_a_provider_that_owes_no_work_after_a_create_takes_the_note_of_one() {
     for under_test in providers_under_test() {

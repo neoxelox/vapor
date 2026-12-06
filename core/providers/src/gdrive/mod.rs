@@ -47,7 +47,8 @@ use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
     Provider, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
     RemoteChangesPage, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath,
-    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest, logging,
+    RemotePrecondition, RemovalLook, TransferOutcome, TransferSession, TransferStep, UploadRequest,
+    logging,
 };
 use oauth::StoredTokens;
 
@@ -70,7 +71,9 @@ const OP_MOVED_PROPERTY: &str = "vaporMoved";
 /// in the trash in its new folder, where no listing of live entries
 /// shows it. This body takes the entry out with the move. Every move
 /// sends it: the old folder can go to the trash between the look that
-/// found the entry and the move.
+/// found the entry and the move. Alone, it brings back an entry that
+/// keeps such a mark under live folders
+/// ([`GoogleDriveProvider::restore_hidden`]).
 fn out_of_the_trash() -> serde_json::Value {
     serde_json::json!({ "trashed": false })
 }
@@ -135,6 +138,29 @@ struct Found {
     joined: bool,
     /// The folders of this device that join `file`.
     joining: Vec<String>,
+    /// Where the walk found no live entry, when it found none.
+    missing: Option<Missing>,
+}
+
+/// The name of a path that a walk found no live entry for.
+struct Missing {
+    /// The folder that holds no live entry of the name.
+    folder_id: String,
+    /// Which name of the path it is, from the top.
+    at: usize,
+}
+
+/// The entries that a look for a removal went through although they
+/// are in the trash: no one put them there
+/// ([`GoogleDriveProvider::look_for_removal`]).
+struct HiddenPath {
+    /// The ids of those entries, from the top down.
+    marked: Vec<String>,
+    /// One of them is a folder.
+    marks_a_folder: bool,
+    /// The object at the path.
+    entry: RemoteEntry,
+    found_at: std::time::Instant,
 }
 
 /// Google-native objects (Docs, Sheets, Slides, shortcuts, …) other than
@@ -1451,6 +1477,39 @@ const FOLDER_ID_TRUST: Duration = Duration::from_secs(60);
 /// finds no folder there and creates one, so the new file survives.
 const FOLDER_WRITE_TRUST: Duration = Duration::from_secs(5);
 
+/// How long the answer "each entry of this name in this folder is in
+/// the trash by a request of its own" saves the query for the trash of
+/// a look for a removal. A folder that a user put in the trash takes
+/// every file in it out of the listings, and a look for each of them
+/// asks about the same folder.
+const TRASHED_BY_REQUEST_TRUST: Duration = Duration::from_secs(60);
+
+/// How many notes of the trash the provider keeps
+/// ([`GoogleDriveProvider::trashed_by_request`]). The feed writes one
+/// for each file that a person puts in the trash, and a look uses it
+/// once. At the cap every note goes, which costs queries and never an
+/// answer. A note holds a folder id and a name: about 200 bytes with a
+/// name of 20 bytes, about 4 MB at the cap.
+const TRASH_NOTES_MAX: usize = 20_000;
+
+/// How long the entries that a look for a removal found hidden stand
+/// for the restore that follows the look.
+const HIDDEN_PATH_TRUST: Duration = Duration::from_secs(10);
+
+/// Why a look for a removal can skip its query for the trash of a name
+/// in a folder: each entry of the name there went to the trash by a
+/// request of its own ([`GoogleDriveProvider::marked_child`]). A change
+/// that the feed reports for the name in that folder ends the note.
+#[derive(Clone, Copy, Debug)]
+enum TrashNote {
+    /// A look read the trash at this moment. The note stands for
+    /// [`TRASHED_BY_REQUEST_TRUST`].
+    Looked(std::time::Instant),
+    /// The feed reported that a person put the entry that held the path
+    /// in the trash. One look uses it.
+    Reported,
+}
+
 /// A folder on the way to the cloud root, as a walk of the path found
 /// it. The changes feed says when this changes.
 #[derive(Clone, Debug)]
@@ -1519,6 +1578,12 @@ pub struct GoogleDriveProvider {
     /// When each cached folder path was last confirmed by a request
     /// ([`FOLDER_ID_TRUST`]).
     folder_confirmed_at: Mutex<BTreeMap<String, std::time::Instant>>,
+    /// The names in the trash by a request of their own, each with the
+    /// id of the folder that holds it ([`TrashNote`]).
+    trashed_by_request: Mutex<BTreeMap<(String, String), TrashNote>>,
+    /// What the last look for a removal of each path went through
+    /// ([`HIDDEN_PATH_TRUST`]).
+    hidden_paths: Mutex<BTreeMap<String, HiddenPath>>,
     /// Held while a missing folder is looked up and created. Drive
     /// allows two folders with one name, so two uploads into one new
     /// folder must not both find it missing and both create it.
@@ -1578,6 +1643,8 @@ impl GoogleDriveProvider {
             path_by_id: Mutex::new(BTreeMap::new()),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
             folder_confirmed_at: Mutex::new(BTreeMap::new()),
+            trashed_by_request: Mutex::new(BTreeMap::new()),
+            hidden_paths: Mutex::new(BTreeMap::new()),
             folder_creation: Mutex::new(()),
             out_of_scope: Mutex::new(BTreeMap::new()),
             chunk_hint: Arc::new(Mutex::new(CHUNK_START)),
@@ -2082,6 +2149,7 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.forget_what_the_trash_held();
     }
 
     /// Notes content that this device put into the file `file_id`
@@ -2837,6 +2905,157 @@ impl GoogleDriveProvider {
         Ok(found.file)
     }
 
+    /// The entry named `name` in the folder `folder_id` that is in the
+    /// trash with no request of its own. Drive marks what a folder
+    /// holds as in the trash a moment after the folder went there, and
+    /// leaves the mark on an entry from time to time when the folder
+    /// comes out, or when the entry moves out with a folder above it.
+    /// The caller found the folder live, so no folder above the entry
+    /// is in the trash. `None` when each entry of the name went by a
+    /// request of its own, or none is there. A name above the last one
+    /// of a path takes a folder only (`folder_only`). The query has no
+    /// filter for the request, and the entries of the name are chosen
+    /// as a live lookup chooses them, so every page is read.
+    fn marked_child(
+        &self,
+        folder_id: &str,
+        name: &str,
+        folder_only: bool,
+    ) -> Result<Option<GdFile>, ProviderError> {
+        let key = (folder_id.to_string(), name.to_string());
+        // A note answers only "in the trash by request", and saves only
+        // the query for the trash: the look asked for a live entry of
+        // the name before it came here, so an entry that came back is
+        // found. No look reports Absent from a note alone.
+        if self.a_trash_note_answers(&key) {
+            return Ok(None);
+        }
+        let query = format!(
+            "'{}' in parents and name = '{}' and trashed = true",
+            escape_query(folder_id),
+            escape_query(name)
+        );
+        let mut by_request = false;
+        let mut marked = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = format!(
+                "{API_BASE}/files?q={}&fields={}&pageSize=1000",
+                oauth::url_encode(&query),
+                concat!(
+                    "nextPageToken,files(",
+                    file_fields!(),
+                    ",explicitlyTrashed)"
+                ),
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+            }
+            let list: GdFileList = self.api_json("GET", url, None)?;
+            // The query matches other spellings of the name too.
+            for file in list.files {
+                if file.name != name || is_google_native_non_folder(&file.mime_type) {
+                    continue;
+                }
+                if file.explicitly_trashed {
+                    by_request = true;
+                } else {
+                    marked.push(file);
+                }
+            }
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => break,
+            }
+        }
+        if by_request && marked.is_empty() {
+            self.note_trashed_by_request(key, TrashNote::Looked(std::time::Instant::now()));
+        }
+        Ok(marked
+            .into_iter()
+            .filter(|file| !folder_only || file.mime_type == FOLDER_MIME)
+            .min_by(names_the_path_first))
+    }
+
+    /// Whether a note says that each entry of the name in the folder is
+    /// in the trash by a request of its own. A note of the feed is used
+    /// here and ends.
+    fn a_trash_note_answers(&self, key: &(String, String)) -> bool {
+        let mut notes = self
+            .trashed_by_request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match notes.get(key) {
+            Some(TrashNote::Looked(at)) => at.elapsed() <= TRASHED_BY_REQUEST_TRUST,
+            Some(TrashNote::Reported) => {
+                notes.remove(key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn note_trashed_by_request(&self, key: (String, String), note: TrashNote) {
+        let mut notes = self
+            .trashed_by_request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let TrashNote::Looked(_) = note {
+            notes.retain(|_, kept| match kept {
+                TrashNote::Looked(at) => at.elapsed() <= TRASHED_BY_REQUEST_TRUST,
+                TrashNote::Reported => true,
+            });
+        }
+        if notes.len() >= TRASH_NOTES_MAX {
+            notes.clear();
+        }
+        notes.insert(key, note);
+    }
+
+    /// A change of an entry ends each note of its name in each folder
+    /// that holds it.
+    fn forget_trash_answers_of(&self, file: &GdFile) {
+        let mut notes = self
+            .trashed_by_request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for parent in &file.parents {
+            notes.remove(&(parent.clone(), file.name.clone()));
+        }
+    }
+
+    /// Ends every note of the trash, and every hidden path. A note
+    /// holds only while the feed would end it: a new start of the feed
+    /// can skip the change that does, and another cloud root has
+    /// other folders.
+    fn forget_what_the_trash_held(&self) {
+        self.trashed_by_request
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.hidden_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn remember_hidden_path(&self, path: &RemotePath, found: HiddenPath) {
+        let mut hidden = self
+            .hidden_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hidden.retain(|_, found| found.found_at.elapsed() <= HIDDEN_PATH_TRUST);
+        hidden.insert(path.as_str().to_string(), found);
+    }
+
+    fn take_hidden_path(&self, path: &RemotePath) -> Option<HiddenPath> {
+        self.hidden_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(path.as_str())
+            .filter(|found| found.found_at.elapsed() <= HIDDEN_PATH_TRUST)
+    }
+
     /// The lookup behind [`Self::resolve`]. A listing asks for the
     /// folders that join the folder too, and those take the walk from
     /// the root: the folders above a folder say which ones join it.
@@ -2851,6 +3070,7 @@ impl GoogleDriveProvider {
                 }),
                 joined: false,
                 joining: Vec::new(),
+                missing: None,
             });
         }
         let cached_id = self
@@ -2870,6 +3090,7 @@ impl GoogleDriveProvider {
                         file: Some(file),
                         joined: false,
                         joining: Vec::new(),
+                        missing: None,
                     });
                 }
                 // Trashed, renamed/moved away, or 404: the cached mapping is
@@ -2913,6 +3134,10 @@ impl GoogleDriveProvider {
                     file: None,
                     joined,
                     joining: Vec::new(),
+                    missing: Some(Missing {
+                        folder_id: parent_id,
+                        at: index,
+                    }),
                 });
             };
             // What a read finds in a folder that joins is not where its
@@ -2926,6 +3151,7 @@ impl GoogleDriveProvider {
                     file: Some(file),
                     joined,
                     joining,
+                    missing: None,
                 });
             }
             parent_id = file.id;
@@ -2934,6 +3160,7 @@ impl GoogleDriveProvider {
             file: None,
             joined,
             joining: Vec::new(),
+            missing: None,
         })
     }
 
@@ -3709,6 +3936,127 @@ impl Provider for GoogleDriveProvider {
         }))
     }
 
+    fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
+        // A restore uses the look of its own probe only.
+        self.take_hidden_path(path);
+        let found = self.look_up(path, false)?;
+        if let Some(file) = &found.file {
+            return Ok(if is_google_native_non_folder(&file.mime_type) {
+                RemovalLook::Absent
+            } else {
+                RemovalLook::Present(Self::entry_from_file(path, file))
+            });
+        }
+        // What a folder of this device that joins another holds is the
+        // merge's to settle, and its trash is not where the path says.
+        if found.joined {
+            return Err(ProviderError::transient(format!(
+                "{path}: a folder on the way joins the folder of its name, and the merge is not \
+                 done; the look runs again"
+            )));
+        }
+        let Some(missing) = found.missing else {
+            return Ok(RemovalLook::Absent);
+        };
+        // From the first name with no live entry down: an entry in the
+        // trash with no request of its own, under folders that are all
+        // live, is a mark that Drive left, and the look goes on through
+        // it. An entry that went by a request of its own ends the look.
+        let names: Vec<&str> = path.as_str().split('/').collect();
+        let mut folder_id = missing.folder_id;
+        let mut marked = Vec::new();
+        let mut marks_a_folder = false;
+        for (index, name) in names.iter().enumerate().skip(missing.at) {
+            let above_the_last = index + 1 < names.len();
+            let live = if index == missing.at {
+                None
+            } else {
+                self.find_child(&folder_id, name)?
+            };
+            let file = match live {
+                Some(file) => file,
+                None => match self.marked_child(&folder_id, name, above_the_last)? {
+                    Some(file) => {
+                        marked.push(file.id.clone());
+                        marks_a_folder |= file.mime_type == FOLDER_MIME;
+                        file
+                    }
+                    None => return Ok(RemovalLook::Absent),
+                },
+            };
+            if above_the_last {
+                if file.mime_type != FOLDER_MIME {
+                    return Ok(RemovalLook::Absent);
+                }
+                folder_id = file.id;
+                continue;
+            }
+            if is_google_native_non_folder(&file.mime_type) {
+                return Ok(RemovalLook::Absent);
+            }
+            let entry = Self::entry_from_file(path, &file);
+            self.remember_hidden_path(
+                path,
+                HiddenPath {
+                    marked,
+                    marks_a_folder,
+                    entry: entry.clone(),
+                    found_at: std::time::Instant::now(),
+                },
+            );
+            return Ok(RemovalLook::Hidden(entry));
+        }
+        Ok(RemovalLook::Absent)
+    }
+
+    fn restore_hidden(&self, path: &RemotePath) -> Result<RemoteEntry, ProviderError> {
+        self.no_merge_is_under_way_at(path.as_str())?;
+        let hidden = match self.take_hidden_path(path) {
+            Some(hidden) => hidden,
+            // The caller acts on the answer of a look: none that this
+            // one could give stands for the call.
+            None => match self.look_for_removal(path)? {
+                RemovalLook::Present(entry) => return Ok(entry),
+                RemovalLook::Absent => {
+                    return Err(ProviderError::transient(format!(
+                        "{path}: no hidden object to bring back; the next look says what is there"
+                    )));
+                }
+                RemovalLook::Hidden(_) => self.take_hidden_path(path).ok_or_else(|| {
+                    ProviderError::transient(format!("{path}: the look of the object ran out"))
+                })?,
+            },
+        };
+        // Drive brings a folder back with every entry in it, also with
+        // the ones that a person put in the trash. A marked folder stays
+        // until Drive takes the mark off (the next look finds the object
+        // live) or empties its trash (the next look finds no object).
+        if hidden.marks_a_folder {
+            return Err(ProviderError::transient(format!(
+                "{path}: a folder on the way is in the trash with no request of its own, and \
+                 Vapor does not take a folder out of the trash; the look runs again"
+            )));
+        }
+        for id in &hidden.marked {
+            let url = format!("{API_BASE}/files/{id}?fields=id");
+            match self.api_json::<GdFile>("PATCH", url, Some(out_of_the_trash())) {
+                Ok(_) => {}
+                // The entry left the trash for good after the look. The
+                // next look says what the path holds now.
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                    return Err(ProviderError::transient(format!(
+                        "{path}: a hidden entry is gone since the look"
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(id) = &hidden.entry.id {
+            self.cache_mapping(path.as_str(), id);
+        }
+        Ok(hidden.entry)
+    }
+
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
         let entry = self.stat(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} does not exist"))
@@ -4218,6 +4566,9 @@ impl Provider for GoogleDriveProvider {
         self.keep_replaced_versions();
         self.settle_twins();
         let Some(cursor) = cursor else {
+            // The feed starts again here, and the changes before this
+            // point are not read.
+            self.forget_what_the_trash_held();
             let start: GdStartPageToken =
                 self.api_json("GET", format!("{API_BASE}/changes/startPageToken"), None)?;
             return Ok(ChangesPoll::Page(RemoteChangesPage {
@@ -4229,14 +4580,15 @@ impl Provider for GoogleDriveProvider {
         };
 
         let url = format!(
-            "{API_BASE}/changes?pageToken={}&pageSize={}&fields=newStartPageToken,nextPageToken,changes(fileId,removed,file({FILE_FIELDS}))",
+            "{API_BASE}/changes?pageToken={}&pageSize={}&fields=newStartPageToken,nextPageToken,changes(fileId,removed,file({FILE_FIELDS},explicitlyTrashed))",
             oauth::url_encode(cursor),
             max_changes.clamp(1, 1000),
         );
         let response = self.execute_authed("GET", url, Vec::new(), Vec::new())?;
         if response.status == 410 {
             // The page token expired server-side: the engine reconciles
-            // and re-baselines.
+            // and re-baselines. The changes since the token are lost.
+            self.forget_what_the_trash_held();
             return Ok(ChangesPoll::CursorExpired);
         }
         if response.status >= 300 {
@@ -4254,6 +4606,9 @@ impl Provider for GoogleDriveProvider {
         let mut root_changed = false;
         let mut changes = Vec::new();
         for change in &list.changes {
+            if let Some(file) = &change.file {
+                self.forget_trash_answers_of(file);
+            }
             let (on_the_root_path, moves_the_root) = self.root_path_change(change);
             root_changed |= moves_the_root;
             if on_the_root_path {
@@ -4299,6 +4654,20 @@ impl Provider for GoogleDriveProvider {
                     continue;
                 }
                 self.evict_path(&path);
+                // A person put the object that holds the path in the
+                // trash: a look for the removal needs no query for the
+                // trash of its name.
+                if let Some(file) = &change.file
+                    && file.trashed
+                    && file.explicitly_trashed
+                {
+                    for parent in &file.parents {
+                        self.note_trashed_by_request(
+                            (parent.clone(), file.name.clone()),
+                            TrashNote::Reported,
+                        );
+                    }
+                }
                 let Ok(remote_path) = RemotePath::new(path) else {
                     continue;
                 };

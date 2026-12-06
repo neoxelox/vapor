@@ -190,6 +190,23 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    removes a whole folder asks the cloud for that folder first, with
    one request: a folder that the cloud holds again is compared file
    by file and is not removed.
+   A cloud can hide an object that no one removed. Google Drive puts
+   what a trashed folder holds in the trash some seconds after the
+   folder, and the mark can stay on a file that a move took out of
+   that folder first. So the question about the path is
+   `look_for_removal`, which finds such an object under a chain of
+   live folders (`provider-onboarding.md`, the trait table). An object
+   that no one removed is not deleted on this device. In `two-way`
+   the removal takes the file out of the trash, and the local file
+   stays. A marked folder stays in the trash, and the removal waits
+   and looks again. In `pull-only` the removal does nothing and writes
+   nothing in the cloud; a mirror asks this for each file that it
+   removes, not only for a folder, and before each download: a
+   download that finds no object removes the file here. A mirror
+   removal that finds a file at the path keeps the file here and
+   queues its download, which compares the two. An upload of a path
+   that has an index row asks the same question, so an edit goes to
+   the object that was hidden and makes no second object.
 5. A file Vapor removes on this device (a deletion that arrived from the
    cloud in `two-way`, a mirror removal in `pull-only`) is never
    unlinked: it goes to the profile's managed trash under

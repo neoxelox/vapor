@@ -8254,3 +8254,580 @@ fn of_two_versions_with_one_content_the_id_says_which_one_holds_the_name() {
     // The upload holds the name: the other content gets one copy.
     assert_eq!(keep("ours", "x1"), vec![theirs_again]);
 }
+
+/// A recorded URL with its `%XX` escapes read.
+fn decoded(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| url.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).expect("UTF-8")
+}
+
+fn a_folder(id: &str, name: &str, parent: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"]}}"#
+    )
+}
+
+fn a_file(id: &str, name: &str, parent: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"text/plain","size":"4","md5Checksum":"00ff","parents":["{parent}"]}}"#
+    )
+}
+
+/// An entry in the trash: `by_request` when a request put this entry
+/// there, not a folder above it.
+fn in_the_trash(entry: &str, by_request: bool) -> String {
+    let open = entry.strip_suffix('}').expect("an object");
+    format!(r#"{open},"trashed":true,"explicitlyTrashed":{by_request}}}"#)
+}
+
+fn listed(entries: &[String]) -> String {
+    format!(r#"{{"files":[{}]}}"#, entries.join(","))
+}
+
+#[test]
+fn a_look_for_a_removal_brings_back_a_file_that_drive_left_marked_under_a_live_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = transport.recorded_requests().len();
+
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_file("kept-id", "kept.txt", "sub-id"),
+            false,
+        )]),
+    );
+    let path = RemotePath::new("sub/kept.txt").expect("path");
+    let look = provider.look_for_removal(&path).expect("look");
+    let RemovalLook::Hidden(entry) = look else {
+        panic!("a file that no one removed, under a live folder, is hidden, not gone: {look:?}");
+    };
+    assert_eq!(entry.id.as_deref(), Some("kept-id"));
+    let asked = transport.recorded_requests().split_off(before);
+    assert!(
+        asked.iter().all(|request| request.method == "GET"),
+        "a look writes nothing"
+    );
+    let trash_query = decoded(&asked.last().expect("the query for the trash").url);
+    assert!(
+        trash_query.contains("'sub-id' in parents and name = 'kept.txt' and trashed = true")
+            && trash_query.contains("explicitlyTrashed"),
+        "{trash_query}"
+    );
+
+    transport.push_response(200, r#"{"id":"kept-id"}"#);
+    let back = provider.restore_hidden(&path).expect("restore");
+    assert_eq!(back, entry);
+    let restore = transport.recorded_requests().pop().expect("the restore");
+    assert_eq!(restore.method, "PATCH");
+    assert!(restore.url.contains("/files/kept-id?"), "{}", restore.url);
+    let body: serde_json::Value = serde_json::from_slice(&restore.body).expect("a JSON body");
+    assert_eq!(body, serde_json::json!({ "trashed": false }));
+}
+
+#[test]
+fn a_hidden_file_that_is_gone_for_good_before_its_restore_asks_for_another_look() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_file("kept-id", "kept.txt", "sub-id"),
+            false,
+        )]),
+    );
+    let path = RemotePath::new("sub/kept.txt").expect("path");
+    assert!(matches!(
+        provider.look_for_removal(&path).expect("look"),
+        RemovalLook::Hidden(_)
+    ));
+    // Someone empties the trash between the look and the restore.
+    transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
+    let failed = provider
+        .restore_hidden(&path)
+        .expect_err("the hidden file is gone");
+    assert_eq!(
+        failed.kind,
+        ProviderErrorKind::Transient,
+        "a removal that waits on this restore tries again, and its next look finds no object"
+    );
+}
+
+#[test]
+fn a_look_for_a_removal_leaves_a_file_that_a_request_put_in_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(&a_file("gone-id", "gone.txt", "sub-id"), true)]),
+    );
+    let path = RemotePath::new("sub/gone.txt").expect("path");
+    assert_eq!(
+        provider.look_for_removal(&path).expect("look"),
+        RemovalLook::Absent,
+        "a file that someone removed stays removed"
+    );
+    // The restore looks again: the live question, and no query for the
+    // trash, which the look before answered.
+    let before = transport.recorded_requests().len();
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    let refused = provider
+        .restore_hidden(&path)
+        .expect_err("nothing to bring back");
+    assert_eq!(
+        refused.kind,
+        ProviderErrorKind::Transient,
+        "the caller acted on another answer: it tries again, and its next look decides"
+    );
+    let asked = transport.recorded_requests().split_off(before);
+    assert_eq!(asked.len(), 2, "two live questions, no query for the trash");
+    assert!(asked.iter().all(|request| request.method == "GET"));
+}
+
+#[test]
+fn files_of_a_folder_that_a_request_put_in_the_trash_cost_one_query_for_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = transport.recorded_requests().len();
+
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_folder("big-id", "big", "root-folder"),
+            true,
+        )]),
+    );
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        if file != "a.txt" {
+            transport.push_response(200, listed(&[]));
+        }
+        let path = RemotePath::new(format!("big/{file}")).expect("path");
+        assert_eq!(
+            provider.look_for_removal(&path).expect("look"),
+            RemovalLook::Absent
+        );
+    }
+    let asked = transport.recorded_requests().split_off(before);
+    assert_eq!(
+        asked.len(),
+        4,
+        "one live question for each file, and one query for the trash in all"
+    );
+}
+
+#[test]
+fn a_folder_that_came_back_is_found_live_whatever_the_memory_of_its_trash_says() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_folder("big-id", "big", "root-folder"),
+            true,
+        )]),
+    );
+    let first = RemotePath::new("big/a.txt").expect("path");
+    assert_eq!(
+        provider.look_for_removal(&first).expect("look"),
+        RemovalLook::Absent
+    );
+
+    // The user takes the folder out of the trash.
+    transport.push_response(200, listed(&[a_folder("big-id", "big", "root-folder")]));
+    transport.push_response(200, listed(&[a_file("b-id", "b.txt", "big-id")]));
+    let second = RemotePath::new("big/b.txt").expect("path");
+    let RemovalLook::Present(entry) = provider.look_for_removal(&second).expect("look") else {
+        panic!("the memory of the trash never answers for a folder that is live");
+    };
+    assert_eq!(entry.id.as_deref(), Some("b-id"));
+}
+
+#[test]
+fn a_look_for_a_removal_goes_through_a_marked_folder_and_the_restore_leaves_the_folder() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    // The look of the file comes before the look of its folder: both
+    // carry the mark, and the folder above them is live.
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_folder("inner-id", "inner", "sub-id"),
+            false,
+        )]),
+    );
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(&a_file("x-id", "x.txt", "inner-id"), false)]),
+    );
+    let path = RemotePath::new("sub/inner/x.txt").expect("path");
+    let look = provider.look_for_removal(&path).expect("look");
+    assert!(
+        matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("x-id")),
+        "{look:?}"
+    );
+
+    // Drive brings a folder back with what a person put in the trash
+    // in it: the folder stays there, and the caller tries again.
+    let before = transport.recorded_requests().len();
+    let refused = provider
+        .restore_hidden(&path)
+        .expect_err("a marked folder is not taken out of the trash");
+    assert_eq!(refused.kind, ProviderErrorKind::Transient);
+    assert_eq!(transport.recorded_requests().len(), before, "no request");
+}
+
+#[test]
+fn a_look_for_a_removal_reads_every_page_and_goes_through_the_marked_entry_of_the_name() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    // The folder holds an old `kept.txt` that the user removed, and the
+    // one that Drive left marked, on the next page.
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"files":[{}],"nextPageToken":"page-2"}}"#,
+            in_the_trash(&a_file("old-id", "kept.txt", "sub-id"), true)
+        ),
+    );
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(
+            &a_file("kept-id", "kept.txt", "sub-id"),
+            false,
+        )]),
+    );
+    let look = provider
+        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+        .expect("look");
+    assert!(
+        matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("kept-id")),
+        "{look:?}"
+    );
+    let second_page = transport
+        .recorded_requests()
+        .pop()
+        .expect("the second page");
+    assert!(
+        second_page.url.contains("pageToken=page-2"),
+        "{}",
+        second_page.url
+    );
+}
+
+/// An entry of a listing, made by Drive at `made`.
+fn made_at(entry: &str, made: &str) -> String {
+    let open = entry.strip_suffix('}').expect("an object");
+    format!(r#"{open},"createdTime":"{made}"}}"#)
+}
+
+#[test]
+fn a_look_for_a_removal_goes_only_through_an_entry_that_a_lookup_would_take() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    // Drive matches the name in any case. A Google Doc and an entry of
+    // another spelling are no object of the path.
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    let doc = r#"{"id":"doc-id","name":"kept.txt","mimeType":"application/vnd.google-apps.document","parents":["sub-id"]}"#;
+    transport.push_response(
+        200,
+        listed(&[
+            in_the_trash(&a_file("other-id", "Kept.txt", "sub-id"), false),
+            in_the_trash(doc, false),
+        ]),
+    );
+    assert_eq!(
+        provider
+            .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+            .expect("look"),
+        RemovalLook::Absent
+    );
+
+    // A name above the last one takes a folder only.
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[in_the_trash(&a_file("file-id", "inner", "sub-id"), false)]),
+    );
+    assert_eq!(
+        provider
+            .look_for_removal(&RemotePath::new("sub/inner/x.txt").expect("path"))
+            .expect("look"),
+        RemovalLook::Absent
+    );
+
+    // Of two marked entries of the name, the look takes the one that a
+    // live lookup would take: the one that Drive made first.
+    transport.push_response(200, listed(&[a_folder("sub-id", "sub", "root-folder")]));
+    transport.push_response(200, listed(&[]));
+    transport.push_response(
+        200,
+        listed(&[
+            made_at(
+                &in_the_trash(&a_file("later-id", "kept.txt", "sub-id"), false),
+                "2026-12-02T10:00:00.000Z",
+            ),
+            made_at(
+                &in_the_trash(&a_file("first-id", "kept.txt", "sub-id"), false),
+                "2026-12-01T10:00:00.000Z",
+            ),
+        ]),
+    );
+    let look = provider
+        .look_for_removal(&RemotePath::new("sub/kept.txt").expect("path"))
+        .expect("look");
+    assert!(
+        matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("first-id")),
+        "{look:?}"
+    );
+}
+
+/// A provider that polled its feed once, and knows `x.txt` in the cloud
+/// root as the file `x-id`.
+fn provider_that_knows_x(transport: &Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, r#"{"startPageToken":"token-1"}"#);
+    provider.poll_changes(None, 100).expect("baseline");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"newStartPageToken":"token-2","changes":[{{"fileId":"x-id","file":{}}}]}}"#,
+            a_file("x-id", "x.txt", "root-folder")
+        ),
+    );
+    provider.poll_changes(Some("token-1"), 100).expect("poll");
+    provider
+}
+
+/// The feed reports that `x-id` went to the trash, by a request of its
+/// own when `by_request`.
+fn feed_reports_x_in_the_trash(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    by_request: bool,
+) {
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"newStartPageToken":"token-3","changes":[{{"fileId":"x-id","file":{}}}]}}"#,
+            in_the_trash(&a_file("x-id", "x.txt", "root-folder"), by_request)
+        ),
+    );
+    let ChangesPoll::Page(page) = provider.poll_changes(Some("token-2"), 100).expect("poll") else {
+        panic!("a page");
+    };
+    assert_eq!(page.changes.len(), 1);
+    assert_eq!(page.changes[0].kind, RemoteChangeKind::Removed);
+}
+
+/// The requests of a look for `x.txt`, with the answers in `answers`.
+fn look_for_x(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    answers: &[String],
+) -> (RemovalLook, Vec<String>) {
+    let before = transport.recorded_requests().len();
+    for answer in answers {
+        transport.push_response(200, answer.clone());
+    }
+    let look = provider
+        .look_for_removal(&RemotePath::new("x.txt").expect("path"))
+        .expect("look");
+    let asked = transport
+        .recorded_requests()
+        .split_off(before)
+        .into_iter()
+        .map(|request| {
+            assert_eq!(request.method, "GET", "a look writes nothing");
+            decoded(&request.url)
+        })
+        .collect();
+    (look, asked)
+}
+
+fn queries_the_trash(asked: &[String]) -> bool {
+    asked.iter().any(|url| url.contains("trashed = true"))
+}
+
+#[test]
+fn the_feed_asks_for_the_mark_of_a_request_in_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    provider_that_knows_x(&transport);
+    let polls: Vec<String> = transport
+        .recorded_requests()
+        .into_iter()
+        .map(|request| decoded(&request.url))
+        .filter(|url| url.contains("/changes?"))
+        .collect();
+    assert!(!polls.is_empty());
+    assert!(
+        polls.iter().all(|url| url.contains("explicitlyTrashed")),
+        "{polls:?}"
+    );
+}
+
+#[test]
+fn a_file_that_a_person_put_in_the_trash_costs_its_look_no_query_for_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, true);
+
+    let (look, asked) = look_for_x(&provider, &transport, &[listed(&[])]);
+    assert_eq!(look, RemovalLook::Absent);
+    assert_eq!(asked.len(), 1, "the live question only: {asked:?}");
+}
+
+#[test]
+fn a_file_that_went_to_the_trash_with_its_folder_costs_its_look_the_query_for_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, false);
+
+    let (look, asked) = look_for_x(
+        &provider,
+        &transport,
+        &[
+            listed(&[]),
+            listed(&[in_the_trash(&a_file("x-id", "x.txt", "root-folder"), false)]),
+        ],
+    );
+    assert!(matches!(look, RemovalLook::Hidden(_)), "{look:?}");
+    assert!(queries_the_trash(&asked), "{asked:?}");
+}
+
+#[test]
+fn a_file_that_a_person_took_back_after_the_poll_is_present() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, true);
+
+    let (look, asked) = look_for_x(
+        &provider,
+        &transport,
+        &[listed(&[a_file("x-id", "x.txt", "root-folder")])],
+    );
+    assert!(
+        matches!(&look, RemovalLook::Present(entry) if entry.id.as_deref() == Some("x-id")),
+        "the note of the feed never answers for a live file: {look:?}"
+    );
+    assert_eq!(asked.len(), 1);
+}
+
+#[test]
+fn the_note_of_the_feed_answers_one_look_for_a_name_that_two_files_share() {
+    // Two files are named `x.txt` in one folder. The path stands for
+    // `x-id`, which a person put in the trash. The other one carries a
+    // mark that Drive left, and the feed said nothing about it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, true);
+
+    let (look, asked) = look_for_x(&provider, &transport, &[listed(&[])]);
+    assert_eq!(
+        look,
+        RemovalLook::Absent,
+        "the file of the path went by a request: the note answers"
+    );
+    assert!(!queries_the_trash(&asked), "{asked:?}");
+
+    let (look, asked) = look_for_x(
+        &provider,
+        &transport,
+        &[
+            listed(&[]),
+            listed(&[
+                in_the_trash(&a_file("x-id", "x.txt", "root-folder"), true),
+                in_the_trash(&a_file("other-id", "x.txt", "root-folder"), false),
+            ]),
+        ],
+    );
+    assert!(queries_the_trash(&asked), "a note answers one look");
+    assert!(
+        matches!(&look, RemovalLook::Hidden(entry) if entry.id.as_deref() == Some("other-id")),
+        "{look:?}"
+    );
+}
+
+#[test]
+fn a_new_start_of_the_feed_ends_every_note_of_the_trash() {
+    let marked = || listed(&[in_the_trash(&a_file("x-id", "x.txt", "root-folder"), true)]);
+
+    // Drive refuses the cursor: the changes since it are lost.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, true);
+    transport.push_response(410, r#"{"error":{"code":410,"message":"Gone"}}"#);
+    assert!(matches!(
+        provider.poll_changes(Some("token-3"), 100).expect("poll"),
+        ChangesPoll::CursorExpired
+    ));
+    let (_, asked) = look_for_x(&provider, &transport, &[listed(&[]), marked()]);
+    assert!(queries_the_trash(&asked), "{asked:?}");
+
+    // The feed starts at a new cursor.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_knows_x(&transport);
+    feed_reports_x_in_the_trash(&provider, &transport, true);
+    transport.push_response(200, r#"{"startPageToken":"token-9"}"#);
+    provider.poll_changes(None, 100).expect("baseline");
+    let (_, asked) = look_for_x(&provider, &transport, &[listed(&[]), marked()]);
+    assert!(queries_the_trash(&asked), "{asked:?}");
+}
+
+#[test]
+fn every_note_of_the_trash_goes_at_the_cap() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport);
+    for index in 0..TRASH_NOTES_MAX {
+        provider.note_trashed_by_request(
+            ("folder-id".to_string(), format!("{index}.txt")),
+            TrashNote::Reported,
+        );
+    }
+    let count = || provider.trashed_by_request.lock().expect("notes").len();
+    assert_eq!(count(), TRASH_NOTES_MAX);
+    provider.note_trashed_by_request(
+        ("folder-id".to_string(), "one-more.txt".to_string()),
+        TrashNote::Reported,
+    );
+    assert_eq!(count(), 1);
+}

@@ -190,6 +190,19 @@ pub struct RemoteEntry {
     pub id: Option<String>,
 }
 
+/// What [`Provider::look_for_removal`] found at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalLook {
+    /// The object is there, as [`Provider::stat`] reports it.
+    Present(RemoteEntry),
+    /// No object, or one that someone removed.
+    Absent,
+    /// An object that no one removed, under folders that are all
+    /// there, which the backend keeps out of every listing and out of
+    /// [`Provider::stat`]. It is no deletion.
+    Hidden(RemoteEntry),
+}
+
 /// One id that the engine stored for a synced object, handed back to
 /// the provider at a start ([`Provider::restore_remote_ids`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -657,6 +670,38 @@ pub trait Provider: Send + Sync {
 
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
+
+    /// [`Self::stat`] for a caller that acts on "no object at `path`":
+    /// the removal of a file on this device, or an upload that makes a
+    /// new object where the sync index has one. An object that the
+    /// backend hides with no removal behind it is
+    /// [`RemovalLook::Hidden`], and acting on its absence would delete
+    /// what no one deleted. The live object is asked for as
+    /// [`Self::stat`] asks for it.
+    ///
+    /// The default is for a backend that hides nothing.
+    fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
+        Ok(match self.stat(path)? {
+            Some(entry) => RemovalLook::Present(entry),
+            None => RemovalLook::Absent,
+        })
+    }
+
+    /// Brings back the object at `path` that [`Self::look_for_removal`]
+    /// found [`RemovalLook::Hidden`], and gives the object as
+    /// [`Self::stat`] gives it now. Only an engine that writes the cloud
+    /// calls it. It fails as `Transient` when it cannot bring the object
+    /// back now: the object is gone for good since the look, or its way
+    /// back would bring back what a person removed. The next look says
+    /// what the path holds then.
+    ///
+    /// The default refuses: a backend that hides nothing has nothing
+    /// to bring back.
+    fn restore_hidden(&self, path: &RemotePath) -> Result<RemoteEntry, ProviderError> {
+        Err(ProviderError::permanent(format!(
+            "{path}: this cloud hides no object to bring back"
+        )))
+    }
 
     /// Content hash of a remote file in the provider's algorithm.
     /// Potentially expensive (full read on filesystem-backed
