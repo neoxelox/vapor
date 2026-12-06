@@ -774,11 +774,20 @@ struct ReplacedCheck {
     /// commit, when the upload last looked at the file.
     landed_at_ms: u64,
     /// Set in a record from before the commit: when Drive answered
-    /// the last look at the file, on the clock of Drive where the
-    /// answer carried its time. Nobody measured that commit, and the
-    /// time of the version it wrote says how long it took.
+    /// the last look at the file, on the clock of Drive. Nobody
+    /// measured that commit, and the time of the version it wrote says
+    /// how long it took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looked_at_ms: Option<u64>,
+    /// A time on the clock of this device after which the upload left:
+    /// the time when the daemon recorded the upload, before it went
+    /// out, or of the last look at the file when its answer carried no
+    /// time. The check puts it on the clock of Drive with
+    /// the time of its own answer. The version of the upload is dated
+    /// after it, and the commit took at least the time from it to that
+    /// version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_after_ms: Option<u64>,
     /// The id of the version that the upload meant to replace: the one
     /// that held the name at its last look at the file. The same
     /// content can be in the list of the versions more than one time,
@@ -844,6 +853,9 @@ struct ReplacedCheckAtPath {
     op_id: String,
     /// When the daemon asked, in milliseconds since the Unix epoch.
     noted_at_ms: u64,
+    /// [`ReplacedCheck::sent_after_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_after_ms: Option<u64>,
 }
 
 /// What this provider gives the daemon to store
@@ -990,17 +1002,96 @@ struct ReplacedState {
     changes: Vec<FollowUpChange>,
     /// The check whose piece a poll took out of the line and works on.
     running: Option<Arc<ReplacedOrigin>>,
+    /// The check whose copy the engine runs as a transfer
+    /// ([`Provider::take_owed_transfer`]). One copy is out at a time.
+    copying: Option<Arc<ReplacedOrigin>>,
 }
 
 impl ReplacedState {
     /// Whether a check for the write of `check` has not ended yet: one
-    /// in the line, or the one a poll works on.
+    /// in the line, the one a poll works on, or the one whose copy is
+    /// out.
     fn owes_the_check_of(&self, check: &FollowUpRecord) -> bool {
         self.queue
             .iter()
             .map(|entry| &entry.origin)
             .chain(&self.running)
+            .chain(&self.copying)
             .any(|origin| origin.check.is_for_the_write_of(check))
+    }
+
+    /// Takes the next check out of the line. A check waits behind a
+    /// copy of the same file: the copy is of an earlier save, and its
+    /// record must not end after the record of a later one.
+    fn next_check(&mut self) -> Option<ReplacedEntry> {
+        let mut copied: Vec<&FollowUpRecord> =
+            self.copying.iter().map(|origin| &origin.check).collect();
+        let mut next = None;
+        for (index, entry) in self.queue.iter().enumerate() {
+            let of_a_copied_file = copied
+                .iter()
+                .any(|check| check.is_for_the_file_of(&entry.origin.check));
+            match entry.work {
+                ReplacedWork::Copy(_) => copied.push(&entry.origin.check),
+                ReplacedWork::Check if !of_a_copied_file => {
+                    next = Some(index);
+                    break;
+                }
+                ReplacedWork::Check => {}
+            }
+        }
+        self.queue.remove(next?)
+    }
+
+    /// Takes the next copy out of the line, when no copy is out and no
+    /// earlier piece of the same file waits or runs.
+    fn next_copy(&mut self) -> Option<ReplacedEntry> {
+        if self.copying.is_some() {
+            return None;
+        }
+        let mut before: Vec<&FollowUpRecord> =
+            self.running.iter().map(|origin| &origin.check).collect();
+        let mut next = None;
+        for (index, entry) in self.queue.iter().enumerate() {
+            let after_a_piece_of_its_file = before
+                .iter()
+                .any(|check| check.is_for_the_file_of(&entry.origin.check));
+            if matches!(entry.work, ReplacedWork::Copy(_)) && !after_a_piece_of_its_file {
+                next = Some(index);
+                break;
+            }
+            before.push(&entry.origin.check);
+        }
+        let entry = self.queue.remove(next?)?;
+        self.copying = Some(entry.origin.clone());
+        Some(entry)
+    }
+
+    /// Puts back the pieces that follow a piece of `origin`, and ends
+    /// its record when nothing of the check is left. The caller has
+    /// cleared the piece from `running` or `copying`.
+    fn put_back(&mut self, origin: &Arc<ReplacedOrigin>, pieces: Vec<ReplacedEntry>, waits: bool) {
+        if waits {
+            self.put_at_the_end(pieces);
+        } else {
+            for entry in pieces.into_iter().rev() {
+                self.queue.push_front(entry);
+            }
+        }
+        // The last piece of a check ended: the daemon forgets the
+        // record. A daemon that stopped before this line does the
+        // check again, and finds the copies that are there.
+        let left = self
+            .queue
+            .iter()
+            .map(|entry| &entry.origin)
+            .chain(&self.running)
+            .chain(&self.copying)
+            .any(|other| Arc::ptr_eq(other, origin));
+        if !left {
+            self.changes
+                .push(FollowUpChange::Finished(origin.record.clone()));
+        }
     }
 
     /// Puts pieces that wait for a later poll at the end of the line,
@@ -1044,6 +1135,150 @@ struct RevisionCopy {
     upload: Option<(String, u64)>,
 }
 
+impl RevisionCopy {
+    fn size(&self) -> u64 {
+        self.revision
+            .size
+            .as_deref()
+            .and_then(|size| size.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// How many bytes the resumable session of the copy has taken.
+    fn sent(&self) -> u64 {
+        self.upload.as_ref().map_or(0, |(_, sent)| *sent)
+    }
+}
+
+/// The copy of a version that an upload replaced unseen, as a transfer
+/// that the engine runs ([`Provider::take_owed_transfer`]). A step is
+/// one step of [`GoogleDriveProvider::advance_revision_copy`]: the whole
+/// copy for a version that fits one request, else one chunk of no more
+/// than the step may move.
+struct RevisionCopySession {
+    provider: Arc<GoogleDriveProvider>,
+    /// The piece, until it ends or goes back to the line.
+    entry: Option<ReplacedEntry>,
+}
+
+impl RevisionCopySession {
+    fn copy(&self) -> Option<&RevisionCopy> {
+        match &self.entry.as_ref()?.work {
+            ReplacedWork::Copy(copy) => Some(copy),
+            ReplacedWork::Check => None,
+        }
+    }
+
+    /// Hands the piece back to the line with `pieces` in its place, and
+    /// ends the record of its check when nothing of it is left.
+    fn give_back(&mut self, pieces: Vec<(ReplacedWork, u32)>, waits: bool) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let mut state = self
+            .provider
+            .replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.copying = None;
+        let pieces = pieces
+            .into_iter()
+            .map(|(work, attempts)| ReplacedEntry {
+                origin: entry.origin.clone(),
+                work,
+                attempts,
+            })
+            .collect();
+        state.put_back(&entry.origin, pieces, waits);
+    }
+}
+
+impl TransferSession for RevisionCopySession {
+    fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+        let Some(ReplacedEntry {
+            origin,
+            work,
+            attempts,
+        }) = self.entry.clone()
+        else {
+            return Err(ProviderError::permanent("the copy has ended"));
+        };
+        let sent_before = self.copy().map_or(0, RevisionCopy::sent);
+        match self
+            .provider
+            .advance_replaced_work(&origin, work.clone(), max_bytes)
+        {
+            Ok(Advance::Then(mut next)) => match (next.pop(), next.is_empty()) {
+                (Some(ReplacedWork::Copy(copy)), true) => {
+                    let moved = copy.sent().saturating_sub(sent_before);
+                    if let Some(entry) = self.entry.as_mut() {
+                        entry.work = ReplacedWork::Copy(copy);
+                    }
+                    Ok(TransferStep::Progressed {
+                        bytes_transferred: moved,
+                    })
+                }
+                _ => {
+                    let outcome = TransferOutcome {
+                        bytes_total: self.copy().map_or(0, RevisionCopy::size),
+                        content_hash: self
+                            .copy()
+                            .and_then(|copy| copy.revision.md5_checksum.clone())
+                            .unwrap_or_default(),
+                        remote_modified_at: None,
+                        remote_id: None,
+                    };
+                    self.give_back(Vec::new(), false);
+                    Ok(TransferStep::Completed(outcome))
+                }
+            },
+            // A copy has nothing to wait for. It goes to the end of the
+            // line like a piece that failed.
+            Ok(Advance::Later) => {
+                self.give_back(vec![(work, attempts)], true);
+                Err(ProviderError::transient(
+                    "the copy of a replaced version waits for a later turn",
+                ))
+            }
+            Err(error) => {
+                let waits = error.kind != vapor_shared::ProviderErrorKind::NotFound;
+                let again =
+                    self.provider
+                        .after_a_failed_piece(&origin, work, attempts, error.clone());
+                self.give_back(again.into_iter().collect(), waits);
+                Err(error)
+            }
+        }
+    }
+
+    fn step_bytes(&self) -> u64 {
+        match self.copy() {
+            Some(copy) if copy.size() <= SIMPLE_UPLOAD_MAX_BYTES => copy.size().max(1),
+            _ => CHUNK_START,
+        }
+    }
+
+    fn remaining_bytes(&self) -> Option<u64> {
+        self.copy()
+            .map(|copy| copy.size().saturating_sub(copy.sent()).max(1))
+    }
+
+    /// The copy goes back to the front of the line as far as it got: a
+    /// held or cancelled transfer is no failure, and its session stays
+    /// open at Drive.
+    fn abort(&mut self) {
+        if let Some(entry) = self.entry.clone() {
+            self.give_back(vec![(entry.work, entry.attempts)], false);
+        }
+    }
+}
+
+impl Drop for RevisionCopySession {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// The place and the name of the copy of a version.
 #[derive(Clone, Debug)]
 struct CopyTarget {
@@ -1076,8 +1311,8 @@ impl Advance {
 /// as long as they last.
 const REPLACED_WORK_ATTEMPTS: u32 = 20;
 /// The most checks one poll reads: the poll is the feed, and it must
-/// stay quick. A check is one request. A copy moves bytes, so a poll
-/// makes one step of one copy and no more.
+/// stay quick. A check is one request or two. A copy moves bytes, and
+/// the engine runs it as a transfer ([`Provider::take_owed_transfer`]).
 const REPLACED_WORK_PER_POLL: usize = 8;
 /// How long a check stays worth making. Drive can remove a version
 /// that is older than 30 days, so a check of that age finds nothing it
@@ -1131,6 +1366,17 @@ const COMMIT_AFTER_ITS_BYTES: Duration = Duration::from_secs(3);
 /// of a commit was back, held the version of that commit. The slowest
 /// of those reads took 1.7 seconds, and this is room on top of it.
 const OWN_VERSION_LISTED_WITHIN: Duration = Duration::from_secs(10);
+
+/// When Drive answered the last look of an upload at a file, and on
+/// which clock.
+#[derive(Clone, Copy, Debug)]
+enum LookTime {
+    /// The time in the answer, on the clock that dates the versions,
+    /// in milliseconds since the Unix epoch.
+    Drive(u64),
+    /// The time of this device: the answer carried none.
+    Device(u64),
+}
 
 /// What a check knows of the time that its commit took.
 #[derive(Clone, Copy, Debug)]
@@ -1317,14 +1563,7 @@ fn versions_of_the_same_moment(
     // had its bytes, or the time its writer set (Drive for desktop
     // sets the time the file has on its disk).
     let md5 = |revision: &GdRevision| revision.md5_checksum.clone().unwrap_or_default();
-    let time_ms = |revision: &GdRevision| {
-        revision
-            .modified_time
-            .as_deref()
-            .and_then(parse_rfc3339_millis)
-            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|age| age.as_millis())
-    };
+    let time_ms = |revision: &GdRevision| version_time_ms(revision).map(u128::from);
     let Some(own_at) = revisions.iter().rposition(|revision| own.is(revision)) else {
         return SameMoment::default();
     };
@@ -1396,6 +1635,17 @@ fn versions_of_the_same_moment(
         }
     }
     moment
+}
+
+/// The time of a version in milliseconds since the Unix epoch, on the
+/// clock of Drive or of its writer.
+fn version_time_ms(revision: &GdRevision) -> Option<u64> {
+    revision
+        .modified_time
+        .as_deref()
+        .and_then(parse_rfc3339_millis)
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The address of the lookup of `name` in the folder `parent_id`.
@@ -1770,7 +2020,7 @@ impl GoogleDriveProvider {
                     .replaced
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let next = state.queue.pop_front();
+                let next = state.next_check();
                 state.running = next.as_ref().map(|entry| entry.origin.clone());
                 next
             };
@@ -1782,127 +2032,126 @@ impl GoogleDriveProvider {
             else {
                 return;
             };
-            let moved_bytes = matches!(&work, ReplacedWork::Copy(_));
-            let mut requeue: Vec<(ReplacedWork, u32)> = Vec::new();
             // Set when the piece goes to the end of the line and this
             // poll does no more of the work: it failed, or it cannot
             // be done yet.
             let mut waits = false;
-            match self.advance_replaced_work(&origin, work.clone()) {
-                // What follows keeps the tries of the piece it follows:
-                // a copy that opens a session each time and never ends
-                // must run out of them too.
-                Ok(Advance::Then(follow_up)) => {
-                    requeue.extend(follow_up.into_iter().map(|work| (work, attempts)));
-                }
-                Ok(Advance::Later) => {
-                    waits = true;
-                    requeue.push((work, attempts));
-                }
-                // The file or the version is gone: nothing is left to
-                // keep, and no try will find it.
-                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    crate::logging::debug(
-                        "A version that an upload replaced is gone from Google Drive",
-                        &[("error", error.message)],
-                    );
-                }
-                Err(error) => {
-                    waits = true;
-                    let waits_for_the_cloud = matches!(
-                        error.kind,
-                        vapor_shared::ProviderErrorKind::Transient
-                            | vapor_shared::ProviderErrorKind::RateLimited { .. }
-                            | vapor_shared::ProviderErrorKind::Authentication
-                            | vapor_shared::ProviderErrorKind::StoreUnavailable
-                            | vapor_shared::ProviderErrorKind::CloudRootUnavailable
-                            | vapor_shared::ProviderErrorKind::StorageFull
-                    );
-                    let attempts = if waits_for_the_cloud {
-                        attempts
-                    } else {
-                        attempts + 1
-                    };
-                    if attempts < REPLACED_WORK_ATTEMPTS {
-                        crate::logging::debug(
-                            "Could not keep a version that an upload replaced yet; trying again",
-                            &[("error", error.message)],
-                        );
-                        // A copy starts again from its first byte:
-                        // nothing of a resumable session is a file
-                        // until its end. It also reads again where
-                        // the file is: what the check read is from
-                        // an earlier poll by then.
-                        let work = match work {
-                            ReplacedWork::Copy(mut copy) => {
-                                copy.upload = None;
-                                copy.file_now = None;
-                                ReplacedWork::Copy(copy)
-                            }
-                            check => check,
-                        };
-                        requeue.push((work, attempts));
-                    } else {
-                        match &work {
-                            // Nothing says that a version was replaced.
-                            ReplacedWork::Check => self.log_no_verdict(
-                                &origin.check,
-                                &format!("it failed too many times: {}", error.message),
-                            ),
-                            ReplacedWork::Copy(copy) => crate::logging::warning(
-                                "Two writes of one file landed in Google Drive at the same moment, and the version that lost the name could not be kept as a copy; it is in the version history of the file in Google Drive",
-                                &[("file", copy.file_name.clone()), ("error", error.message)],
-                            ),
-                        }
+            let pieces: Vec<(ReplacedWork, u32)> =
+                match self.advance_replaced_work(&origin, work.clone(), u64::MAX) {
+                    // What follows keeps the tries of the piece it
+                    // follows: a copy that opens a session each time
+                    // and never ends must run out of them too.
+                    Ok(Advance::Then(follow_up)) => {
+                        follow_up.into_iter().map(|work| (work, attempts)).collect()
                     }
-                }
-            }
+                    Ok(Advance::Later) => {
+                        waits = true;
+                        vec![(work, attempts)]
+                    }
+                    Err(error) => {
+                        waits = error.kind != vapor_shared::ProviderErrorKind::NotFound;
+                        self.after_a_failed_piece(&origin, work, attempts, error)
+                            .into_iter()
+                            .collect()
+                    }
+                };
             let mut state = self
                 .replaced
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.running = None;
-            let requeue = requeue.into_iter().map(|(work, attempts)| ReplacedEntry {
-                origin: origin.clone(),
-                work,
-                attempts,
-            });
-            if waits {
-                state.put_at_the_end(requeue.collect());
-            } else {
-                for entry in requeue.rev() {
-                    state.queue.push_front(entry);
-                }
-            }
-            // The last piece of a check ended: the daemon forgets the
-            // record. A daemon that stopped before this line does the
-            // check again, and finds the copies that are there.
-            if !state
-                .queue
-                .iter()
-                .any(|entry| Arc::ptr_eq(&entry.origin, &origin))
-            {
-                state
-                    .changes
-                    .push(FollowUpChange::Finished(origin.record.clone()));
-            }
+            let pieces = pieces
+                .into_iter()
+                .map(|(work, attempts)| ReplacedEntry {
+                    origin: origin.clone(),
+                    work,
+                    attempts,
+                })
+                .collect();
+            state.put_back(&origin, pieces, waits);
             drop(state);
             // One piece that waits is enough for one poll: the next
-            // piece in the line could be the same one. So is one step
-            // of a copy: the bytes it moves are outside the transfer
-            // budgets of the engine.
-            if waits || moved_bytes {
+            // piece in the line could be the same one.
+            if waits {
                 return;
             }
         }
     }
 
+    /// What follows a piece of `origin` that failed with `error`: the
+    /// piece again, to be tried at a later turn, or nothing when the
+    /// version is gone or the piece ran out of tries.
+    fn after_a_failed_piece(
+        &self,
+        origin: &ReplacedOrigin,
+        work: ReplacedWork,
+        attempts: u32,
+        error: ProviderError,
+    ) -> Option<(ReplacedWork, u32)> {
+        // The file or the version is gone: nothing is left to keep,
+        // and no try will find it.
+        if error.kind == vapor_shared::ProviderErrorKind::NotFound {
+            crate::logging::debug(
+                "A version that an upload replaced is gone from Google Drive",
+                &[("error", error.message)],
+            );
+            return None;
+        }
+        let waits_for_the_cloud = matches!(
+            error.kind,
+            vapor_shared::ProviderErrorKind::Transient
+                | vapor_shared::ProviderErrorKind::RateLimited { .. }
+                | vapor_shared::ProviderErrorKind::Authentication
+                | vapor_shared::ProviderErrorKind::StoreUnavailable
+                | vapor_shared::ProviderErrorKind::CloudRootUnavailable
+                | vapor_shared::ProviderErrorKind::StorageFull
+        );
+        let attempts = if waits_for_the_cloud {
+            attempts
+        } else {
+            attempts + 1
+        };
+        if attempts < REPLACED_WORK_ATTEMPTS {
+            crate::logging::debug(
+                "Could not keep a version that an upload replaced yet; trying again",
+                &[("error", error.message)],
+            );
+            // A copy starts again from its first byte: nothing of a
+            // resumable session is a file until its end. It also reads
+            // again where the file is: what the check read is from an
+            // earlier poll by then.
+            let work = match work {
+                ReplacedWork::Copy(mut copy) => {
+                    copy.upload = None;
+                    copy.file_now = None;
+                    ReplacedWork::Copy(copy)
+                }
+                check => check,
+            };
+            return Some((work, attempts));
+        }
+        match &work {
+            // Nothing says that a version was replaced.
+            ReplacedWork::Check => self.log_no_verdict(
+                &origin.check,
+                &format!("it failed too many times: {}", error.message),
+            ),
+            ReplacedWork::Copy(copy) => crate::logging::warning(
+                "Two writes of one file landed in Google Drive at the same moment, and the version that lost the name could not be kept as a copy; it is in the version history of the file in Google Drive",
+                &[("file", copy.file_name.clone()), ("error", error.message)],
+            ),
+        }
+        None
+    }
+
     /// Does one piece of the work of `check` and answers with what
-    /// follows it.
+    /// follows it. A step of a copy moves no more than `max_bytes`
+    /// when the version needs more than one request.
     fn advance_replaced_work(
         &self,
         origin: &ReplacedOrigin,
         work: ReplacedWork,
+        max_bytes: u64,
     ) -> Result<Advance, ProviderError> {
         let check = &origin.check;
         if check.is_out_of_date(SystemTime::now()) {
@@ -1955,20 +2204,37 @@ impl GoogleDriveProvider {
                     ..
                 } = check;
                 let (base, own) = (check.base(), check.own());
-                let revisions = match self.list_revisions(file_id) {
-                    Ok(revisions) => revisions,
+                let (revisions, drive_ahead_ms) = match self.list_revisions(file_id) {
+                    Ok(listed) => listed,
                     // The file is gone, and its versions with it.
                     Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
                         return Ok(Advance::done());
                     }
                     Err(error) => return Err(error),
                 };
-                let own_is_listed = revisions.iter().any(|revision| own.is(revision));
+                // The upload left after this time, on the clock of
+                // Drive: a version with its content that is dated
+                // before it is another write. With no time in the
+                // answer, a time of this device cannot be put on that
+                // clock, and it bounds nothing.
+                let sent_after_on_drive = check
+                    .sent_after_ms
+                    .zip(drive_ahead_ms)
+                    .map(|(at, ahead)| at.saturating_add_signed(ahead));
+                let left_after = check.looked_at_ms.or(sent_after_on_drive);
+                let own_is_listed = revisions.iter().any(|revision| {
+                    own.is(revision)
+                        && left_after.is_none_or(|after| {
+                            version_time_ms(revision).is_none_or(|at| at >= after)
+                        })
+                });
                 if !own_is_listed {
                     // The write did not land, or the list is behind
                     // it. One read does not say which: the check asks
                     // again, and a read that comes long enough after
-                    // the first one is the answer.
+                    // the first one is the answer. A write that left
+                    // long ago gets the second read too: the list can
+                    // be behind a commit that came at its end.
                     let Some(first) = origin.first_read_without_the_upload.get() else {
                         let _ = origin
                             .first_read_without_the_upload
@@ -1978,10 +2244,19 @@ impl GoogleDriveProvider {
                     if first.elapsed() < self.own_version_listed_within {
                         return Ok(Advance::Later);
                     }
-                    self.log_no_verdict(
-                        owed,
-                        "the versions of the file hold none that the upload wrote",
-                    );
+                    if check.sent_after_ms.is_some() {
+                        // A stop cut the upload before its commit,
+                        // which is common at a start.
+                        crate::logging::debug(
+                            "An upload that left no record of its outcome did not land",
+                            &[("file", file_name.clone())],
+                        );
+                    } else {
+                        self.log_no_verdict(
+                            owed,
+                            "the versions of the file hold none that the upload wrote",
+                        );
+                    }
                     return Ok(Advance::done());
                 }
                 let own_writes: Vec<OwnWrite> = self
@@ -1994,9 +2269,14 @@ impl GoogleDriveProvider {
                     .collect();
                 let own_writes: Vec<WrittenVersion<'_>> =
                     own_writes.iter().map(OwnWrite::version).collect();
-                let commit = match check.looked_at_ms {
-                    Some(looked_at_ms) => CommitSpan::Since(looked_at_ms),
-                    None => CommitSpan::Took(Duration::from_millis(check.commit_took_ms)),
+                // A time of this device that Drive could not put on its
+                // own clock bounds nothing: a device clock that is
+                // behind would widen the moment. The commit then counts
+                // as one that left no record.
+                let commit = match (left_after, check.sent_after_ms) {
+                    (Some(left_after), _) => CommitSpan::Since(left_after),
+                    (None, Some(_)) => CommitSpan::Took(UNRECORDED_COMMIT_TOOK),
+                    (None, None) => CommitSpan::Took(Duration::from_millis(check.commit_took_ms)),
                 };
                 let same_moment =
                     versions_of_the_same_moment(&revisions, base, own, commit, &own_writes);
@@ -2067,7 +2347,7 @@ impl GoogleDriveProvider {
                         .collect(),
                 ))
             }
-            ReplacedWork::Copy(copy) => self.advance_revision_copy(*copy),
+            ReplacedWork::Copy(copy) => self.advance_revision_copy(*copy, max_bytes),
         }
     }
 
@@ -2126,6 +2406,7 @@ impl GoogleDriveProvider {
             op_id: at_path.op_id.clone(),
             landed_at_ms: at_path.noted_at_ms,
             looked_at_ms: None,
+            sent_after_ms: at_path.sent_after_ms,
             base_revision_id: None,
             own_revision_id: None,
         }))
@@ -2170,24 +2451,49 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn list_revisions(&self, file_id: &str) -> Result<Vec<GdRevision>, ProviderError> {
+    /// The versions of the file `file_id`, oldest first, and how far
+    /// the clock of Drive was ahead of the clock of this device at the
+    /// first answer, in milliseconds (`None` when the answer carried no
+    /// time). The `Date` of an answer counts whole seconds and leaves
+    /// before the answer reaches this device, so the figure is at most
+    /// the true one: a time of this device moved by it is never later
+    /// on the clock of Drive than it was.
+    fn list_revisions(
+        &self,
+        file_id: &str,
+    ) -> Result<(Vec<GdRevision>, Option<i64>), ProviderError> {
         let mut revisions = Vec::new();
+        let mut drive_ahead_ms = None;
         let mut page_token: Option<String> = None;
-        for _ in 0..REVISION_PAGES_MAX {
+        for page_number in 0..REVISION_PAGES_MAX {
             let mut url = format!(
                 "{API_BASE}/files/{file_id}/revisions?pageSize=1000&fields={REVISION_FIELDS}"
             );
             if let Some(token) = &page_token {
                 url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
             }
-            let page: GdRevisionList = self.api_json("GET", url, None)?;
+            let response = self.execute_authed("GET", url, Vec::new(), Vec::new())?;
+            if page_number == 0 {
+                let here_ms = i64::try_from(epoch_millis_now()).unwrap_or(i64::MAX);
+                drive_ahead_ms = response
+                    .header("Date")
+                    .and_then(parse_http_date_millis)
+                    .and_then(|at| i64::try_from(at).ok())
+                    .map(|at| at - here_ms);
+            }
+            if response.status >= 300 {
+                return Err(classify_api_failure(&response));
+            }
+            let page: GdRevisionList = serde_json::from_slice(&response.body).map_err(|error| {
+                ProviderError::transient(format!("unparsable Drive API response: {error}"))
+            })?;
             revisions.extend(page.revisions);
             page_token = page.next_page_token;
             if page_token.is_none() {
                 break;
             }
         }
-        Ok(revisions)
+        Ok((revisions, drive_ahead_ms))
     }
 
     /// The folder that the copy of a version goes into, and the name
@@ -2265,8 +2571,13 @@ impl GoogleDriveProvider {
     /// Copies one stored version into a file of its own, named as a
     /// conflict copy of the file it belongs to. A small version goes
     /// in one request; a large one moves one chunk per call through a
-    /// resumable session.
-    fn advance_revision_copy(&self, mut copy: RevisionCopy) -> Result<Advance, ProviderError> {
+    /// resumable session, of no more than `max_bytes` and no less than
+    /// the 256 KiB that Drive takes as the least chunk.
+    fn advance_revision_copy(
+        &self,
+        mut copy: RevisionCopy,
+        max_bytes: u64,
+    ) -> Result<Advance, ProviderError> {
         let replaced_at_ms = copy
             .revision
             .modified_time
@@ -2397,7 +2708,10 @@ impl GoogleDriveProvider {
                 "the copy of a stored version sent every byte and did not finish",
             ));
         }
-        let chunk = CHUNK_START.min(size - sent);
+        // Every chunk but the last is a multiple of 256 KiB.
+        let chunk = (max_bytes.max(CHUNK_GRANULARITY) / CHUNK_GRANULARITY * CHUNK_GRANULARITY)
+            .min(CHUNK_START)
+            .min(size - sent);
         let last = sent + chunk - 1;
         let response = self.execute_authed(
             "GET",
@@ -4194,7 +4508,7 @@ impl Provider for GoogleDriveProvider {
             own_writes: self.own_writes.clone(),
             op_id: request.op_id.clone(),
             reverified_at: None,
-            looked_at_ms: None,
+            looked_at: None,
             base_revision_id: None,
             begun: None,
             root_id: self
@@ -4416,7 +4730,11 @@ impl Provider for GoogleDriveProvider {
         base_hash: &str,
         content_hash: &str,
         op_id: &str,
+        sent_after: Option<SystemTime>,
     ) {
+        let sent_after_ms = sent_after
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
         let Some(file_name) = path.file_name() else {
             return;
         };
@@ -4465,6 +4783,7 @@ impl Provider for GoogleDriveProvider {
                     op_id: op_id.to_string(),
                     landed_at_ms: epoch_millis_now(),
                     looked_at_ms: None,
+                    sent_after_ms,
                     base_revision_id: None,
                     own_revision_id: None,
                 })
@@ -4476,6 +4795,7 @@ impl Provider for GoogleDriveProvider {
                 own_md5: content_hash.to_string(),
                 op_id: op_id.to_string(),
                 noted_at_ms: epoch_millis_now(),
+                sent_after_ms,
             }),
         };
         let mut state = self
@@ -4497,6 +4817,18 @@ impl Provider for GoogleDriveProvider {
             work: ReplacedWork::Check,
             attempts: 0,
         });
+    }
+
+    fn take_owed_transfer(self: Arc<Self>) -> Option<Box<dyn TransferSession>> {
+        let entry = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_copy()?;
+        Some(Box::new(RevisionCopySession {
+            provider: self,
+            entry: Some(entry),
+        }))
     }
 
     fn note_unrecorded_create(&self, path: &RemotePath, content_hash: &str, op_id: &str) {
@@ -5119,11 +5451,10 @@ struct GdriveUploadSession {
     /// clock that does not jump and on the one that counts a sleep of
     /// the device.
     reverified_at: Option<(std::time::Instant, SystemTime)>,
-    /// When Drive answered that re-verification, in milliseconds since
-    /// the Unix epoch: the time in the answer, which is on the clock
-    /// that dates the versions, or the time of this device when the
-    /// answer carried none.
-    looked_at_ms: Option<u64>,
+    /// When Drive answered that re-verification: the time in the
+    /// answer, which is on the clock that dates the versions, or the
+    /// time of this device when the answer carried none.
+    looked_at: Option<LookTime>,
     /// The id of the version that held the name at that
     /// re-verification: the one that this upload means to replace.
     base_revision_id: Option<String>,
@@ -5201,11 +5532,11 @@ impl GdriveUploadSession {
                 "upload target changed during the transfer; keeping both",
             ));
         }
-        self.looked_at_ms = Some(
-            response
-                .header("Date")
-                .and_then(parse_http_date_millis)
-                .unwrap_or_else(epoch_millis_now),
+        self.looked_at = Some(
+            match response.header("Date").and_then(parse_http_date_millis) {
+                Some(at) => LookTime::Drive(at),
+                None => LookTime::Device(epoch_millis_now()),
+            },
         );
         self.base_revision_id = current.version_id().map(str::to_string);
         Ok(())
@@ -5227,7 +5558,7 @@ impl GdriveUploadSession {
         own_md5: &str,
         own_revision_id: Option<&str>,
         commit_took: Duration,
-        looked_at_ms: Option<u64>,
+        looked_at: Option<LookTime>,
     ) -> Option<ReplacedCheck> {
         let (
             RemotePrecondition::HashEquals(base_md5),
@@ -5256,7 +5587,14 @@ impl GdriveUploadSession {
             commit_took_ms: u64::try_from(commit_took.as_millis()).unwrap_or(u64::MAX),
             op_id: self.op_id.clone(),
             landed_at_ms: epoch_millis_now(),
-            looked_at_ms,
+            looked_at_ms: match looked_at {
+                Some(LookTime::Drive(at)) => Some(at),
+                _ => None,
+            },
+            sent_after_ms: match looked_at {
+                Some(LookTime::Device(at)) => Some(at),
+                _ => None,
+            },
             base_revision_id: self.base_revision_id.clone(),
             own_revision_id: own_revision_id.map(str::to_string),
         })
@@ -5297,10 +5635,10 @@ impl GdriveUploadSession {
     /// check of this run. The commit does not wait for the daemon to
     /// store it.
     fn report_the_check_before_the_commit(&mut self, own_md5: &str) {
-        let Some(looked_at_ms) = self.looked_at_ms else {
+        let Some(looked_at) = self.looked_at else {
             return;
         };
-        let Some(check) = self.replaced_check(own_md5, None, Duration::ZERO, Some(looked_at_ms))
+        let Some(check) = self.replaced_check(own_md5, None, Duration::ZERO, Some(looked_at))
         else {
             return;
         };

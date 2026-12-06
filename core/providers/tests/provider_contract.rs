@@ -770,6 +770,58 @@ fn contract_a_provider_that_owes_no_work_after_a_create_takes_the_note_of_one() 
     }
 }
 
+/// A provider that owes nothing after a write takes the note of a
+/// write with no recorded outcome, with the time after which it left
+/// or without one, starts no work for it, and owes no transfer.
+#[test]
+fn contract_a_provider_that_owes_no_work_after_a_write_takes_the_note_of_one() {
+    for under_test in providers_under_test() {
+        let ProviderUnderTest {
+            name,
+            provider,
+            _sandbox,
+            ..
+        } = under_test;
+        let provider: Arc<dyn Provider> = Arc::from(provider);
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        let landed = upload(
+            provider.as_ref(),
+            scratch.path(),
+            "notes/noted.txt",
+            b"our edit",
+            RemotePrecondition::Absent,
+        )
+        .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
+        let path = RemotePath::new("notes/noted.txt").expect("path");
+        let before = provider.stat(&path).expect("stat");
+        for sent_after in [
+            None,
+            Some(SystemTime::now() - std::time::Duration::from_secs(60)),
+        ] {
+            provider.note_unrecorded_write(
+                &path,
+                &hash_hex_of_bytes(b"base"),
+                &landed.content_hash,
+                "op-noted",
+                sent_after,
+            );
+            assert!(
+                provider.take_follow_up_changes().is_empty(),
+                "{name}: no work is owed for the write ({sent_after:?})"
+            );
+            assert!(
+                Arc::clone(&provider).take_owed_transfer().is_none(),
+                "{name}: no transfer is owed for the write ({sent_after:?})"
+            );
+        }
+        assert_eq!(
+            provider.stat(&path).expect("stat"),
+            before,
+            "{name}: the note writes nothing"
+        );
+    }
+}
+
 #[test]
 fn contract_changes_feed_reports_new_writes_or_is_unadvertised() {
     for under_test in providers_under_test() {

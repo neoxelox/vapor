@@ -1461,24 +1461,38 @@ impl DurableStateDb {
             return Ok(None);
         };
         let uploads = constants::state::parse_upload_record(&record.value)
-            .map(|(_, uploads)| {
-                uploads
-                    .into_iter()
-                    .map(|(op_id, hash)| (op_id.to_string(), hash.to_string()))
-                    .collect()
-            })
+            .map(|(_, uploads)| uploads)
             .unwrap_or_default();
-        Ok(Some(UploadRecord {
+        Ok(Some(UploadRecord::from_stored(
             uploads,
-            recorded_at: millis_to_system_time(record.updated_at_ms)?,
-        }))
+            millis_to_system_time(record.updated_at_ms)?,
+        )?))
+    }
+
+    /// Every upload record, with its path: the uploads whose outcome no
+    /// run stored. One read of a range of the primary key. A record
+    /// ends when the outcome of its path is stored, so the table holds
+    /// only the uploads that were in flight.
+    pub fn upload_records(&self) -> Result<Vec<(PathBuf, UploadRecord)>, StateDbError> {
+        let mut records = Vec::new();
+        for entry in self.states_with_prefix(constants::state::UPLOAD_RECORD_KEY_PREFIX)? {
+            let Some((path, uploads)) = constants::state::parse_upload_record(&entry.value) else {
+                continue;
+            };
+            records.push((
+                path_from_text(path.to_string()),
+                UploadRecord::from_stored(uploads, entry.updated_at)?,
+            ));
+        }
+        Ok(records)
     }
 
     /// Writes the record of `path` with `uploads`, newest first, keeping
-    /// as many of them as an entry holds. Writes nothing and returns
-    /// `false` for a path that a record cannot hold: one with a line
-    /// break (the value keeps the path on its first line), and one too
-    /// long for an entry.
+    /// as many of them as an entry holds. An upload that the record
+    /// holds already keeps the time when it was recorded; the others are
+    /// recorded at `now`. Writes nothing and returns `false` for a path
+    /// that a record cannot hold: one with a line break (the value keeps
+    /// the path on its first line), and one too long for an entry.
     pub fn set_upload_record(
         &mut self,
         path: &Path,
@@ -1489,7 +1503,24 @@ impl DurableStateDb {
         if path_text.contains('\n') {
             return Ok(false);
         }
-        let mut uploads = uploads.to_vec();
+        let now_ms = system_time_to_millis(now)?;
+        let stored = upload_record_of(&self.connection, &path_text)?;
+        let recorded_at = |op_id: &str| {
+            stored
+                .as_ref()
+                .and_then(|record| constants::state::parse_upload_record(&record.value))
+                .and_then(|(_, stored)| {
+                    stored
+                        .into_iter()
+                        .find(|(stored_op_id, _, _)| *stored_op_id == op_id)
+                        .map(|(_, _, at_ms)| at_ms)
+                })
+                .unwrap_or(now_ms)
+        };
+        let mut uploads: Vec<(String, String, i64)> = uploads
+            .iter()
+            .map(|(op_id, hash)| (op_id.clone(), hash.clone(), recorded_at(op_id)))
+            .collect();
         uploads.truncate(constants::state::UPLOAD_RECORDS_PER_PATH);
         let mut value = constants::state::upload_record_value(&path_text, &uploads);
         while value.len() > constants::state::MAX_STATE_VALUE_LENGTH && uploads.len() > 1 {
@@ -1509,7 +1540,7 @@ impl DurableStateDb {
 
     /// Removes the upload `op_id` from the record of `path`: a try that
     /// landed nothing proves nothing. The other uploads of the record
-    /// and its time stay, and a record with no upload left goes.
+    /// and their times stay, and a record with no upload left goes.
     pub fn forget_upload_of_record(
         &mut self,
         path: &Path,
@@ -1521,10 +1552,10 @@ impl DurableStateDb {
         let Some((_, uploads)) = constants::state::parse_upload_record(&record.value) else {
             return Ok(());
         };
-        let kept: Vec<(String, String)> = uploads
+        let kept: Vec<(String, String, i64)> = uploads
             .iter()
-            .filter(|(recorded, _)| *recorded != op_id)
-            .map(|(recorded, hash)| (recorded.to_string(), hash.to_string()))
+            .filter(|(recorded, _, _)| *recorded != op_id)
+            .map(|(recorded, hash, at_ms)| (recorded.to_string(), hash.to_string(), *at_ms))
             .collect();
         if kept.len() == uploads.len() {
             return Ok(());
@@ -1692,6 +1723,35 @@ pub struct UploadRecord {
     pub uploads: Vec<(String, String)>,
     /// When the last of them was recorded.
     pub recorded_at: SystemTime,
+    /// When each upload was recorded, in the order of `uploads`.
+    recorded_times: Vec<SystemTime>,
+}
+
+impl UploadRecord {
+    fn from_stored(
+        uploads: Vec<(&str, &str, i64)>,
+        recorded_at: SystemTime,
+    ) -> Result<Self, StateDbError> {
+        let mut record = Self {
+            uploads: Vec::with_capacity(uploads.len()),
+            recorded_at,
+            recorded_times: Vec::with_capacity(uploads.len()),
+        };
+        for (op_id, hash, at_ms) in uploads {
+            record.uploads.push((op_id.to_string(), hash.to_string()));
+            record.recorded_times.push(millis_to_system_time(at_ms)?);
+        }
+        Ok(record)
+    }
+
+    /// When the upload `op_id` was recorded: it left after that time.
+    /// The tick that records an upload is saved before it leaves.
+    pub fn left_after(&self, op_id: &str) -> Option<SystemTime> {
+        self.uploads
+            .iter()
+            .position(|(recorded, _)| recorded == op_id)
+            .and_then(|index| self.recorded_times.get(index).copied())
+    }
 }
 
 /// A name of this device that still has to go to the cloud as one move
@@ -6335,6 +6395,47 @@ mod tests {
                 .expect("forget");
         }
         assert_eq!(recorded(&database, &path), None, "no upload left");
+    }
+
+    #[test]
+    fn each_upload_of_a_record_keeps_the_time_when_it_was_recorded() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/doc.txt");
+        let upload = |op_id: &str| (op_id.to_string(), format!("hash-{op_id}"));
+        database
+            .set_upload_record(&path, &[upload("op-a")], timestamp_ms(1))
+            .expect("record");
+        database
+            .set_upload_record(&path, &[upload("op-b"), upload("op-a")], timestamp_ms(2))
+            .expect("record");
+        let times = |database: &DurableStateDb| {
+            let record = database
+                .upload_record(&path)
+                .expect("read")
+                .expect("a record");
+            (
+                record.left_after("op-b"),
+                record.left_after("op-a"),
+                record.recorded_at,
+            )
+        };
+        assert_eq!(
+            times(&database),
+            (
+                Some(timestamp_ms(2)),
+                Some(timestamp_ms(1)),
+                timestamp_ms(2)
+            )
+        );
+        // A later try that landed nothing goes, and the earlier upload
+        // keeps its own time, not the one of the record.
+        database
+            .forget_upload_of_record(&path, "op-b")
+            .expect("forget");
+        assert_eq!(
+            times(&database),
+            (None, Some(timestamp_ms(1)), timestamp_ms(2))
+        );
     }
 
     #[test]

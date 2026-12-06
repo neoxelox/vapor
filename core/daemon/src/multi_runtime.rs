@@ -472,6 +472,7 @@ impl MultiProfileRuntime {
             concurrent_transfers,
             trash_settings: crate::trash::TrashSettings::default(),
             filters_by_root: BTreeMap::new(),
+            earlier_polls: BTreeMap::new(),
         };
         let mut slots = Vec::new();
         let mut profile_order = Vec::new();
@@ -685,6 +686,8 @@ impl MultiProfileRuntime {
         now: SystemTime,
     ) {
         let profile = self.slots[index].profile.clone();
+        self.composer
+            .keep_polls_in_flight(&profile.id, &mut self.slots[index].runtime);
         logging::info(
             "Local root is back; composing the profile again",
             &[
@@ -827,6 +830,8 @@ impl MultiProfileRuntime {
                 continue;
             }
             let profile = self.slots[index].profile.clone();
+            self.composer
+                .keep_polls_in_flight(&profile.id, &mut self.slots[index].runtime);
             let mut slot = compose_slot(&mut self.composer, profile.clone(), now);
             self.finish_late_slot(&mut slot);
             match slot {
@@ -854,7 +859,11 @@ impl MultiProfileRuntime {
                     });
                     recomposed = true;
                 }
-                still_failing => {
+                mut still_failing => {
+                    // The runtime that failed took the polls; the next
+                    // try waits for them too.
+                    self.composer
+                        .keep_polls_in_flight(&profile.id, &mut still_failing.runtime);
                     let attempts = retry.attempts + 1;
                     let wait = suspended_profile_retry_delay(attempts);
                     if let Some(reason) = still_failing.failed {
@@ -1176,6 +1185,8 @@ impl MultiProfileRuntime {
             }
             let _ = catch_unwind(AssertUnwindSafe(|| slot.runtime.abort_and_release(now)));
         }
+        self.composer
+            .keep_polls_in_flight(&profile_id, &mut slot.runtime);
         if !self.transfer_workers {
             // No worker thread holds a call of this runtime.
             drop(slot);
@@ -1476,6 +1487,7 @@ impl MultiProfileRuntime {
         self.retry_missing_roots_if_due(now);
         self.retry_suspended_profiles(now);
         self.purge_other_trash_if_due(now);
+        self.composer.forget_ended_polls();
 
         let mut report = MultiTickReport::default();
         let now_inst = self.clock.now();
@@ -2073,9 +2085,33 @@ struct SlotComposer {
     /// reload observed by the deduplicated watcher reaches every runtime
     /// that filters through it.
     filters_by_root: BTreeMap<PathBuf, Arc<SharedEventPathFilter>>,
+    /// The polls of ended runtimes that are still out, by profile: the
+    /// runtime composed next for the profile polls after them.
+    earlier_polls: BTreeMap<String, Vec<crate::remote_sync::EarlierPoll>>,
 }
 
 impl SlotComposer {
+    /// Keeps the polls that `runtime` has out or waits for, for the
+    /// next runtime of `profile_id`.
+    fn keep_polls_in_flight(&mut self, profile_id: &str, runtime: &mut DaemonRuntime) {
+        let polls = runtime.take_polls_in_flight();
+        if !polls.is_empty() {
+            self.earlier_polls
+                .entry(profile_id.to_string())
+                .or_default()
+                .extend(polls);
+        }
+    }
+
+    /// Drops the polls that ended: a profile that is not composed again
+    /// does not keep the answer of its last poll.
+    fn forget_ended_polls(&mut self) {
+        self.earlier_polls.retain(|_, polls| {
+            polls.retain_mut(|poll| !poll.ended());
+            !polls.is_empty()
+        });
+    }
+
     /// The directory that holds one trash per profile.
     fn trash_directory(&self) -> PathBuf {
         match &self.state_root {
@@ -2272,6 +2308,9 @@ fn compose_slot(
     }
     let control = Arc::new(RuntimeControl::new());
     runtime.attach_control(control.clone());
+    if let Some(polls) = composer.earlier_polls.remove(&profile.id) {
+        runtime.poll_after(polls);
+    }
     // The schedule of the startup reconcile is a write to the state
     // database: a failure of it can pass, like one of the open.
     let runtime_retry = failed.as_ref().map(|_| RuntimeRetry {

@@ -834,35 +834,44 @@ pub trait Provider: Send + Sync {
         records
     }
 
-    /// Tells the provider about a write of this device whose outcome
-    /// the engine never recorded. The object at `path` carries the tag
-    /// `op_id`, which this device gave out for this profile, and the
-    /// upload with that tag sent `content_hash`. The sync index still
-    /// records `base_hash` and another tag: the upload landed in a
-    /// daemon that stopped before it stored the outcome.
+    /// Tells the provider about an upload of this device to `path`
+    /// whose outcome the engine never recorded. The upload was to
+    /// replace `base_hash`, the hash that the sync index records, with
+    /// `content_hash`, and it carried the tag `op_id`. A daemon stopped
+    /// before it stored what became of it: the upload can have landed,
+    /// and it can have landed nothing.
     ///
-    /// `content_hash` is the hash that the engine wrote down for that
-    /// upload before it went out. The object can hold other content by
-    /// now, when a program that keeps the tag wrote it again, and the
-    /// work is owed for the write of this device. With no record of
-    /// the upload, `content_hash` is what the object holds.
+    /// The engine knows such an upload in two ways:
     ///
-    /// The follow-up of that write was never stored
+    /// - From the record that it wrote down before the upload went
+    ///   out. `sent_after` is the time when the engine recorded that
+    ///   upload, on the clock of this device: the upload left after
+    ///   it. The engine hands over
+    ///   the newest upload of each record one time, at the first tick
+    ///   of a run in which the cloud root is ready, whatever the object
+    ///   holds and whatever tag it carries. Another device can have
+    ///   written the object since, and a program that keeps the tag
+    ///   can have put the content of the last sync back.
+    /// - From the tag. The object at `path` carries `op_id`, and the
+    ///   index row holds another tag: the upload landed. The call
+    ///   comes when the engine looks at the object for an upload, and
+    ///   when it has applied a download of it, whatever the local file
+    ///   holds. `content_hash` is the hash from the record of the
+    ///   upload, and `sent_after` the time when the engine recorded
+    ///   it. With no record, `content_hash` is what the object holds,
+    ///   and `sent_after` is `None`.
+    ///
+    /// The follow-up of that upload was never stored
     /// ([`Self::take_follow_up_changes`]). A backend that owes work
     /// after a write takes this call as that write: an overwrite of
     /// `base_hash` with `content_hash`, tagged `op_id`, whose outcome
-    /// nobody recorded.
+    /// nobody recorded. It finds out itself whether the write landed.
     ///
-    /// The tag is what the engine goes by. The call comes when the
-    /// engine looks at the object for an upload, and when it has
-    /// applied a download of it, whatever the local file holds. It
-    /// can come again for one write until the index records the
-    /// object, so a second call starts no second piece of work. The
-    /// engine makes no call for an object with the tag of another
-    /// device or with no tag, and none for a path whose index row is
-    /// missing or holds no hash: with no base, nothing can have been
-    /// replaced. A path with no row gets
-    /// [`Self::note_unrecorded_create`].
+    /// The call can come again for one upload until the index records
+    /// the object, so a second call starts no second piece of work.
+    /// The engine makes no call for a path whose index row is missing
+    /// or holds no hash: with no base, nothing can have been replaced.
+    /// A path with no row gets [`Self::note_unrecorded_create`].
     ///
     /// The engine calls this on its tick thread. The call reads and
     /// writes memory only: no request, no file. What needs a request
@@ -879,8 +888,9 @@ pub trait Provider: Send + Sync {
         base_hash: &str,
         content_hash: &str,
         op_id: &str,
+        sent_after: Option<std::time::SystemTime>,
     ) {
-        let _ = (path, base_hash, content_hash, op_id);
+        let _ = (path, base_hash, content_hash, op_id, sent_after);
     }
 
     /// Tells the provider about an upload of this device to `path`
@@ -913,6 +923,30 @@ pub trait Provider: Send + Sync {
     /// The default is for a backend that owes nothing after a create.
     fn note_unrecorded_create(&self, path: &RemotePath, content_hash: &str, op_id: &str) {
         let _ = (path, content_hash, op_id);
+    }
+
+    /// The next transfer that the provider owes after a write: bytes
+    /// it moves for a follow-up ([`Self::take_follow_up_changes`]),
+    /// such as the copy of a version that the write replaced unseen.
+    /// `None` when none is owed, or when the one transfer it gives at a
+    /// time is out.
+    ///
+    /// The engine runs the session as one of its own transfers: on a
+    /// worker, under an upload slot, while its throttle allows uploads
+    /// and downloads, and inside the bandwidth ceiling of both
+    /// directions, because the bytes come down and go up again. The
+    /// call itself is on the tick thread and reads memory only.
+    ///
+    /// The session keeps the books of its work. A step that fails
+    /// leaves the work owed, with the retry rules of the provider, and
+    /// so does a session that is aborted or dropped before its end:
+    /// the work comes back in a later answer. A completed step ends the
+    /// piece, and the follow-up that it belongs to reports its end
+    /// through [`Self::take_follow_up_changes`].
+    ///
+    /// The default is for a backend that owes no transfer.
+    fn take_owed_transfer(self: std::sync::Arc<Self>) -> Option<Box<dyn TransferSession>> {
+        None
     }
 
     /// Takes back the ids that the engine stored for the synced files

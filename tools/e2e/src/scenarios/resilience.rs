@@ -932,7 +932,7 @@ fn save_after_an_unrecorded_upload(ctx: &mut Ctx) -> Result<(), Failure> {
                 "INSERT INTO state_entries (key, value, updated_at_ms) VALUES (?1, ?2, ?3)",
                 rusqlite::params![
                     constants::state::upload_record_key(&path),
-                    constants::state::upload_record_value(&path, &[(op_id, content_hash)]),
+                    constants::state::upload_record_value(&path, &[(op_id, content_hash, now_ms)]),
                     now_ms
                 ],
             )

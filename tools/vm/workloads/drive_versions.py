@@ -22,7 +22,7 @@ each fact:
 - `base_again`: the content of a file written again over another
   content is another version.
 
-`run` makes four cases, `--rounds` times each. The device is the
+`run` makes six cases, `--rounds` times each. The device is the
 folder of profile `default` (~/VaporDrive), and the folder of profile
 `second` (~/VaporDrive2) on the same Drive folder only reads. In each
 round the device saves a file over a version that is in Drive. The
@@ -58,9 +58,29 @@ of Drive.
   version holds the name. The version of the upload must be kept as a
   copy.
 
-Each round ends when the copy is in the cloud folder with the content
-of the version, both local folders hold it, and the name holds what
-Drive holds, or after `--timeout` seconds with no such copy. A round
+Two more cases test a write that left no record of its outcome. The
+script stops the daemon and its supervisor in an upload of 24 MiB,
+the moment the record of the upload is in the state database, and
+kills the daemon before the last chunk. It then writes what the
+upload would have met and done: a write of another device (18 MiB),
+then the content of the upload with the op-id of the record. A round
+whose daemon was gone before the kill, whose upload landed before the
+kill, or whose daemon stored a check of the upload is not counted.
+After the time of the commit the script writes once more, so a later
+write holds the name. The next daemon must keep two versions as
+copies: the write of the other device, which the lost upload replaced
+unseen, and the version of the lost upload, which the later write
+replaced.
+
+- `lost`: another device that runs Vapor wrote over the lost write,
+  so the object carries the tag of that device.
+- `lost-back`: a program that keeps the tag put the base back, so the
+  object reads as unchanged.
+
+Each round ends when the copies are in the cloud folder with the
+content of their versions, both local folders hold them, and the name
+holds what Drive holds (not checked for the two cases above), or
+after `--timeout` seconds with no such copies. A round
 whose check ended before the daemon stopped tested nothing and is not
 counted; a case with no counted round fails.
 
@@ -249,7 +269,8 @@ def ids(path, rounds):
 # run: the cases with an installed Vapor
 # ---------------------------------------------------------------------
 
-CASES = ("return", "back", "tagged", "late")
+LOST_CASES = ("lost", "lost-back")
+CASES = ("return", "back", "tagged", "late") + LOST_CASES
 
 def the_check_of(file_id):
     """The record of the check that the device owes for an overwrite
@@ -441,6 +462,158 @@ def one_round(case, n, sub, folder_id, timeout):
                 other_copies=others, the_check_is_still_owed=still_owed, seconds=round(time.time() - began))
 
 
+UPLOAD_RECORDS = "SELECT value FROM state_entries WHERE key >= 'upload.unrecorded.' AND key < 'upload.unrecorded/'"
+
+
+def the_upload_record_of(sub, name):
+    """The newest upload of the record of the file and the time when
+    the daemon recorded it, from the state database, or None. A line of
+    the record is `<op-id> <hash> <milliseconds>`."""
+    for (value,) in vt.db_rows(UPLOAD_RECORDS, db=DB_DEFAULT):
+        lines = (value or "").split("\n")
+        if not lines[0].endswith(f"/{sub}/{name}") or len(lines) < 2:
+            continue
+        fields = lines[1].split(" ")
+        if len(fields) == 3 and fields[2].isdigit():
+            return {"opId": fields[0], "sent": fields[1], "atMs": int(fields[2])}
+    return None
+
+
+def lost_round(case, n, sub, folder_id, timeout):
+    """A write that landed in a daemon that stopped before it stored
+    the outcome, and that another writer wrote over before the next
+    start. The script stops the daemon in its upload, the moment the
+    record of the upload is in the state database, and writes in its
+    place: first the write that the upload replaces unseen, then the
+    content of the upload with its op-id, then the later write."""
+    name = f"{case}_{n:02d}.bin"
+    base = f"{sub}/{name}: the base\n".encode()
+    # Larger than one request, so the upload of the daemon is still at
+    # work when it stops; the write of the moment is too, so its copy
+    # moves in chunks.
+    ours = os.urandom(24 << 20)
+    theirs = os.urandom(18 << 20)
+    later = f"{sub}/{name}: a later save of the other device\n".encode()
+    report = {"case": case, "file": name}
+
+    def done(**what):
+        report.update(what)
+        print(json.dumps(report, ensure_ascii=False), flush=True)
+        return report
+
+    w(os.path.join(A, sub, name), base)
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        objects = named(folder_id, name)
+        if objects and objects[0].get("md5Checksum") == probe.md5(base) and r(os.path.join(B, sub, name)) == base:
+            break
+        time.sleep(1)
+    else:
+        return done(counted=False, why="the first version did not reach Drive and the other folder")
+    file_id = objects[0]["id"]
+    pid = vt.daemon_pid()
+    if pid is None:
+        return done(counted=False, why="no vapord runs")
+    if the_upload_record_of(sub, name) is not None:
+        return done(counted=False, why="the first version still had a record of its upload")
+
+    w(os.path.join(A, sub, name), ours)
+    record, deadline = None, time.time() + 180
+    while record is None and time.time() < deadline:
+        record = the_upload_record_of(sub, name)
+        if record is None:
+            time.sleep(0.005)
+    if record is None:
+        return done(counted=False, why="no record of the upload came")
+    signal_to(pid, signal.SIGSTOP)
+    keeper = supervisor_pid()
+    if keeper is not None:
+        signal_to(keeper, signal.SIGSTOP)
+    fault, skipped, landed, kept_ms, own_kept_ms = None, None, False, None, None
+    try:
+        # A stopped process takes no other signal.
+        if not signal_to(pid, signal.SIGKILL):
+            skipped = "the daemon was gone before the kill"
+        # The last chunk can be on its way when the daemon stops.
+        time.sleep(5)
+        landed = not skipped and look(file_id).get("md5Checksum") == probe.md5(ours)
+        if not skipped and not landed and the_check_of(file_id) is not None:
+            # The daemon reached the commit and stored its check: the
+            # round would test that check, not the record.
+            skipped = "the daemon stored a check of the upload before it stopped"
+        if not skipped and not landed:
+            report["record_holds_the_md5_of_the_upload"] = record["sent"] == probe.md5(ours)
+            other_tag = "other-device-" + os.urandom(4).hex()
+            _, first = probe.resumable("PATCH", f"{UPLOAD}/files/{file_id}?uploadType=resumable&fields={FIELDS}",
+                                       {"appProperties": {"vaporOpId": other_tag}}, theirs, 8 << 20)
+            _, own = probe.resumable("PATCH", f"{UPLOAD}/files/{file_id}?uploadType=resumable&fields={FIELDS}",
+                                     {"appProperties": {"vaporOpId": record["opId"]}}, ours, 8 << 20)
+            own_ms = probe.stamp_ms(own) or int(time.time() * 1000)
+            # The later write is outside the moment of the upload: the
+            # commit of a write with no stored outcome counts from the
+            # time of its record.
+            took_ms = max(10_000, own_ms - record["atMs"] + 3_000)
+            wait_until(own_ms + took_ms + SLACK_AFTER_MS + 5_000)
+            if case == "lost":
+                write(file_id, later, tag=other_tag)
+            else:
+                # A program that keeps the tag puts the base back.
+                write(file_id, base)
+            versions = listed_with(file_id, [first.get("headRevisionId"), own.get("headRevisionId")])
+
+            def stamp_of(revision_id):
+                listed = next((v for v in versions if v["id"] == revision_id), None)
+                return probe.stamp_ms(listed) if listed else None
+
+            kept_ms, own_kept_ms = stamp_of(first.get("headRevisionId")), stamp_of(own.get("headRevisionId"))
+            who = {first.get("headRevisionId"): "replaced unseen", own.get("headRevisionId"): "lost upload"}
+            report["versions"] = [[who.get(v["id"], "other"), (v.get("modifiedTime") or "")[11:]] for v in versions]
+            if kept_ms is None or own_kept_ms is None:
+                fault = "the list of the versions does not hold the write that the upload replaced and the lost upload"
+    except RuntimeError as error:
+        fault = f"a request of the script failed: {str(error)[:200]}"
+    finally:
+        if keeper is not None:
+            signal_to(keeper, signal.SIGCONT)
+    came_back = wait_for_a_daemon()
+    if skipped:
+        return done(counted=False, why=skipped)
+    if landed:
+        return done(counted=False, why="the upload of the daemon landed before it stopped")
+    if fault:
+        return done(counted=True, passed=False, why=fault)
+    if not came_back:
+        return done(counted=True, passed=False, why="no daemon came back after the kill")
+
+    # The later write holds the name, so the check keeps each write of
+    # the moment and the version of the upload: the write of the other
+    # device, and the lost upload, which the later write replaced.
+    stem, ext = os.path.splitext(name)
+    copies = {
+        f"{stem}~conflict-replaced-{kept_ms}{ext}": theirs,
+        f"{stem}~conflict-replaced-{own_kept_ms}{ext}": ours,
+    }
+    report["copies"] = sorted(copies)
+    began, deadline, in_the_cloud, on_devices = time.time(), time.time() + timeout, False, False
+    while time.time() < deadline:
+        in_the_cloud = all(
+            (objects := named(folder_id, copy)) and objects[0].get("md5Checksum") == probe.md5(content)
+            for copy, content in copies.items())
+        on_devices = all(r(os.path.join(root, sub, copy)) == content
+                         for copy, content in copies.items() for root in (A, B))
+        if in_the_cloud and on_devices:
+            break
+        time.sleep(2)
+    # A keep-both copy of the edit of this device is not a copy of a
+    # replaced version: only a third one of those is a fault.
+    others = sorted(f["name"] for f in children(folder_id)
+                    if f["name"].startswith(f"{stem}~conflict-replaced-") and f["name"] not in copies)
+    return done(counted=True, passed=in_the_cloud and on_devices and not others,
+                the_copies_are_in_the_cloud_with_the_content_of_their_versions=in_the_cloud,
+                both_folders_hold_the_copies=on_devices, other_copies_of_a_replaced_version=others,
+                the_check_is_still_owed=the_check_of(file_id) is not None, seconds=round(time.time() - began))
+
+
 def run(path, rounds, only, timeout):
     if vt.daemon_pid() is None:
         sys.exit("drive_versions: no vapord runs")
@@ -461,7 +634,8 @@ def run(path, rounds, only, timeout):
         counted, passed, tries = 0, 0, 0
         # A round that tested nothing is made again, a few times.
         while counted < rounds and tries < rounds + 3:
-            report = one_round(case, tries, sub, folder_id, timeout)
+            play = lost_round if case in LOST_CASES else one_round
+            report = play(case, tries, sub, folder_id, timeout)
             tries += 1
             counted += bool(report.get("counted"))
             passed += bool(report.get("passed"))

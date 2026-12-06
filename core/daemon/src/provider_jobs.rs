@@ -308,6 +308,11 @@ pub(crate) enum ProviderJobKind {
         outcome: TransferOutcome,
         check: crate::local_hash::DisplacedFileCheck,
     },
+    /// A transfer that the provider owes after a write
+    /// (`Provider::take_owed_transfer`), new or held. Its bytes come
+    /// down and go up again, so it runs under both gates and both
+    /// bandwidth buckets.
+    OwedTransfer(Box<dyn TransferSession>),
     /// The content hash of a local file before its upload: disk reads
     /// and digest work that must not run on the tick thread.
     Hash(crate::executor::StreamingFileHash),
@@ -759,8 +764,10 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
     if gates.generation.load(Ordering::SeqCst) != generation {
         // The dispatching execution was aborted while this job waited in
         // the queue: abort any session and report a droppable outcome.
-        if let ProviderJobKind::ResumeTransfer { mut session, .. } = kind {
-            session.abort();
+        match kind {
+            ProviderJobKind::ResumeTransfer { mut session, .. }
+            | ProviderJobKind::OwedTransfer(mut session) => session.abort(),
+            _ => {}
         }
         return CompletedJob {
             intent_id,
@@ -831,6 +838,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                 generation,
                 session,
                 TransferDirection::Upload,
+                None,
             ),
             Err(error) => ProviderJobOutcome::TransferFailed {
                 error,
@@ -849,6 +857,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                     generation,
                     session,
                     TransferDirection::Download,
+                    None,
                 ),
                 displaced,
                 &may_hash,
@@ -874,7 +883,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             direction,
             displaced,
         } => with_displaced_hash(
-            run_transfer(&context, gates, generation, session, direction),
+            run_transfer(&context, gates, generation, session, direction, None),
             displaced,
             &may_hash,
         ),
@@ -885,6 +894,14 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             },
             Some(check),
             &may_hash,
+        ),
+        ProviderJobKind::OwedTransfer(session) => run_transfer(
+            &context,
+            gates,
+            generation,
+            session,
+            TransferDirection::Upload,
+            Some(TransferDirection::Download),
         ),
     };
     CompletedJob {
@@ -1126,12 +1143,17 @@ const USEFUL_GRANTS_PER_SECOND: u64 = 4;
 /// must hold (gate closed / bandwidth dry). The byte budget of a step
 /// is the session's own chunk size capped by the shared shaper, so one
 /// step is always bounded and interruptible.
+///
+/// `also` is a second direction that the same bytes take, for a copy
+/// inside the cloud: its gate must be open too, and its bucket grants
+/// each step and pays for what the step moved.
 fn run_transfer(
     context: &JobContext,
     gates: &TransferGates,
     generation: u64,
     mut session: Box<dyn TransferSession>,
     direction: TransferDirection,
+    also: Option<TransferDirection>,
 ) -> ProviderJobOutcome {
     let mut zero_progress_steps: u32 = 0;
     // What the session said it had left when this job took it. A session
@@ -1144,11 +1166,11 @@ fn run_transfer(
             session.abort();
             return ProviderJobOutcome::Cancelled;
         }
-        let allowed = match direction {
+        let allowed = |direction: TransferDirection| match direction {
             TransferDirection::Upload => gates.allow_uploads.load(Ordering::Relaxed),
             TransferDirection::Download => gates.allow_downloads.load(Ordering::Relaxed),
         };
-        if !allowed {
+        if !allowed(direction) || also.is_some_and(|also| !allowed(also)) {
             return ProviderJobOutcome::TransferHeld {
                 session,
                 resume_after: None,
@@ -1162,8 +1184,10 @@ fn run_transfer(
             .map_or(step_bytes, |left| left.min(step_bytes));
         let now = context.clock.now();
         // An old estimate of the link gets one step without the
-        // limiter: a short probe, so the ceiling follows the link.
-        let probing = context.bandwidth.take_probe(direction, now);
+        // limiter: a short probe, so the ceiling follows the link. A
+        // step of a copy also uses the other half of the link, so its
+        // time reads neither half: it probes nothing.
+        let probing = also.is_none() && context.bandwidth.take_probe(direction, now);
         // A step with no limiter on it reads the link.
         let mut unlimited = probing;
         let grant = if probing {
@@ -1188,10 +1212,42 @@ fn run_transfer(
                 };
             }
         };
+        // The bucket of the second direction grants the step too, and
+        // the copy waits for it as for the first.
+        let also = match also {
+            Some(also) => {
+                let mut shaper = context.bandwidth.shaper(also);
+                let useful = shaper
+                    .rate()
+                    .map(|rate| rate / USEFUL_GRANTS_PER_SECOND)
+                    .unwrap_or(grant);
+                match shaper.grant_or_wait(grant, useful, now) {
+                    Ok(also_grant) => Some((also, also_grant)),
+                    Err(wait) => {
+                        drop(shaper);
+                        if !probing {
+                            refund(context, direction, grant);
+                        }
+                        return ProviderJobOutcome::TransferHeld {
+                            session,
+                            resume_after: Some(wait),
+                        };
+                    }
+                }
+            }
+            None => None,
+        };
+        // A step of a copy also reads the other half of the link: its
+        // time says no more than a lower bound of this one.
+        if also.is_some() {
+            unlimited = false;
+        }
+        // A step asks for no more than both buckets granted.
+        let step_grant = also.map_or(grant, |(_, also_grant)| also_grant.min(grant));
         // What a step that ends the transfer moved: the session knows
         // only before the step.
         let left_before = session.remaining_bytes();
-        match session.step(grant) {
+        match session.step(step_grant) {
             Ok(TransferStep::Progressed { bytes_transferred }) => {
                 let done = context.clock.now();
                 context.bandwidth.record_step(
@@ -1215,6 +1271,10 @@ fn run_transfer(
                     // moved more than its grant: the bucket pays for
                     // those bytes too.
                     charge(context, direction, bytes_transferred.saturating_sub(grant));
+                }
+                if let Some((also, also_grant)) = also {
+                    refund(context, also, also_grant.saturating_sub(bytes_transferred));
+                    charge(context, also, bytes_transferred.saturating_sub(also_grant));
                 }
                 moved_in_job = moved_in_job.saturating_add(bytes_transferred);
                 if promised.is_some_and(|left| moved_in_job > left) {
@@ -1257,6 +1317,11 @@ fn run_transfer(
                     let moved = left_before.unwrap_or(0).min(outcome.bytes_total);
                     charge(context, direction, moved.saturating_sub(grant));
                 }
+                if let Some((also, also_grant)) = also {
+                    let moved = left_before.unwrap_or(0).min(outcome.bytes_total);
+                    refund(context, also, also_grant.saturating_sub(moved));
+                    charge(context, also, moved.saturating_sub(also_grant));
+                }
                 // The step that ends a transfer also finishes it at
                 // the provider, and a provider that sends a small file
                 // in one request sends it here: the time covers more
@@ -1278,6 +1343,9 @@ fn run_transfer(
                 // so a retry storm cannot burn the shared bucket.
                 if !probing {
                     refund(context, direction, grant);
+                }
+                if let Some((also, also_grant)) = also {
+                    refund(context, also, also_grant);
                 }
                 session.abort();
                 return ProviderJobOutcome::TransferFailed {
@@ -1716,6 +1784,7 @@ mod tests {
             gates.generation.load(Ordering::SeqCst),
             Box::new(StalledSession),
             TransferDirection::Download,
+            None,
         );
         assert!(matches!(
             outcome,
@@ -1779,6 +1848,7 @@ mod tests {
                 aborted: aborted.clone(),
             }),
             TransferDirection::Download,
+            None,
         );
         assert!(
             matches!(
@@ -1838,6 +1908,7 @@ mod tests {
                 left: 4 * CHUNK_BYTES,
             }),
             TransferDirection::Upload,
+            None,
         );
 
         // The first grant is one second of rate at most, and the step
@@ -1853,6 +1924,133 @@ mod tests {
         assert!(
             wait >= Duration::from_secs(3),
             "about 198 KiB of debt at 64 000 bytes a second, got {wait:?}"
+        );
+    }
+
+    /// A copy whose steps each ask for what they may move, and whose
+    /// grants a test reads.
+    struct CountedCopy {
+        grants: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    impl TransferSession for CountedCopy {
+        fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
+            self.grants.lock().expect("grants").push(max_bytes);
+            Ok(TransferStep::Progressed {
+                bytes_transferred: max_bytes,
+            })
+        }
+        fn step_bytes(&self) -> u64 {
+            CHUNK_BYTES
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            Some(64 * CHUNK_BYTES)
+        }
+        fn abort(&mut self) {}
+    }
+
+    #[test]
+    fn a_copy_holds_while_downloads_are_not_allowed_and_uploads_are() {
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        let gates = TransferGates::new();
+        gates.allow_downloads.store(false, Ordering::SeqCst);
+        let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let outcome = run_transfer(
+            &context(provider),
+            &gates,
+            gates.generation.load(Ordering::SeqCst),
+            Box::new(CountedCopy {
+                grants: grants.clone(),
+            }),
+            TransferDirection::Upload,
+            Some(TransferDirection::Download),
+        );
+
+        assert!(matches!(
+            outcome,
+            ProviderJobOutcome::TransferHeld {
+                resume_after: None,
+                ..
+            }
+        ));
+        assert!(grants.lock().expect("grants").is_empty(), "no byte moved");
+    }
+
+    #[test]
+    fn a_copy_moves_no_more_than_the_download_bucket_grants() {
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        let context = context(provider);
+        // No probe of the link: the buckets alone decide.
+        context.bandwidth.pin_capacity_kbps(1_000_000);
+        *context.bandwidth.shaper(TransferDirection::Upload) =
+            vapor_providers::BandwidthShaper::unlimited();
+        *context.bandwidth.shaper(TransferDirection::Download) =
+            vapor_providers::BandwidthShaper::with_rate(4_000);
+        let gates = TransferGates::new();
+        let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let outcome = run_transfer(
+            &context,
+            &gates,
+            gates.generation.load(Ordering::SeqCst),
+            Box::new(CountedCopy {
+                grants: grants.clone(),
+            }),
+            TransferDirection::Upload,
+            Some(TransferDirection::Download),
+        );
+
+        assert!(
+            matches!(
+                outcome,
+                ProviderJobOutcome::TransferHeld {
+                    resume_after: Some(_),
+                    ..
+                }
+            ),
+            "the copy waits for the download bucket to fill again"
+        );
+        assert_eq!(
+            *grants.lock().expect("grants"),
+            vec![4_000],
+            "one step, of the one second of rate that the download bucket held"
+        );
+    }
+
+    #[test]
+    fn a_copy_takes_no_probe_of_the_link() {
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        let context = context(provider);
+        // The estimate of the link is old: an upload would probe it.
+        *context.bandwidth.shaper(TransferDirection::Upload) =
+            vapor_providers::BandwidthShaper::with_rate(4_000);
+        *context.bandwidth.shaper(TransferDirection::Download) =
+            vapor_providers::BandwidthShaper::with_rate(4_000);
+        let gates = TransferGates::new();
+        let grants = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        run_transfer(
+            &context,
+            &gates,
+            gates.generation.load(Ordering::SeqCst),
+            Box::new(CountedCopy {
+                grants: grants.clone(),
+            }),
+            TransferDirection::Upload,
+            Some(TransferDirection::Download),
+        );
+
+        assert_eq!(
+            *grants.lock().expect("grants"),
+            vec![4_000],
+            "the upload bucket grants the step too"
+        );
+        assert!(
+            context
+                .bandwidth
+                .take_probe(TransferDirection::Upload, context.clock.now()),
+            "the probe is left for an upload"
         );
     }
 

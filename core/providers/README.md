@@ -23,9 +23,12 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   engine stores a record of that check, so a stop of the daemon does
   not lose it (`take_follow_up_changes`, `resume_follow_ups`). A
   daemon that stopped before it stored the outcome of the overwrite
-  left no record: at the next start the engine knows that write by the
-  op-id on the file and says so (`note_unrecorded_write`), and the
-  provider owes the check from there. It
+  left no record of the check: at the next start the engine knows that
+  write by its own record of the upload, or by the op-id on the file,
+  and says so (`note_unrecorded_write`), and the provider owes the
+  check from there. The copy of a replaced version is a transfer that
+  the engine runs under its slots and its bandwidth ceilings
+  (`take_owed_transfer`). It
   reports the Drive id of each object, and a file or a folder that got
   another name or place as one move with both paths; the engine stores
   the ids and hands them back at a start (`restore_remote_ids`), so
