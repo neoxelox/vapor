@@ -35,42 +35,64 @@ pub const VERSION_WITH_COMMIT: &str = {:?};\n",
         .expect("failed to write vapor_build_info.rs");
 }
 
+// Watches the files that say which commit the checkout is at, so the
+// build script runs again after a commit, a checkout, or a pack of the
+// refs, and at no other time. Cargo takes a watched path that is missing
+// as changed: it would run this script, and compile this crate and the
+// crates that use it, at every cargo call. Cargo also reads a watched
+// directory with everything under it, so no directory above
+// `refs/heads` is watched: every git command would change it.
 fn emit_git_rerun_markers(root_dir: &Path) {
     let Some(git_dir) = resolve_git_dir(root_dir) else {
         return;
     };
 
-    // The worktree's own gitdir holds HEAD (it differs per worktree).
+    // `git_dir` holds HEAD. In a linked worktree it is the directory of
+    // the worktree under `.git/worktrees/`, and the refs, loose and
+    // packed, are in the common directory, the `.git` of the main
+    // checkout. In a plain checkout both are `.git`.
     let head_path = git_dir.join("HEAD");
+    if !head_path.is_file() {
+        return;
+    }
     println!("cargo:rerun-if-changed={}", head_path.display());
-
-    // Refs (loose and packed) live in the COMMON git dir, not the
-    // worktree gitdir. Watching them under `git_dir` misses every commit
-    // on the same branch in a worktree (Conductor agents always work in
-    // worktrees) and in a normal checkout after `git pack-refs`/`gc` moves
-    // the ref into packed-refs.
-    let common_dir = resolve_common_dir(&git_dir);
-    println!(
-        "cargo:rerun-if-changed={}",
-        common_dir.join("packed-refs").display()
-    );
 
     let Ok(head_contents) = fs::read_to_string(&head_path) else {
         return;
     };
 
+    // A detached HEAD holds the commit itself.
     let Some(reference) = head_contents.trim().strip_prefix("ref: ") else {
         return;
     };
 
-    // Emit the loose ref path even when it does not exist yet: cargo
-    // re-runs the build script when a watched missing path appears (e.g.
-    // the next commit writes the loose ref, or it moves out of
-    // packed-refs).
-    println!(
-        "cargo:rerun-if-changed={}",
-        common_dir.join(reference).display()
-    );
+    // A loose ref is the truth for its branch, whatever packed-refs holds.
+    let common_dir = resolve_common_dir(&git_dir);
+    let loose_ref = common_dir.join(reference);
+    if loose_ref.is_file() {
+        println!("cargo:rerun-if-changed={}", loose_ref.display());
+        return;
+    }
+
+    // The branch is in packed-refs, or has no commit yet. The next commit
+    // writes the loose ref, so the nearest directory above it that exists
+    // is watched too.
+    let packed_refs = common_dir.join("packed-refs");
+    if packed_refs.is_file() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
+    }
+    let heads = common_dir.join("refs").join("heads");
+    let mut dir = loose_ref.parent();
+    while let Some(candidate) = dir {
+        if !candidate.starts_with(&heads) {
+            break;
+        }
+        if candidate.is_dir() {
+            println!("cargo:rerun-if-changed={}", candidate.display());
+            break;
+        }
+        dir = candidate.parent();
+    }
 }
 
 /// Resolves the common git directory for `git_dir`. A linked worktree's

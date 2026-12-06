@@ -56,6 +56,11 @@ account) can start after the PR opens, next to CI and the review
   the others at the head of `scripts/tests/version.sh`). The
   pre-commit hook runs Tier 1 with them set, and with them every git
   command of the test acts on the real repository.
+- A script test is a list of cases that `scripts/tests/cases.sh` runs
+  side by side, because a process starts slowly on Windows. A case is
+  a function with a fixture of its own, and a new case goes into the
+  list. A case that needs the state of another one builds that state
+  in its own fixture.
 - Every `vapor … --json` command keeps an explicit shape test, and a
   new command or flag that changes the shell contract (exit code,
   stdout versus stderr) gets a case in `core/cli/tests/binary.rs`.

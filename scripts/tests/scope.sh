@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCOPE="$ROOT_DIR/scripts/scope.sh"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
 
 # This test makes repositories of its own with `git init`. Inside a git
 # hook, git exports GIT_DIR, GIT_INDEX_FILE, and others for the
@@ -55,128 +57,153 @@ expect_all() {
 }
 
 docs_only=$'AGENTS.md\ndocs/ci/overview.md\n.agents/skills/vapor-pr/SKILL.md\n.claude/skills/vapor-pr\nLICENSE'
-expect_all "$docs_only" \
-  skip docs skip \
-  skip skip skip \
-  skip skip skip
-
 mac_only=$'apps/macos/Sources/VaporCore/AccessibilityID.swift\nassets/locales/en.json\ntools/vm/driver/Sources/main.swift'
-expect_all "$mac_only" \
-  full docs skip \
-  full skip skip \
-  full skip skip
-
-expect_all "$mac_only"$'\n'"$docs_only" \
-  full docs skip \
-  full skip skip \
-  full skip skip
-
-# The app of one system runs the jobs of that system, and no others.
 windows_only=$'apps/windows/App.xaml\napps/windows/README.md\nassets/windows/vapor.ico'
-expect_all "$windows_only" \
-  skip docs full \
-  skip skip full \
-  skip skip full
-
 linux_only=$'apps/linux/src/main.c\nassets/linux/vapor.svg'
-expect_all "$linux_only" \
-  skip full skip \
-  skip full skip \
-  skip full skip
 
-expect_all "$windows_only"$'\n'"$mac_only" \
-  full docs full \
-  full skip full \
-  full skip full
+case_docs_and_the_app_of_one_system() {
+  expect_all "$docs_only" \
+    skip docs skip \
+    skip skip skip \
+    skip skip skip
+
+  expect_all "$mac_only" \
+    full docs skip \
+    full skip skip \
+    full skip skip
+
+  expect_all "$mac_only"$'\n'"$docs_only" \
+    full docs skip \
+    full skip skip \
+    full skip skip
+
+  # The app of one system runs the jobs of that system, and no others.
+  expect_all "$windows_only" \
+    skip docs full \
+    skip skip full \
+    skip skip full
+
+  expect_all "$linux_only" \
+    skip full skip \
+    skip full skip \
+    skip full skip
+
+  expect_all "$windows_only"$'\n'"$mac_only" \
+    full docs full \
+    full skip full \
+    full skip full
+}
 
 # What the apps share counts for each system that has an app.
-shared_assets=$'assets/locales/es.json\nassets/marks/mark.svg'
-VAPOR_SCOPE_APPS="macos" expect_all "$shared_assets" \
-  full docs skip \
-  full skip skip \
-  full skip skip
-VAPOR_SCOPE_APPS="macos windows linux" expect_all "$shared_assets" \
-  full full full \
-  full full full \
-  full full full
-VAPOR_SCOPE_APPS="macos windows" expect_all "$shared_assets" \
-  full docs full \
-  full skip full \
-  full skip full
-# With no app at all, nothing says who reads them: everything runs.
-VAPOR_SCOPE_APPS="" expect_all "$shared_assets" \
-  full full full \
-  full full full \
-  full full full
-
-# One file of the core runs everything, whatever comes with it.
-for core_file in \
-  core/daemon/src/executor.rs \
-  tools/e2e/src/scenarios/sync.rs \
-  tools/vm/src/runner.rs \
-  scripts/lint.sh \
-  .github/workflows/test.yml \
-  Cargo.lock \
-  VERSION \
-  .env.example \
-  .gitignore \
-  apps/README.txt \
-  core/platform/src/fs_watch/windows.rs \
-  a-new-file-at-the-root; do
-  expect_all "$core_file"$'\n'"$mac_only"$'\n'"$docs_only" \
+case_what_the_apps_share() {
+  local shared_assets=$'assets/locales/es.json\nassets/marks/mark.svg'
+  VAPOR_SCOPE_APPS="macos" expect_all "$shared_assets" \
+    full docs skip \
+    full skip skip \
+    full skip skip
+  VAPOR_SCOPE_APPS="macos windows linux" expect_all "$shared_assets" \
     full full full \
     full full full \
     full full full
-done
+  VAPOR_SCOPE_APPS="macos windows" expect_all "$shared_assets" \
+    full docs full \
+    full skip full \
+    full skip full
+  # With no app at all, nothing says who reads them: everything runs.
+  VAPOR_SCOPE_APPS="" expect_all "$shared_assets" \
+    full full full \
+    full full full \
+    full full full
+}
 
-# Markdown is docs, but not inside the targets of the app: the build
-# reads the resources there. A locale catalog is not docs.
-expect skip test macos "apps/macos/README.md"
-expect full build macos "apps/macos/Sources/VaporCore/Resources/NOTES.md"
-expect skip build linux "apps/macos/Sources/VaporCore/Resources/NOTES.md"
-expect full test macos "assets/locales/en.json"
-expect skip test linux "assets/locales/en.json"
+# One file of the core runs everything, whatever comes with it.
+expect_core_files() {
+  local core_file
+  for core_file in "$@"; do
+    expect_all "$core_file"$'\n'"$mac_only"$'\n'"$docs_only" \
+      full full full \
+      full full full \
+      full full full
+  done
+}
 
-# The two files of the app that a test of the Rust workspace reads on
-# every system. A change of the content stays with the macOS jobs. A
-# file that came or went, which is what another spelling of the name
-# or of a folder above it is, runs everything: macOS folds case, and
-# only Linux sees the old name gone.
-tab=$'\t'
-expect skip test linux "M${tab}apps/macos/Sources/VaporCore/AccessibilityID.swift"
-expect full test linux "D${tab}apps/macos/Sources/VaporCore/AccessibilityID.swift"$'\n'"A${tab}apps/macos/Sources/VaporCore/AccessibilityId.swift"
-expect full test windows "D${tab}assets/locales/en.json"$'\n'"A${tab}assets/Locales/en.json"
-expect skip test linux "A${tab}apps/macos/Sources/VaporCore/NewView.swift"
+case_core_files_of_the_runtime() {
+  expect_core_files \
+    core/daemon/src/executor.rs \
+    tools/e2e/src/scenarios/sync.rs \
+    tools/vm/src/runner.rs \
+    core/platform/src/fs_watch/windows.rs
+}
 
-# A test of the Rust workspace reads every file under `.github/`, so
-# Markdown there is code. The driver of Tier VM is a Swift package:
-# everything in it is of the Mac app.
-expect_all ".github/PULL_REQUEST_TEMPLATE.md" \
-  full full full \
-  full full full \
-  full full full
-expect_all "tools/vm/driver/README.md" \
-  full docs skip \
-  full skip skip \
-  full skip skip
+case_core_files_of_the_build() {
+  expect_core_files \
+    scripts/lint.sh \
+    .github/workflows/test.yml \
+    Cargo.lock \
+    VERSION
+}
 
-# No changed file is no knowledge: everything runs.
-expect full build windows ""
+case_core_files_at_the_root() {
+  expect_core_files \
+    .env.example \
+    .gitignore \
+    apps/README.txt \
+    a-new-file-at-the-root
+}
 
-# The runner labels of the matrix work as they are.
-expect docs lint ubuntu-latest "README.md"
-expect full build macos-latest "apps/macos/Package.swift"
-expect skip test windows-latest "README.md"
+case_single_files() {
+  # Markdown is docs, but not inside the targets of the app: the build
+  # reads the resources there. A locale catalog is not docs.
+  expect skip test macos "apps/macos/README.md"
+  expect full build macos "apps/macos/Sources/VaporCore/Resources/NOTES.md"
+  expect skip build linux "apps/macos/Sources/VaporCore/Resources/NOTES.md"
+  expect full test macos "assets/locales/en.json"
+  expect skip test linux "assets/locales/en.json"
 
-# Outside a pull request and a push to main, everything runs.
-got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME -u GITHUB_STEP_SUMMARY bash "$SCOPE" lint linux 2>/dev/null)"
-[[ "$got" == $'mode=full\nrecord=' ]] || fail "no event: want mode=full and no record, got $got"
-got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos 2>/dev/null)"
-[[ "$got" == $'mode=full\nrecord=' ]] || fail "a run by hand: want mode=full and no record, got $got"
+  # The two files of the app that a test of the Rust workspace reads on
+  # every system. A change of the content stays with the macOS jobs. A
+  # file that came or went, which is what another spelling of the name
+  # or of a folder above it is, runs everything: macOS folds case, and
+  # only Linux sees the old name gone.
+  local tab=$'\t'
+  expect skip test linux "M${tab}apps/macos/Sources/VaporCore/AccessibilityID.swift"
+  expect full test linux "D${tab}apps/macos/Sources/VaporCore/AccessibilityID.swift"$'\n'"A${tab}apps/macos/Sources/VaporCore/AccessibilityId.swift"
+  expect full test windows "D${tab}assets/locales/en.json"$'\n'"A${tab}assets/Locales/en.json"
+  expect skip test linux "A${tab}apps/macos/Sources/VaporCore/NewView.swift"
 
-if bash "$SCOPE" lint 2>/dev/null; then fail "one argument was accepted"; fi
-if bash "$SCOPE" deploy linux 2>/dev/null; then fail "an unknown workflow was accepted"; fi
-if bash "$SCOPE" lint solaris 2>/dev/null; then fail "an unknown system was accepted"; fi
+  # A test of the Rust workspace reads every file under `.github/`, so
+  # Markdown there is code. The driver of Tier VM is a Swift package:
+  # everything in it is of the Mac app.
+  expect_all ".github/PULL_REQUEST_TEMPLATE.md" \
+    full full full \
+    full full full \
+    full full full
+  expect_all "tools/vm/driver/README.md" \
+    full docs skip \
+    full skip skip \
+    full skip skip
+
+  # No changed file is no knowledge: everything runs.
+  expect full build windows ""
+
+  # The runner labels of the matrix work as they are.
+  expect docs lint ubuntu-latest "README.md"
+  expect full build macos-latest "apps/macos/Package.swift"
+  expect skip test windows-latest "README.md"
+}
+
+case_events_and_arguments() {
+  local got
+  # Outside a pull request and a push to main, everything runs.
+  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_EVENT_NAME -u GITHUB_STEP_SUMMARY bash "$SCOPE" lint linux 2>/dev/null)"
+  [[ "$got" == $'mode=full\nrecord=' ]] || fail "no event: want mode=full and no record, got $got"
+  got="$(env -u VAPOR_SCOPE_FILES -u GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME=workflow_dispatch bash "$SCOPE" test macos 2>/dev/null)"
+  [[ "$got" == $'mode=full\nrecord=' ]] || fail "a run by hand: want mode=full and no record, got $got"
+
+  if bash "$SCOPE" lint 2>/dev/null; then fail "one argument was accepted"; fi
+  if bash "$SCOPE" deploy linux 2>/dev/null; then fail "an unknown workflow was accepted"; fi
+  if bash "$SCOPE" lint solaris 2>/dev/null; then fail "an unknown system was accepted"; fi
+}
 
 # The changed files of a real checkout. The script reads the
 # repository that it is in, so each case gets its own.
@@ -190,7 +217,10 @@ git_in() {
     -c commit.gpgsign=false -c init.defaultBranch=main "$@"
 }
 
+# Bash turns off errexit in a command substitution, so a helper that
+# runs in one, and has more than one step, turns it on again.
 new_repo() {
+  set -e
   local repo="$fixture/$1"
   mkdir -p "$repo/scripts" "$repo/core" "$repo/docs"
   cp "$SCOPE" "$repo/scripts/scope.sh"
@@ -227,70 +257,88 @@ scope_in() {
 }
 
 # A pull request: the checkout is the merge of the head into the base.
-repo="$(new_repo pull-request-docs)"
-git_in "$repo" checkout --quiet -b change
-echo "More." >>"$repo/docs/guide.md"
-git_in "$repo" commit --quiet -am "docs change"
-git_in "$repo" checkout --quiet main
-echo "// base moved" >>"$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "base moves"
-git_in "$repo" merge --quiet --no-ff -m merge change
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
-[[ "$got" == "mode=skip" ]] ||
-  fail "a pull request that changes docs, on a base that moved in core: want mode=skip, got $got"
+case_pull_request_of_docs() {
+  local repo got
+  repo="$(new_repo pull-request-docs)"
+  git_in "$repo" checkout --quiet -b change
+  echo "More." >>"$repo/docs/guide.md"
+  git_in "$repo" commit --quiet -am "docs change"
+  git_in "$repo" checkout --quiet main
+  echo "// base moved" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "base moves"
+  git_in "$repo" merge --quiet --no-ff -m merge change
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$got" == "mode=skip" ]] ||
+    fail "a pull request that changes docs, on a base that moved in core: want mode=skip, got $got"
+}
 
-repo="$(new_repo pull-request-core)"
-git_in "$repo" checkout --quiet -b change
-echo "// change" >>"$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "core change"
-git_in "$repo" checkout --quiet main
-git_in "$repo" merge --quiet --no-ff -m merge change
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
-[[ "$got" == "mode=full" ]] || fail "a pull request that changes core: want mode=full, got $got"
+case_pull_request_of_core() {
+  local repo got
+  repo="$(new_repo pull-request-core)"
+  git_in "$repo" checkout --quiet -b change
+  echo "// change" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "core change"
+  git_in "$repo" checkout --quiet main
+  git_in "$repo" merge --quiet --no-ff -m merge change
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$got" == "mode=full" ]] || fail "a pull request that changes core: want mode=full, got $got"
+}
 
 # A file that moves from the core to the docs still counts for the core.
-repo="$(new_repo pull-request-move)"
-git_in "$repo" checkout --quiet -b change
-git_in "$repo" mv core/main.rs docs/main.md
-git_in "$repo" commit --quiet -m "move"
-git_in "$repo" checkout --quiet main
-git_in "$repo" merge --quiet --no-ff -m merge change
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
-[[ "$got" == "mode=full" ]] || fail "a file moved out of core: want mode=full, got $got"
+case_pull_request_that_moves_a_file() {
+  local repo got
+  repo="$(new_repo pull-request-move)"
+  git_in "$repo" checkout --quiet -b change
+  git_in "$repo" mv core/main.rs docs/main.md
+  git_in "$repo" commit --quiet -m "move"
+  git_in "$repo" checkout --quiet main
+  git_in "$repo" merge --quiet --no-ff -m merge change
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$got" == "mode=full" ]] || fail "a file moved out of core: want mode=full, got $got"
+}
 
 # A name with a letter outside ASCII keeps its class.
-repo="$(new_repo pull-request-accent)"
-git_in "$repo" checkout --quiet -b change
-# The name is written as bytes, so that it is the same on every system.
-accent_name="$(printf 'caf\303\251.md')"
-echo "Texto." >"$repo/docs/$accent_name"
-git_in "$repo" add -A
-git_in "$repo" commit --quiet -m "docs with an accent"
-git_in "$repo" checkout --quiet main
-git_in "$repo" merge --quiet --no-ff -m merge change
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
-[[ "$got" == "mode=skip" ]] || fail "a document with an accent in its name: want mode=skip, got $got"
+case_pull_request_with_an_accent() {
+  local repo got accent_name
+  repo="$(new_repo pull-request-accent)"
+  git_in "$repo" checkout --quiet -b change
+  # The name is written as bytes, so that it is the same on every system.
+  accent_name="$(printf 'caf\303\251.md')"
+  echo "Texto." >"$repo/docs/$accent_name"
+  git_in "$repo" add -A
+  git_in "$repo" commit --quiet -m "docs with an accent"
+  git_in "$repo" checkout --quiet main
+  git_in "$repo" merge --quiet --no-ff -m merge change
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$got" == "mode=skip" ]] || fail "a document with an accent in its name: want mode=skip, got $got"
+}
 
 # A checkout that is not a merge says nothing about the change.
-repo="$(new_repo pull-request-no-merge)"
-echo "More." >>"$repo/docs/guide.md"
-git_in "$repo" commit --quiet -am "docs change"
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
-[[ "$got" == "mode=full" ]] || fail "a checkout with one parent: want mode=full, got $got"
+case_pull_request_with_no_merge() {
+  local repo got
+  repo="$(new_repo pull-request-no-merge)"
+  echo "More." >>"$repo/docs/guide.md"
+  git_in "$repo" commit --quiet -am "docs change"
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=pull_request)"
+  [[ "$got" == "mode=full" ]] || fail "a checkout with one parent: want mode=full, got $got"
+}
 
 # A push to main: the change is what came after the commit before it.
-repo="$(new_repo push-docs)"
-before="$(git_in "$repo" rev-parse HEAD)"
-echo "More." >>"$repo/docs/guide.md"
-git_in "$repo" commit --quiet -am "docs change"
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_SCOPE_BEFORE="$before")"
-[[ "$got" == "mode=skip" ]] || fail "a push of docs to main: want mode=skip, got $got"
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v1.0.0 VAPOR_SCOPE_BEFORE="$before")"
-[[ "$got" == "mode=full" ]] || fail "a tag: want mode=full, got $got"
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_SCOPE_BEFORE=0000000000000000000000000000000000000000)"
-[[ "$got" == "mode=full" ]] || fail "a push with no commit before it: want mode=full, got $got"
-got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)"
-[[ "$got" == "mode=full" ]] || fail "a push with nothing known before it: want mode=full, got $got"
+case_push_to_main() {
+  local repo got before
+  repo="$(new_repo push-docs)"
+  before="$(git_in "$repo" rev-parse HEAD)"
+  echo "More." >>"$repo/docs/guide.md"
+  git_in "$repo" commit --quiet -am "docs change"
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_SCOPE_BEFORE="$before")"
+  [[ "$got" == "mode=skip" ]] || fail "a push of docs to main: want mode=skip, got $got"
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v1.0.0 VAPOR_SCOPE_BEFORE="$before")"
+  [[ "$got" == "mode=full" ]] || fail "a tag: want mode=full, got $got"
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main VAPOR_SCOPE_BEFORE=0000000000000000000000000000000000000000)"
+  [[ "$got" == "mode=full" ]] || fail "a push with no commit before it: want mode=full, got $got"
+  got="$(scope_in "$repo" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)"
+  [[ "$got" == "mode=full" ]] || fail "a push with nothing known before it: want mode=full, got $got"
+}
 
 # The code of a pull request, and the record of a pass of it. Each
 # state below is a checkout of the merge of the branch `change` into a
@@ -309,118 +357,151 @@ merge_into() {
 # The record that `test` on linux (or the job given) names for the
 # checkout, with no pass known.
 record_in() {
+  set -e
   local repo="$1" workflow="${2:-test}" out
   out="$(run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request)"
   [[ "$(output_of mode "$out")" == full ]] || fail "no pass known: want mode=full, got $out"
   output_of record "$out"
 }
 
-repo="$(new_repo code)"
-mkdir -p "$repo/.github/workflows"
-printf 'one\ntwo\nthree\nfour\nfive\n' >"$repo/core/main.rs"
-echo "fn lib() {}" >"$repo/core/lib.rs"
-echo "# Changelog" >"$repo/CHANGELOG.md"
-echo "name: test" >"$repo/.github/workflows/test.yml"
-echo "name: build" >"$repo/.github/workflows/build.yml"
-git_in "$repo" add -A
-git_in "$repo" commit --quiet -m "the files of the code case"
-git_in "$repo" checkout --quiet -b change
-sed 's/^five$/five, changed/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
-mv "$repo/core/main.rs.new" "$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "code change"
-base_one="$(git_in "$repo" rev-parse main)"
+# The start of each code case, in a repository of its own: `change`
+# changes a file of the code of `main` at `base_one`, and `first` is the
+# record of its merge into `base_one`. Then a document changes on
+# `change`, and `main` moves in other files, the changelog among them,
+# to `base_two`. A case that checks those two steps passes "check".
+code_repo() {
+  local check="${2:-}"
+  repo="$(new_repo "$1")"
+  mkdir -p "$repo/.github/workflows"
+  printf 'one\ntwo\nthree\nfour\nfive\n' >"$repo/core/main.rs"
+  echo "fn lib() {}" >"$repo/core/lib.rs"
+  echo "# Changelog" >"$repo/CHANGELOG.md"
+  echo "name: test" >"$repo/.github/workflows/test.yml"
+  echo "name: build" >"$repo/.github/workflows/build.yml"
+  git_in "$repo" add -A
+  git_in "$repo" commit --quiet -m "the files of the code case"
+  git_in "$repo" checkout --quiet -b change
+  sed 's/^five$/five, changed/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+  mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "code change"
+  base_one="$(git_in "$repo" rev-parse main)"
 
-merge_into "$repo" "$base_one"
-first="$(record_in "$repo")"
-[[ "$first" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "a pull request with code: want a record, got [$first]"
-[[ "$(record_in "$repo" build)" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
-[[ "$(record_in "$repo" build)" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
-out="$(run_in "$repo" lint linux GITHUB_EVENT_NAME=pull_request)"
-[[ -z "$(output_of record "$out")" ]] || fail "lint names a record: $out"
+  merge_into "$repo" "$base_one"
+  first="$(record_in "$repo")"
+  if [[ "$check" == check ]]; then
+    local out
+    [[ "$first" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "a pull request with code: want a record, got [$first]"
+    [[ "$(record_in "$repo" build)" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
+    [[ "$(record_in "$repo" build)" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
+    out="$(run_in "$repo" lint linux GITHUB_EVENT_NAME=pull_request)"
+    [[ -z "$(output_of record "$out")" ]] || fail "lint names a record: $out"
+  fi
 
-# A document changes on the branch: the same code.
-git_in "$repo" checkout --quiet change
-echo "More." >>"$repo/docs/guide.md"
-git_in "$repo" commit --quiet -am "docs change"
-merge_into "$repo" "$base_one"
-[[ "$(record_in "$repo")" == "$first" ]] || fail "a push of a document changed the code"
+  # A document changes on the branch: the same code.
+  git_in "$repo" checkout --quiet change
+  echo "More." >>"$repo/docs/guide.md"
+  git_in "$repo" commit --quiet -am "docs change"
+  if [[ "$check" == check ]]; then
+    merge_into "$repo" "$base_one"
+    [[ "$(record_in "$repo")" == "$first" ]] || fail "a push of a document changed the code"
+  fi
 
-# `main` moves in other files, the changelog among them: the same code.
-git_in "$repo" checkout --quiet main
-echo "fn lib() { /* moved */ }" >"$repo/core/lib.rs"
-echo "- A line of another pull request." >>"$repo/CHANGELOG.md"
-git_in "$repo" commit --quiet -am "main moves in other files"
-base_two="$(git_in "$repo" rev-parse main)"
-merge_into "$repo" "$base_two"
-[[ "$(record_in "$repo")" == "$first" ]] || fail "a main that moved in other files changed the code"
+  # `main` moves in other files, the changelog among them: the same code.
+  git_in "$repo" checkout --quiet main
+  echo "fn lib() { /* moved */ }" >"$repo/core/lib.rs"
+  echo "- A line of another pull request." >>"$repo/CHANGELOG.md"
+  git_in "$repo" commit --quiet -am "main moves in other files"
+  base_two="$(git_in "$repo" rev-parse main)"
+  if [[ "$check" == check ]]; then
+    merge_into "$repo" "$base_two"
+    [[ "$(record_in "$repo")" == "$first" ]] || fail "a main that moved in other files changed the code"
+  fi
+}
+
+case_code_that_stays_the_same() {
+  code_repo code-same check
+}
 
 # `main` changes a file of the code: another code, though the change of
 # the branch merges cleanly.
-git_in "$repo" checkout --quiet main
-sed 's/^one$/one, on main/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
-mv "$repo/core/main.rs.new" "$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "main changes a file of the code"
-merge_into "$repo" "$(git_in "$repo" rev-parse main)"
-[[ "$(record_in "$repo")" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
+case_code_that_main_changes() {
+  code_repo code-main
+  git_in "$repo" checkout --quiet main
+  sed 's/^one$/one, on main/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+  mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "main changes a file of the code"
+  merge_into "$repo" "$(git_in "$repo" rev-parse main)"
+  [[ "$(record_in "$repo")" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
+}
 
 # The workflow file of a job changes on `main`: the code of that job
 # changes, and the code of the other one does not.
-merge_into "$repo" "$base_two"
-build_before="$(record_in "$repo" build)"
-git_in "$repo" checkout --quiet "$base_two"
-git_in "$repo" checkout --quiet -b main-with-new-test-job
-echo "  # one more step" >>"$repo/.github/workflows/test.yml"
-git_in "$repo" commit --quiet -am "main changes the test job"
-merge_into "$repo" "$(git_in "$repo" rev-parse main-with-new-test-job)"
-[[ "$(record_in "$repo")" != "$first" ]] || fail "a new test job on main kept the code of test"
-[[ "$(record_in "$repo" build)" == "$build_before" ]] || fail "a new test job on main changed the code of build"
+case_code_of_a_workflow_file() {
+  local build_before
+  code_repo code-workflow
+  merge_into "$repo" "$base_two"
+  build_before="$(record_in "$repo" build)"
+  git_in "$repo" checkout --quiet "$base_two"
+  git_in "$repo" checkout --quiet -b main-with-new-test-job
+  echo "  # one more step" >>"$repo/.github/workflows/test.yml"
+  git_in "$repo" commit --quiet -am "main changes the test job"
+  merge_into "$repo" "$(git_in "$repo" rev-parse main-with-new-test-job)"
+  [[ "$(record_in "$repo")" != "$first" ]] || fail "a new test job on main kept the code of test"
+  [[ "$(record_in "$repo" build)" == "$build_before" ]] || fail "a new test job on main changed the code of build"
+}
 
 # One more line of code on the branch, or one more space: another code.
-git_in "$repo" checkout --quiet change
-echo "six" >>"$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "one more line"
-merge_into "$repo" "$base_two"
-[[ "$(record_in "$repo")" != "$first" ]] || fail "one more line of code kept the code"
-git_in "$repo" checkout --quiet change
-git_in "$repo" reset --quiet --hard HEAD~1
-sed 's/^two$/two /' "$repo/core/main.rs" >"$repo/core/main.rs.new"
-mv "$repo/core/main.rs.new" "$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "one more space"
-merge_into "$repo" "$base_two"
-[[ "$(record_in "$repo")" != "$first" ]] || fail "one more space kept the code"
+case_code_with_one_more_line_or_space() {
+  code_repo code-line
+  git_in "$repo" checkout --quiet change
+  echo "six" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "one more line"
+  merge_into "$repo" "$base_two"
+  [[ "$(record_in "$repo")" != "$first" ]] || fail "one more line of code kept the code"
+  git_in "$repo" checkout --quiet change
+  git_in "$repo" reset --quiet --hard HEAD~1
+  sed 's/^two$/two /' "$repo/core/main.rs" >"$repo/core/main.rs.new"
+  mv "$repo/core/main.rs.new" "$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "one more space"
+  merge_into "$repo" "$base_two"
+  [[ "$(record_in "$repo")" != "$first" ]] || fail "one more space kept the code"
+}
 
 # A change of the mode of a file is a change of the code.
-git_in "$repo" checkout --quiet change
-git_in "$repo" reset --quiet --hard HEAD~1
-# The bit goes on the file and in the index: a system with no file
-# modes (Windows) sees only the second.
-chmod +x "$repo/core/main.rs"
-git_in "$repo" update-index --chmod=+x core/main.rs
-git_in "$repo" commit --quiet -m "the file runs"
-merge_into "$repo" "$base_two"
-[[ "$(record_in "$repo")" != "$first" ]] || fail "a new mode kept the code"
+case_code_with_another_mode() {
+  code_repo code-mode
+  git_in "$repo" checkout --quiet change
+  # The bit goes on the file and in the index: a system with no file
+  # modes (Windows) sees only the second.
+  chmod +x "$repo/core/main.rs"
+  git_in "$repo" update-index --chmod=+x core/main.rs
+  git_in "$repo" commit --quiet -m "the file runs"
+  merge_into "$repo" "$base_two"
+  [[ "$(record_in "$repo")" != "$first" ]] || fail "a new mode kept the code"
+}
 
-# A file that goes, a file that moves, and a link that points
-# elsewhere: another code each. The base is the one before `main`
-# changed `core/lib.rs`.
-git_in "$repo" checkout --quiet change
-git_in "$repo" reset --quiet --hard HEAD~1
-git_in "$repo" rm --quiet core/lib.rs
-git_in "$repo" commit --quiet -m "a file goes"
-merge_into "$repo" "$base_one"
-deleted="$(record_in "$repo")"
-[[ "$deleted" != "$first" ]] || fail "a deleted file kept the code"
-git_in "$repo" checkout --quiet change
-git_in "$repo" reset --quiet --hard HEAD~1
-git_in "$repo" mv core/lib.rs core/library.rs
-git_in "$repo" commit --quiet -m "a file moves"
-merge_into "$repo" "$base_one"
-moved="$(record_in "$repo")"
-[[ "$moved" != "$first" && "$moved" != "$deleted" ]] || fail "a moved file kept the code"
+# A file that goes and a file that moves: another code each. The base
+# is the one before `main` changed `core/lib.rs`.
+case_code_with_a_file_that_goes_or_moves() {
+  local deleted moved
+  code_repo code-file
+  git_in "$repo" checkout --quiet change
+  git_in "$repo" rm --quiet core/lib.rs
+  git_in "$repo" commit --quiet -m "a file goes"
+  merge_into "$repo" "$base_one"
+  deleted="$(record_in "$repo")"
+  [[ "$deleted" != "$first" ]] || fail "a deleted file kept the code"
+  git_in "$repo" checkout --quiet change
+  git_in "$repo" reset --quiet --hard HEAD~1
+  git_in "$repo" mv core/lib.rs core/library.rs
+  git_in "$repo" commit --quiet -m "a file moves"
+  merge_into "$repo" "$base_one"
+  moved="$(record_in "$repo")"
+  [[ "$moved" != "$first" && "$moved" != "$deleted" ]] || fail "a moved file kept the code"
+}
+
 # The link is written to the index, so that a system with no links
 # (Windows) records it the same way.
-git_in "$repo" checkout --quiet change
-git_in "$repo" reset --quiet --hard HEAD~1
 link_to() {
   local blob
   blob="$(printf '%s' "$1" | git_in "$repo" hash-object -w --stdin)"
@@ -428,30 +509,46 @@ link_to() {
   git_in "$repo" commit --quiet -m "the link points to $1"
   git_in "$repo" checkout --quiet -- core/link
 }
-link_to main.rs
-merge_into "$repo" "$base_two"
-to_main="$(record_in "$repo")"
-git_in "$repo" checkout --quiet change
-link_to lib.rs
-merge_into "$repo" "$base_two"
-[[ "$(record_in "$repo")" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
+
+# A link that points elsewhere: another code.
+case_code_with_a_link_that_points_elsewhere() {
+  local to_main
+  code_repo code-link
+  git_in "$repo" checkout --quiet change
+  link_to main.rs
+  merge_into "$repo" "$base_two"
+  to_main="$(record_in "$repo")"
+  git_in "$repo" checkout --quiet change
+  link_to lib.rs
+  merge_into "$repo" "$base_two"
+  [[ "$(record_in "$repo")" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
+}
 
 # A pull request of documents only has no code, and no record.
-repo="$(new_repo code-docs-only)"
-git_in "$repo" checkout --quiet -b change
-echo "More." >>"$repo/docs/guide.md"
-git_in "$repo" commit --quiet -am "docs change"
-merge_into "$repo" main
-out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
-[[ "$out" == $'mode=skip\nrecord=' ]] || fail "a pull request of documents: want mode=skip and no record, got $out"
+case_code_of_docs_only() {
+  local repo out
+  repo="$(new_repo code-docs-only)"
+  git_in "$repo" checkout --quiet -b change
+  echo "More." >>"$repo/docs/guide.md"
+  git_in "$repo" commit --quiet -am "docs change"
+  merge_into "$repo" main
+  out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
+  [[ "$out" == $'mode=skip\nrecord=' ]] || fail "a pull request of documents: want mode=skip and no record, got $out"
+}
 
-# The records of earlier runs come from a fake `gh`. It writes what it
-# was asked. For the list of records it answers with the lines that
-# `--jq` would print: expired, the run, its repository, the repository
-# of its head, its branch, its head, joined by `:`. For one run it
-# answers with its event and its workflow file.
-mkdir -p "$fixture/bin"
-cat >"$fixture/bin/gh" <<'EOF'
+# The start of each records case, in a directory of its own. The
+# records of earlier runs come from a fake `gh`. It writes what it was
+# asked. For the list of records it answers with the lines that `--jq`
+# would print: expired, the run, its repository, the repository of its
+# head, its branch, its head, joined by `:`. For one run it answers with
+# its event and its workflow file. The repository holds the merge of
+# `change`, a change of code, into `main`, and `pass` is a record of a
+# pass of it.
+records_repo() {
+  local name="$1"
+  fake_gh="$fixture/$name-bin/gh"
+  mkdir -p "$fixture/$name-bin"
+  cat >"$fake_gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_GH_LOG"
 case "$*" in
@@ -471,71 +568,77 @@ case "$*" in
     ;;
 esac
 EOF
-chmod +x "$fixture/bin/gh"
-export FAKE_GH_LOG="$fixture/gh.log"
+  chmod +x "$fake_gh"
+  export FAKE_GH_LOG="$fixture/$name-gh.log"
 
-repo="$(new_repo records)"
-mkdir -p "$repo/.github/workflows"
-echo "name: test" >"$repo/.github/workflows/test.yml"
-echo "name: build" >"$repo/.github/workflows/build.yml"
-git_in "$repo" add -A
-git_in "$repo" commit --quiet -m "the workflows"
-git_in "$repo" checkout --quiet -b change
-echo "// change" >>"$repo/core/main.rs"
-git_in "$repo" commit --quiet -am "code change"
-merge_into "$repo" main
-head_sha="0123456789abcdef0123456789abcdef01234567"
-pass="false:101:7:7:change:$head_sha"
+  repo="$(new_repo "$name")"
+  mkdir -p "$repo/.github/workflows"
+  echo "name: test" >"$repo/.github/workflows/test.yml"
+  echo "name: build" >"$repo/.github/workflows/build.yml"
+  git_in "$repo" add -A
+  git_in "$repo" commit --quiet -m "the workflows"
+  git_in "$repo" checkout --quiet -b change
+  echo "// change" >>"$repo/core/main.rs"
+  git_in "$repo" commit --quiet -am "code change"
+  merge_into "$repo" main
+  head_sha="0123456789abcdef0123456789abcdef01234567"
+  pass="false:101:7:7:change:$head_sha"
+}
 
 # The output of the script in the pull request of `change` of the
 # repository 7, with the fake `gh` and the records given. The run of a
 # record is a pull request run of the workflow of the job, unless the
 # case says otherwise.
 with_runs() {
+  set -e
   local workflow="$1" runs="$2"
   shift 2
   : >"$FAKE_GH_LOG"
   run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request GITHUB_REPOSITORY=example/vapor \
-    VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_GH="$fixture/bin/gh" FAKE_GH_RUNS="$runs" \
+    VAPOR_SCOPE_HEAD_REF=change VAPOR_SCOPE_GH="$fake_gh" FAKE_GH_RUNS="$runs" \
     FAKE_GH_RUN="pull_request:.github/workflows/$workflow.yml" "$@"
 }
 
-summary="$fixture/summary.md"
-out="$(with_runs test "$pass" GITHUB_STEP_SUMMARY="$summary")"
-record="$(output_of record "$out")"
-[[ "$(output_of mode "$out")" == passed && "$record" == vapor-test-passed-linux-* ]] ||
-  fail "a pass of this code by this pull request: want mode=passed and its record, got $out"
-grep -q -- "name=$record" "$FAKE_GH_LOG" || fail "gh was not asked for the record $record"
-grep -q -- "actions/runs/101" "$FAKE_GH_LOG" || fail "gh was not asked what run 101 is"
-if ! grep -q "https://github.com/example/vapor/actions/runs/101" "$summary" ||
-  ! grep -q "0123456789ab" "$summary"; then
-  fail "the summary of the job does not name the run and the head of the pass: $(cat "$summary")"
-fi
+case_records_of_a_pass() {
+  local summary out record names os
+  records_repo records-pass
+  summary="$fixture/records-pass-summary.md"
+  out="$(with_runs test "$pass" GITHUB_STEP_SUMMARY="$summary")"
+  record="$(output_of record "$out")"
+  [[ "$(output_of mode "$out")" == passed && "$record" == vapor-test-passed-linux-* ]] ||
+    fail "a pass of this code by this pull request: want mode=passed and its record, got $out"
+  grep -q -- "name=$record" "$FAKE_GH_LOG" || fail "gh was not asked for the record $record"
+  grep -q -- "actions/runs/101" "$FAKE_GH_LOG" || fail "gh was not asked what run 101 is"
+  if ! grep -q "https://github.com/example/vapor/actions/runs/101" "$summary" ||
+    ! grep -q "0123456789ab" "$summary"; then
+    fail "the summary of the job does not name the run and the head of the pass: $(cat "$summary")"
+  fi
 
-out="$(with_runs build "$pass")"
-[[ "$(output_of mode "$out")" == passed && "$(output_of record "$out")" == vapor-build-passed-linux-* ]] ||
-  fail "a pass of build: want mode=passed and its record, got $out"
+  out="$(with_runs build "$pass")"
+  [[ "$(output_of mode "$out")" == passed && "$(output_of record "$out")" == vapor-build-passed-linux-* ]] ||
+    fail "a pass of build: want mode=passed and its record, got $out"
 
-# The record of each system has its own name.
-names=""
-for os in macos linux windows; do
-  out="$(run_in "$repo" test "$os" GITHUB_EVENT_NAME=pull_request)"
-  [[ "$(output_of record "$out")" == "vapor-test-passed-$os-"* ]] || fail "test on $os: want a record of $os, got $out"
-  names+="$(output_of record "$out" | sed "s/-$os-/-/")"$'\n'
-done
-[[ "$(sort -u <<<"$names" | grep -c .)" == 1 ]] || fail "the systems hash the same code to different codes: $names"
+  # The record of each system has its own name.
+  names=""
+  for os in macos linux windows; do
+    out="$(run_in "$repo" test "$os" GITHUB_EVENT_NAME=pull_request)"
+    [[ "$(output_of record "$out")" == "vapor-test-passed-$os-"* ]] || fail "test on $os: want a record of $os, got $out"
+    names+="$(output_of record "$out" | sed "s/-$os-/-/")"$'\n'
+  done
+  [[ "$(sort -u <<<"$names" | grep -c .)" == 1 ]] || fail "the systems hash the same code to different codes: $names"
 
-# gh on Windows ends each line with a carriage return. Nothing of it
-# reaches the summary.
-: >"$summary"
-out="$(with_runs test "$pass"$'\r\n' FAKE_GH_RUN="pull_request:.github/workflows/test.yml"$'\r' \
-  GITHUB_STEP_SUMMARY="$summary")"
-[[ "$(output_of mode "$out")" == passed ]] || fail "lines that end in a carriage return: want mode=passed, got $out"
-if grep -q $'\r' "$summary"; then fail "a carriage return reached the summary"; fi
+  # gh on Windows ends each line with a carriage return. Nothing of it
+  # reaches the summary.
+  : >"$summary"
+  out="$(with_runs test "$pass"$'\r\n' FAKE_GH_RUN="pull_request:.github/workflows/test.yml"$'\r' \
+    GITHUB_STEP_SUMMARY="$summary")"
+  [[ "$(output_of mode "$out")" == passed ]] || fail "lines that end in a carriage return: want mode=passed, got $out"
+  if grep -q $'\r' "$summary"; then fail "a carriage return reached the summary"; fi
 
-# A record that does not count comes first; the next one does.
-out="$(with_runs test "false:100:7:9:change:fork"$'\n'"$pass")"
-[[ "$(output_of mode "$out")" == passed ]] || fail "a fork, then a pass of this pull request: want mode=passed, got $out"
+  # A record that does not count comes first; the next one does.
+  out="$(with_runs test "false:100:7:9:change:fork"$'\n'"$pass")"
+  [[ "$(output_of mode "$out")" == passed ]] || fail "a fork, then a pass of this pull request: want mode=passed, got $out"
+}
 
 # Each pass that is not known runs the job in full, and keeps the
 # record, so that a green run can write it.
@@ -544,59 +647,107 @@ expect_full_with_record() {
   [[ "$(output_of mode "$out")" == full && "$(output_of record "$out")" == vapor-test-passed-linux-* ]] ||
     fail "$what: want mode=full and a record, got $out"
 }
-expect_full_with_record "no record" "$(with_runs test "")"
-expect_full_with_record "an expired record" "$(with_runs test "true:101:7:7:change:$head_sha")"
-expect_full_with_record "a record from a fork" "$(with_runs test "false:101:7:9:change:$head_sha")"
-# A fork that was deleted has no head repository: its branch must not
-# take the place of the repository.
-expect_full_with_record "a record from a deleted fork" "$(with_runs test "false:101:7::7:$head_sha")"
-expect_full_with_record "a record with no repository" "$(with_runs test "false:101:::change:$head_sha")"
-expect_full_with_record "a record from another branch" "$(with_runs test "false:101:7:7:other:$head_sha")"
-expect_full_with_record "a record of another workflow" \
-  "$(with_runs test "$pass" FAKE_GH_RUN="pull_request:.github/workflows/lint.yml")"
-expect_full_with_record "a record of a run that is no pull request" \
-  "$(with_runs test "$pass" FAKE_GH_RUN="workflow_dispatch:.github/workflows/test.yml")"
-expect_full_with_record "a run that the API does not describe" "$(with_runs test "$pass" FAKE_GH_RUN_FAIL=1)"
-expect_full_with_record "an API that does not answer" "$(with_runs test "$pass" FAKE_GH_FAIL=1)"
-expect_full_with_record "no gh" "$(with_runs test "$pass" VAPOR_SCOPE_GH="$fixture/no-gh")"
-expect_full_with_record "no repository" "$(with_runs test "$pass" GITHUB_REPOSITORY=)"
-expect_full_with_record "no head branch" "$(with_runs test "$pass" VAPOR_SCOPE_HEAD_REF=)"
-# A run again by hand is how a person asks for the tests.
-out="$(with_runs test "$pass" GITHUB_RUN_ATTEMPT=2)"
-expect_full_with_record "a run again" "$out"
-[[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for a record"
 
-# Lint never takes a pass: its clippy compiles the tree that a rebase
-# made. It does not ask for a record.
-out="$(with_runs lint "$pass")"
-[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "lint took a pass: $out"
+case_records_that_do_not_count() {
+  records_repo records-not-counted
+  expect_full_with_record "no record" "$(with_runs test "")"
+  expect_full_with_record "an expired record" "$(with_runs test "true:101:7:7:change:$head_sha")"
+  expect_full_with_record "a record from a fork" "$(with_runs test "false:101:7:9:change:$head_sha")"
+  # A fork that was deleted has no head repository: its branch must not
+  # take the place of the repository.
+  expect_full_with_record "a record from a deleted fork" "$(with_runs test "false:101:7::7:$head_sha")"
+  expect_full_with_record "a record with no repository" "$(with_runs test "false:101:::change:$head_sha")"
+  expect_full_with_record "a record from another branch" "$(with_runs test "false:101:7:7:other:$head_sha")"
+  expect_full_with_record "a record of another workflow" \
+    "$(with_runs test "$pass" FAKE_GH_RUN="pull_request:.github/workflows/lint.yml")"
+  expect_full_with_record "a record of a run that is no pull request" \
+    "$(with_runs test "$pass" FAKE_GH_RUN="workflow_dispatch:.github/workflows/test.yml")"
+}
 
-# With no pull request, a pass is never asked for: a push to main and
-# a tag run in full.
-before="$(git_in "$repo" rev-parse HEAD^1)"
-for ref in refs/heads/main refs/tags/v1.0.0; do
-  out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF="$ref" VAPOR_SCOPE_BEFORE="$before")"
-  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a push to $ref took a pass: $out"
-done
+case_records_that_cannot_be_read() {
+  local out
+  records_repo records-unread
+  expect_full_with_record "a run that the API does not describe" "$(with_runs test "$pass" FAKE_GH_RUN_FAIL=1)"
+  expect_full_with_record "an API that does not answer" "$(with_runs test "$pass" FAKE_GH_FAIL=1)"
+  expect_full_with_record "no gh" "$(with_runs test "$pass" VAPOR_SCOPE_GH="$fixture/no-gh")"
+  expect_full_with_record "no repository" "$(with_runs test "$pass" GITHUB_REPOSITORY=)"
+  expect_full_with_record "no head branch" "$(with_runs test "$pass" VAPOR_SCOPE_HEAD_REF=)"
+  # A run again by hand is how a person asks for the tests.
+  out="$(with_runs test "$pass" GITHUB_RUN_ATTEMPT=2)"
+  expect_full_with_record "a run again" "$out"
+  [[ ! -s "$FAKE_GH_LOG" ]] || fail "a run again asked for a record"
+}
 
-# A checkout that is no merge has no code, and asks for no record.
-git_in "$repo" checkout --quiet change
-out="$(with_runs test "$pass")"
-[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a checkout that is no merge took a pass: $out"
+case_records_of_lint_and_a_push() {
+  local out before ref
+  records_repo records-lint-push
+  # Lint never takes a pass: its clippy compiles the tree that a rebase
+  # made. It does not ask for a record.
+  out="$(with_runs lint "$pass")"
+  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "lint took a pass: $out"
 
-# A merge with no workflow file for the job has no code.
-git_in "$repo" checkout --quiet -b no-test-workflow main
-git_in "$repo" rm --quiet .github/workflows/test.yml
-git_in "$repo" commit --quiet -m "no test workflow"
-merge_into "$repo" no-test-workflow
-out="$(with_runs test "$pass")"
-[[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a merge with no test.yml took a pass: $out"
+  # With no pull request, a pass is never asked for: a push to main and
+  # a tag run in full.
+  before="$(git_in "$repo" rev-parse HEAD^1)"
+  for ref in refs/heads/main refs/tags/v1.0.0; do
+    out="$(with_runs test "$pass" GITHUB_EVENT_NAME=push GITHUB_REF="$ref" VAPOR_SCOPE_BEFORE="$before")"
+    [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a push to $ref took a pass: $out"
+  done
+}
 
-# A merge that changes nothing has no code: everything runs, and no
-# record is written.
-git_in "$repo" checkout --quiet --detach main
-git_in "$repo" merge --quiet --no-ff --no-edit -s ours change >/dev/null
-out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
-[[ "$out" == $'mode=full\nrecord=' ]] || fail "a merge that changes nothing: want mode=full and no record, got $out"
+case_records_of_a_checkout_with_no_code() {
+  local out
+  records_repo records-no-code
+  # A checkout that is no merge has no code, and asks for no record.
+  git_in "$repo" checkout --quiet change
+  out="$(with_runs test "$pass")"
+  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a checkout that is no merge took a pass: $out"
 
+  # A merge with no workflow file for the job has no code.
+  git_in "$repo" checkout --quiet -b no-test-workflow main
+  git_in "$repo" rm --quiet .github/workflows/test.yml
+  git_in "$repo" commit --quiet -m "no test workflow"
+  merge_into "$repo" no-test-workflow
+  out="$(with_runs test "$pass")"
+  [[ "$out" == $'mode=full\nrecord=' && ! -s "$FAKE_GH_LOG" ]] || fail "a merge with no test.yml took a pass: $out"
+
+  # A merge that changes nothing has no code: everything runs, and no
+  # record is written.
+  git_in "$repo" checkout --quiet --detach main
+  git_in "$repo" merge --quiet --no-ff --no-edit -s ours change >/dev/null
+  out="$(run_in "$repo" test linux GITHUB_EVENT_NAME=pull_request)"
+  [[ "$out" == $'mode=full\nrecord=' ]] || fail "a merge that changes nothing: want mode=full and no record, got $out"
+}
+
+# The longest cases go first, so that they start first.
+CASES=(
+  case_code_that_stays_the_same
+  case_code_of_a_workflow_file
+  case_code_with_a_file_that_goes_or_moves
+  case_code_with_one_more_line_or_space
+  case_code_with_a_link_that_points_elsewhere
+  case_code_that_main_changes
+  case_code_with_another_mode
+  case_records_of_a_pass
+  case_records_that_do_not_count
+  case_records_that_cannot_be_read
+  case_records_of_a_checkout_with_no_code
+  case_records_of_lint_and_a_push
+  case_core_files_of_the_runtime
+  case_core_files_of_the_build
+  case_core_files_at_the_root
+  case_docs_and_the_app_of_one_system
+  case_what_the_apps_share
+  case_single_files
+  case_events_and_arguments
+  case_pull_request_of_docs
+  case_pull_request_of_core
+  case_pull_request_that_moves_a_file
+  case_pull_request_with_an_accent
+  case_pull_request_with_no_merge
+  case_push_to_main
+  case_code_of_docs_only
+)
+
+run_cases scope-test "$fixture" "${CASES[@]}"
 echo "[scope-test] OK"
