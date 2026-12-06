@@ -199,6 +199,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: push_only_local_root_missing_waits,
         },
         Scenario {
+            id: "S159",
+            name: "missing-cloud-root-under-another-spelling-waits",
+            proves: "a missing cloud root that the user writes another way (through a link to the folder above it) is the adopted root: the profile waits behind a root-missing question and makes no folder, the device keeps every file, and the folder that is put back lifts the hold",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: missing_cloud_root_under_another_spelling_waits,
+        },
+        Scenario {
             id: "S131",
             name: "one-way-reattach-asks-again",
             proves: "in pull-only, reattach of an empty folder at the path of the cloud root holds the profile behind the one-way question, also after a restart, and removes nothing on this device; the mirror runs over the new folder only after the user confirms pull-only again",
@@ -1663,6 +1671,84 @@ fn pull_only_cloud_root_missing_waits(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
     Ok(())
+}
+
+#[cfg(unix)]
+fn missing_cloud_root_under_another_spelling_waits(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Longer than the first check of a profile that is composed again
+    // for the new path, and than one check of the root after it.
+    const NOTHING_IS_MADE: Duration =
+        Duration::from_secs(2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), "kept\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&home.cloud.join("kept.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder goes away (a disk that is not plugged in).
+    let parked = ctx.sandbox.root.join("parked-cloud");
+    fs::rename(&home.cloud, &parked)?;
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+
+    // The user writes the path of the root through a link to the
+    // folder above it: the same folder, under another spelling.
+    let parent = home
+        .cloud
+        .parent()
+        .ok_or_else(|| Failure::new("the cloud folder has no parent"))?;
+    let name = home
+        .cloud
+        .file_name()
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let alias = ctx.sandbox.root.join("cloud-alias");
+    std::os::unix::fs::symlink(parent, &alias)?;
+    cli.config_set("cloudRoot", &alias.join(name).to_string_lossy())?;
+    wait::hold_for(
+        NOTHING_IS_MADE,
+        "no folder is made where the adopted cloud root was",
+        || !home.cloud.exists(),
+    )?;
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+    cli.wait_run_state(constants::run_state::ERROR, Duration::from_secs(30))?;
+    ensure!(
+        home.local.join("kept.txt").is_file(),
+        "a file left this device while the cloud root was missing"
+    );
+
+    // The folder is put back: the profile goes on, and the question goes.
+    fs::rename(&parked, &home.cloud)?;
+    cli.wait_run_state(constants::run_state::RUNNING, Duration::from_secs(60))?;
+    let open = crate::scenarios::modes::open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "the question stays once the folder is back: {open:?}"
+    );
+    ensure!(
+        home.cloud.join("kept.txt").is_file(),
+        "the cloud root came back without its file"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn missing_cloud_root_under_another_spelling_waits(_ctx: &mut Ctx) -> Result<(), Failure> {
+    Err(Failure::new("a link to a folder needs a Unix host"))
 }
 
 fn replaced_cloud_root_set_back(ctx: &mut Ctx) -> Result<(), Failure> {

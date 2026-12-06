@@ -1406,6 +1406,18 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   waits and asks, as for a root that is missing. In `push-only` the
   folder is made, and the confirmation of the mode asks again, because
   another pair of folders is another mirror.
+  A path that names the adopted folder another way is no other place.
+  Only the provider knows what a path means
+  (`Provider::same_cloud_place`), so the worker that checks the root
+  asks it whenever the path differs as text from the recorded one.
+  The filesystem provider resolves the deepest folder on the way that
+  exists, links included, and compares the names below it by the case
+  rule of its volume: `/Volumes/Disk/cloud` and `/volumes/disk/CLOUD`
+  on a volume that folds case, or a path through a link to the folder
+  above, are the adopted folder, also while it is missing. A missing
+  root under another spelling is waited for and asked about, and is
+  never made again. Google Drive gives every path a slash in front
+  before the comparison, so its paths have one spelling.
 - **Checks.** At every start and every 15 seconds afterwards
   (`ROOT_CHECK_INTERVAL_SECONDS`), each root through a worker: the
   tick thread reads no marker and makes no folder. A provider whose
@@ -1447,26 +1459,37 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   of the root at once and is never a transfer: a root that went away
   can be reported as made or changed.
 - **The provider takes the root it was checked to be.** A provider
-  works in the cloud folder that it took last
-  (`Provider::ensure_cloud_root`), and that call makes a folder that is
-  missing. So a check reads the identity at the path and calls nothing
+  works in the cloud folder that it took last. Two calls take a root:
+  `Provider::ensure_cloud_root` makes a folder that is missing, and is
+  for a first contact, a place that the user set, and the answer
+  `recreate`. `Provider::take_cloud_root` takes the folder that is
+  there and never makes one, and is for a root that the profile
+  adopted. A check reads the identity at the path and calls nothing
   else while the provider holds the adopted root. It has the provider
   take the root only when the provider does not hold it: at the start
   of a profile (a new provider), after a hold (a missing or replaced
   root, a refused sign-in, a transfer that found the root gone), and
   for each folder that it adopts. Then it reads the identity again
   after the take. A root that went away between the read and the take
-  was made again by the take, empty: its identity is another one, the
-  profile holds with a `root-replaced` question, and that folder never
-  counts as the root, not even until the next check. When the read
-  after the take finds the adopted identity, the provider takes the
-  root once more, so that it works in the folder that the read found
-  and not in one that the first take made next to it, and the identity
-  is read after that take too. A change of the cloud path composes the
-  profile again, with a new provider. On Google Drive a check of a
-  root that the provider holds costs one request for each folder of
-  the path, and the take costs four more walks of the path. A root adopted with no identity is known by its place alone,
-  and its take is not checked again.
+  is missing for the take too, and the profile holds with a
+  `root-missing` question; another folder that took its place in that
+  moment has another identity, and the profile asks `root-replaced`.
+  A change of the cloud path composes the profile again, with a new
+  provider. On Google Drive a check of a root that the provider holds
+  costs one request for each folder of the path, and the take costs
+  one more walk of the path. A root adopted with no identity is known
+  by its place alone, and its take is not checked again.
+- **A cloud root that gets another spelling.** The filesystem provider
+  holds the cloud root with its links resolved. When the folder gets
+  other capitals on a volume that folds case (`vapor` to `Vapor`), the
+  path that the provider holds still opens it, and every path under it
+  resolves to the new spelling. A call whose path resolves outside the
+  held root resolves the root again: when it is the same folder under
+  a new spelling, the provider holds the new spelling and the call
+  goes on. The watch of the changes feed then starts again on the new
+  spelling, because a watch reports nothing from a folder after its
+  name changed, and the next poll expires the cursor, so a scan finds
+  what changed in between.
 - **The check before destructive work.** Fifteen seconds is long
   enough for a swapped root to look like a tree of deletions. So the
   executor looks at the local marker again before it leases any

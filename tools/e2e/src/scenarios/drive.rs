@@ -180,6 +180,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(cloud_folder_moved_holds_the_profile(ctx)),
         },
+        Scenario {
+            id: "S163",
+            name: "drive-take-of-a-missing-root-makes-no-folder",
+            proves: "with Google Drive, a take of the path of a cloud folder that went away, as the daemon takes the root that it adopted, finds no folder and makes none; the profile waits behind a root-missing question with every file on the device, and the folder that is put back is taken again and lifts the hold",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(take_of_a_missing_root_makes_no_folder(ctx)),
+        },
     ]
 }
 
@@ -1335,6 +1343,80 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     wait_for_the_cloud(FROM_THE_CLOUD, "kept.txt in the new cloud folder", || {
         Ok(cloud.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
     })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn take_of_a_missing_root_makes_no_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+    use crate::scenarios::resilience::wait_open_decision;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), document("kept"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "kept.txt",
+        Some(&document("kept")),
+        "a new file",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let run_folder = drive.cloud_side(
+        &format!("/{}", drive.folder()),
+        &ctx.sandbox.root.join("run-folder-side"),
+    )?;
+    let cli = ctx.cli_for(&home);
+
+    // The folder goes away: the profile waits and asks.
+    let away = format!("{root}-away");
+    run_folder.rename(&root, &away)?;
+    let decision = wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+    ensure!(
+        home.local.join("kept.txt").is_file(),
+        "a file left this device while the cloud folder was away"
+    );
+
+    // A take of the path, as the daemon takes the root that it
+    // adopted, finds no folder and makes none.
+    ensure!(
+        !run_folder.takes_without_making(&cloud_root)?,
+        "a take found a folder at the path of the cloud folder that went away"
+    );
+    ensure!(
+        run_folder.entry(&root)?.is_none(),
+        "a take made a folder where the adopted cloud folder was"
+    );
+
+    // The folder is put back: the daemon takes it again, and the hold
+    // and the question go.
+    run_folder.rename(&away, &root)?;
+    cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+    let open = open_decisions(&cli)?;
+    ensure!(
+        open.is_empty(),
+        "the question stays once the folder is back: {open:?}"
+    );
+    ensure!(
+        run_folder.takes_without_making(&cloud_root)?,
+        "a take does not find the folder that is back"
+    );
     ctx.settle(TO_THE_CLOUD)?;
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");

@@ -9109,6 +9109,9 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
+        }
         fn enumerate(
             &self,
             directory: &RemotePath,
@@ -9638,6 +9641,9 @@ mod tests {
             vapor_providers::ProviderCapabilities::FILESYSTEM
         }
         fn ensure_cloud_root(&self, _dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            Ok(())
+        }
+        fn take_cloud_root(&self, _dir: &str) -> Result<(), vapor_providers::ProviderError> {
             Ok(())
         }
         fn enumerate(
@@ -11268,6 +11274,9 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
+        }
         fn enumerate(
             &self,
             directory: &RemotePath,
@@ -11825,6 +11834,9 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
         }
         fn enumerate(
             &self,
@@ -13150,6 +13162,9 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
         }
         fn enumerate(
             &self,
@@ -15834,6 +15849,9 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+            self.inner.take_cloud_root(dir)
+        }
         fn enumerate(
             &self,
             directory: &RemotePath,
@@ -17307,6 +17325,9 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+            self.inner.take_cloud_root(dir)
         }
         fn enumerate(
             &self,

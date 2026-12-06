@@ -294,6 +294,9 @@ impl Provider for IdProvider {
     fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
         self.inner.ensure_cloud_root(dir)
     }
+    fn take_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+        self.inner.take_cloud_root(dir)
+    }
     fn root_identity(&self, dir: &str) -> Result<Option<String>, ProviderError> {
         self.inner.root_identity(dir)
     }

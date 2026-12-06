@@ -1107,6 +1107,23 @@ impl ChangesFeed {
             .insert(remote_path.as_str().to_string());
     }
 
+    /// Ends the watch, so that the next poll starts one on the root
+    /// that the provider holds now, and expires the cursor: the watch
+    /// that ends saw nothing of that root.
+    pub(crate) fn watch_again(&self) {
+        let ended = self
+            .watcher
+            .lock()
+            .expect("changes feed watcher mutex poisoned")
+            .take();
+        // Stopped with no lock held: a watcher can wait for its thread.
+        drop(ended);
+        self.ring
+            .lock()
+            .expect("changes feed ring mutex poisoned")
+            .lost_events = true;
+    }
+
     pub(crate) fn ensure_native_watcher(&self, root: &Path) -> Result<(), ProviderError> {
         let mut watcher = self
             .watcher

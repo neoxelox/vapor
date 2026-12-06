@@ -3173,6 +3173,60 @@ impl GoogleDriveProvider {
         self.api_json("GET", url, None)
     }
 
+    /// Walks to the folder at `cloud_root` and has the provider work in
+    /// it. With `make`, a folder that is missing on the way is made;
+    /// without, the walk ends with `NotFound` there.
+    fn take_root(&self, cloud_root: &str, make: bool) -> Result<(), ProviderError> {
+        let walk = self.start_root_walk();
+        let segments = cloud_root_segments(cloud_root)?;
+        let mut parent_id = "root".to_string();
+        let mut chain = Vec::with_capacity(segments.len());
+        for segment in &segments {
+            let folder = match self.find_child(&parent_id, segment)? {
+                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
+                Some(_) => {
+                    return Err(ProviderError::permanent(format!(
+                        "cloudRoot component '{segment}' exists in Drive but is not a folder"
+                    )));
+                }
+                None if make => self.create_folder(&parent_id, segment)?,
+                None => {
+                    return Err(ProviderError::not_found(format!(
+                        "the cloud root {cloud_root} has no folder '{segment}' in Google Drive"
+                    )));
+                }
+            };
+            chain.push(RootFolder::found(&folder, segment, &parent_id));
+            parent_id = folder.id;
+        }
+        self.remember_root_chain(walk, chain);
+        let was = {
+            let mut root_id = self
+                .root_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The daemon checks its roots all day long. The line is
+            // for the first answer and for a root that is another
+            // folder now.
+            if root_id.as_deref() == Some(parent_id.as_str()) {
+                return Ok(());
+            }
+            logging::info(
+                "Google Drive sync root is ready",
+                &[("cloud_root", cloud_root.to_string())],
+            );
+            root_id.replace(parent_id)
+        };
+        if was.is_some() {
+            // Another folder is the cloud root now. Every path that
+            // this provider holds for an id is a path of the folder
+            // before it, and a feed entry for such an id is no change
+            // of this root.
+            self.forget_the_objects_it_knows();
+        }
+        Ok(())
+    }
+
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
         let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
         Ok(the_one_the_name_stands_for(list.files, name))
@@ -3959,49 +4013,11 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
-        let walk = self.start_root_walk();
-        let segments = cloud_root_segments(cloud_root)?;
-        let mut parent_id = "root".to_string();
-        let mut chain = Vec::with_capacity(segments.len());
-        for segment in &segments {
-            let folder = match self.find_child(&parent_id, segment)? {
-                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
-                Some(_) => {
-                    return Err(ProviderError::permanent(format!(
-                        "cloudRoot component '{segment}' exists in Drive but is not a folder"
-                    )));
-                }
-                None => self.create_folder(&parent_id, segment)?,
-            };
-            chain.push(RootFolder::found(&folder, segment, &parent_id));
-            parent_id = folder.id;
-        }
-        self.remember_root_chain(walk, chain);
-        let was = {
-            let mut root_id = self
-                .root_id
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // The daemon checks its roots all day long. The line is
-            // for the first answer and for a root that is another
-            // folder now.
-            if root_id.as_deref() == Some(parent_id.as_str()) {
-                return Ok(());
-            }
-            logging::info(
-                "Google Drive sync root is ready",
-                &[("cloud_root", cloud_root.to_string())],
-            );
-            root_id.replace(parent_id)
-        };
-        if was.is_some() {
-            // Another folder is the cloud root now. Every path that
-            // this provider holds for an id is a path of the folder
-            // before it, and a feed entry for such an id is no change
-            // of this root.
-            self.forget_the_objects_it_knows();
-        }
-        Ok(())
+        self.take_root(cloud_root, true)
+    }
+
+    fn take_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+        self.take_root(cloud_root, false)
     }
 
     fn move_object(

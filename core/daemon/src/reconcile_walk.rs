@@ -2984,6 +2984,9 @@ mod tests {
         fn ensure_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
             self.inner.ensure_cloud_root(root)
         }
+        fn take_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
+            self.inner.take_cloud_root(root)
+        }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             if let Some(error) = self.faults.lock().expect("faults").get(directory.as_str()) {
                 return Err(error.clone());
@@ -3574,6 +3577,9 @@ mod tests {
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
+        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
             Ok(if directory.is_root() {
                 self.entries.clone()
@@ -3635,6 +3641,9 @@ mod tests {
             vapor_providers::inert_stub_provider().capabilities()
         }
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -5005,6 +5014,9 @@ mod tests {
             vapor_providers::inert_stub_provider().capabilities()
         }
         fn ensure_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn take_cloud_root(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
         fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
