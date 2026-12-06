@@ -94,11 +94,9 @@ Status: open. The installed product was used hard in a Mac guest for
 one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
-- Speed: `core.md` E-31, P-9.
-  The perf gate measures E-31 since 2026-11-29, so a slower build
-  fails it. Its cases for Google Drive (P-9) join with the Drive leg,
-  `core.md` TR-8.
-- The rest: `core.md` E-44, P-14, P-15, P-16, CT-12,
+- Speed: `core.md` P-9, the cases of the perf gate for Google
+  Drive. They join with the Drive leg, `core.md` TR-8.
+- The rest: `core.md` P-14, P-15, P-16, CT-12,
   `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still

@@ -22,7 +22,20 @@ pub use vapor_shared::paths::StoredSpelling as LocalSpelling;
 
 /// How the local filesystem spells the entry that `path` resolves to.
 pub fn local_spelling(path: &Path) -> LocalSpelling {
+    #[cfg(test)]
+    SPELLING_READS.with(|reads| reads.set(reads.get() + 1));
     vapor_shared::paths::stored_spelling(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPELLING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many spellings this thread read so far.
+#[cfg(test)]
+pub(crate) fn spelling_reads_of_this_thread() -> usize {
+    SPELLING_READS.with(std::cell::Cell::get)
 }
 
 /// Whether `path` is on this device under exactly this spelling.

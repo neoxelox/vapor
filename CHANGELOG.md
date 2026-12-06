@@ -47,7 +47,8 @@ in its pull request and in the documents under `docs/`.
 - The CPU ceiling is a measured limit: while Vapor is above it, it gives up one worker each second.
 - One naming scheme: camelCase keys and kebab-case values in `vapor.json` and in every `--json` output, and single-word commands. `vapor reconcile` replaces `flush-now` and `sync-now`.
 - The device name in a conflict copy is the host name plus four random characters, so two devices with one host name write different copies.
-- Before GA the state database has no migrations. A database of another version is set aside, and Vapor rebuilds its index from the two folders.
+- Before GA the state database has no migrations. A database of another version is set aside. Vapor then rebuilds its index from the two folders, and a one-way profile asks for its confirmation again.
+- Small files reach a folder on this device faster, with no more CPU.
 - Each runtime directory has its own secrets, the daemon never opens a keychain dialog, and `vapor auth login` takes a token on stdin only (`--token -`).
 - `vapor trash empty` asks first, or takes `--yes`. `vapor service` no longer takes `--user` or `--system`.
 - A negation under an ignored folder follows git: it does not show the file again. A rule that ends in `/` matches folders only.

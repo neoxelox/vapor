@@ -16,6 +16,13 @@ pub enum WorkClass {
     SmallUpload,
     /// A small download in the lane of small transfers.
     SmallDownload,
+    /// A place to plan an intent in the lane of small work. A probe
+    /// that it sends reads no content: a look at one entry costs about
+    /// what a small transfer costs.
+    SmallProbe,
+    /// The hash of a small file in the lane of small work. It takes no
+    /// read token: a small file is one read.
+    SmallHash,
     Reconcile,
 }
 
@@ -65,8 +72,10 @@ pub struct WorkgateSnapshot {
     pub active_read_tokens: usize,
     pub active_small_uploads: usize,
     pub active_small_downloads: usize,
-    /// Small transfers that may run for each transfer slot, in each
-    /// direction; 0 with no lane.
+    pub active_small_probes: usize,
+    pub active_small_hashes: usize,
+    /// The places in the lane of small work of each stage for each
+    /// place of the stage; 0 with no lanes.
     pub small_transfers_per_slot: usize,
 }
 
@@ -100,6 +109,13 @@ impl WorkgateSnapshot {
             .read_tokens
             .saturating_sub(self.active_read_tokens)
     }
+
+    pub fn available_small_probes(&self) -> usize {
+        self.caps
+            .planner_workers
+            .saturating_mul(self.small_transfers_per_slot)
+            .saturating_sub(self.active_small_probes)
+    }
 }
 
 #[derive(Debug)]
@@ -114,6 +130,8 @@ pub struct ThrottleWorkgate {
     active_read_tokens: usize,
     active_small_uploads: usize,
     active_small_downloads: usize,
+    active_small_probes: usize,
+    active_small_hashes: usize,
     small_transfers_per_slot: usize,
     next_permit_id: u64,
     active_permits: BTreeMap<u64, ActivePermit>,
@@ -132,18 +150,22 @@ impl ThrottleWorkgate {
             active_read_tokens: 0,
             active_small_uploads: 0,
             active_small_downloads: 0,
+            active_small_probes: 0,
+            active_small_hashes: 0,
             small_transfers_per_slot: 0,
             next_permit_id: 1,
             active_permits: BTreeMap::new(),
         }
     }
 
-    /// Sets the width of the lane of small transfers: this many for
-    /// each transfer slot of the caps, in each direction. A small
+    /// Sets the width of the lanes of small work: this many for each
+    /// place of a stage in the caps, for the transfers in each
+    /// direction, the probes of the planner, and the hashes. A small
     /// transfer costs its commit and not its bytes, and the transfers
     /// of one moment share that commit, so the lane is wider than the
-    /// slots. 0 closes the lane; a small transfer then takes a slot
-    /// like any other.
+    /// slots; the probes and hashes that lead to such transfers cost as
+    /// little. 0 closes the lanes; small work then takes a place like
+    /// any other.
     pub fn set_small_transfers_per_slot(&mut self, per_slot: usize) {
         self.small_transfers_per_slot = per_slot;
     }
@@ -165,6 +187,8 @@ impl ThrottleWorkgate {
             active_read_tokens: self.active_read_tokens,
             active_small_uploads: self.active_small_uploads,
             active_small_downloads: self.active_small_downloads,
+            active_small_probes: self.active_small_probes,
+            active_small_hashes: self.active_small_hashes,
             small_transfers_per_slot: self.small_transfers_per_slot,
         }
     }
@@ -226,6 +250,33 @@ impl ThrottleWorkgate {
                     class,
                     self.active_small_downloads,
                     self.caps.download_concurrency,
+                )?;
+                ActivePermit {
+                    class,
+                    uses_planner_slot: false,
+                    uses_read_token: false,
+                }
+            }
+            WorkClass::SmallProbe => {
+                self.ensure_small_lane_capacity(
+                    class,
+                    self.active_small_probes,
+                    self.caps.planner_workers,
+                )?;
+                ActivePermit {
+                    class,
+                    uses_planner_slot: false,
+                    uses_read_token: false,
+                }
+            }
+            WorkClass::SmallHash => {
+                if !self.caps.allow_hashing {
+                    return Err(self.denied(class, WorkPermitDeniedReason::HashingDisabled));
+                }
+                self.ensure_small_lane_capacity(
+                    class,
+                    self.active_small_hashes,
+                    self.caps.hash_workers,
                 )?;
                 ActivePermit {
                     class,
@@ -392,6 +443,12 @@ impl ThrottleWorkgate {
             WorkClass::SmallDownload => {
                 self.active_small_downloads += 1;
             }
+            WorkClass::SmallProbe => {
+                self.active_small_probes += 1;
+            }
+            WorkClass::SmallHash => {
+                self.active_small_hashes += 1;
+            }
             WorkClass::Reconcile => {
                 self.active_reconciles += 1;
             }
@@ -424,6 +481,12 @@ impl ThrottleWorkgate {
             }
             WorkClass::SmallDownload => {
                 self.active_small_downloads = self.active_small_downloads.saturating_sub(1);
+            }
+            WorkClass::SmallProbe => {
+                self.active_small_probes = self.active_small_probes.saturating_sub(1);
+            }
+            WorkClass::SmallHash => {
+                self.active_small_hashes = self.active_small_hashes.saturating_sub(1);
             }
             WorkClass::Reconcile => {
                 self.active_reconciles = self.active_reconciles.saturating_sub(1);
@@ -728,6 +791,60 @@ mod tests {
                 .expect_err("suspended")
                 .reason,
             WorkPermitDeniedReason::DownloadsDisabled
+        );
+    }
+
+    #[test]
+    fn the_planner_and_the_hashes_have_a_lane_of_small_work_in_each_state() {
+        let controller = ThrottleController::default();
+        for state in [
+            ThrottleState::Idle,
+            ThrottleState::Light,
+            ThrottleState::Throttled,
+            ThrottleState::Suspended,
+        ] {
+            let caps = controller.caps_for(state);
+            let mut gate = ThrottleWorkgate::new(state, caps);
+            gate.set_small_transfers_per_slot(5);
+            for (class, width) in [
+                (WorkClass::SmallProbe, 5 * caps.planner_workers),
+                (WorkClass::SmallHash, 5 * caps.hash_workers),
+            ] {
+                let mut places = 0;
+                while gate.try_acquire(class).is_ok() {
+                    places += 1;
+                }
+                assert_eq!(places, width, "{state:?} {class:?}");
+            }
+            // The lanes take no planner place, no hash place, and no
+            // read token.
+            let snapshot = gate.snapshot();
+            assert_eq!(snapshot.active_planner_workers, 0);
+            assert_eq!(snapshot.active_hash_workers, 0);
+            assert_eq!(snapshot.active_read_tokens, 0);
+            assert_eq!(
+                gate.try_acquire(WorkClass::Planner).is_ok(),
+                state != ThrottleState::Suspended
+            );
+        }
+
+        // `Suspended` gives no place in either lane, and reads no file.
+        let mut gate = ThrottleWorkgate::new(
+            ThrottleState::Suspended,
+            controller.caps_for(ThrottleState::Suspended),
+        );
+        gate.set_small_transfers_per_slot(5);
+        assert_eq!(
+            gate.try_acquire(WorkClass::SmallProbe)
+                .expect_err("suspended")
+                .reason,
+            WorkPermitDeniedReason::SmallTransferLaneFull
+        );
+        assert_eq!(
+            gate.try_acquire(WorkClass::SmallHash)
+                .expect_err("suspended")
+                .reason,
+            WorkPermitDeniedReason::HashingDisabled
         );
     }
 

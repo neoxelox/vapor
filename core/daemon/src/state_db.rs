@@ -11,7 +11,7 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 
 /// Before GA there is no migration: a database of any other version is
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
-const CURRENT_SCHEMA_VERSION: i64 = 11;
+const CURRENT_SCHEMA_VERSION: i64 = 12;
 /// How long a database that was set aside (corrupt, or of another
 /// schema version) stays on disk for inspection.
 const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -198,14 +198,6 @@ pub struct ForgottenFolder {
 pub struct DurableStateDb {
     path: PathBuf,
     connection: Connection,
-    /// Folders that the index holds under one spelling only, as the
-    /// last look found them ([`Self::sync_index_row_spelled_otherwise`]).
-    /// The look for another spelling reads every index entry under a
-    /// folder when there is none, and the removal of a folder is
-    /// planned again each time it has to wait. Only a write that adds a
-    /// path to the index can add a spelling, so each such write empties
-    /// the set.
-    one_spelling: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
     /// A batch is open ([`Self::begin_batch`]): every write since then
     /// is part of one transaction, which [`Self::commit_batch`] ends.
     batch_open: bool,
@@ -258,8 +250,12 @@ impl std::ops::Deref for Atomic<'_> {
     }
 }
 
-/// The most folders [`DurableStateDb::one_spelling`] remembers.
-const ONE_SPELLING_MEMO_LIMIT: usize = 4_096;
+/// The prepared statements a connection keeps. Each statement that a
+/// tick runs for every file is prepared once and kept: to parse it at
+/// each call took a fifth of the tick thread in a burst of small
+/// files. The cache drops the statement used least recently, so it
+/// holds more than the statements that a tick runs.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 impl DurableStateDb {
     pub fn open_default() -> Result<Self, StateDbError> {
@@ -369,7 +365,6 @@ impl DurableStateDb {
         Ok(Self {
             path,
             connection,
-            one_spelling: Default::default(),
             batch_open: false,
             batch_guard,
             batch_poisoned: false,
@@ -386,7 +381,6 @@ impl DurableStateDb {
         Ok(Self {
             path: PathBuf::from(":memory:"),
             connection,
-            one_spelling: Default::default(),
             batch_open: false,
             batch_guard,
             batch_poisoned: false,
@@ -420,7 +414,6 @@ impl DurableStateDb {
             self.set_batch_open(false);
             if std::mem::take(&mut self.batch_poisoned) {
                 let _ = self.connection.execute_batch("ROLLBACK");
-                self.one_spelling.get_mut().clear();
                 return Err(StateDbError::InvalidStateValue(
                     "a part of the batch could not be taken back, so none of it was saved"
                         .to_string(),
@@ -430,8 +423,6 @@ impl DurableStateDb {
                 if !self.connection.is_autocommit() {
                     let _ = self.connection.execute_batch("ROLLBACK");
                 }
-                // The memo holds answers that the lost writes gave.
-                self.one_spelling.get_mut().clear();
                 return Err(error.into());
             }
         }
@@ -475,10 +466,6 @@ impl DurableStateDb {
             (false, false) => "ROLLBACK",
         };
         let ended = self.connection.execute_batch(end);
-        if !landed || ended.is_err() {
-            // The memo holds answers that the lost writes gave.
-            self.one_spelling.get_mut().clear();
-        }
         if ended.is_err() {
             if in_batch {
                 // The writes could not be taken back alone, so the
@@ -859,7 +846,7 @@ impl DurableStateDb {
         // update + per-row re-fetch: a single statement, a single
         // implicit transaction. RETURNING row order is unspecified, so
         // ready order is restored in memory below.
-        let mut statement = self.connection.prepare(&format!(
+        let mut statement = self.connection.prepare_cached(&format!(
             "UPDATE queue_intents
              SET state = ?, leased_at_ms = ?
              WHERE id IN (
@@ -886,10 +873,10 @@ impl DurableStateDb {
     }
 
     pub fn complete_leased(&mut self, id: i64) -> Result<bool, StateDbError> {
-        let changed = self.connection.execute(
-            "DELETE FROM queue_intents WHERE id = ? AND state = ?",
-            params![id, STATE_LEASED],
-        )?;
+        let changed = self
+            .connection
+            .prepare_cached("DELETE FROM queue_intents WHERE id = ? AND state = ?")?
+            .execute(params![id, STATE_LEASED])?;
         Ok(changed > 0)
     }
 
@@ -1407,12 +1394,13 @@ impl DurableStateDb {
         let updated_at_ms = system_time_to_millis(updated_at)?;
         validate_state_key(key)?;
         validate_state_value(value)?;
-        self.connection.execute(
-            "INSERT INTO state_entries (key, value, updated_at_ms)
-             VALUES (?, ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
-            params![key, value, updated_at_ms],
-        )?;
+        self.connection
+            .prepare_cached(
+                "INSERT INTO state_entries (key, value, updated_at_ms)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            )?
+            .execute(params![key, value, updated_at_ms])?;
         Ok(StateEntry {
             key: key.to_string(),
             value: value.to_string(),
@@ -1697,10 +1685,12 @@ impl DurableStateDb {
         for (path, kind, observed_at) in intents {
             let path_text = path_to_text(path)?;
             let existing_pending = transaction
-                .query_row(
+                .prepare_cached(
                     "SELECT id, priority_rank FROM queue_intents
                      WHERE path_text = ? AND kind = ? AND state = ?
                      LIMIT 1",
+                )?
+                .query_row(
                     params![path_text, intent_kind_label(*kind), STATE_PENDING],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
@@ -1895,21 +1885,25 @@ impl DurableStateDb {
         let local_modified_at_ms = local_modified_at.map(system_time_to_millis).transpose()?;
         let remote_modified_at_ms = remote_modified_at.map(system_time_to_millis).transpose()?;
         let path_text = path_to_text(path)?;
-        self.one_spelling.get_mut().clear();
-        self.connection.execute(
-            "INSERT INTO sync_index
-                 (path_text, fold_key, content_hash, size_bytes, local_modified_at_ms,
-                  remote_modified_at_ms, last_op_id, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(path_text) DO UPDATE SET
-                 content_hash = excluded.content_hash,
-                 size_bytes = excluded.size_bytes,
-                 local_modified_at_ms = excluded.local_modified_at_ms,
-                 remote_modified_at_ms = excluded.remote_modified_at_ms,
-                 last_op_id = excluded.last_op_id,
-                 updated_at_ms = excluded.updated_at_ms,
-                 hidden_since_ms = NULL",
-            params![
+        if let Some(folder) = path.parent() {
+            note_index_folder(&self.connection, folder)?;
+        }
+        self.connection
+            .prepare_cached(
+                "INSERT INTO sync_index
+                     (path_text, fold_key, content_hash, size_bytes, local_modified_at_ms,
+                      remote_modified_at_ms, last_op_id, updated_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(path_text) DO UPDATE SET
+                     content_hash = excluded.content_hash,
+                     size_bytes = excluded.size_bytes,
+                     local_modified_at_ms = excluded.local_modified_at_ms,
+                     remote_modified_at_ms = excluded.remote_modified_at_ms,
+                     last_op_id = excluded.last_op_id,
+                     updated_at_ms = excluded.updated_at_ms,
+                     hidden_since_ms = NULL",
+            )?
+            .execute(params![
                 path_text,
                 vapor_shared::paths::fold_name(&path_text),
                 content_hash,
@@ -1918,8 +1912,7 @@ impl DurableStateDb {
                 remote_modified_at_ms,
                 last_op_id,
                 system_time_to_millis(now)?
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 
@@ -1948,23 +1941,22 @@ impl DurableStateDb {
         let path_text = path_to_text(path)?;
         let row = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT content_hash, size_bytes, local_modified_at_ms, remote_modified_at_ms,
                         last_op_id, updated_at_ms, remote_id
                  FROM sync_index WHERE path_text = ?",
-                params![path_text],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(params![path_text], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
             .optional()?;
         row.map(
             |(
@@ -2003,7 +1995,7 @@ impl DurableStateDb {
         content_hash: &str,
         size_bytes: u64,
     ) -> Result<Vec<SyncIndexEntry>, StateDbError> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT path_text FROM sync_index WHERE content_hash = ? AND size_bytes = ? LIMIT 16",
         )?;
         let paths: Vec<String> = statement
@@ -2097,8 +2089,8 @@ impl DurableStateDb {
         if from == to {
             return Ok(());
         }
+        let folder = to.parent().map(Path::to_path_buf);
         let (from, to) = (path_to_text(from)?, path_to_text(to)?);
-        self.one_spelling.get_mut().clear();
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let moved = transaction
             .query_row(
@@ -2109,6 +2101,9 @@ impl DurableStateDb {
             .optional()?
             .is_some();
         if moved {
+            if let Some(folder) = &folder {
+                note_index_folder(&transaction, folder)?;
+            }
             transaction.execute("DELETE FROM sync_index WHERE path_text = ?", params![to])?;
             transaction.execute(
                 "UPDATE sync_index SET path_text = ?, fold_key = ? WHERE path_text = ?",
@@ -2139,7 +2134,7 @@ impl DurableStateDb {
             return Ok(());
         }
         let (lower, upper) = rows_under_bounds(from)?;
-        self.one_spelling.get_mut().clear();
+        let to_folder = to.to_path_buf();
         let to = format!("{}{}", path_to_text(to)?, std::path::MAIN_SEPARATOR);
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let target = |path: &str| format!("{to}{}", &path[lower.len()..]);
@@ -2188,6 +2183,23 @@ impl DurableStateDb {
         // The folder itself and the folders under it keep their ids.
         let from_text = &lower[..lower.len() - std::path::MAIN_SEPARATOR.len_utf8()];
         let to_text = &to[..to.len() - std::path::MAIN_SEPARATOR.len_utf8()];
+        // The folders of the rows follow them: those under the folder go
+        // under its new name, and the old name goes with them.
+        note_index_folder(&transaction, &to_folder)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO index_folders (path_text, fold_key)
+             SELECT ?1 || substr(path_text, ?2), ?5 || substr(fold_key, ?6) FROM index_folders
+             WHERE path_text >= ?3 AND path_text < ?4",
+            params![
+                to,
+                lower.chars().count() as i64 + 1,
+                lower,
+                upper,
+                folded_to,
+                folded_from_chars + 1
+            ],
+        )?;
+        forget_index_folder(&transaction, from_text)?;
         transaction.execute(
             "DELETE FROM sync_folders WHERE path_text = ?1 OR path_text IN (
                  SELECT ?2 || substr(path_text, ?3) FROM sync_folders
@@ -2227,34 +2239,33 @@ impl DurableStateDb {
         if let Some(twin) = twin {
             return Ok(Some(path_from_text(twin)));
         }
-        if self.one_spelling.borrow().contains(path) {
-            return Ok(None);
-        }
-        let (lower, upper) = rows_under_bounds(path)?;
-        let (folded_lower, folded_upper) = rows_under_bounds(Path::new(&folded))?;
-        // With no other spelling below, this reads every index entry
-        // under the folder: no index answers "in this range of folded
-        // keys and outside that range of paths" with a seek.
-        let below: Option<String> = self
+        // A row under another spelling of the folder is under a folder
+        // of the index with that spelling: one seek finds the folder,
+        // and one more the row. A folder whose rows all left since is
+        // forgotten here.
+        let others: Vec<String> = self
             .connection
             .prepare_cached(
-                "SELECT path_text FROM sync_index
-                 WHERE fold_key >= ?1 AND fold_key < ?2
-                   AND NOT (path_text >= ?3 AND path_text < ?4)
-                 LIMIT 1",
+                "SELECT path_text FROM index_folders WHERE fold_key = ?1 AND path_text <> ?2",
             )?
-            .query_row(params![folded_lower, folded_upper, lower, upper], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if below.is_none() {
-            let mut known = self.one_spelling.borrow_mut();
-            if known.len() >= ONE_SPELLING_MEMO_LIMIT {
-                known.clear();
+            .query_map(params![folded, path_text], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for other in others {
+            let (lower, upper) = rows_under_bounds(Path::new(&other))?;
+            let below: Option<String> = self
+                .connection
+                .prepare_cached(
+                    "SELECT path_text FROM sync_index
+                     WHERE path_text >= ?1 AND path_text < ?2 LIMIT 1",
+                )?
+                .query_row(params![lower, upper], |row| row.get(0))
+                .optional()?;
+            match below {
+                Some(row) => return Ok(Some(path_from_text(row))),
+                None => forget_index_folder(&self.connection, &other)?,
             }
-            known.insert(path.to_path_buf());
         }
-        Ok(below.map(path_from_text))
+        Ok(None)
     }
 
     /// Marks the row of `path`, and every row under it, as hidden by an
@@ -2363,11 +2374,10 @@ impl DurableStateDb {
         let (lower, upper) = rows_under_bounds(directory)?;
         Ok(self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM sync_index WHERE path_text >= ? AND path_text < ? LIMIT 1",
-                params![lower, upper],
-                |_| Ok(()),
-            )
+            )?
+            .query_row(params![lower, upper], |_| Ok(()))
             .optional()?
             .is_some())
     }
@@ -2764,9 +2774,9 @@ impl DurableStateDb {
     /// before names no object of the new one. With no row, nothing is
     /// deleted on either side. One write. Returns how many rows went.
     pub fn forget_the_sync_index(&mut self) -> Result<usize, StateDbError> {
-        self.one_spelling.get_mut().clear();
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         let rows = transaction.execute("DELETE FROM sync_index", [])?;
+        transaction.execute("DELETE FROM index_folders", [])?;
         transaction.execute("DELETE FROM sync_folders", [])?;
         transaction.execute("DELETE FROM name_carries", [])?;
         transaction.execute("DELETE FROM name_aliases", [])?;
@@ -3164,15 +3174,14 @@ fn wake_retries_of(
 ) -> Result<usize, StateDbError> {
     let now_ms = system_time_to_millis(observed_at)?;
     let grace_ms = i64::try_from(constants::state::RETRY_WAKE_GRACE_MILLIS).unwrap_or(i64::MAX);
-    Ok(connection.execute(
-        &format!(
+    Ok(connection
+        .prepare_cached(&format!(
             "UPDATE queue_intents SET available_at_ms = ?1
              WHERE path_text = ?2 AND {}
                AND last_attempt_at_ms IS NOT NULL AND last_attempt_at_ms <= ?3",
             waiting_retry_predicate()
-        ),
-        params![now_ms, path_text, now_ms.saturating_sub(grace_ms)],
-    )?)
+        ))?
+        .execute(params![now_ms, path_text, now_ms.saturating_sub(grace_ms)])?)
 }
 
 /// A new event for `path_text`, or a scan that asks for it: a transfer
@@ -3203,18 +3212,19 @@ fn wake_waits_with_prefix(
     observed_at: SystemTime,
     prefix: &str,
 ) -> Result<usize, StateDbError> {
-    Ok(connection.execute(
-        "UPDATE queue_intents SET available_at_ms = ?1
-         WHERE path_text = ?2 AND state = ?3 AND available_at_ms > ?1
-           AND substr(last_error, 1, ?4) = ?5",
-        params![
+    Ok(connection
+        .prepare_cached(
+            "UPDATE queue_intents SET available_at_ms = ?1
+             WHERE path_text = ?2 AND state = ?3 AND available_at_ms > ?1
+               AND substr(last_error, 1, ?4) = ?5",
+        )?
+        .execute(params![
             system_time_to_millis(observed_at)?,
             path_text,
             STATE_PENDING,
             prefix.len() as i64,
             prefix
-        ],
-    )?)
+        ])?)
 }
 
 fn insert_intent(
@@ -3228,27 +3238,28 @@ fn insert_intent(
     let enqueued_at_ms = system_time_to_millis(enqueued_at)?;
     let available_at_ms = system_time_to_millis(available_at)?;
     let priority_rank = crate::safeguards::durable_intent_priority_rank(path, kind, source);
-    connection.execute(
-        "INSERT INTO queue_intents (
-            path_text,
-            kind,
-            state,
-            priority_rank,
-            enqueued_at_ms,
-            available_at_ms,
-            leased_at_ms,
-            attempt_count,
-            last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL)",
-        params![
+    connection
+        .prepare_cached(
+            "INSERT INTO queue_intents (
+                path_text,
+                kind,
+                state,
+                priority_rank,
+                enqueued_at_ms,
+                available_at_ms,
+                leased_at_ms,
+                attempt_count,
+                last_error
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL)",
+        )?
+        .execute(params![
             path_to_text(path)?,
             intent_kind_label(kind),
             STATE_PENDING,
             i64::from(priority_rank),
             enqueued_at_ms,
             available_at_ms
-        ],
-    )?;
+        ])?;
     Ok(connection.last_insert_rowid())
 }
 
@@ -3752,11 +3763,12 @@ impl DurableStateDb {
     pub fn name_alias(&self, remote_path: &str) -> Result<Option<(PathBuf, String)>, StateDbError> {
         let row = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT local_path_text, remote_hash FROM name_aliases WHERE remote_path_text = ?",
-                params![remote_path],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
+            )?
+            .query_row(params![remote_path], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .optional()?;
         Ok(row.map(|(local, hash)| (path_from_text(local), hash)))
     }
@@ -3770,11 +3782,10 @@ impl DurableStateDb {
     ) -> Result<Option<String>, StateDbError> {
         let remote = self
             .connection
-            .query_row(
-                "SELECT remote_path_text FROM name_aliases WHERE local_path_text = ?",
-                params![path_to_text(local_path)?],
-                |row| row.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT remote_path_text FROM name_aliases WHERE local_path_text = ?")?
+            .query_row(params![path_to_text(local_path)?], |row| {
+                row.get::<_, String>(0)
+            })
             .optional()?;
         Ok(remote)
     }
@@ -3901,6 +3912,7 @@ fn guard_the_batch(
 
 fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError> {
     connection.busy_handler(Some(wait_for_the_lock))?;
+    connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     // Two connections that make a new file a WAL file at the same moment
     // (the daemon and a command at a first start) both read it first.
     // SQLite refuses the second one at once instead of waiting, since it
@@ -4089,6 +4101,16 @@ fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
          -- path has under another spelling of its name.
          CREATE INDEX IF NOT EXISTS idx_sync_index_fold
              ON sync_index(fold_key, path_text);
+         -- The folders that rows of the sync index are in, each in the
+         -- spelling of its rows, with every name folded: one seek finds
+         -- a folder that the index holds under another spelling. A
+         -- folder whose rows all left stays until a look finds it.
+         CREATE TABLE IF NOT EXISTS index_folders (
+             path_text TEXT PRIMARY KEY,
+             fold_key TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_index_folders_fold
+             ON index_folders(fold_key, path_text);
          CREATE INDEX IF NOT EXISTS idx_sync_index_remote_state
              ON sync_index(size_bytes, remote_modified_at_ms);
          -- Partial indexes holding only the rows whose name carries the
@@ -4335,6 +4357,38 @@ fn fetch_failed_intent(
 /// either separator (`docs/keep.txt` joined onto `C:\\watch`), and the
 /// same file must key the same row, so the text is rebuilt from the
 /// path's components, which spells every separator the OS way.
+/// Notes `folder` and the folders it is in as folders of the sync
+/// index, from `folder` up to the first one that is noted already: a
+/// noted folder has the folders it is in noted, so a new file in a
+/// known folder costs one look.
+fn note_index_folder(connection: &Connection, folder: &Path) -> Result<(), StateDbError> {
+    let mut note = connection.prepare_cached(
+        "INSERT OR IGNORE INTO index_folders (path_text, fold_key) VALUES (?1, ?2)",
+    )?;
+    for folder in folder.ancestors() {
+        let text = path_to_text(folder)?;
+        if text.is_empty()
+            || note.execute(params![text, vapor_shared::paths::fold_name(&text)])? == 0
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Forgets the folder `folder_text` of the sync index with the folders
+/// under it, so a noted folder keeps the folders it is in noted.
+fn forget_index_folder(connection: &Connection, folder_text: &str) -> Result<(), StateDbError> {
+    let (lower, upper) = rows_under_bounds(Path::new(folder_text))?;
+    connection
+        .prepare_cached(
+            "DELETE FROM index_folders
+             WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
+        )?
+        .execute(params![folder_text, lower, upper])?;
+    Ok(())
+}
+
 fn path_to_text(path: &Path) -> Result<String, StateDbError> {
     #[cfg(windows)]
     let normalized: PathBuf = path.components().collect();
@@ -4430,11 +4484,10 @@ fn upload_record_of(
 ) -> Result<Option<StoredUploadRecord>, StateDbError> {
     let key = constants::state::upload_record_key(path_text);
     let entry = connection
-        .query_row(
-            "SELECT value, updated_at_ms FROM state_entries WHERE key = ?",
-            params![key],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
+        .prepare_cached("SELECT value, updated_at_ms FROM state_entries WHERE key = ?")?
+        .query_row(params![key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
         .optional()?;
     Ok(entry.and_then(|(value, updated_at_ms)| {
         let path = constants::state::parse_upload_record(&value)?.0.to_string();
@@ -6275,7 +6328,9 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_found_under_one_spelling_is_looked_at_again_only_after_an_index_write() {
+    fn the_look_for_another_spelling_of_a_folder_reads_none_of_the_rows_under_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut database = DurableStateDb::open_in_memory().expect("open");
         let root = PathBuf::from("/tmp/vapor-root");
         let seed = |database: &mut DurableStateDb, path: &Path| {
@@ -6284,47 +6339,80 @@ mod tests {
                 .expect("seed");
         };
         let photos = root.join("Photos");
-        seed(&mut database, &photos.join("a.jpg"));
-        seed(&mut database, &photos.join("2024/b.jpg"));
-        let look = |database: &DurableStateDb| {
+        database.begin_batch().expect("batch");
+        for year in 0..20 {
+            for file in 0..100 {
+                seed(&mut database, &photos.join(format!("{year}/{file}.jpg")));
+            }
+        }
+        database.commit_batch().expect("commit");
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&steps);
+        database
+            .connection
+            .progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .expect("count the steps");
+        let look = |database: &DurableStateDb, path: &Path| {
             database
-                .sync_index_row_spelled_otherwise(&photos)
+                .sync_index_row_spelled_otherwise(path)
                 .expect("look")
         };
-        let remembered =
-            |database: &DurableStateDb| database.one_spelling.borrow().contains(&photos);
+        assert_eq!(look(&database, &photos), None);
+        let taken = steps.load(Ordering::Relaxed);
+        // A read of the 2 000 rows under the folder takes some ten
+        // thousand steps of the database engine.
+        assert!(taken < 500, "the look took {taken} steps");
 
-        assert_eq!(look(&database), None);
-        assert!(remembered(&database), "the answer needs no second scan");
-        assert_eq!(look(&database), None);
-
-        // A row that leaves cannot add a spelling: the answer holds.
-        database
-            .remove_sync_index(&photos.join("a.jpg"))
-            .expect("remove");
-        assert!(remembered(&database));
-
-        // A row under another spelling of the folder: the next look
-        // finds it.
-        seed(&mut database, &root.join("photos/c.jpg"));
-        assert!(!remembered(&database));
-        assert_eq!(look(&database), Some(root.join("photos/c.jpg")));
-        assert!(
-            !remembered(&database),
-            "a folder with two spellings is never remembered as having one"
+        let folder_noted = |database: &DurableStateDb, folder: &Path| -> bool {
+            database
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM index_folders WHERE path_text = ?",
+                    params![path_to_text(folder).expect("text")],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("count")
+                > 0
+        };
+        // A row deep under another spelling of the folder is found,
+        // from either spelling.
+        seed(&mut database, &root.join("photos/2024/c.jpg"));
+        assert_eq!(
+            look(&database, &photos),
+            Some(root.join("photos/2024/c.jpg"))
         );
+        assert!(look(&database, &root.join("photos")).is_some());
 
-        // The rows follow the folder to one spelling, and the look that
-        // comes after reads the index again.
+        // The rows and their folders follow the folder to one spelling.
         database
             .rekey_sync_index_under(&root.join("photos"), &photos)
             .expect("rekey");
-        assert_eq!(look(&database), None);
-        assert!(remembered(&database));
+        assert_eq!(look(&database, &photos), None);
+        assert!(!folder_noted(&database, &root.join("photos")));
+        assert!(!folder_noted(&database, &root.join("photos/2024")));
+        assert!(folder_noted(&database, &photos.join("2024")));
         database
-            .rekey_sync_index(&photos.join("c.jpg"), &photos.join("C.jpg"))
+            .rekey_sync_index(&photos.join("2024/c.jpg"), &root.join("Albums/c.jpg"))
             .expect("rekey");
-        assert!(!remembered(&database));
+        assert!(folder_noted(&database, &root.join("Albums")));
+
+        // A folder whose rows all left is forgotten at the next look.
+        seed(&mut database, &root.join("PHOTOS/d.jpg"));
+        database
+            .remove_sync_index(&root.join("PHOTOS/d.jpg"))
+            .expect("remove");
+        assert!(folder_noted(&database, &root.join("PHOTOS")));
+        assert_eq!(look(&database, &photos), None);
+        assert!(!folder_noted(&database, &root.join("PHOTOS")));
+
+        database.forget_the_sync_index().expect("forget");
+        assert!(!folder_noted(&database, &photos));
     }
 
     #[test]

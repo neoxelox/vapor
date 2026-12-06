@@ -624,18 +624,31 @@ impl FilesystemProvider {
     /// the host that is `max_age` old at most. A list that cannot be
     /// read names no mount: the device of each path is still checked
     /// by every call that touches the cloud folder.
+    ///
+    /// The list is read with no lock held. Each worker reads it for
+    /// each call that touches the cloud folder, and the tick thread
+    /// asks for each intent, so a lock held over the read kept the tick
+    /// thread waiting behind the workers. A caller then gets the kept
+    /// reading while a newer one is read, never a part of one: its age
+    /// is the start of its read, and a reading replaces the kept one
+    /// only when it started later. So a stale answer costs what it
+    /// cost before: a "no disk" at most `max_age` old, and a disk that
+    /// came since is found by the device check of the call that would
+    /// touch the path.
     fn mounts_inside(&self, root: &Path, max_age: Duration) -> MountsSeen {
-        let mut seen = self
-            .mounts_seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(last) = seen.as_ref()
-            && last.root == root
-            && last.read_at.elapsed() <= max_age
-            && !max_age.is_zero()
-        {
-            return last.clone();
+        if !max_age.is_zero() {
+            let seen = self
+                .mounts_seen
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(last) = seen.as_ref()
+                && last.root == root
+                && last.read_at.elapsed() <= max_age
+            {
+                return last.clone();
+            }
         }
+        let read_at = Instant::now();
         let names = *self
             .root_names
             .lock()
@@ -651,13 +664,22 @@ impl FilesystemProvider {
             }
         };
         let reading = MountsSeen {
-            read_at: Instant::now(),
+            read_at,
             root: root.to_path_buf(),
             names,
             inside: inside.into(),
             read,
         };
-        *seen = Some(reading.clone());
+        let mut seen = self
+            .mounts_seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seen
+            .as_ref()
+            .is_none_or(|last| last.root != root || last.read_at <= read_at)
+        {
+            *seen = Some(reading.clone());
+        }
         reading
     }
 
@@ -5397,6 +5419,69 @@ mod tests {
         assert!(provider.leaves_out(&remote("docs/a.txt")));
         assert!(!provider.leaves_out(&remote("other/b.txt")));
         assert_eq!(reads(), before + 2);
+    }
+
+    /// A list of mounts whose second read waits until the test lets it
+    /// go: a worker in the middle of its read.
+    struct ReadThatWaits {
+        reads: std::sync::atomic::AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl MountTable for ReadThatWaits {
+        fn mount_points(&self) -> io::Result<Vec<PathBuf>> {
+            if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                self.started.send(()).ok();
+                self.go.lock().expect("go").recv().ok();
+            }
+            Ok(Vec::new())
+        }
+
+        fn covers_every_volume(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_look_for_an_intent_does_not_wait_for_a_worker_that_reads_the_mounts() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        fs::create_dir_all(dir.path().join("cloud/docs")).expect("docs");
+        let cloud = vapor_shared::paths::canonicalize(&dir.path().join("cloud")).expect("cloud");
+        let (started, worker_reads) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let mounts = Arc::new(ReadThatWaits {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            started,
+            go: Mutex::new(wait),
+        });
+        let provider =
+            Arc::new(provider_at(&cloud).with_mounts(mounts, Duration::from_secs(3_600)));
+        assert!(!provider.leaves_out(&remote("docs/a.txt")));
+
+        // A call of a worker reads the list of this moment, and is in
+        // the middle of that read.
+        let worker = {
+            let provider = provider.clone();
+            std::thread::spawn(move || provider.stat(&remote("docs/a.txt")).map(|_| ()))
+        };
+        worker_reads.recv().expect("the worker reads the mounts");
+
+        // The look of the tick thread answers from the reading it has.
+        let (answer, answered) = std::sync::mpsc::channel();
+        let tick = {
+            let provider = provider.clone();
+            std::thread::spawn(move || answer.send(provider.leaves_out(&remote("docs/b.txt"))))
+        };
+        let looked = answered.recv_timeout(Duration::from_secs(10));
+        go.send(()).expect("let the worker go");
+        worker.join().expect("worker").expect("stat");
+        tick.join().expect("tick").ok();
+        assert_eq!(
+            looked,
+            Ok(false),
+            "the look waited for the read of the worker"
+        );
     }
 
     #[test]

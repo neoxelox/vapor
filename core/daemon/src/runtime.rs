@@ -7002,10 +7002,7 @@ impl DaemonRuntime {
         let batch_limit = if self.startup_reconstruction_barrier {
             1
         } else {
-            let workgate = self.app.workgate_snapshot();
-            self.staged_executor
-                .admission_capacity(workgate)
-                .min(workgate.available_planner_workers())
+            self.staged_executor.admission_capacity(&self.app)
                 + usize::from(
                     self.running_reconcile_intent_id.is_none()
                         && next_is_reconcile
