@@ -68,7 +68,9 @@ const OP_MOVED_PROPERTY: &str = "vaporMoved";
 /// trash. Google Drive marks the entries of such a folder as in the
 /// trash a moment after the folder went. An entry that it marked stays
 /// in the trash in its new folder, where no listing of live entries
-/// shows it. This body takes the entry out with the move.
+/// shows it. This body takes the entry out with the move. Every move
+/// sends it: the old folder can go to the trash between the look that
+/// found the entry and the move.
 fn out_of_the_trash() -> serde_json::Value {
     serde_json::json!({ "trashed": false })
 }
@@ -3490,17 +3492,13 @@ impl Provider for GoogleDriveProvider {
                 oauth::url_encode(&old_parent)
             ));
         }
-        let _: GdFile = self.api_json(
-            "PATCH",
-            url,
-            Some(serde_json::json!({
-                "name": to.file_name().unwrap_or_default(),
-                "appProperties": {
-                    OP_ID_PROPERTY: op_id,
-                    OP_MOVED_PROPERTY: moved_mark(op_id),
-                },
-            })),
-        )?;
+        let mut body = out_of_the_trash();
+        body["name"] = serde_json::json!(to.file_name().unwrap_or_default());
+        body["appProperties"] = serde_json::json!({
+            OP_ID_PROPERTY: op_id,
+            OP_MOVED_PROPERTY: moved_mark(op_id),
+        });
+        let _: GdFile = self.api_json("PATCH", url, Some(body))?;
         self.evict_path(from.as_str());
         self.cache_mapping(to.as_str(), &file.id);
         if file.mime_type == FOLDER_MIME {
