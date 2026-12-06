@@ -337,8 +337,10 @@ impl LocalTrash {
     /// [`Self::discard`] for an item that stands at `path` for a moment
     /// only: the entry records it as the item at `recorded`, so a list
     /// shows it under that name and a restore puts it back there. The
-    /// trash of the user names an item by the path it has; only an
-    /// entry of this trash records another one.
+    /// trash of the user names an item by the path it has, so such an
+    /// item goes to an entry of this trash, also with `useSystem` on:
+    /// a Put Back from the trash of the user would make a file whose
+    /// name says another version.
     pub fn discard_recorded_as(
         &self,
         path: &Path,
@@ -414,7 +416,7 @@ impl LocalTrash {
         } else {
             metadata.len()
         };
-        if self.settings.use_system {
+        if self.settings.use_system && recorded == path {
             self.run_before_move();
             still_the_root()?;
             match self.system.trash(path) {
@@ -1272,6 +1274,45 @@ mod tests {
         assert_eq!(landed, restored_beside(&had, &id));
         assert_eq!(fs::read(&landed).expect("restored"), b"the old report");
         assert_eq!(fs::read(&had).expect("kept"), b"the kept report");
+    }
+
+    #[test]
+    fn an_item_recorded_under_another_name_skips_the_user_trash() {
+        let temp = TempDir::new().expect("temp");
+        let bin = Arc::new(vapor_platform::InMemoryTrashBin::new(
+            temp.path().join("bin"),
+        ));
+        let settings = TrashSettings {
+            enabled: true,
+            retention: Duration::from_secs(60),
+            use_system: true,
+        };
+        let trash = LocalTrash::new("default", temp.path().join("trash"), settings, bin.clone());
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let had = root.join("report.md");
+        let passing = root.join("report~conflict-other-mac-1750000000456.md");
+        fs::write(&passing, b"the old report").expect("seed");
+
+        let disposition = trash
+            .discard_recorded_as(
+                &passing,
+                &had,
+                constants::trash::REASON_CONFLICT,
+                at(100),
+                &|| true,
+            )
+            .expect("discard");
+
+        assert!(
+            matches!(disposition, Disposition::Managed(_)),
+            "{disposition:?}"
+        );
+        assert!(bin.moved().is_empty());
+        assert!(!passing.exists());
+        let listed = trash.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, had);
     }
 
     /// A link at a folder of the root (one that the user made, or one

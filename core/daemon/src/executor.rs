@@ -899,9 +899,30 @@ impl StagedExecutor {
     }
 
     /// Runs what [`Self::hold_until_saved`] held, once the writes of
-    /// the tick are saved.
-    pub fn release_after_save(&mut self, local_echoes: &mut SelfWriteCache, tags: &OpIdTagStore) {
-        for rename in self.held_conflict_renames.take().unwrap_or_default() {
+    /// the tick are saved. The local root is checked again before a
+    /// held rename: the rest of the tick ran since its plan, and in a
+    /// root that is another folder now the file is no file of the
+    /// profile. It stays, and the download that waits for its name
+    /// keeps both versions once the root is back.
+    pub fn release_after_save(
+        &mut self,
+        state_db: &DurableStateDb,
+        local_root: Option<&Path>,
+        local_echoes: &mut SelfWriteCache,
+        tags: &OpIdTagStore,
+    ) {
+        let renames = self.held_conflict_renames.take().unwrap_or_default();
+        let root_in_doubt = !renames.is_empty()
+            && local_root
+                .is_some_and(|root| !crate::root_identity::local_root_is_adopted(state_db, root));
+        for rename in renames {
+            if root_in_doubt {
+                crate::logging::info(
+                    "The local root is not the folder of the profile; a file that lost a race of uploads keeps its name",
+                    &[("path", rename.from.display().to_string())],
+                );
+                continue;
+            }
             rename_to_the_conflict_name(&rename, local_echoes, tags);
         }
         self.jobs.release_uploads();
@@ -11798,9 +11819,16 @@ mod tests {
     /// queued for its two names waits for the rename.
     #[test]
     fn a_conflict_copy_waits_for_the_save_of_its_tick() {
-        for saved in [true, false] {
+        #[derive(Debug)]
+        enum After {
+            Saved,
+            NotSaved,
+            SavedWithAnotherRoot,
+        }
+        for after in [After::Saved, After::NotSaved, After::SavedWithAnotherRoot] {
             let (mut fixture, local_file, cloud_file) =
                 fixture_with_a_row_with_no_time(b"cloud  edit");
+            fixture.adopt_local_root();
             fixture
                 .state_db
                 .set_sync_index(&local_file, "", 11, None, None, "op-ours", timestamp_ms(0))
@@ -11844,21 +11872,46 @@ mod tests {
                 );
             }
 
-            if saved {
-                fixture
-                    .executor
-                    .release_after_save(&mut fixture.local_echoes, &fixture.tags);
-                assert!(!local_file.exists());
-                let copies = fixture.conflict_copies_of("doc");
-                assert_eq!(copies.len(), 1, "{copies:?}");
-                assert_eq!(std::fs::read(&copies[0]).expect("copy"), b"a local edit");
-            } else {
-                fixture.executor.discard_held();
-                assert_eq!(
-                    std::fs::read(&local_file).expect("unsaved: nothing moves"),
-                    b"a local edit"
-                );
-                assert!(fixture.conflict_copies_of("doc").is_empty());
+            match after {
+                After::Saved => {
+                    fixture.executor.release_after_save(
+                        &fixture.state_db,
+                        Some(&fixture.local_root),
+                        &mut fixture.local_echoes,
+                        &fixture.tags,
+                    );
+                    assert!(!local_file.exists());
+                    let copies = fixture.conflict_copies_of("doc");
+                    assert_eq!(copies.len(), 1, "{copies:?}");
+                    assert_eq!(std::fs::read(&copies[0]).expect("copy"), b"a local edit");
+                }
+                After::NotSaved => {
+                    fixture.executor.discard_held();
+                    assert_eq!(
+                        std::fs::read(&local_file).expect("unsaved: nothing moves"),
+                        b"a local edit"
+                    );
+                    assert!(fixture.conflict_copies_of("doc").is_empty());
+                }
+                After::SavedWithAnotherRoot => {
+                    swap_the_local_root(&fixture.local_root, &["doc.txt"]);
+                    fixture.executor.release_after_save(
+                        &fixture.state_db,
+                        Some(&fixture.local_root),
+                        &mut fixture.local_echoes,
+                        &fixture.tags,
+                    );
+                    assert_eq!(
+                        std::fs::read(&local_file).expect("the file of the other folder stays"),
+                        b"a local edit"
+                    );
+                    assert!(fixture.conflict_copies_of("doc").is_empty(), "{after:?}");
+                    let parked = where_the_root_went(&fixture.local_root);
+                    assert_eq!(
+                        std::fs::read(parked.join("doc.txt")).expect("the file of the root stays"),
+                        b"a local edit"
+                    );
+                }
             }
             assert_eq!(std::fs::read(&cloud_file).expect("cloud"), b"cloud  edit");
         }

@@ -414,8 +414,9 @@ list` and `vapor trash restore <id>` read it; `vapor trash empty` asks
 first, or takes `--yes`; entries older than `retentionDays` are purged,
 for every profile on disk. `useSystem: true` tries the system trash
 first (the Finder's Trash on macOS, the freedesktop trash on Linux) and
-keeps the managed trash as the fallback. `enabled: false` deletes for
-good.
+keeps the managed trash as the fallback. The version that your answer
+to a conflict replaces goes to the managed trash all the same, which
+keeps the name that version had. `enabled: false` deletes for good.
 
 The same settings cover a cloud folder that is a folder on a disk (the
 `filesystem` provider). A file that a deletion removes from it moves

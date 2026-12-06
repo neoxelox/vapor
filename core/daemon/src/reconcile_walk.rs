@@ -447,14 +447,18 @@ impl ReconcileWalker {
     /// either side replaces a file, so the file goes back or becomes a
     /// copy, and the answer stops or leaves a copy to ask about. With
     /// nothing at its name, the download never put its own file there:
-    /// the file goes back to its name and is compared again, so the
-    /// empty name is never read as a removal made on this device. With
-    /// other bytes at its name, it comes back as a conflict copy and
-    /// uploads like one. Bytes that equal the file now at the original
+    /// the file goes back to its name and is compared again. The
+    /// comparison of its folder did not judge the empty name, so it is
+    /// never read as a removal made on this device. With other bytes at
+    /// its name, it comes back as a conflict copy and uploads like one.
+    /// So does every such file of a `pull-only` profile: a copy is
+    /// local-only content, which the mirror moves to the trash, where
+    /// it can be restored. Bytes that equal the file now at the original
     /// name are dropped instead; `verdict` is that comparison, made off
     /// the tick thread.
     fn recover_set_aside_file(
         &mut self,
+        sync_mode: SyncMode,
         state_db: &mut DurableStateDb,
         verdict: &SetAsideVerdict,
         now: SystemTime,
@@ -477,7 +481,7 @@ impl ReconcileWalker {
             let _ = fs::remove_file(aside);
             return Ok(());
         }
-        if verdict.file.original_name.is_some() {
+        if verdict.file.original_name.is_some() && sync_mode != SyncMode::PullOnly {
             match vapor_platform::fs_ops::atomic_noclobber_rename(aside, &original) {
                 Ok(()) => {
                     state_db.enqueue_intents_coalesced(
@@ -1036,7 +1040,7 @@ impl ReconcileWalker {
                 // A comparison that panicked leaves the files where
                 // they are; the next walk meets them again.
                 for verdict in result.unwrap_or_default() {
-                    self.recover_set_aside_file(state_db, &verdict, now)?;
+                    self.recover_set_aside_file(sync_mode, state_db, &verdict, now)?;
                 }
             }
             self.request_listings(&provider, mode, now);
@@ -1586,6 +1590,16 @@ impl ReconcileWalker {
             }
         }
 
+        // The names whose file a crash left set aside in this folder.
+        // The file goes back after this comparison, so an empty name is
+        // no removal while its file waits: the next comparison judges it.
+        let set_aside_names: std::collections::BTreeSet<String> = self
+            .set_aside_found
+            .iter()
+            .filter(|file| file.aside.parent() == Some(directory))
+            .filter_map(|file| file.original_name.as_deref())
+            .map(as_this_folder_reads)
+            .collect();
         for (name, pair) in pairs {
             if skipped_aliases.contains(&name) {
                 continue;
@@ -1819,6 +1833,11 @@ impl ReconcileWalker {
                     }
                 },
                 (None, Some(remote)) => {
+                    if sync_mode != SyncMode::PullOnly
+                        && set_aside_names.contains(&as_this_folder_reads(&name))
+                    {
+                        continue;
+                    }
                     // A file this device synced under exactly this
                     // spelling and no longer has was renamed or deleted
                     // here; the entry that now answers for the name
@@ -2749,6 +2768,72 @@ mod tests {
                 .iter()
                 .any(|(_, kind)| *kind == PendingIntentKind::Delete),
             "the empty name is no removal: {queued:?}"
+        );
+    }
+
+    /// A crash between the two renames of a download, when the cloud
+    /// holds the bytes of the last sync: the name is empty, its row
+    /// matches the cloud, and the edit waits under the temp name. The
+    /// comparison of the folder must not read a removal before the file
+    /// is back, or the cloud copy goes to the trash of the provider.
+    #[test]
+    fn a_synced_name_whose_file_waits_aside_is_no_removal() {
+        for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+            let mut fixture = Fixture::new();
+            let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+            let aside = crate::conflict::aside_path(&original, "dev-1-1");
+            std::fs::rename(&original, &aside).expect("the first rename");
+            std::fs::write(&aside, b"an edit that exists nowhere else").expect("the edit");
+
+            fixture.run_walk(mode);
+
+            assert_eq!(
+                std::fs::read(&original).ok().as_deref(),
+                Some(&b"an edit that exists nowhere else"[..]),
+                "{mode:?}: the edit is back at its name"
+            );
+            let queued = fixture.queued_kinds();
+            let at_the_name: Vec<_> = queued
+                .iter()
+                .filter(|(path, _)| *path == original)
+                .map(|(_, kind)| *kind)
+                .collect();
+            assert_eq!(
+                at_the_name,
+                vec![PendingIntentKind::Upload],
+                "{mode:?}: the file is compared again and nothing removes it: {queued:?}"
+            );
+        }
+    }
+
+    /// In `pull-only` the file comes back as a conflict copy, which the
+    /// mirror removes through the trash, and the name gets the cloud
+    /// version.
+    #[test]
+    fn a_pull_only_file_that_waits_aside_comes_back_as_a_conflict_copy() {
+        let mut fixture = Fixture::new();
+        let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+        let aside = crate::conflict::aside_path(&original, "dev-1-1");
+        std::fs::rename(&original, &aside).expect("the first rename");
+        std::fs::write(&aside, b"an edit that exists nowhere else").expect("the edit");
+
+        fixture.run_walk(SyncMode::PullOnly);
+
+        assert!(!original.exists(), "the edit does not take the name");
+        let names = names_in(&fixture.local_root);
+        let copies: Vec<_> = names
+            .iter()
+            .filter(|name| crate::conflict::parse_conflict_copy_name(name).is_some())
+            .collect();
+        assert_eq!(copies.len(), 1, "{names:?}");
+        assert_eq!(
+            std::fs::read(fixture.local_root.join(copies[0])).expect("copy"),
+            b"an edit that exists nowhere else"
+        );
+        let queued = fixture.queued_kinds();
+        assert!(
+            queued.contains(&(original.clone(), PendingIntentKind::Download)),
+            "the mirror brings the cloud version to the name: {queued:?}"
         );
     }
 

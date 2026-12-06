@@ -1192,8 +1192,12 @@ impl DaemonRuntime {
                     self.staged_executor.discard_held();
                     return Err(DaemonRuntimeError::TickNotSaved(error));
                 }
-                self.staged_executor
-                    .release_after_save(&mut self.local_echoes, &self.tags);
+                self.staged_executor.release_after_save(
+                    &self.state_db,
+                    self.sync_scope.local_root.as_deref(),
+                    &mut self.local_echoes,
+                    &self.tags,
+                );
                 report
             }
             Err(panic) => {
