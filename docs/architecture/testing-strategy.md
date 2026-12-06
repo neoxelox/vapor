@@ -177,7 +177,33 @@ Priority scenarios:
   real watcher reports after a download, a rename, or a move to the
   trash, so a test sees the echo and not only the user's event.
 - A root that was swapped: no intent is leased and no cloud deletion
-  is made while the local root is not the adopted one.
+  is made while the local root is not the adopted one. A root that is
+  swapped after that look, while the cloud is asked or a transfer
+  runs, loses nothing either: a cloud deletion, a mirror removal, a
+  download that lands, a rename for a cloud rename, the conflict copy
+  of an upload, a rename that a scan makes, and an answer about a path
+  move nothing in the other folder, and the trash stops at each of its
+  steps. The tests swap the root from inside a provider
+  call or from the hook of the trash, with the in-memory mounts: a
+  black-box run cannot reach that moment.
+- A link that is made on the way of a path after its work was
+  planned: a download does not land through it, and a rename takes
+  nothing from behind it and puts nothing behind it.
+- A removal acts on a look of that moment. A cloud root that goes
+  file by file removes nothing on this device, with the feed that
+  reports each removal and with a scan that finds a file gone. A
+  deletion waits while the cloud removes and goes on when it stops,
+  the bound ends the wait of a cloud that never stops, and after a
+  start no queued deletion is applied before the feed answered and
+  was quiet. A read after the quiet that fails is no answer, and it
+  comes again at the cadence. A file that left the cloud after its
+  folder got another name there leaves this device too. A cloud
+  object that another device wrote after the probe
+  of its deletion stays, and so does a folder that got a file after
+  its listing. A local folder is not removed on an answer that is
+  older than an upload into it. The rows under a folder that left
+  both sides go with it, and they stay under a cloud folder that a
+  mounted disk keeps.
 - An install with no usable configuration syncs nothing and creates
   no folder.
 - Config reload mid-work does not lose in-flight intents.
@@ -209,7 +235,11 @@ the request planned lands nothing and keeps the object and its tag,
 and a completed upload reports the hash of what the backend holds.
 The two mocks have a store that can hold other bytes than it was
 sent, so the suite also holds that case: the outcome says what the
-store holds, and the upload completes.
+store holds, and the upload completes. On every backend a deletion
+removes only the object that the caller saw: a file that changed
+since stays at its path, a folder that holds an entry stays, and the
+object that was seen goes. The filesystem provider also keeps a link
+that has the name of the file that the caller saw.
 
 Cloud-provider logic (Google Drive) is tested offline in Tier 1,
 through the injectable `HttpTransport` seam: `ScriptedHttpTransport`
@@ -497,7 +527,7 @@ returns is a pass. The same functions run in three places:
 
 - **Tier 1**: `tools/fuzz/tests/replay.rs` runs every file of
   `tools/fuzz/corpus/<target>/` through its target, on stable, in
-  well under a second. It also holds each corpus to 64 inputs, each no
+  under a second. It also holds each corpus to 64 inputs, each no
   longer than the `max_len` of its target in `scripts/fuzz.sh`, and
   checks that the crate, the corpus, the cargo-fuzz crate, and the
   script name the same targets.

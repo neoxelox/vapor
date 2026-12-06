@@ -263,6 +263,7 @@ mod tests {
                     "cloud-delete",
                     std::time::SystemTime::UNIX_EPOCH
                         + std::time::Duration::from_secs(1_700_000_000 + index as u64),
+                    &|| true,
                 )
                 .expect("discard");
             let vapor_daemon::trash::Disposition::Managed(entry) = disposition else {

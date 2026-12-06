@@ -17,7 +17,10 @@ describe the new behaviour. Do this before the commit, not after.
    characters at most, in words a user can notice: what is different
    for them, not how it was built. The section becomes the release
    body, and GitHub refuses a body over 125 000 characters. The detail
-   belongs in the pull request and in the owning document.
+   belongs in the pull request and in the owning document. In a
+   coordinated build, the line goes right after the anchor line that
+   the coordinator gives, not at the end of a group, where the lines
+   of two pull requests conflict.
 2. The owning document under `docs/` (architecture for design,
    operations for runbooks, development for workflow, ci for pipeline,
    performance for budgets, product for status). If none owns it, add a

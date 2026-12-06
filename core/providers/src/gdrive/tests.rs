@@ -1800,7 +1800,7 @@ fn delete_moves_the_file_to_trash() {
     transport.push_response(200, r#"{"id":"victim","trashed":true}"#);
 
     provider
-        .delete(&RemotePath::new("gone.txt").expect("path"), "op-del")
+        .delete(&RemotePath::new("gone.txt").expect("path"), "op-del", None)
         .expect("delete");
 
     let requests = transport.recorded_requests();
@@ -1808,6 +1808,416 @@ fn delete_moves_the_file_to_trash() {
     assert_eq!(trash.method, "PATCH");
     let body: serde_json::Value = serde_json::from_slice(&trash.body).expect("json");
     assert_eq!(body["trashed"], true, "delete must trash, not purge");
+}
+
+/// The entry that a caller holds after a look at the file `id` under
+/// the name `gone.txt`, with the checksum `md5`.
+fn seen_file(id: &str, md5: &str) -> RemoteEntry {
+    RemoteEntry {
+        path: RemotePath::new("gone.txt").expect("path"),
+        kind: RemoteEntryKind::File,
+        size_bytes: 3,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: Some(md5.to_string()),
+        op_id: None,
+        id: Some(id.to_string()),
+    }
+}
+
+fn file_object(id: &str, md5: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"gone.txt","mimeType":"text/plain","size":"3","md5Checksum":"{md5}","parents":["root-folder"]}}"#
+    )
+}
+
+/// What the `PATCH` requests that leave an object in its folder set
+/// for `trashed`, in order.
+fn trash_requests(transport: &ScriptedHttpTransport) -> Vec<bool> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && !request.url.contains("addParents"))
+        .filter_map(sets_for_the_trash)
+        .collect()
+}
+
+/// What each request that gives an object another folder sets for
+/// `trashed`, in order.
+fn what_the_moves_set_for_the_trash(transport: &ScriptedHttpTransport) -> Vec<Option<bool>> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.url.contains("addParents"))
+        .map(sets_for_the_trash)
+        .collect()
+}
+
+fn sets_for_the_trash(request: &HttpRequest) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(&request.body)
+        .ok()?
+        .get("trashed")?
+        .as_bool()
+}
+
+#[test]
+fn a_delete_removes_the_file_that_the_caller_saw() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "aaa"));
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+}
+
+#[test]
+fn a_delete_takes_back_a_file_that_changed_before_the_request_landed() {
+    // The lookup still shows the bytes that the caller saw. Another
+    // device writes the file before the trash request lands: the
+    // answer of the request is the object as it went.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "bbb"));
+    transport.push_response(200, r#"{"id":"victim","trashed":false}"#);
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::NotAsSeen);
+    assert_eq!(
+        trash_requests(&transport),
+        vec![true, false],
+        "the file went to the trash and came back"
+    );
+}
+
+#[test]
+fn a_delete_sends_nothing_for_an_object_that_the_lookup_shows_changed() {
+    for now in [file_object("another", "aaa"), file_object("victim", "bbb")] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = ensured_provider(transport.clone());
+        transport.push_response(200, format!(r#"{{"files":[{now}]}}"#));
+
+        let outcome = provider
+            .delete(
+                &RemotePath::new("gone.txt").expect("path"),
+                "op-del",
+                Some(&seen_file("victim", "aaa")),
+            )
+            .expect("delete");
+
+        assert_eq!(outcome, DeleteOutcome::NotAsSeen, "{now}");
+        assert_eq!(trash_requests(&transport), Vec::<bool>::new(), "{now}");
+    }
+}
+
+#[test]
+fn a_file_that_is_gone_for_good_on_its_way_back_is_no_failure() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
+    );
+    transport.push_response(200, file_object("victim", "bbb"));
+    transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
+
+    let outcome = provider
+        .delete(
+            &RemotePath::new("gone.txt").expect("path"),
+            "op-del",
+            Some(&seen_file("victim", "aaa")),
+        )
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::NotAsSeen);
+}
+
+const FOLDER_OBJECT: &str = r#"{"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+
+const REMOVED_BEFORE: &str =
+    r#"{"id":"f1","name":"old.txt","mimeType":"text/plain","explicitlyTrashed":true}"#;
+const CAME_IN: &str =
+    r#"{"id":"f2","name":"new.txt","mimeType":"text/plain","explicitlyTrashed":false}"#;
+const NO_ENTRY: &str = r#"{"files":[]}"#;
+
+fn entries(entries: &[&str]) -> String {
+    format!(r#"{{"files":[{}]}}"#, entries.join(","))
+}
+
+/// Deletes the folder `Reports` (`d1`), which the caller saw empty.
+/// `answers` are the responses after the lookup of the folder.
+fn delete_the_folder_seen_empty(
+    answers: &[(u16, String)],
+) -> (
+    Result<DeleteOutcome, ProviderError>,
+    Arc<ScriptedHttpTransport>,
+) {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    for (status, body) in answers {
+        transport.push_response(*status, body.clone());
+    }
+    let look = RemoteEntry {
+        path: RemotePath::new("Reports").expect("path"),
+        kind: RemoteEntryKind::Directory,
+        size_bytes: 0,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: None,
+        op_id: None,
+        id: Some("d1".to_string()),
+    };
+    let outcome = provider.delete(
+        &RemotePath::new("Reports").expect("path"),
+        "op-del",
+        Some(&look),
+    );
+    (outcome, transport)
+}
+
+/// The requests that list what the folder `d1` holds: whether each
+/// one asks only for the entries outside the trash.
+fn folder_listings(transport: &ScriptedHttpTransport) -> Vec<bool> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "GET" && request.url.contains("explicitlyTrashed"))
+        .map(|request| request.url.contains("trashed%20%3D%20false"))
+        .collect()
+}
+
+/// The requests that give an object another folder: the object, and
+/// the query of the request.
+fn moves(transport: &ScriptedHttpTransport) -> Vec<String> {
+    transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.url.contains("addParents"))
+        .map(|request| {
+            request
+                .url
+                .rsplit("/files/")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_delete_sends_nothing_for_a_folder_that_holds_an_entry_now() {
+    // The caller saw the folder empty, and another device put a file
+    // in it since. The listing before the request shows the file.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[(200, entries(&[CAME_IN]))]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+    assert_eq!(
+        folder_listings(&transport),
+        vec![true],
+        "the listing leaves out what is in the trash"
+    );
+
+    // The file is on a later page of the listing.
+    let doc = r#"{"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document"}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, format!(r#"{{"nextPageToken":"p2","files":[{doc}]}}"#)),
+        (200, entries(&[CAME_IN])),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+}
+
+#[test]
+fn a_delete_removes_a_folder_whose_entries_went_before() {
+    // Drive puts a folder into the trash with everything in it. An
+    // entry that the engine removed before went by a request of its
+    // own, and no other entry is in the folder.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE])),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        folder_listings(&transport),
+        vec![true, false],
+        "the listing after the request reads the entries in the trash too"
+    );
+}
+
+#[test]
+fn an_entry_that_came_in_moves_out_of_the_folder_in_the_trash() {
+    // A file landed in the folder between the listing and the request,
+    // so it went into the trash with the folder. It moves into a new
+    // folder of the same name. The folder that went stays in the
+    // trash: its way back would bring `old.txt` back too.
+    let rescue = [
+        // No folder of the name is outside the trash.
+        (200, NO_ENTRY.to_string()),
+        (200, r#"{"id":"d2"}"#.to_string()),
+        (200, r#"{"id":"f2"}"#.to_string()),
+    ];
+    let one_page = [
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE, CAME_IN])),
+    ];
+    let two_pages = [
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (
+            200,
+            format!(r#"{{"nextPageToken":"p2","files":[{REMOVED_BEFORE}]}}"#),
+        ),
+        (200, entries(&[CAME_IN])),
+    ];
+    for listing in [&one_page[..], &two_pages[..]] {
+        let (outcome, transport) = delete_the_folder_seen_empty(&[listing, &rescue[..]].concat());
+        assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+        assert_eq!(
+            trash_requests(&transport),
+            vec![true],
+            "the folder that went stays in the trash"
+        );
+        let requests = transport.recorded_requests();
+        let made: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|request| request.method == "POST")
+            .filter_map(|request| serde_json::from_slice(&request.body).ok())
+            .collect();
+        assert_eq!(made.len(), 1, "one new folder");
+        assert_eq!(made[0]["name"], "Reports");
+        assert_eq!(made[0]["parents"][0], "root-folder");
+        assert_eq!(
+            moves(&transport),
+            vec!["f2?fields=id&addParents=d2&removeParents=d1"],
+            "only the entry that no deletion removed moves"
+        );
+        assert_eq!(
+            what_the_moves_set_for_the_trash(&transport),
+            vec![Some(false)],
+            "Drive can mark the entry as in the trash with the folder, so the request that \
+             moves it takes it out"
+        );
+    }
+}
+
+#[test]
+fn an_entry_that_came_in_moves_into_the_folder_that_has_the_name_now() {
+    // Another device made the folder again before this one looked.
+    let again = r#"{"id":"d9","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[CAME_IN])),
+        (200, entries(&[again])),
+        (200, r#"{"id":"f2"}"#.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        moves(&transport),
+        vec!["f2?fields=id&addParents=d9&removeParents=d1"]
+    );
+    assert_eq!(
+        what_the_moves_set_for_the_trash(&transport),
+        vec![Some(false)]
+    );
+}
+
+#[test]
+fn a_folder_comes_back_when_an_entry_cannot_move_out_of_it() {
+    // The new folder cannot be made. The entry that no deletion
+    // compared has no other way out of the trash than with the folder.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE, CAME_IN])),
+        (200, NO_ENTRY.to_string()),
+        (500, "{}".to_string()),
+        (200, r#"{"id":"d1","trashed":false}"#.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);
+    assert_eq!(trash_requests(&transport), vec![true, false]);
+}
+
+#[test]
+fn a_delete_with_no_look_asks_nothing_about_what_a_folder_holds() {
+    // A mirror removes whatever the path holds: one request, as for a
+    // file.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, FOLDER_OBJECT);
+    let before = transport.recorded_requests().len();
+
+    let outcome = provider
+        .delete(&RemotePath::new("Reports").expect("path"), "op-del", None)
+        .expect("delete");
+
+    assert_eq!(outcome, DeleteOutcome::Removed);
+    assert_eq!(transport.recorded_requests().len() - before, 2);
+}
+
+#[test]
+fn a_folder_goes_with_what_no_listing_shows_the_engine() {
+    // A Google Doc and a name with a slash are in no listing, so the
+    // engine cannot remove them first.
+    let unseen = r#"{"files":[
+            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false},
+            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","explicitlyTrashed":false}
+        ]}"#;
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, unseen.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, unseen.to_string()),
+    ]);
+    assert_eq!(outcome.expect("delete"), DeleteOutcome::Removed);
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(moves(&transport), Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_before_the_request_stays_where_it_is() {
+    let (outcome, transport) = delete_the_folder_seen_empty(&[(500, "{}".to_string())]);
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+}
+
+#[test]
+fn a_folder_stays_in_the_trash_when_what_went_with_it_cannot_be_read() {
+    // The listing of a moment before showed no entry. The way back of
+    // the folder would bring back every entry that a deletion removed
+    // from it, so the folder stays.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (500, "{}".to_string()),
+    ]);
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(trash_requests(&transport), vec![true]);
 }
 
 #[test]
@@ -3681,18 +4091,24 @@ fn revision(id: &str, md5: &str, modified: &str) -> GdRevision {
     }
 }
 
+/// A version that a check knows by its content alone: no answer of
+/// Drive named it.
+fn by_content(md5: &str) -> WrittenVersion<'_> {
+    WrittenVersion { md5, id: None }
+}
+
 /// What the check keeps for an upload of `ours` over `base` that took
 /// one second to commit, when the file holds `head` at the time of the
 /// check and another device's upload put its tag on the file.
 fn replaced(revisions: &[GdRevision], head: &str) -> Vec<GdRevision> {
     versions_of_the_same_moment(
         revisions,
-        "base",
-        "ours",
+        by_content("base"),
+        by_content("ours"),
         CommitSpan::Took(Duration::from_secs(1)),
         &[],
     )
-    .into_kept(Some(head), false)
+    .into_kept(Some(head), None, false)
 }
 
 #[test]
@@ -3705,8 +4121,8 @@ fn a_version_written_at_the_moment_of_an_upload_was_replaced_unseen() {
     assert!(
         versions_of_the_same_moment(
             &[base.clone(), ours.clone()],
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(1)),
             &[]
         )
@@ -3809,12 +4225,12 @@ fn an_upload_that_a_program_other_than_vapor_replaced_keeps_its_own_version() {
     let keep = |head: &str, own_tag: bool| {
         versions_of_the_same_moment(
             &listed,
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(1)),
             &[],
         )
-        .into_kept(Some(head), own_tag)
+        .into_kept(Some(head), None, own_tag)
     };
     assert_eq!(keep("theirs", true), vec![ours.clone()]);
     // The tag of another device: its check keeps this version.
@@ -3828,12 +4244,12 @@ fn an_upload_that_a_program_other_than_vapor_replaced_keeps_its_own_version() {
     assert!(
         versions_of_the_same_moment(
             &[base, ours, later],
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(1)),
             &[]
         )
-        .into_kept(Some("later"), true)
+        .into_kept(Some("later"), None, true)
         .is_empty()
     );
 }
@@ -3848,16 +4264,16 @@ fn the_next_saves_of_this_device_are_not_writes_of_another_one() {
     let second = revision("r2", "second save", "2026-11-23T10:00:05.900Z");
     let third = revision("r3", "third save", "2026-11-23T10:00:07.800Z");
     let listed = [base, first.clone(), second.clone(), third];
-    let own_writes = ["second save".to_string(), "third save".to_string()];
+    let own_writes = [by_content("second save"), by_content("third save")];
     assert!(
         versions_of_the_same_moment(
             &listed,
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(1)),
             &own_writes
         )
-        .into_kept(Some("third save"), false)
+        .into_kept(Some("third save"), None, false)
         .is_empty(),
         "a save of this device is not kept as a replaced version"
     );
@@ -3868,12 +4284,12 @@ fn the_next_saves_of_this_device_are_not_writes_of_another_one() {
     assert_eq!(
         versions_of_the_same_moment(
             &listed,
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(1)),
             &[]
         )
-        .into_kept(Some("third save"), false),
+        .into_kept(Some("third save"), None, false),
         vec![second, first]
     );
 }
@@ -3907,12 +4323,12 @@ fn a_version_of_another_moment_is_history_wherever_drive_lists_it() {
     assert_eq!(
         versions_of_the_same_moment(
             &slow,
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(Duration::from_secs(300)),
             &[]
         )
-        .into_kept(Some("ours"), false),
+        .into_kept(Some("ours"), None, false),
         vec![minutes_before]
     );
 
@@ -5744,9 +6160,9 @@ fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_ar
     let third = revision("r3", "third save", "2026-11-23T10:00:07.800Z");
     let next_day = revision("r4", "next day", "2026-11-24T08:00:00.000Z");
     let own_writes = [
-        "second save".to_string(),
-        "third save".to_string(),
-        "next day".to_string(),
+        by_content("second save"),
+        by_content("third save"),
+        by_content("next day"),
     ];
     let took = CommitSpan::Took(Duration::from_secs(1));
     let looked = CommitSpan::Since(ms("2026-11-23T10:00:03.000Z"));
@@ -5764,9 +6180,15 @@ fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_ar
         for head in ["ours", "second save", "third save", "next day"] {
             for tag in [true, false] {
                 assert!(
-                    versions_of_the_same_moment(&saves, "base", "ours", commit, &own_writes)
-                        .into_kept(Some(head), tag)
-                        .is_empty(),
+                    versions_of_the_same_moment(
+                        &saves,
+                        by_content("base"),
+                        by_content("ours"),
+                        commit,
+                        &own_writes
+                    )
+                    .into_kept(Some(head), None, tag)
+                    .is_empty(),
                     "{commit:?}, the name holds {head}"
                 );
             }
@@ -5777,9 +6199,15 @@ fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_ar
     // minutes on the link.
     let slow = revision("r1", "ours", "2026-11-23T10:03:03.000Z");
     assert!(
-        versions_of_the_same_moment(&[base.clone(), slow], "base", "ours", looked, &[])
-            .into_kept(Some("ours"), true)
-            .is_empty()
+        versions_of_the_same_moment(
+            &[base.clone(), slow],
+            by_content("base"),
+            by_content("ours"),
+            looked,
+            &[]
+        )
+        .into_kept(Some("ours"), None, true)
+        .is_empty()
     );
 
     // A base that is listed after the upload.
@@ -5788,12 +6216,12 @@ fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_ar
         assert!(
             versions_of_the_same_moment(
                 &[first.clone(), base_dated_ahead.clone()],
-                "base",
-                "ours",
+                by_content("base"),
+                by_content("ours"),
                 commit,
                 &[]
             )
-            .into_kept(Some("ours"), true)
+            .into_kept(Some("ours"), None, true)
             .is_empty()
         );
     }
@@ -5811,12 +6239,12 @@ fn one_writer_gets_no_copy_however_late_the_check_runs_and_whatever_the_times_ar
                     first.clone(),
                     dated_2031.clone()
                 ],
-                "base",
-                "ours",
+                by_content("base"),
+                by_content("ours"),
                 commit,
                 &[]
             )
-            .into_kept(Some("ours"), true)
+            .into_kept(Some("ours"), None, true)
             .is_empty()
         );
     }
@@ -5833,8 +6261,8 @@ fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
     let ours = revision("r2", "ours", "2026-11-23T10:03:05.000Z");
     let listed = [base, theirs.clone(), ours.clone()];
     assert_eq!(
-        versions_of_the_same_moment(&listed, "base", "ours", looked, &[])
-            .into_kept(Some("ours"), false),
+        versions_of_the_same_moment(&listed, by_content("base"), by_content("ours"), looked, &[])
+            .into_kept(Some("ours"), None, false),
         vec![theirs]
     );
     // The time that stands for a commit with no record at all does not
@@ -5842,12 +6270,12 @@ fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
     assert!(
         versions_of_the_same_moment(
             &listed,
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             CommitSpan::Took(UNRECORDED_COMMIT_TOOK),
             &[]
         )
-        .into_kept(Some("ours"), false)
+        .into_kept(Some("ours"), None, false)
         .is_empty()
     );
 
@@ -5859,12 +6287,12 @@ fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
     assert!(
         versions_of_the_same_moment(
             &[old_base.clone(), ten_minutes_before.clone(), ours],
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             looked,
             &[]
         )
-        .into_kept(Some("ours"), false)
+        .into_kept(Some("ours"), None, false)
         .is_empty()
     );
 
@@ -5882,12 +6310,12 @@ fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
                 forty_seconds_before.clone(),
                 ours_again
             ],
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             looked_too_late,
             &[]
         )
-        .into_kept(Some("ours"), false),
+        .into_kept(Some("ours"), None, false),
         vec![forty_seconds_before]
     );
 
@@ -5899,12 +6327,12 @@ fn a_commit_that_nobody_measured_is_as_long_as_its_body_took() {
     assert_eq!(
         versions_of_the_same_moment(
             &[old_base, a_minute_before, at_the_look.clone(), fast],
-            "base",
-            "ours",
+            by_content("base"),
+            by_content("ours"),
             looked,
             &[]
         )
-        .into_kept(Some("ours"), false),
+        .into_kept(Some("ours"), None, false),
         vec![at_the_look]
     );
 }
@@ -5924,17 +6352,23 @@ fn a_late_check_keeps_the_own_version_only_when_another_writer_wrote_then() {
     let listed = [base.clone(), ours.clone(), theirs.clone(), later.clone()];
     for tag in [true, false] {
         assert_eq!(
-            versions_of_the_same_moment(&listed, "base", "ours", took, &[])
-                .into_kept(Some("later"), tag),
+            versions_of_the_same_moment(&listed, by_content("base"), by_content("ours"), took, &[])
+                .into_kept(Some("later"), None, tag),
             vec![theirs.clone(), ours.clone()]
         );
     }
     // With no other writer in the moment, a later write replaced this
     // upload knowingly, and nothing is kept.
     assert!(
-        versions_of_the_same_moment(&[base, ours, later], "base", "ours", took, &[])
-            .into_kept(Some("later"), true)
-            .is_empty()
+        versions_of_the_same_moment(
+            &[base, ours, later],
+            by_content("base"),
+            by_content("ours"),
+            took,
+            &[]
+        )
+        .into_kept(Some("later"), None, true)
+        .is_empty()
     );
 }
 
@@ -7289,4 +7723,486 @@ fn a_check_that_waits_goes_behind_the_checks_of_other_files() {
             FollowUpChange::Finished(doc[0].clone()),
         ]
     );
+}
+
+// -- Versions that a check knows by their ids ---------------------------
+
+/// A guarded overwrite of `doc.txt` as [`landed_overwrite`] makes it,
+/// with answers that name their versions as Drive does: the last look
+/// before the commit finds the version `base-v` under the name, and
+/// the commit answers with the version `own-v`.
+fn landed_overwrite_of_named_versions(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+) -> String {
+    transport.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
+    transport.push_response(
+        200,
+        r#"{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"base-md5","size":"4","parents":["root-folder"],"headRevisionId":"base-v"}"#,
+    );
+    let ours = md5_hex_of_bytes(b"our edit");
+    transport.push_response(
+        200,
+        format!(r#"{{"id":"doc-id","md5Checksum":"{ours}","headRevisionId":"own-v"}}"#),
+    );
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("doc.txt");
+    std::fs::write(&source, b"our edit").expect("seed");
+    let step = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: RemotePath::new("doc.txt").expect("path"),
+            op_id: "dev-op-doc".to_string(),
+            precondition: RemotePrecondition::HashEquals("base-md5".to_string()),
+        })
+        .expect("session")
+        .step(u64::MAX);
+    assert!(matches!(step, Ok(TransferStep::Completed(_))));
+    ours
+}
+
+/// `doc.txt` as a check reads it: the version `version` holds the
+/// name with the content `md5`, and the file carries the tag `tag`.
+fn doc_under_the_name(version: &str, md5: &str, tag: &str) -> String {
+    format!(
+        r#"{{"id":"doc-id","md5Checksum":"{md5}","headRevisionId":"{version}","appProperties":{{"vaporOpId":"{tag}"}}}}"#
+    )
+}
+
+/// The bodies of the requests that made a file: one for each copy.
+fn copies_made(requests: &[HttpRequest]) -> Vec<String> {
+    requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect()
+}
+
+#[test]
+fn the_answers_of_an_overwrite_name_its_two_versions_and_cost_no_request() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let before = transport.recorded_requests().len();
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+
+    // The lookup, the last look, and the commit: the requests of an
+    // overwrite with no check of the versions. The last two ask for
+    // the id of the version under the name.
+    let requests = transport.recorded_requests();
+    let upload = &requests[before..];
+    assert_eq!(
+        upload.len(),
+        3,
+        "{:?}",
+        upload.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    assert!(!upload[0].url.contains("headRevisionId"), "a lookup");
+    assert!(upload[1].url.contains("headRevisionId"), "the last look");
+    assert!(upload[2].url.contains("headRevisionId"), "the commit");
+
+    let records = started_records(&provider);
+    assert_eq!(records.len(), 1);
+    let check = check_of(&records[0]);
+    assert_eq!(check.base_revision_id.as_deref(), Some("base-v"));
+    assert_eq!(check.own_revision_id.as_deref(), Some("own-v"));
+    assert_eq!(check.own_md5, ours);
+}
+
+#[test]
+fn a_return_to_the_content_of_an_upload_still_finds_the_write_of_its_first_moment() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+    let records = started_records(&provider);
+    drop(provider);
+
+    // The check runs after a stop of the daemon. Another device wrote
+    // in the moment of the upload. Later the file got other content,
+    // and then the content of the upload again: the list holds that
+    // content two times, and the later one holds the name.
+    let provider = provider_after_a_stop(&transport, &records);
+    let theirs = md5_hex_of_bytes(b"their edit");
+    let next = md5_hex_of_bytes(b"the next save");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"base-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"their-v","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"10"}},
+                {{"id":"own-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}},
+                {{"id":"next-v","md5Checksum":"{next}","modifiedTime":"2026-11-23T10:05:00.000Z","size":"13"}},
+                {{"id":"again-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:10:00.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, doc_under_the_name("again-v", &ours, "dev-op-later"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let work = &requests[before..];
+    assert!(
+        work.iter().any(|request| request
+            .url
+            .contains("/files/doc-id/revisions/their-v?alt=media")),
+        "the write of the first moment is read: {:?}",
+        work.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+    let copies = copies_made(work);
+    assert_eq!(copies.len(), 1, "one copy, of the other write: {copies:?}");
+    // 2026-11-23T10:00:05.100Z in epoch milliseconds.
+    assert!(
+        copies[0].contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
+        "{}",
+        copies[0]
+    );
+    assert!(copies[0].contains("their edit"));
+}
+
+#[test]
+fn a_program_that_puts_the_base_back_over_an_upload_leaves_the_upload_as_a_copy() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+
+    // A program that does not look at what it replaces wrote the
+    // content of the base again, and its write committed after the
+    // upload. The list holds no other content than the two of the
+    // upload. The version with the content of the base that holds the
+    // name is not the version that the upload replaced.
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"base-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"own-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}},
+                {{"id":"back-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:05.900Z","size":"4"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, doc_under_the_name("back-v", "base-md5", "dev-op-doc"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "our edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let copies = copies_made(&requests[before..]);
+    assert_eq!(copies.len(), 1, "the version of the upload: {copies:?}");
+    // 2026-11-23T10:00:05.300Z in epoch milliseconds.
+    assert!(
+        copies[0].contains(r#""name":"doc~conflict-replaced-1795428005300.txt""#),
+        "{}",
+        copies[0]
+    );
+    assert!(copies[0].contains("our edit"));
+}
+
+#[test]
+fn the_base_put_back_under_an_upload_that_holds_the_name_makes_no_copy() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+
+    // The same write of the other program, and the upload committed
+    // after it. The upload meant to replace that content, so nothing
+    // of it is missing.
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"base-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"back-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:05.100Z","size":"4"}},
+                {{"id":"own-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, doc_under_the_name("own-v", &ours, "dev-op-doc"));
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let work = &requests[before..];
+    assert_eq!(work.len(), 3, "the versions, the file, the feed");
+    assert!(!made_a_copy(work));
+    assert!(started_records(&provider).is_empty(), "the check ended");
+}
+
+#[test]
+fn a_late_check_knows_the_version_under_the_name_by_its_id() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+    let records = started_records(&provider);
+    drop(provider);
+
+    // Another device wrote in the moment of the upload. The check runs
+    // after a stop, and by then a device that runs Vapor wrote the
+    // content of that other write again. The version under the name
+    // has that content, and it is no write of the moment: nothing says
+    // which write of the moment it replaced, so the version of the
+    // upload is kept. The content of the other write is under the
+    // name, and needs no copy.
+    let provider = provider_after_a_stop(&transport, &records);
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"base-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"own-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"8"}},
+                {{"id":"their-v","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.400Z","size":"10"}},
+                {{"id":"their-later-v","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:30:00.000Z","size":"10"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(
+        200,
+        doc_under_the_name("their-later-v", &theirs, "other-device-op"),
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "our edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let copies = copies_made(&requests[before..]);
+    assert_eq!(copies.len(), 1, "the version of the upload: {copies:?}");
+    // 2026-11-23T10:00:05.100Z in epoch milliseconds.
+    assert!(
+        copies[0].contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
+        "{}",
+        copies[0]
+    );
+    assert!(copies[0].contains("our edit"));
+}
+
+#[test]
+fn a_version_with_another_id_than_the_answer_of_the_commit_is_not_the_upload() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let ours = landed_overwrite_of_named_versions(&provider, &transport);
+
+    // Drive dropped the version of the upload, and the list holds its
+    // content from another write. The check does not take that write
+    // for the upload: it asks again, and ends with no verdict.
+    let versions = format!(
+        r#"{{"revisions":[
+            {{"id":"base-v","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+            {{"id":"same-content-v","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}}
+        ]}}"#
+    );
+    transport.push_response(200, versions);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        started_records(&provider).len(),
+        1,
+        "the check is still owed after one read"
+    );
+}
+
+#[test]
+fn a_record_from_before_the_version_ids_runs_its_check_by_content() {
+    // The text of a record as a build with no version ids stored it.
+    let ours = md5_hex_of_bytes(b"our edit");
+    let record = format!(
+        r#"{{"replacedCheck":{{"rootId":"root-folder","fileId":"doc-id","parentId":"root-folder","fileName":"doc.txt","baseMd5":"base-md5","ownMd5":"{ours}","commitTookMs":900,"opId":"dev-op-doc","landedAtMs":{}}}}}"#,
+        epoch_millis_now()
+    );
+    let check = check_of(&record);
+    assert_eq!(
+        (check.base_revision_id, check.own_revision_id),
+        (None, None)
+    );
+
+    // The next start takes it back, and its check finds the version
+    // that the upload replaced, by the content of the two versions.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(200, versions_with_their_edit(&ours, 10));
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let copies = copies_made(&requests[before..]);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(copies[0].contains("their edit"));
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)],
+        "the record ends under the text that the daemon stored"
+    );
+}
+
+#[test]
+fn a_write_with_no_record_is_checked_at_the_version_that_it_sent() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    // The lookup of the engine left the id of the file here.
+    transport.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
+    let path = RemotePath::new("doc.txt").expect("path");
+    provider.stat(&path).expect("stat");
+
+    // An upload of this device landed in a daemon that stopped before
+    // it stored the outcome. A program that keeps the tag wrote the
+    // file again 20 minutes later. The engine names the content that
+    // the upload sent, and the check looks at the moment of that
+    // version, where another device wrote too.
+    let ours = md5_hex_of_bytes(b"our edit");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-doc");
+    let theirs = md5_hex_of_bytes(b"their edit");
+    let later = md5_hex_of_bytes(b"a later edit of the program");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:05.100Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}},
+                {{"id":"r3","md5Checksum":"{later}","modifiedTime":"2026-11-23T10:20:00.000Z","size":"27"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, doc_under_the_name("r3", &later, "dev-op-doc"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+    transport.push_response(200, FEED);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    // A poll makes one copy.
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "our edit");
+    transport.push_response(200, r#"{"id":"copy-id-2"}"#);
+    transport.push_response(200, FEED);
+    provider.poll_changes(Some("t2"), 100).expect("second poll");
+
+    // A later write holds the name, so both writes of the moment are
+    // kept: the one of the other device, and the one of this device.
+    let requests = transport.recorded_requests();
+    let copies = copies_made(&requests[before..]);
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    assert!(copies[0].contains("their edit"), "{}", copies[0]);
+    assert!(copies[1].contains("our edit"), "{}", copies[1]);
+}
+
+#[test]
+fn the_base_put_back_is_found_when_the_base_was_an_upload_of_this_device() {
+    // The base of most uploads is the last save of the same device,
+    // and the provider remembers that save. With its id, another
+    // version of that content is no save of this device.
+    let base = revision("b1", "base", "2026-11-23T10:00:00.000Z");
+    let ours = revision("x1", "ours", "2026-11-23T10:00:05.100Z");
+    let back = revision("b2", "base", "2026-11-23T10:00:05.400Z");
+    let listed = [base, ours.clone(), back.clone()];
+    let named = |md5, id| WrittenVersion { md5, id: Some(id) };
+    let took = CommitSpan::Took(Duration::from_secs(1));
+
+    let moment = versions_of_the_same_moment(
+        &listed,
+        named("base", "b1"),
+        named("ours", "x1"),
+        took,
+        &[named("base", "b1")],
+    );
+    assert_eq!(moment.base_again, vec![back.clone()]);
+    assert!(moment.others.is_empty());
+    assert!(!moment.has_one_writer());
+    // The other version holds the name, and the file still has the tag
+    // of the upload: the version of the upload is the one to keep.
+    assert_eq!(
+        versions_of_the_same_moment(
+            &listed,
+            named("base", "b1"),
+            named("ours", "x1"),
+            took,
+            &[named("base", "b1")],
+        )
+        .into_kept(Some("base"), Some("b2"), true),
+        vec![ours]
+    );
+
+    // A check that knows the base by its content alone takes each
+    // version with that content for the base, as before.
+    assert!(
+        versions_of_the_same_moment(&listed, by_content("base"), named("ours", "x1"), took, &[])
+            .has_one_writer()
+    );
+}
+
+#[test]
+fn the_base_put_back_by_another_upload_holds_the_name_and_the_upload_is_kept() {
+    // A slow upload. A program wrote over it in its moment, another
+    // device took that write, put the content of the base back, and
+    // sent it: that version holds the name with the tag of that
+    // device. Its upload started from the write of the program, and
+    // not from the base, so its check does not look at the version of
+    // this upload: nobody else keeps it.
+    let base = revision("b1", "base", "2026-11-23T09:00:00.000Z");
+    let ours = revision("x1", "ours", "2026-11-23T10:01:30.000Z");
+    let theirs = revision("w1", "theirs", "2026-11-23T10:01:31.500Z");
+    let back = revision("b2", "base", "2026-11-23T10:02:20.000Z");
+    let listed = [base, ours.clone(), theirs.clone(), back];
+    let named = |md5, id| WrittenVersion { md5, id: Some(id) };
+    let moment = versions_of_the_same_moment(
+        &listed,
+        named("base", "b1"),
+        named("ours", "x1"),
+        CommitSpan::Took(Duration::from_secs(91)),
+        &[],
+    );
+    assert_eq!(moment.others, vec![theirs.clone()]);
+    assert_eq!(moment.base_again.len(), 1);
+    assert_eq!(
+        moment.into_kept(Some("base"), Some("b2"), false),
+        vec![theirs, ours]
+    );
+}
+
+#[test]
+fn of_two_versions_with_one_content_the_id_says_which_one_holds_the_name() {
+    // Another device wrote one content two times in the moment of the
+    // upload, and its first write holds the name: nothing of that
+    // content is missing, and the device that wrote it keeps the
+    // version of the upload.
+    let base = revision("b1", "base", "2026-11-23T10:00:00.000Z");
+    let ours = revision("x1", "ours", "2026-11-23T10:00:05.100Z");
+    let theirs = revision("t1", "theirs", "2026-11-23T10:00:05.200Z");
+    let theirs_again = revision("t2", "theirs", "2026-11-23T10:00:05.300Z");
+    let listed = [base, ours.clone(), theirs, theirs_again.clone()];
+    let keep = |head_md5, head_id| {
+        versions_of_the_same_moment(
+            &listed,
+            WrittenVersion {
+                md5: "base",
+                id: Some("b1"),
+            },
+            WrittenVersion {
+                md5: "ours",
+                id: Some("x1"),
+            },
+            CommitSpan::Took(Duration::from_secs(1)),
+            &[],
+        )
+        .into_kept(Some(head_md5), Some(head_id), false)
+    };
+    assert!(keep("theirs", "t1").is_empty());
+    // The upload holds the name: the other content gets one copy.
+    assert_eq!(keep("ours", "x1"), vec![theirs_again]);
 }

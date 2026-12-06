@@ -95,6 +95,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: save_after_an_unrecorded_upload,
         },
         Scenario {
+            id: "S151",
+            name: "same-bytes-from-another-device-during-an-upload",
+            proves: "an edit of a synced file that another device puts in the cloud with the same bytes, while this device still sends it, ends with one file on both sides: no conflict copy, no warning, and nothing sent a second time",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: same_bytes_from_another_device_during_an_upload,
+        },
+        Scenario {
             id: "S32",
             name: "state-db-lost",
             proves: "with the state DB deleted, a restart rebuilds the index from both trees without losing a file or inventing a conflict copy for identical content",
@@ -149,6 +157,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_root_deleted_recreate,
+        },
+        Scenario {
+            id: "S138",
+            name: "cloud-root-removed-file-by-file",
+            proves: "a cloud root that is removed file by file, its marker and the folder last, removes nothing on this device: each deletion waits for the cloud to stop removing, the root counts as missing first, and the trash stays empty",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: cloud_root_removed_file_by_file,
         },
         Scenario {
             id: "S98",
@@ -402,6 +418,62 @@ fn slow_write_into_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
         "a file that one program wrote made a conflict copy"
     );
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn same_bytes_from_another_device_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The overwrite is on its way for about 10 seconds at the rate
+    // that a sandbox pins: its guard reads the old object, then the
+    // new bytes go.
+    const BYTES: usize = 16 * 1024 * 1024;
+    const SETTLES_WITHIN: Duration = Duration::from_secs(90);
+    let home = ctx.primary.clone();
+    let (file, object) = (home.local.join("big.bin"), home.cloud.join("big.bin"));
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    write_file(&file, vec![1_u8; BYTES])?;
+    ctx.converge_from(&mark, 1, SETTLES_WITHIN)?;
+    ctx.wait_same_content(&file, &object, SETTLES_WITHIN)?;
+    ctx.settle(SETTLES_WITHIN)?;
+
+    // The same edit on two devices. The file of the other device is
+    // written first, outside the two folders, so that only its rename
+    // is in the seconds of the upload.
+    let edit: Vec<u8> = (0..BYTES).map(|index| (index % 251) as u8).collect();
+    let from_the_other_device = home.dir.join("big-from-another-device.bin");
+    fs::write(&from_the_other_device, &edit)?;
+    // This device saves the edit and starts to send it.
+    write_file(&file, &edit)?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "the upload of the edit to stage its file in the cloud folder",
+        || temp_file_present(&home.cloud),
+    )?;
+    // The other device lands it first, in one step, as a provider puts
+    // a file in place.
+    fs::rename(&from_the_other_device, &object)?;
+    let landed = fs::metadata(&object)?.modified()?;
+    ctx.settle(SETTLES_WITHIN)?;
+
+    ensure!(
+        !conflict_copy_exists(&home.local, "big") && !conflict_copy_exists(&home.cloud, "big"),
+        "the same bytes from two devices made a conflict copy"
+    );
+    ensure!(
+        fs::read(&file)? == edit && fs::read(&object)? == edit,
+        "a side does not hold the edit"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.contains("The cloud object changed while this device sent its version"),
+        "the upload of this device ended before the other device wrote, so the run proves \
+         nothing"
+    );
+    ensure!(
+        fs::metadata(&object)?.modified()? == landed,
+        "the cloud object is not the file that the other device wrote: the edit was sent a \
+         second time"
+    );
     Ok(())
 }
 
@@ -1280,6 +1352,84 @@ fn cloud_root_deleted_recreate(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         home.cloud.join(".vapor-root").is_file(),
         "the re-created root is adopted afresh"
+    );
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn cloud_root_removed_file_by_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Shorter than the quiet that a cloud deletion waits for, with
+    // room for a slow host, and longer than the feed needs to report
+    // one removal before the next one.
+    const BETWEEN_TWO_REMOVALS: Duration = Duration::from_millis(500);
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let names: Vec<String> = (0..12)
+        .map(|index| format!("album/photo-{index:02}.jpg"))
+        .collect();
+    let mark = ctx.mark();
+    for name in &names {
+        write_file(&home.local.join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // What a removal of the whole folder looks like to a device that
+    // watches it: the files go one after the other, then the marker,
+    // then the folder.
+    let all_here = || names.iter().all(|name| home.local.join(name).is_file());
+    for name in &names {
+        fs::remove_file(home.cloud.join(name))?;
+        wait::hold_for(
+            BETWEEN_TWO_REMOVALS,
+            "every file stays on this device while the cloud folder loses its files",
+            all_here,
+        )?;
+    }
+    fs::remove_file(home.cloud.join(".vapor-root"))?;
+    wait::hold_for(
+        BETWEEN_TWO_REMOVALS,
+        "every file stays on this device after the cloud folder lost its marker",
+        all_here,
+    )?;
+    fs::remove_dir_all(&home.cloud)?;
+
+    let cli = ctx.cli();
+    let decision = wait_open_decision(&cli, "root-missing", Duration::from_secs(60))?;
+    ensure!(
+        decision["evidence"]["side"] == "cloud",
+        "wrong side: {decision}"
+    );
+    cli.wait_run_state("error", Duration::from_secs(30))?;
+    // Longer than the quiet: a deletion that only waited would go on
+    // in this time.
+    wait::hold_for(
+        Duration::from_secs(5),
+        "every file stays on this device while the cloud root is missing",
+        all_here,
+    )?;
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "the removal of the cloud root put files of this device in the trash: {trash}"
+    );
+
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    cli.wait_run_state("running", Duration::from_secs(60))?;
+    for name in &names {
+        ctx.wait_exists(&home.cloud.join(name), Duration::from_secs(60))?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        all_here(),
+        "the answer to the question removed files of this device"
     );
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");

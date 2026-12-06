@@ -1,0 +1,6 @@
+{"provider": "gdrive", "profiles": [{"id": "work", "name": "Work", "localRoot": "~/Work", "cloudRoot": "/Work", "syncMode": "push-only", "enablee": true, "resourceLimits": {"cpuPercent": 5}, "idleBoost": {"enabpreIgnoreRulesled": false}}, {"id": "photos", "provider": "filesysto/V:lumes/Cloud/Sync",
+  "resourceLimits": [
+  "  node_modules/",
+    ".DS_Store"
+  ],
+  "GGGGGGGGGGGGGGGGid": "work"}]}
