@@ -637,13 +637,6 @@ a task costs a user.
 
 ## Platform layer
 
-- [ ] C3-11 Remaining throttle inputs. macOS: a disk-pressure source
-      (none is public; evaluate free space on the sync-root volume as a
-      proxy). Linux: the display-server idle query and PSI (the
-      interface speed is PL-3). Windows: the full sampler and idle
-      notifier listed in
-      `docs/architecture/platform-abstractions.md`, when that surface
-      ships (C6-4, C6-5).
 - [ ] PL-3 Read the interface speed on Linux, into
       `ThrottleInputs::link_speed_kbps`
       (`core/platform/src/metrics/linux.rs`). It is the starting figure
@@ -689,7 +682,12 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       carries the default route (`GetIfTable2`), into
       `ThrottleInputs::link_speed_kbps`: the starting figure of the
       bandwidth ceiling, as in PL-3. Without it the first transfer
-      step of each direction runs with no limit.
+      step of each direction runs with no limit. The free room of a
+      volume (`core/platform/volume_space/windows.rs`) comes from
+      `GetDiskFreeSpaceExW`: the bytes free to the caller, as
+      `f_bavail` gives them on macOS and Linux. Until then a download
+      checks nothing before it starts, and only a write that finds no
+      room makes it wait.
 - [ ] C6-5 `core/platform/idle/windows.rs`: `GetLastInputInfo` polled on
       the 1s throttle cadence.
 - [ ] C6-6 `core/platform/fs_caps/windows.rs`: NTFS Alternate Data Streams
@@ -819,6 +817,21 @@ runners. What remains before Linux ships a surface:
       no error, so the folders after it in that tree get no watch. The
       scans still compare them. Found while the watcher learned to
       leave out such a folder at its start, 2026-12-05.
+- [ ] PL-15 Read the last two throttle inputs of Linux.
+      - Idle time: on a desktop the notifier reads zero today, so with
+        `userActivity` at `auto` idle boost never runs there
+        (`core/platform/src/idle/linux.rs`). The display server knows
+        the real figure: the XScreenSaver extension on X11, the idle
+        notify protocol in a Wayland session. Each is a client library
+        of its own.
+      - Pressure stall information: `/proc/pressure/cpu`, `memory`,
+        and `io` tell how long tasks waited for each resource. The
+        sampler reads none of it (`core/platform/src/metrics/linux.rs`),
+        and `ThrottleInputs` has no field for it. Which state a stall
+        moves the throttle to is a question for the owner when the
+        task starts.
+      - A host with no display server, or a kernel with no PSI, keeps
+        the input it reads today. The interface speed is PL-3.
 - The `vapor service` round-trip against a real `systemctl --user`
   session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
 

@@ -236,16 +236,18 @@ Every consumer opens the store through `open_store(SecretAccess)`:
 
 Returns a `ThrottleInputs` (`on_battery`, `low_power_mode`,
 `thermal_pressure`, `system_cpu_load_percent`, `vapor_cpu_load_percent`,
-`disk_pressure`, `network_error_rate_percent`, `link_speed_kbps`,
-`user_active`, `vapor_memory_bytes`, `device_memory_bytes`). CPU
-percentages are shares of the whole device, so a single busy core on an
-eight-core machine reads as 13%.
+`network_error_rate_percent`, `link_speed_kbps`, `user_active`,
+`vapor_memory_bytes`, `device_memory_bytes`). CPU percentages are
+shares of the whole device, so a single busy core on an eight-core
+machine reads as 13%. The free room of a disk is not an input: it
+makes no slower pace, and a download that does not fit waits on its
+own (`VolumeSpace`).
 
 | OS | Status |
 |---|---|
-| macOS | Shipped. `host_statistics64` (system CPU), `getrusage` (daemon CPU), `IOPSGetTimeRemainingEstimate` (battery), `NSProcessInfo.thermalState` and `isLowPowerModeEnabled` through the Objective-C runtime, `proc_pidinfo` and `hw.memsize` (memory), and the HID idle clock for `user_active` (input within the last 30 s). One read per throttle interval; calls inside the interval return the cached reading. `link_speed_kbps` is the speed of the fastest active interface (`if_data.ifi_baudrate`; tunnels, bridges, and peer-to-peer interfaces are left out). It is an upper bound and only the first estimate of the link capacity: the daemon measures the capacity from its own transfers after that (`data-flow.md` §User resource budgets). `disk_pressure` keeps its default: macOS has no public disk-pressure signal. |
+| macOS | Shipped. `host_statistics64` (system CPU), `getrusage` (daemon CPU), `IOPSGetTimeRemainingEstimate` (battery), `NSProcessInfo.thermalState` and `isLowPowerModeEnabled` through the Objective-C runtime, `proc_pidinfo` and `hw.memsize` (memory), and the HID idle clock for `user_active` (input within the last 30 s). One read per throttle interval; calls inside the interval return the cached reading. `link_speed_kbps` is the speed of the fastest active interface (`if_data.ifi_baudrate`; tunnels, bridges, and peer-to-peer interfaces are left out). It is an upper bound and only the first estimate of the link capacity: the daemon measures the capacity from its own transfers after that (`data-flow.md` §User resource budgets). |
 | Windows | Planned. `GetSystemTimes` + `GetProcessTimes`; `GetSystemPowerStatus`; `CallNtPowerInformation`; `NotifyNetworkConnectivityHintChange` (metered means auto-throttle). Today the native sampler returns the static defaults and `has_native_sampling()` is `false`. |
-| Linux | Shipped. `/proc/stat` (system CPU), `/proc/self/stat` (daemon CPU), `/proc/self/statm` and `/proc/meminfo` (memory), `/sys/class/power_supply/*` (`on_battery` when no mains or USB supply is online and a battery is discharging), the hottest `/sys/class/thermal` zone against its trip points (`thermal_pressure`), and the idle notifier for `user_active`. Anything the host does not expose (a container, a VM without thermal zones) keeps the neutral default for that input. `low_power_mode`, `disk_pressure`, `link_speed_kbps`, and the network fields keep their defaults; the interface speed, PSI under `/proc/pressure/`, and NetworkManager's metered flag are open work (`docs/tasks/core.md`). Without an interface speed a direction of the link has no bandwidth limit until its first measured transfer. |
+| Linux | Shipped. `/proc/stat` (system CPU), `/proc/self/stat` (daemon CPU), `/proc/self/statm` and `/proc/meminfo` (memory), `/sys/class/power_supply/*` (`on_battery` when no mains or USB supply is online and a battery is discharging), the hottest `/sys/class/thermal` zone against its trip points (`thermal_pressure`), and the idle notifier for `user_active`. Anything the host does not expose (a container, a VM without thermal zones) keeps the neutral default for that input. `low_power_mode`, `link_speed_kbps`, and the network fields keep their defaults; the interface speed, PSI under `/proc/pressure/`, and NetworkManager's metered flag are open work (`docs/tasks/core.md`). Without an interface speed a direction of the link has no bandwidth limit until its first measured transfer. |
 
 `StaticPlatformMetricsSampler` (config-driven) is the headless/CLI
 fallback and the test fake. `VAPOR_THROTTLE_INPUTS=static` makes the
@@ -409,6 +411,38 @@ and with the root of the filesystem: a mount at a folder, below it,
 above it, and beside it. Tier E2E proves the native table against a
 real disk image.
 
+### `VolumeSpace`
+
+The room of the volume that holds a path: `reading(path)` gives
+`available_bytes`, what a write of this process gets now, and
+`capacity_bytes`, the size of the volume. One system call that reads
+no file. A volume whose server is away can make it wait, so the
+daemon calls it on a worker. An error means that the room is not
+known, never that it is zero, and a path that does not exist has no
+volume.
+
+A download needs room on the volume of its local folder before its
+first byte (`data-flow.md` §Room on this device). The available
+figure leaves out what the volume keeps for the superuser and what
+macOS can purge (caches, local snapshots, files that iCloud can
+remove). macOS frees purgeable space on its own schedule, not for a
+write that needs it now, so Finder can show more room than a download
+gets.
+
+| OS | Mechanism | Status |
+|---|---|---|
+| macOS | `statfs`: `f_bavail` blocks of `f_bsize` bytes | Shipped. |
+| Linux | `statvfs`: `f_bavail` blocks of `f_frsize` bytes | Shipped. |
+| Windows | `GetDiskFreeSpaceExW` | Planned. Answers `Unsupported` today: a download checks nothing before it starts, and a write that finds no room makes it wait. |
+
+The fake (`InMemoryVolumeSpace`) holds the room that a test sets,
+answers for every path that exists, and can be told that the room
+cannot be read. The fake and the native one run the same contract
+body (`volume_space/contract.rs`) on a folder that exists: a room
+that is part of the volume, the volume of a file the same as the one
+of its folder, and no reading for a missing path. Tier E2E proves the
+native one against a real disk image.
+
 ## Parity matrix
 
 Every trait must deliver the same contract on an OS before that OS
@@ -426,6 +460,7 @@ ships a surface (`AGENTS.md` §1). Where each one stands:
 | `TrashBin` | shipped (`NSFileManager`) | shipped (freedesktop trash) | stub |
 | `ProxySettings` | shipped (System Configuration) | none to read; the environment carries it | reports none |
 | `MountTable` | shipped (`getfsstat`) | shipped (`/proc/self/mountinfo`) | reports none |
+| `VolumeSpace` | shipped (`statfs`) | shipped (`statvfs`) | stub |
 
 macOS is the one shipping OS today. Linux has its native
 implementations and no app or release lane yet. The stubs compile, so

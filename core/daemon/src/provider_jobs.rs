@@ -75,6 +75,9 @@ pub(crate) struct JobContext {
     pub bandwidth: Arc<crate::bandwidth::TransferBandwidth>,
     pub clock: Arc<dyn Clock>,
     pub root_identity: Arc<RootIdentityReads>,
+    /// Room on this device, which a download claims before it writes.
+    /// `None` checks nothing: a write that finds no room is the guard.
+    pub device_room: Option<Arc<crate::device_room::DeviceRoom>>,
 }
 
 /// The reads of the cloud root's identity that the workers of one pool
@@ -290,6 +293,9 @@ pub(crate) enum ProviderJobKind {
     /// asks for that.
     Download {
         request: DownloadRequest,
+        /// The size of the cloud object, when the plan knows it: the
+        /// room that the download claims before it writes.
+        size: Option<u64>,
         displaced: Option<crate::local_hash::DisplacedFileCheck>,
         /// The cloud root to read the identity of when the object is
         /// not there. A mirror removes the local file then, and "not
@@ -370,6 +376,9 @@ pub(crate) enum ProviderJobOutcome {
     /// Hashing stopped at a step boundary because the throttle no
     /// longer allows it; the executor dispatches it again when it does.
     HashHeld(crate::executor::StreamingFileHash),
+    /// A download did not start: this device has no room for it beside
+    /// the downloads that run.
+    NoRoom(crate::device_room::NoRoom),
     /// A download found no object to fetch, and its job asked for the
     /// identity of the cloud root in that case.
     DownloadSourceMissing {
@@ -847,37 +856,57 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         },
         ProviderJobKind::Download {
             request,
+            size,
             displaced,
             cloud_root_if_missing,
-        } => match context.provider.begin_download(request) {
-            Ok(session) => with_displaced_hash(
-                run_transfer(
-                    &context,
-                    gates,
-                    generation,
-                    session,
-                    TransferDirection::Download,
-                    None,
-                ),
-                displaced,
-                &may_hash,
-            ),
-            Err(error) => match cloud_root_if_missing {
-                Some(cloud_root) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-                    ProviderJobOutcome::DownloadSourceMissing {
-                        cloud_root_identity: context.root_identity.read_after(
-                            context.provider.as_ref(),
-                            &cloud_root,
-                            std::time::Instant::now(),
-                        ),
+        } => {
+            let claim = match &context.device_room {
+                Some(room) => room.claim(&request.destination, size),
+                None => Ok(None),
+            };
+            match claim {
+                Err(no_room) => ProviderJobOutcome::NoRoom(no_room),
+                Ok(claim) => match context.provider.begin_download(request) {
+                    Ok(session) => {
+                        let session: Box<dyn TransferSession> = match claim {
+                            Some(claim) => {
+                                Box::new(crate::device_room::ClaimedSession::new(session, claim))
+                            }
+                            None => session,
+                        };
+                        with_displaced_hash(
+                            run_transfer(
+                                &context,
+                                gates,
+                                generation,
+                                session,
+                                TransferDirection::Download,
+                                None,
+                            ),
+                            displaced,
+                            &may_hash,
+                        )
                     }
-                }
-                _ => ProviderJobOutcome::TransferFailed {
-                    error,
-                    phase: TransferPhase::Begin,
+                    Err(error) => match cloud_root_if_missing {
+                        Some(cloud_root)
+                            if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
+                        {
+                            ProviderJobOutcome::DownloadSourceMissing {
+                                cloud_root_identity: context.root_identity.read_after(
+                                    context.provider.as_ref(),
+                                    &cloud_root,
+                                    std::time::Instant::now(),
+                                ),
+                            }
+                        }
+                        _ => ProviderJobOutcome::TransferFailed {
+                            error,
+                            phase: TransferPhase::Begin,
+                        },
+                    },
                 },
-            },
-        },
+            }
+        }
         ProviderJobKind::ResumeTransfer {
             session,
             direction,
@@ -1522,6 +1551,7 @@ mod tests {
             bandwidth: Arc::default(),
             clock: Arc::new(SystemClock),
             root_identity: Arc::default(),
+            device_room: None,
         }
     }
 

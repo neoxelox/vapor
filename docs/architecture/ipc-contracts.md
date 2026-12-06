@@ -197,7 +197,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   first). Failed tries and waits count together here and in `attempts`. They are not part of `queued`,
   so a surface does not show "syncing" for them. A deletion that waits
   for the cloud to stop removing spends no try and never counts
-  (`data-flow.md` §Remote to local). `blockedFiles` names
+  (`data-flow.md` §Remote to local). Nor does a transfer that waits for
+  room, in the cloud or on this device (`data-flow.md` §Room on this
+  device): the run state names it. `blockedFiles` names
   the first ten with the reason of the last try and the time of the
   next one; `vapor diagnostics` lists all. A cloud folder that a scan
   cannot list is there too, with the action `reconcile` (`data-flow.md`
@@ -302,8 +304,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   message names it, and says how many more when a tick made several),
   `collision`, `mirror`, `cloud-delete` (a file
   Vapor removed in the cloud, with the cause), `failure`, `reconcile`,
-  `feed`, `cloud-root`, `sign-in`, and `cloud-full`
-  (`constants::timeline`).
+  `feed`, `cloud-root`, `sign-in`, `cloud-full`, and `device-full`
+  (downloads wait for room on this device; one entry when the wait
+  starts and one when it ends) (`constants::timeline`).
 
 ### Diagnostics (per item of work)
 

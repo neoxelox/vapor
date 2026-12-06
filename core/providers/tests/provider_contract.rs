@@ -1469,8 +1469,9 @@ impl Provider for MockObjectStoreProvider {
             .ok_or_else(|| {
                 ProviderError::not_found(format!("no object at {}", request.remote_path))
             })?;
-        std::fs::write(&request.destination, &content)
-            .map_err(|error| ProviderError::transient(format!("cannot write dest: {error}")))?;
+        std::fs::write(&request.destination, &content).map_err(|error| {
+            ProviderError::download_write("write", &request.destination, &error)
+        })?;
         Ok(Box::new(ImmediateSession {
             outcome: Some(TransferOutcome {
                 bytes_total: content.len() as u64,
@@ -1741,8 +1742,9 @@ impl Provider for MockIdStoreProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let store = self.lock();
         let (id, file) = store.file(&request.remote_path)?;
-        std::fs::write(&request.destination, &file.content)
-            .map_err(|error| ProviderError::transient(format!("cannot write dest: {error}")))?;
+        std::fs::write(&request.destination, &file.content).map_err(|error| {
+            ProviderError::download_write("write", &request.destination, &error)
+        })?;
         Ok(Box::new(ImmediateSession {
             outcome: Some(TransferOutcome {
                 bytes_total: file.content.len() as u64,

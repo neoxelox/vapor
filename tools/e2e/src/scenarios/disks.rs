@@ -40,6 +40,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: upload_under_a_new_disk,
         },
+        Scenario {
+            id: "S156",
+            name: "download-waits-for-room",
+            proves: "a download that the volume of the local folder cannot hold waits with its reason in vapor status --json, fails nothing, writes no payload, and lets a smaller download land; when the room is free it lands by itself, with no vapor reconcile",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: download_waits_for_room,
+        },
     ]
 }
 
@@ -192,6 +200,82 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         Duration::from_secs(90),
     )?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn download_waits_for_room(ctx: &mut Ctx) -> Result<(), Failure> {
+    use std::io::Write;
+
+    const MIB: usize = 1024 * 1024;
+    // The local folder is on a volume of 64 MiB, so a download leaves a
+    // twentieth of it free, about 3.2 MiB. A filler next to the folder,
+    // outside the sync scope, takes all but about 12 MiB of the rest.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+    ctx.allow_warning("This device has no room");
+
+    let filler = image.mount_point.join("filler.bin");
+    let mut file = fs::File::create(&filler)?;
+    let chunk = vec![0xA5u8; MIB];
+    let mut filled = 0usize;
+    while file.write_all(&chunk).is_ok() {
+        filled += 1;
+        ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
+    }
+    let full = file.metadata()?.len();
+    file.set_len(full.saturating_sub(12 * MIB as u64))?;
+    file.sync_all()?;
+    drop(file);
+
+    let big_cloud = home.cloud.join("docs/big.bin");
+    let small_cloud = home.cloud.join("docs/small.bin");
+    let big = home.local.join("docs/big.bin");
+    let small = home.local.join("docs/small.bin");
+    write_file(&big_cloud, vec![0x5Au8; 16 * MIB])?;
+    write_file(&small_cloud, vec![0x3Cu8; MIB])?;
+
+    // The small file fits beside the reserve and comes down.
+    ctx.wait_same_content(&small_cloud, &small, CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the status to say that the big download waits for room",
+        || {
+            cli.status().is_some_and(|status| {
+                status.run.state == "error"
+                    && status.run.reason.starts_with("downloads wait: ")
+                    && status.run.reason.contains("docs/big.bin")
+            })
+        },
+    )?;
+    let status = cli.status().ok_or("the daemon answers the status")?;
+    ensure!(
+        status.blocked == 0,
+        "a download that waits for room is not a blocked file: {:?}",
+        status.blocked_files
+    );
+    ensure!(!big.exists(), "a download came down with no room for it");
+    ensure!(
+        !staged_file_in(&home.local.join("docs")),
+        "a download that waits for room keeps no payload"
+    );
+    ensure!(
+        ctx.db().failed_intents().unwrap_or(0) == 0,
+        "no room on this device must make the download wait, not fail"
+    );
+
+    // Room comes back. Nothing asks for a sync: the daemon sees the room.
+    fs::remove_file(&filler)?;
+    ctx.wait_same_content(&big_cloud, &big, CONVERGE_TIMEOUT)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(image));
     Ok(())
 }
 

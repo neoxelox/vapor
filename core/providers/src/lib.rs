@@ -11,7 +11,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Display};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use vapor_shared::{ProviderErrorKind, ThrottleState};
@@ -71,6 +71,30 @@ impl ProviderError {
 
     pub fn storage_full(message: impl Into<String>) -> Self {
         Self::new(ProviderErrorKind::StorageFull, message)
+    }
+
+    pub fn device_full(message: impl Into<String>) -> Self {
+        Self::new(ProviderErrorKind::DeviceFull, message)
+    }
+
+    /// A failed `action` on the payload of a download, on this device.
+    /// A volume with no room left, or a quota of the user that is used
+    /// up, is this device being full: the download waits for room and
+    /// spends no try. Any other failure is transient.
+    pub fn download_write(action: &str, destination: &Path, error: &std::io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            return Self::device_full(format!(
+                "this device has no room to {action} the download payload {}: {error}",
+                destination.display()
+            ));
+        }
+        Self::transient(format!(
+            "cannot {action} the download payload {}: {error}",
+            destination.display()
+        ))
     }
 
     pub fn permanent(message: impl Into<String>) -> Self {
@@ -1271,6 +1295,36 @@ impl TransferSession for NoopTransferSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payload_write_with_no_room_is_a_full_device_and_any_other_is_transient() {
+        let payload = Path::new("/sync/docs/.vapor-tmp-dl-a-op1");
+        for no_room in [
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+            std::io::Error::from(std::io::ErrorKind::QuotaExceeded),
+        ] {
+            let error = ProviderError::download_write("write", payload, &no_room);
+            assert_eq!(error.kind, ProviderErrorKind::DeviceFull, "{error}");
+            assert_eq!(
+                error.kind.retry_classification(),
+                vapor_shared::RetryFailureKind::Transient
+            );
+        }
+        // The error of the OS, as a write gets it.
+        #[cfg(unix)]
+        {
+            const ENOSPC: i32 = 28;
+            let error = ProviderError::download_write(
+                "write",
+                payload,
+                &std::io::Error::from_raw_os_error(ENOSPC),
+            );
+            assert_eq!(error.kind, ProviderErrorKind::DeviceFull, "{error}");
+        }
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = ProviderError::download_write("create", payload, &denied);
+        assert_eq!(error.kind, ProviderErrorKind::Transient, "{error}");
+    }
 
     #[test]
     fn inert_stub_provider_is_the_filesystem_stub() {

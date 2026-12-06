@@ -4568,11 +4568,11 @@ impl Provider for GoogleDriveProvider {
             .unwrap_or(0);
         if let Some(parent) = request.destination.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
-                ProviderError::transient(format!("cannot create download directory: {error}"))
+                ProviderError::download_write("make the folder of", &request.destination, &error)
             })?;
         }
         let destination = std::fs::File::create(&request.destination).map_err(|error| {
-            ProviderError::transient(format!("cannot create download destination: {error}"))
+            ProviderError::download_write("create", &request.destination, &error)
         })?;
         Ok(Box::new(GdriveDownloadSession {
             provider: self.handle(),
@@ -6411,7 +6411,7 @@ impl TransferSession for GdriveDownloadSession {
             .as_mut()
             .expect("destination lives until completion");
         destination.write_all(&response.body).map_err(|error| {
-            ProviderError::transient(format!("cannot write download destination: {error}"))
+            ProviderError::download_write("write", &self.destination_path, &error)
         })?;
         self.hasher.update(&response.body);
         self.received_bytes += response.body.len() as u64;
@@ -6450,7 +6450,7 @@ impl GdriveDownloadSession {
     fn finish(&mut self) -> Result<TransferStep, ProviderError> {
         if let Some(destination) = self.destination.take() {
             vapor_platform::fs_ops::make_durable(&destination).map_err(|error| {
-                ProviderError::transient(format!("cannot sync downloaded payload: {error}"))
+                ProviderError::download_write("sync", &self.destination_path, &error)
             })?;
         }
         let digest = std::mem::replace(&mut self.hasher, Md5::new()).finalize();

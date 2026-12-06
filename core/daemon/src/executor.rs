@@ -128,6 +128,13 @@ pub struct StagedExecutorReport {
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
     pub cloud_storage_full: Option<String>,
+    /// The reason and the payload size of the smallest download that
+    /// found no room on this device during this advance. The download
+    /// went back to the queue with no try spent; the runtime tells the
+    /// user and reads the room until it holds the payload. The size is
+    /// `None` when only writes found no room: a read of the room cannot
+    /// tell when those fit.
+    pub device_full: Option<(String, Option<u64>)>,
     /// Provider calls that failed because the cloud sync root itself is
     /// gone. The runtime reacts by blocking admission and re-ensuring
     /// the root (self-healing), so these intents retry rather than fail.
@@ -333,6 +340,10 @@ pub struct ExecutionEnv<'a> {
     /// (the harness fixtures that have no runtime around them). Shared,
     /// because a discard that needs a copy runs on a worker.
     pub trash: Option<&'a Arc<crate::trash::LocalTrash>>,
+    /// Room on this device, shared by the downloads of every profile;
+    /// `None` checks no room before a download (the harness fixtures
+    /// that have no runtime around them).
+    pub device_room: Option<&'a Arc<crate::device_room::DeviceRoom>>,
     /// Changes on this device that are not in the durable queue yet
     /// (events inside their quiet window). The create half of a rename
     /// may be among them, so a deletion waits for it.
@@ -2830,6 +2841,36 @@ impl StagedExecutor {
                     }
                     self.remove_local_only_content(app, state_db, env, &intent, now, report)
                 }
+                ProviderJobOutcome::NoRoom(no_room) => {
+                    app.release_work(permit);
+                    let message = no_room.describe(&shown_in_root(env, &plan.local_path));
+                    wait_for_device_room(
+                        state_db,
+                        &intent,
+                        message,
+                        no_room.size.unwrap_or(0),
+                        now,
+                        report,
+                    )?;
+                    Ok(None)
+                }
+                ProviderJobOutcome::TransferFailed { error, .. }
+                    if error.kind == vapor_shared::ProviderErrorKind::DeviceFull =>
+                {
+                    // The read of the room said that the payload fits, and
+                    // the write found no room: another program took it,
+                    // a quota holds the folder, or the payload had no
+                    // known size.
+                    app.release_work(permit);
+                    discard_staged_payload(&plan);
+                    let message = format!(
+                        "{}: {}",
+                        shown_in_root(env, &plan.local_path),
+                        error.message
+                    );
+                    wait_after_a_write_with_no_room(state_db, &intent, message, now, report)?;
+                    Ok(None)
+                }
                 ProviderJobOutcome::TransferFailed { error, phase }
                     if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
                 {
@@ -3662,6 +3703,7 @@ impl StagedExecutor {
                     remote_path: plan.remote_path.clone(),
                     destination: staging,
                 },
+                size: plan.remote_size,
                 displaced: displaced_file_check(env, state_db, &plan),
                 cloud_root_if_missing: (env.sync_mode == vapor_shared::SyncMode::PullOnly)
                     .then(|| env.cloud_root.map(str::to_owned))
@@ -3979,7 +4021,10 @@ impl StagedExecutor {
             // no event it is tried again one quiet window later at the
             // earliest, and each wait doubles: one read of the file at
             // each step while the writer goes on.
-            let step = next_source_changed_step(intent.last_error.as_deref());
+            let step = next_wait_step(
+                intent.last_error.as_deref(),
+                constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
+            );
             let doubling = crate::retry::RetryPolicy::default()
                 .decide(intent.id, step, RetryFailureKind::Transient, now)
                 .available_at
@@ -8238,13 +8283,13 @@ fn wait_for_a_root(intent: &DurableIntentRecord) -> Duration {
     )
 }
 
-/// The step of the wait of a transfer whose file changed: one more than
-/// the step that the stored reason of its last wait names, or the first.
-/// The waits of the planner count in the same `wait_count`, so the step
-/// is kept apart, in the reason that marks the wait.
-fn next_source_changed_step(last_error: Option<&str>) -> u32 {
+/// The step of a wait that doubles: one more than the step that the
+/// stored reason of the last wait of the same kind (`prefix`) names, or
+/// the first. The waits of the planner count in the same `wait_count`,
+/// so the step is kept apart, in the reason that marks the wait.
+fn next_wait_step(last_error: Option<&str>, prefix: &str) -> u32 {
     last_error
-        .and_then(|text| text.strip_prefix(constants::engine::SOURCE_CHANGED_WAIT_PREFIX))
+        .and_then(|text| text.strip_prefix(prefix))
         .and_then(|rest| rest.strip_prefix('('))
         .and_then(|rest| rest.split_once(')'))
         .and_then(|(step, _)| step.parse::<u32>().ok())
@@ -8436,6 +8481,7 @@ fn job_context(
         bandwidth: env.bandwidth.clone(),
         clock: clock.clone(),
         root_identity: root_identity.clone(),
+        device_room: env.device_room.cloned(),
     }
 }
 
@@ -8450,6 +8496,83 @@ fn probe_saw_cloud_root_unavailable(probe: &ProbeResult) -> bool {
             error.kind == vapor_shared::ProviderErrorKind::CloudRootUnavailable
         })
     }) || probe.content_hash.as_ref().is_some_and(unavailable)
+}
+
+/// A download that this device has no room for waits in the queue with
+/// no try spent, and does not count as blocked: nothing is wrong with
+/// the file. `size` is its payload; the runtime reads the room until it
+/// holds the smallest one that waits.
+fn wait_for_device_room(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    message: String,
+    size: u64,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    state_db.requeue_leased(
+        intent.id,
+        now + Duration::from_secs(constants::engine::DEVICE_FULL_RETRY_SECONDS),
+        Some(&format!(
+            "{}{}",
+            constants::engine::DEVICE_FULL_WAIT_PREFIX,
+            vapor_shared::logging::sanitize_diagnostic_text(&message)
+        )),
+    )?;
+    if report
+        .device_full
+        .as_ref()
+        .is_none_or(|(_, smallest)| smallest.is_none_or(|smallest| size < smallest))
+    {
+        report.device_full = Some((message, Some(size)));
+    }
+    report.retried += 1;
+    Ok(())
+}
+
+/// A download whose write found no room though the read of the room
+/// said it fits. The next read can say the same, so no read ends this
+/// wait: it doubles from one check of the roots up to the longest retry
+/// delay, and a scan, an event of the path, or a request for sync makes
+/// the download due at once. No try is spent.
+fn wait_after_a_write_with_no_room(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    message: String,
+    now: SystemTime,
+    report: &mut StagedExecutorReport,
+) -> Result<(), StateDbError> {
+    let prefix = constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX;
+    let step = next_wait_step(intent.last_error.as_deref(), prefix);
+    let doubling = crate::retry::RetryPolicy::default()
+        .decide(intent.id, step, RetryFailureKind::Transient, now)
+        .available_at
+        .unwrap_or(now);
+    let check = now + Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+    // The message holds the path, and a redaction of the whole reason
+    // would take the prefix that marks the wait with it.
+    state_db.requeue_leased(
+        intent.id,
+        doubling.max(check),
+        Some(&format!(
+            "{prefix}({step}) {}",
+            vapor_shared::logging::sanitize_diagnostic_text(&message)
+        )),
+    )?;
+    if report.device_full.is_none() {
+        report.device_full = Some((message, None));
+    }
+    report.retried += 1;
+    Ok(())
+}
+
+/// `path` as the status names it: relative to the local root.
+fn shown_in_root(env: &ExecutionEnv<'_>, path: &Path) -> String {
+    env.local_root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Aborts the session inside an outcome that will not be applied
@@ -8682,6 +8805,7 @@ mod tests {
                     local_echoes: &mut self.local_echoes,
                     remote_echoes: &mut self.remote_echoes,
                     trash: self.trash.as_ref(),
+                    device_room: None,
                     local_changes_pending: self.local_changes_pending,
                     remote_changes_pending: false,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
@@ -8788,6 +8912,7 @@ mod tests {
                     local_echoes: &mut self.local_echoes,
                     remote_echoes: &mut self.remote_echoes,
                     trash: None,
+                    device_room: None,
                     local_changes_pending: false,
                     remote_changes_pending: false,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
@@ -13162,6 +13287,7 @@ mod tests {
             local_echoes: &mut fixture.local_echoes,
             remote_echoes: &mut fixture.remote_echoes,
             trash: None,
+            device_room: None,
             local_changes_pending: false,
             remote_changes_pending: false,
             cloud_removals_settle_in: None,

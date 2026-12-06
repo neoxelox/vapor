@@ -469,6 +469,9 @@ impl MultiProfileRuntime {
             shared_budget: shared_budget.clone(),
             shared_bandwidth,
             idle_notifier,
+            device_room: crate::device_room::DeviceRoom::new(Arc::new(
+                vapor_platform::NativeVolumeSpace,
+            )),
             concurrent_transfers,
             trash_settings: crate::trash::TrashSettings::default(),
             filters_by_root: BTreeMap::new(),
@@ -2078,6 +2081,9 @@ struct SlotComposer {
     shared_budget: Arc<Mutex<crate::resource_budget::ResourceBudget>>,
     shared_bandwidth: Arc<crate::bandwidth::TransferBandwidth>,
     idle_notifier: Arc<dyn vapor_platform::IdleNotifier>,
+    /// One account of the room on this device for every profile, so two
+    /// profiles on one volume never take its reserve together.
+    device_room: Arc<crate::device_room::DeviceRoom>,
     concurrent_transfers: Option<usize>,
     trash_settings: crate::trash::TrashSettings,
     /// One ignore-rule filter per canonical local root: profiles that
@@ -2285,6 +2291,7 @@ fn compose_slot(
         .with_sync_root(profile.scope.local_root.clone()),
     );
     runtime.set_concurrent_transfers(composer.concurrent_transfers);
+    runtime.attach_device_room(composer.device_room.clone());
     runtime.attach_timeline(composer.timeline.clone());
     runtime.attach_resource_management(
         composer.shared_budget.clone(),

@@ -610,6 +610,19 @@ pub struct RuntimeTickReport {
     pub remote_poll: RemotePollReport,
 }
 
+/// Downloads that wait for room on this device.
+#[derive(Debug)]
+struct DeviceFullWait {
+    /// What the status says: the reason of the last download that found
+    /// no room.
+    message: String,
+    /// The smallest payload that found no room since the downloads last
+    /// tried. A read of the room that holds it lets them try again.
+    /// `None` while none has answered since, and while only writes
+    /// found no room: a read cannot tell when those fit.
+    smallest: Option<u64>,
+}
+
 pub struct DaemonRuntime {
     app: DaemonApp,
     sync_scope: SyncScope,
@@ -800,6 +813,16 @@ pub struct DaemonRuntime {
     /// when it last said so. Uploads wait and come back on their own;
     /// status says why until an upload gets through again.
     cloud_full: Option<(String, Instant)>,
+    /// Downloads wait for room on this device. The status says so until
+    /// the last of them lands.
+    device_full: Option<DeviceFullWait>,
+    /// The room on this device for downloads, shared by every profile of
+    /// the daemon. `None` in a runtime with no reader of the room.
+    device_room: Option<Arc<crate::device_room::DeviceRoom>>,
+    /// The read of the room while downloads wait, and when the last
+    /// look at the wait was.
+    device_room_call: Option<crate::provider_jobs::ProviderCall<std::io::Result<bool>>>,
+    last_device_room_look_inst: Option<Instant>,
     /// The user paused this profile. A hold that comes and goes while
     /// the pause is on (a root that went away, a full cloud) changes
     /// what the state says, and never ends the pause.
@@ -1161,6 +1184,7 @@ impl DaemonRuntime {
         self.purge_trash_if_due(now);
         self.retry_cloud_root_if_needed(now)?;
         self.clear_cloud_full_if_over(now);
+        self.look_at_device_room(now)?;
         self.check_roots_if_due(now)?;
         self.apply_resolved_decisions(now)?;
         self.sync_conflict_decisions(now)?;
@@ -1326,6 +1350,7 @@ impl DaemonRuntime {
                 local_echoes: &mut self.local_echoes,
                 remote_echoes: &mut self.remote_echoes,
                 trash: self.trash.as_ref(),
+                device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 remote_changes_pending,
                 cloud_removals_settle_in,
@@ -1670,6 +1695,7 @@ impl DaemonRuntime {
                     local_echoes: &mut self.local_echoes,
                     remote_echoes: &mut self.remote_echoes,
                     trash: self.trash.as_ref(),
+                    device_room: self.device_room.as_ref(),
                     local_changes_pending,
                     remote_changes_pending,
                     cloud_removals_settle_in,
@@ -1744,6 +1770,12 @@ impl DaemonRuntime {
         if let Some(message) = &executor_report.cloud_storage_full {
             self.mark_cloud_full(message, now);
         }
+        if let Some((message, size)) = &executor_report.device_full {
+            self.mark_device_full(message, *size, now);
+        }
+        // A download that was leased waits no more. The state says so at
+        // once, not at the next read of the room.
+        self.end_device_full_wait_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
         if let Some(message) = &executor_report.authentication_required {
             self.mark_sign_in_required(message, now);
@@ -2523,6 +2555,10 @@ impl DaemonRuntime {
             seen_rules_landed: 0,
             ignored_paths: None,
             cloud_full: None,
+            device_full: None,
+            device_room: None,
+            device_room_call: None,
+            last_device_room_look_inst: None,
             user_paused: false,
             first_cloud_probe_pending,
             remote_ids_restored: false,
@@ -2576,6 +2612,7 @@ impl DaemonRuntime {
         runtime.hold_until_one_way_is_acknowledged(now)?;
         runtime.drop_renames_that_a_mirror_owed()?;
         runtime.recall_uploads_that_wait_for_room()?;
+        runtime.recall_downloads_that_wait_for_room(now)?;
         if !cloud_root_ready && !first_cloud_probe_pending {
             runtime.last_cloud_root_attempt_inst = Some(runtime.clock.now());
         }
@@ -3973,6 +4010,12 @@ impl DaemonRuntime {
                 .set_run_state(RunState::Error, format!("uploads wait: {message}"));
             return;
         }
+        if let Some(wait) = &self.device_full {
+            // Uploads, deletions, and the downloads that fit go on.
+            self.app
+                .set_run_state(RunState::Error, format!("downloads wait: {}", wait.message));
+            return;
+        }
         if self.user_paused {
             // A hold that sat over the pause is gone. The pause is not.
             self.app
@@ -4928,6 +4971,7 @@ impl DaemonRuntime {
             }
             self.enqueue_whole_scope_reconcile(now)?;
             self.try_uploads_that_wait_for_room(now)?;
+            self.try_downloads_that_wait_for_room("on the user's request", true, now)?;
             // What waits in a retry backoff is tried now: the user may
             // have fixed its cause, and asked for a sync to see.
             let woken = self.state_db.wake_all_retries(now)?;
@@ -4980,6 +5024,171 @@ impl DaemonRuntime {
             );
         }
         self.restore_run_state_after_root_recovery("uploads are tried again on request");
+        Ok(())
+    }
+
+    /// Room on this device for the downloads of every profile.
+    pub fn attach_device_room(&mut self, room: Arc<crate::device_room::DeviceRoom>) {
+        self.device_room = Some(room);
+    }
+
+    /// A download found no room on this device; `size` is its payload,
+    /// or `None` for a write that found no room. The first one tells
+    /// the user (a WARNING, the timeline, the run reason). A later one
+    /// keeps the wait, and the reason and the smallest payload up to
+    /// date.
+    fn mark_device_full(&mut self, message: &str, size: Option<u64>, now: SystemTime) {
+        if let Some(wait) = &mut self.device_full {
+            wait.smallest = match (wait.smallest, size) {
+                (Some(smallest), Some(size)) => Some(smallest.min(size)),
+                (smallest, size) => smallest.or(size),
+            };
+            if wait.message != message {
+                wait.message = message.to_string();
+                self.restore_run_state_after_root_recovery("another download waits for room");
+            }
+            return;
+        }
+        self.device_full = Some(DeviceFullWait {
+            message: message.to_string(),
+            smallest: size,
+        });
+        self.last_device_room_look_inst = Some(self.clock.now());
+        logging::warning(
+            "This device has no room; downloads wait until it has",
+            &[
+                ("profile_id", self.profile_id.clone()),
+                ("reason", message.to_string()),
+            ],
+        );
+        if let Some(timeline) = &self.timeline {
+            timeline.push(
+                constants::timeline::KIND_DEVICE_FULL,
+                self.profile_id.clone(),
+                format!("This device has no room: downloads wait. {message}"),
+                now,
+            );
+        }
+        self.restore_run_state_after_root_recovery("this device is full");
+    }
+
+    /// While downloads wait for room on this device, a worker reads the
+    /// room at each check of the roots. Room for the smallest of them
+    /// lets every one try again. The wait ends when none waits in the
+    /// queue any more.
+    fn look_at_device_room(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        if let Some(call) = self.device_room_call.as_mut()
+            && let Some(result) = call.take()
+        {
+            self.device_room_call = None;
+            // A read that failed says nothing of the room: the downloads
+            // keep their wait until a read works or their own time comes.
+            if matches!(result, Ok(Ok(true))) {
+                self.try_downloads_that_wait_for_room("this device has room again", false, now)?;
+            }
+        }
+        if self.device_full.is_none() {
+            return Ok(());
+        }
+        let now_inst = self.clock.now();
+        let interval = Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
+        if self
+            .last_device_room_look_inst
+            .is_some_and(|last| now_inst.saturating_duration_since(last) < interval)
+        {
+            return Ok(());
+        }
+        self.last_device_room_look_inst = Some(now_inst);
+        if self.end_device_full_wait_if_over(now)? {
+            return Ok(());
+        }
+        let smallest = self.device_full.as_ref().and_then(|wait| wait.smallest);
+        if self.device_room_call.is_none()
+            && let (Some(size), Some(room), Some(root)) = (
+                smallest,
+                self.device_room.clone(),
+                self.sync_scope.local_root.clone(),
+            )
+        {
+            self.device_room_call = Some(crate::provider_jobs::ProviderCall::start(
+                &self.provider_call_mode,
+                "read-device-room",
+                move || room.holds(&root, size),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends the wait for room on this device when no download waits in
+    /// the queue any more: each one was leased, landed, or went. Returns
+    /// whether it ended.
+    fn end_device_full_wait_if_over(&mut self, now: SystemTime) -> Result<bool, StateDbError> {
+        if self.device_full.is_none() || self.state_db.wait_for_device_room_message()?.is_some() {
+            return Ok(false);
+        }
+        self.device_full = None;
+        logging::info(
+            "Downloads come down again; this device has room",
+            &[("profile_id", self.profile_id.clone())],
+        );
+        if let Some(timeline) = &self.timeline {
+            timeline.push(
+                constants::timeline::KIND_DEVICE_FULL,
+                self.profile_id.clone(),
+                "This device has room again: downloads go on",
+                now,
+            );
+        }
+        self.restore_run_state_after_root_recovery("this device has room again");
+        Ok(true)
+    }
+
+    /// The downloads that wait for room on this device are due now: the
+    /// ones that found no room before they wrote, and with `after_write`
+    /// the ones whose write found no room too. The ones that still find
+    /// no room say so again, with the room of that moment.
+    fn try_downloads_that_wait_for_room(
+        &mut self,
+        why: &str,
+        after_write: bool,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        let released = if after_write {
+            self.state_db.end_every_wait_for_device_room(now)?
+        } else {
+            self.state_db.end_wait_for_device_room(now)?
+        };
+        if let Some(wait) = &mut self.device_full {
+            wait.smallest = None;
+        }
+        if released > 0 {
+            logging::info(
+                "Trying the downloads that wait for room on this device",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("downloads", released.to_string()),
+                    ("why", why.to_string()),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    /// Downloads that waited for room on this device when the daemon
+    /// stopped still wait: the queue rows say so, and the state says it
+    /// from the start. They try again once now: the room may be free.
+    fn recall_downloads_that_wait_for_room(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        if let Some(message) = self.state_db.wait_for_device_room_message()? {
+            self.device_full = Some(DeviceFullWait {
+                message,
+                smallest: None,
+            });
+            self.state_db.end_every_wait_for_device_room(now)?;
+            self.restore_run_state_after_root_recovery("downloads wait for room on this device");
+        }
         Ok(())
     }
 
@@ -6787,13 +6996,17 @@ impl DaemonRuntime {
                         self.requeue_runtime_intent(
                             intent.id,
                             now + blocked_intent_requeue_delay(),
-                            "waiting for startup reconstruction reconcile",
+                            admission_wait_reason(
+                                intent.last_error.as_deref(),
+                                "waiting for startup reconstruction reconcile",
+                            ),
                         )?;
                         report.requeued_intents += 1;
                         break;
                     }
 
                     let intent_id = intent.id;
+                    let last_error = intent.last_error.clone();
                     match self.try_start_staged_intent(intent, now) {
                         crate::executor::StartDecision::Started => {
                             report.started_staged_intents += 1;
@@ -6808,7 +7021,10 @@ impl DaemonRuntime {
                             self.requeue_runtime_intent(
                                 intent_id,
                                 now + blocked_intent_requeue_delay(),
-                                "waiting for in-flight work on the same path",
+                                admission_wait_reason(
+                                    last_error.as_deref(),
+                                    "waiting for in-flight work on the same path",
+                                ),
                             )?;
                             report.requeued_intents += 1;
                         }
@@ -6816,7 +7032,10 @@ impl DaemonRuntime {
                             self.requeue_runtime_intent(
                                 intent_id,
                                 now + blocked_intent_requeue_delay(),
-                                "waiting for planner permit",
+                                admission_wait_reason(
+                                    last_error.as_deref(),
+                                    "waiting for planner permit",
+                                ),
                             )?;
                             report.requeued_intents += 1;
                             break;
@@ -6830,7 +7049,10 @@ impl DaemonRuntime {
             self.requeue_runtime_intent(
                 abandoned.id,
                 now + blocked_intent_requeue_delay(),
-                "requeued unprocessed remainder of an interrupted lease batch",
+                admission_wait_reason(
+                    abandoned.last_error.as_deref(),
+                    "requeued unprocessed remainder of an interrupted lease batch",
+                ),
             )?;
             report.requeued_intents += 1;
         }
@@ -7299,6 +7521,16 @@ fn listings_in_flight(state: vapor_shared::ThrottleState) -> usize {
         ThrottleState::Light => constants::engine::RECONCILE_LISTINGS_IN_FLIGHT / 2,
         ThrottleState::Throttled | ThrottleState::Suspended => 1,
     }
+}
+
+/// The reason of a requeue at admission, which is no try. A row that
+/// waits (for room, for its file to stay the same) keeps the mark of its
+/// wait: the status, the blocked count, and the end of that wait read
+/// it.
+fn admission_wait_reason<'a>(last_error: Option<&'a str>, reason: &'a str) -> &'a str {
+    last_error
+        .filter(|text| crate::state_db::is_wait_mark(text))
+        .unwrap_or(reason)
 }
 
 /// Requeue delay applied when a leased intent cannot start because no
@@ -8131,6 +8363,7 @@ mod tests {
                         inner: provider,
                         signed_out: flag,
                         downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
                         cloud_full: Arc::default(),
                         offline: Arc::default(),
                         listings_held: Arc::default(),
@@ -8154,6 +8387,7 @@ mod tests {
                         inner: provider,
                         signed_out: Arc::default(),
                         downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
                         cloud_full: flag,
                         offline: Arc::default(),
                         listings_held: Arc::default(),
@@ -8161,6 +8395,41 @@ mod tests {
                     })
                 });
             (fixture, handle)
+        }
+
+        /// A fixture whose downloads find no room on this device at
+        /// their first write while the returned switch is set.
+        fn new_with_device_full_switch() -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = flag.clone();
+            let fixture =
+                Self::new_with_provider(vapor_shared::SyncMode::TwoWay, move |provider| {
+                    Box::new(SwitchedProvider {
+                        inner: provider,
+                        signed_out: Arc::default(),
+                        downloads_fail: Arc::default(),
+                        device_full: flag,
+                        cloud_full: Arc::default(),
+                        offline: Arc::default(),
+                        listings_held: Arc::default(),
+                        root_calls: Arc::default(),
+                    })
+                });
+            (fixture, handle)
+        }
+
+        /// Room on this device for the downloads, on a volume of
+        /// `capacity` bytes that holds the local tree and `others` bytes
+        /// of other programs.
+        fn with_device_room(&mut self, capacity: u64, others: u64) -> Arc<FixtureVolume> {
+            let volume = Arc::new(FixtureVolume {
+                tree: self.watch_root.clone(),
+                capacity: std::sync::atomic::AtomicU64::new(capacity),
+                others: std::sync::atomic::AtomicU64::new(others),
+            });
+            self.runtime
+                .attach_device_room(crate::device_room::DeviceRoom::new(volume.clone()));
+            volume
         }
 
         /// A fixture whose provider does not answer a listing while the
@@ -8174,6 +8443,7 @@ mod tests {
                         inner: provider,
                         signed_out: Arc::default(),
                         downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
                         cloud_full: Arc::default(),
                         offline: Arc::default(),
                         listings_held: hold,
@@ -8197,6 +8467,7 @@ mod tests {
                     inner: provider,
                     signed_out: Arc::default(),
                     downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
                     cloud_full: Arc::default(),
                     offline: Arc::default(),
                     listings_held: hold,
@@ -8260,6 +8531,7 @@ mod tests {
                         inner: provider,
                         signed_out: Arc::default(),
                         downloads_fail: flag,
+                        device_full: Arc::default(),
                         cloud_full: Arc::default(),
                         offline: Arc::default(),
                         listings_held: Arc::default(),
@@ -8487,7 +8759,68 @@ mod tests {
         }
     }
 
-    /// The filesystem provider behind two switches. While signed out
+    /// A download whose first write finds no room on this device. The
+    /// session of the provider made the payload file; it goes with the
+    /// session.
+    struct NoRoomOnFirstWrite(Box<dyn vapor_providers::TransferSession>);
+
+    impl vapor_providers::TransferSession for NoRoomOnFirstWrite {
+        fn step(
+            &mut self,
+            _max_bytes: u64,
+        ) -> Result<vapor_providers::TransferStep, vapor_providers::ProviderError> {
+            Err(vapor_providers::ProviderError::device_full(
+                "this device has no room to write the download payload",
+            ))
+        }
+
+        fn abort(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// A volume of `capacity` bytes that holds the local tree of a
+    /// fixture and `others` bytes of other programs. What a download
+    /// writes in the tree takes its room, as on a real disk.
+    struct FixtureVolume {
+        tree: PathBuf,
+        capacity: std::sync::atomic::AtomicU64,
+        others: std::sync::atomic::AtomicU64,
+    }
+
+    impl vapor_platform::VolumeSpace for FixtureVolume {
+        fn reading(
+            &self,
+            _path: &std::path::Path,
+        ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
+            let tree: u64 = local_tree_state(&self.tree)
+                .values()
+                .filter(|(is_dir, _, _)| !is_dir)
+                .map(|(_, size, _)| size)
+                .sum();
+            let capacity = self.capacity.load(std::sync::atomic::Ordering::SeqCst);
+            let used = tree + self.others.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(vapor_platform::VolumeSpaceReading {
+                available_bytes: capacity.saturating_sub(used),
+                capacity_bytes: capacity,
+            })
+        }
+    }
+
+    /// The download payloads under `root` that did not land.
+    fn staged_payloads(root: &std::path::Path) -> Vec<PathBuf> {
+        local_tree_state(root)
+            .into_keys()
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .starts_with(constants::provider::TEMP_FILE_PREFIX)
+                })
+            })
+            .collect()
+    }
+
+    /// The filesystem provider behind switches that a test sets. While signed out
     /// every call fails the way an expired or revoked token does.
     /// While downloads fail, each download start fails the way a
     /// dropped connection does.
@@ -8495,6 +8828,10 @@ mod tests {
         inner: vapor_providers::FilesystemProvider,
         signed_out: Arc<std::sync::atomic::AtomicBool>,
         downloads_fail: Arc<std::sync::atomic::AtomicBool>,
+        /// While set, the first write of each download finds no room on
+        /// this device: a volume that another program filled after the
+        /// download started.
+        device_full: Arc<std::sync::atomic::AtomicBool>,
         /// While set, each upload is refused the way a full cloud does.
         cloud_full: Arc<std::sync::atomic::AtomicBool>,
         /// While set, a call that got past the sign-in fails the way a
@@ -8748,7 +9085,11 @@ mod tests {
                     "the connection dropped",
                 ));
             }
-            self.inner.begin_download(request)
+            let session = self.inner.begin_download(request)?;
+            if self.device_full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Box::new(NoRoomOnFirstWrite(session)));
+            }
+            Ok(session)
         }
         fn delete(
             &self,
@@ -9581,6 +9922,7 @@ mod tests {
                     inner: provider,
                     signed_out: signed_out_switch,
                     downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
                     cloud_full: Arc::default(),
                     offline: offline_switch,
                     listings_held: Arc::default(),
@@ -9671,6 +10013,7 @@ mod tests {
                 inner: provider,
                 signed_out: Arc::default(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: Arc::default(),
                 offline: Arc::default(),
                 listings_held: Arc::default(),
@@ -9724,6 +10067,7 @@ mod tests {
                     inner: provider,
                     signed_out,
                     downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
                     cloud_full: Arc::default(),
                     offline: Arc::default(),
                     listings_held: Arc::default(),
@@ -9879,6 +10223,7 @@ mod tests {
                     inner: provider,
                     signed_out: switch,
                     downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
                     cloud_full: Arc::default(),
                     offline: Arc::default(),
                     listings_held: Arc::default(),
@@ -10883,6 +11228,7 @@ mod tests {
                 inner: provider,
                 signed_out: Arc::default(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: full,
                 offline: Arc::default(),
                 listings_held: Arc::default(),
@@ -11124,6 +11470,7 @@ mod tests {
                     inner: provider,
                     signed_out: Arc::default(),
                     downloads_fail: Arc::default(),
+                    device_full: Arc::default(),
                     cloud_full: Arc::default(),
                     offline: switch,
                     listings_held: Arc::default(),
@@ -12193,6 +12540,7 @@ mod tests {
                 inner: provider,
                 signed_out: Arc::default(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: Arc::default(),
                 offline: Arc::default(),
                 listings_held: Arc::default(),
@@ -12270,6 +12618,7 @@ mod tests {
                 inner: provider,
                 signed_out: Arc::default(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: Arc::default(),
                 offline: Arc::default(),
                 listings_held: Arc::default(),
@@ -15638,6 +15987,7 @@ mod tests {
                 inner: provider,
                 signed_out: signed_out.clone(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: Arc::default(),
                 offline: Arc::default(),
                 listings_held: Arc::default(),
@@ -19476,6 +19826,335 @@ mod tests {
         assert!(fixture.runtime.cloud_full.is_none());
     }
 
+    fn emit_cloud_file(fixture: &BidirectionalFixture, name: &str, size: usize) {
+        let path = fixture.cloud_root.join(name);
+        std::fs::write(&path, vec![7u8; size]).expect("cloud file");
+        fixture
+            .feed
+            .emit_created(path, timestamp_ms(fixture.now_ms));
+    }
+
+    fn landed_size(fixture: &BidirectionalFixture, name: &str) -> Option<usize> {
+        std::fs::read(fixture.watch_root.join(name))
+            .ok()
+            .map(|bytes| bytes.len())
+    }
+
+    #[test]
+    fn a_download_with_no_room_on_this_device_waits_while_the_next_one_lands() {
+        let mut fixture = BidirectionalFixture::new();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        fixture.tick(6_000);
+        // 1 000 bytes keep a reserve of 50: the big file does not fit,
+        // and the small one does.
+        let volume = fixture.with_device_room(1_000, 0);
+        emit_cloud_file(&fixture, "big.bin", 2_000);
+        emit_cloud_file(&fixture, "small.bin", 100);
+        fixture.converge(4);
+
+        assert_eq!(landed_size(&fixture, "small.bin"), Some(100));
+        assert_eq!(landed_size(&fixture, "big.bin"), None);
+        assert_eq!(staged_payloads(&fixture.watch_root), Vec::<PathBuf>::new());
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Error, "{snapshot:?}");
+        assert!(
+            snapshot
+                .reason
+                .starts_with("downloads wait: big.bin needs 2.0 KiB on this device; "),
+            "{snapshot:?}"
+        );
+        // The download is queued: no try spent, not blocked, not failed.
+        let state_db = fixture.runtime.state_db();
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
+        assert_eq!(state_db.blocked_depth().expect("blocked"), 0);
+        let queued = state_db.list_queue_intents(4).expect("queue");
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].attempt_count, 0);
+        assert!(
+            queued[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(constants::engine::DEVICE_FULL_WAIT_PREFIX)),
+            "{queued:?}"
+        );
+
+        // The user frees space. The download comes down on its own, at
+        // the next read of the room, with no request. The state says so
+        // as the download starts, not at the read after it.
+        volume
+            .capacity
+            .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
+        let read_at_ms = fixture.now_ms;
+        assert!(fixture.tick_until(1_000, |fixture| {
+            landed_size(fixture, "big.bin") == Some(2_000)
+        }));
+        assert!(
+            fixture.now_ms - read_at_ms < constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000,
+            "the download landed before the next read of the room"
+        );
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+        let entries: Vec<_> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_DEVICE_FULL)
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "one at the start, one at the end: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn two_downloads_that_fit_alone_but_not_together_never_take_the_reserve() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // 60 000 bytes are free and 5 000 stay free: one file of
+        // 40 000 bytes fits, and two do not. A landed file also takes
+        // the room of its op-id tag, a side file on a host with no
+        // extended attributes, and the reserve holds that. The
+        // downloads run on workers at the same moment.
+        let volume = fixture.with_device_room(100_000, 40_000);
+        let waker = fixture.runtime.tick_waker.clone();
+        fixture.runtime.enable_transfer_workers(Some(waker));
+        emit_cloud_file(&fixture, "first.bin", 40_000);
+        emit_cloud_file(&fixture, "second.bin", 40_000);
+        let landed = |fixture: &BidirectionalFixture| {
+            ["first.bin", "second.bin"]
+                .into_iter()
+                .filter(|name| landed_size(fixture, name) == Some(40_000))
+                .count()
+        };
+        assert!(fixture.tick_until(1_000, |fixture| {
+            landed(fixture) == 1
+                && fixture
+                    .runtime
+                    .app()
+                    .snapshot()
+                    .reason
+                    .starts_with("downloads wait: ")
+        }));
+        let reading = vapor_platform::VolumeSpace::reading(volume.as_ref(), &fixture.watch_root)
+            .expect("room");
+        assert!(
+            reading.available_bytes >= crate::device_room::reserve_for(100_000),
+            "{reading:?}"
+        );
+        assert_eq!(staged_payloads(&fixture.watch_root), Vec::<PathBuf>::new());
+
+        // The other program gives its room back: the second lands too.
+        volume.others.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(1_000, |fixture| landed(fixture) == 2));
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.app().snapshot().run_state == RunState::Running
+        }));
+    }
+
+    /// The step and the due time of the wait of the download of
+    /// `name` whose write found no room.
+    fn write_wait(fixture: &BidirectionalFixture, name: &str) -> Option<(u32, SystemTime)> {
+        fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(8)
+            .expect("queue")
+            .into_iter()
+            .filter(|intent| intent.path.ends_with(name))
+            .find_map(|intent| {
+                let step = intent
+                    .last_error
+                    .as_deref()?
+                    .strip_prefix(constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX)?
+                    .strip_prefix('(')?
+                    .split_once(')')?
+                    .0
+                    .parse()
+                    .ok()?;
+                Some((step, intent.available_at))
+            })
+    }
+
+    #[test]
+    fn a_write_with_no_room_waits_longer_each_time_and_a_request_for_sync_tries_it_at_once() {
+        let (mut fixture, no_room) = BidirectionalFixture::new_with_device_full_switch();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.tick(6_000);
+        // The read of the room says that the payload fits, and each
+        // write finds no room: a quota on the folder.
+        fixture.with_device_room(1_000_000_000, 0);
+        no_room.store(true, std::sync::atomic::Ordering::SeqCst);
+        emit_cloud_file(&fixture, "photo.jpg", 500);
+        assert!(fixture.tick_until(1_000, |fixture| {
+            write_wait(fixture, "photo.jpg").is_some()
+        }));
+
+        assert_eq!(landed_size(&fixture, "photo.jpg"), None);
+        assert_eq!(
+            staged_payloads(&fixture.watch_root),
+            Vec::<PathBuf>::new(),
+            "the payload that found no room is gone"
+        );
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Error, "{snapshot:?}");
+        assert!(
+            snapshot.reason.starts_with("downloads wait: photo.jpg"),
+            "{snapshot:?}"
+        );
+        let state_db = fixture.runtime.state_db();
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
+        assert_eq!(state_db.blocked_depth().expect("blocked"), 0);
+        let queued = state_db.list_queue_intents(4).expect("queue");
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].attempt_count, 0);
+
+        // A read of the room that holds the payload does not end this
+        // wait: the read said the same before the write.
+        let (_, due) = write_wait(&fixture, "photo.jpg").expect("waits");
+        fixture
+            .runtime
+            .try_downloads_that_wait_for_room(
+                "this device has room again",
+                false,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("read");
+        assert_eq!(write_wait(&fixture, "photo.jpg").expect("waits").1, due);
+
+        // Ten minutes of checks of the roots: each wait is at least as
+        // long as the one before, and they grow.
+        let mut waits = Vec::new();
+        let mut last_step = 0;
+        for _ in 0..40 {
+            fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
+            let (step, due) = write_wait(&fixture, "photo.jpg").expect("still waits");
+            if step != last_step {
+                last_step = step;
+                waits.push(
+                    due.duration_since(timestamp_ms(fixture.now_ms))
+                        .expect("due later"),
+                );
+            }
+        }
+        assert!((5..=12).contains(&last_step), "{last_step}: {waits:?}");
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]), "{waits:?}");
+        assert!(
+            waits.last().expect("a wait")
+                >= &Duration::from_secs(4 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS),
+            "{waits:?}"
+        );
+
+        // A request for sync tries it at once, long before its time.
+        let asked_at_ms = fixture.now_ms;
+        control.request_reconcile();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            write_wait(fixture, "photo.jpg").is_some_and(|(step, _)| step == last_step + 1)
+        }));
+        assert!(
+            fixture.now_ms - asked_at_ms < constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000,
+            "tried {} ms after the request",
+            fixture.now_ms - asked_at_ms
+        );
+
+        // The user frees the room and asks again: the download lands,
+        // and the state says so as it starts.
+        no_room.store(false, std::sync::atomic::Ordering::SeqCst);
+        control.request_reconcile();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            landed_size(fixture, "photo.jpg") == Some(500)
+        }));
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+        assert!(fixture.runtime.device_full.is_none());
+    }
+
+    #[test]
+    fn a_daemon_that_starts_says_that_downloads_wait_and_lets_them_try_once() {
+        let (mut fixture, no_room) = BidirectionalFixture::new_with_device_full_switch();
+        fixture.tick(6_000);
+        no_room.store(true, std::sync::atomic::Ordering::SeqCst);
+        emit_cloud_file(&fixture, "photo.jpg", 500);
+        fixture.converge(4);
+        assert_eq!(landed_size(&fixture, "photo.jpg"), None);
+
+        // A restart keeps the queue and nothing of the memory. The
+        // daemon that starts reads from the queue that downloads wait,
+        // and its state says so from the start.
+        fixture.runtime.device_full = None;
+        fixture
+            .runtime
+            .app
+            .set_run_state(RunState::Running, "a daemon that starts");
+        no_room.store(false, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .recall_downloads_that_wait_for_room(timestamp_ms(fixture.now_ms))
+            .expect("recall");
+        let recalled = fixture.runtime.device_full.as_ref().expect("recalled");
+        assert!(recalled.message.starts_with("photo.jpg: "), "{recalled:?}");
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Error, "{snapshot:?}");
+        assert!(
+            snapshot.reason.starts_with("downloads wait: photo.jpg: "),
+            "the state repeats the reason, not the mark of the queue row: {snapshot:?}"
+        );
+
+        // The room is free now: the download lands with no request, and
+        // the state says so as it starts.
+        assert!(fixture.tick_until(1_000, |fixture| {
+            landed_size(fixture, "photo.jpg") == Some(500)
+        }));
+        assert!(fixture.runtime.device_full.is_none());
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
+    }
+
+    #[test]
+    fn a_download_that_waits_for_room_keeps_its_wait_when_it_cannot_start() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.with_device_room(1_000, 0);
+        emit_cloud_file(&fixture, "big.bin", 2_000);
+        fixture.converge(4);
+        assert!(fixture.runtime.device_full.is_some());
+
+        // A read of the room lets the download try, and the scan at the
+        // start holds every other lease: the download goes back to the
+        // queue with no try, and still waits for room.
+        fixture.runtime.startup_reconstruction_barrier = true;
+        fixture
+            .runtime
+            .try_downloads_that_wait_for_room(
+                "this device has room again",
+                false,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("read");
+        let report = fixture.tick(1_000);
+        assert_eq!(report.leased_intents, 1, "{report:?}");
+        fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
+
+        let queued = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(4)
+            .expect("queue");
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert!(
+            queued[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(constants::engine::DEVICE_FULL_WAIT_PREFIX)),
+            "{queued:?}"
+        );
+        assert!(fixture.runtime.device_full.is_some());
+        let snapshot = fixture.runtime.app().snapshot();
+        assert_eq!(snapshot.run_state, RunState::Error, "{snapshot:?}");
+    }
+
     #[test]
     fn a_hold_that_comes_and_goes_does_not_end_the_users_pause() {
         let mut fixture = BidirectionalFixture::new();
@@ -21353,6 +22032,7 @@ mod tests {
                 inner: provider,
                 signed_out: Arc::default(),
                 downloads_fail: Arc::default(),
+                device_full: Arc::default(),
                 cloud_full: Arc::default(),
                 offline: Arc::default(),
                 listings_held: Arc::default(),

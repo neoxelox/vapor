@@ -1743,17 +1743,11 @@ impl Provider for FilesystemProvider {
         }
         if let Some(parent) = request.destination.parent() {
             fs::create_dir_all(parent).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot create download destination directory {}: {error}",
-                    parent.display()
-                ))
+                ProviderError::download_write("make the folder of", &request.destination, &error)
             })?;
         }
         let destination = fs::File::create(&request.destination).map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot create download destination {}: {error}",
-                request.destination.display()
-            ))
+            ProviderError::download_write("create", &request.destination, &error)
         })?;
 
         Ok(Box::new(FilesystemDownloadSession {
@@ -3048,10 +3042,7 @@ impl FilesystemDownloadSession {
             .take()
             .expect("destination lives until completion");
         vapor_platform::fs_ops::make_durable(&destination).map_err(|error| {
-            ProviderError::transient(format!(
-                "cannot sync downloaded payload for {}: {error}",
-                self.remote_path
-            ))
+            ProviderError::download_write("sync", &self.destination_path, &error)
         })?;
         // Carry the remote file's permissions onto the staged payload;
         // the engine's rename into place preserves them.
@@ -3096,10 +3087,7 @@ impl TransferSession for FilesystemDownloadSession {
                 .as_mut()
                 .expect("destination lives until completion");
             destination.write_all(&buffer[..read]).map_err(|error| {
-                ProviderError::transient(format!(
-                    "cannot write download destination {}: {error}",
-                    self.destination_path.display()
-                ))
+                ProviderError::download_write("write", &self.destination_path, &error)
             })?;
             self.hasher.update(&buffer[..read]);
             self.bytes_total += read as u64;

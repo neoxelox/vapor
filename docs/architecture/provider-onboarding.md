@@ -46,8 +46,8 @@ Reference implementations:
 
 Error taxonomy: every failure maps into `vapor_shared::ProviderErrorKind`
 (`Transient`, `RateLimited`, `Authentication`, `PreconditionFailed`,
-`NotFound`, `CloudRootUnavailable`, `StorageFull`, `SourceChanged`,
-`StoreUnavailable`, `Permanent`).
+`NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
+`SourceChanged`, `StoreUnavailable`, `Permanent`).
 Classification drives retry/backoff, so err on `Transient` only for
 genuinely retryable failures and use `Authentication` for anything a
 user must fix (include the fixing command in the message).
@@ -56,7 +56,13 @@ holds the profile and checks the root again, and no intent fails for
 it. `StorageFull` means the cloud has no room for an upload: the upload
 waits and is tried again each 15 minutes without spending an attempt
 (at once when the user asks for a sync), and downloads and deletions
-continue. `SourceChanged` means the file of a transfer changed while it
+continue. `DeviceFull` means this device has no room for a download: a
+write of the payload found no room, or the engine found too little
+room before the download started. Map a write of the payload that
+fails with `StorageFull` or `QuotaExceeded` through
+`ProviderError::download_write`, which gives `DeviceFull`. The download
+waits with no attempt spent and comes down when the volume has room
+(`data-flow.md` §Room on this device); uploads continue. `SourceChanged` means the file of a transfer changed while it
 was read, a program still writes it, or an upload read other bytes
 than the engine planned to send: the transfer waits with no attempt
 spent, and the next event of the file starts it again.

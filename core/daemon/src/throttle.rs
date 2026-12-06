@@ -8,7 +8,7 @@ use crate::clock::{Clock, SystemClock};
 // The sample types are shared contracts: `core/platform`'s metrics
 // sampler produces them and the controller below consumes them.
 // Re-exported here so existing `crate::throttle::…` paths keep working.
-pub use vapor_shared::{ResourcePressure, ThermalPressure, ThrottleInputs};
+pub use vapor_shared::{ThermalPressure, ThrottleInputs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThrottleCause {
@@ -18,7 +18,6 @@ pub enum ThrottleCause {
     ThermalPressure,
     SystemCpuLoad,
     VaporCpuLoad,
-    DiskPressure,
     NetworkErrors,
     NetworkThroughput,
     UserActivity,
@@ -261,7 +260,6 @@ impl ThrottleController {
         self.consider(&mut host, self.low_power_candidate(inputs));
         self.consider(&mut host, self.thermal_candidate(inputs));
         self.consider(&mut host, self.system_cpu_candidate(inputs));
-        self.consider(&mut host, self.disk_candidate(inputs));
         self.consider(&mut host, self.user_activity_candidate(inputs));
         self.consider(&mut host, self.network_error_candidate(inputs));
         self.consider(&mut host, self.link_capacity_candidate());
@@ -301,13 +299,7 @@ impl ThrottleController {
             (cause, format!("{past}; held for a few more seconds"))
         };
 
-        let mut caps = self.caps_for(next_state);
-        if inputs.disk_pressure == ResourcePressure::Severe {
-            // A full disk has no room for what comes down. Uploads and
-            // everything else go on.
-            caps.allow_downloads = false;
-            caps.download_concurrency = 0;
-        }
+        let caps = self.caps_for(next_state);
         ThrottleDecision {
             state: next_state,
             host_state,
@@ -436,21 +428,6 @@ impl ThrottleController {
         })
     }
 
-    fn disk_candidate(&self, inputs: ThrottleInputs) -> Option<ThrottleCandidate> {
-        let state = match inputs.disk_pressure {
-            ResourcePressure::Nominal => return None,
-            ResourcePressure::Elevated => ThrottleState::Light,
-            // Severe also holds downloads; see `evaluate`.
-            ResourcePressure::High | ResourcePressure::Severe => ThrottleState::Throttled,
-        };
-
-        Some(ThrottleCandidate {
-            state,
-            cause: ThrottleCause::DiskPressure,
-            priority: 80,
-        })
-    }
-
     fn user_activity_candidate(&self, inputs: ThrottleInputs) -> Option<ThrottleCandidate> {
         inputs.user_active.then_some(ThrottleCandidate {
             state: ThrottleState::Throttled,
@@ -543,15 +520,6 @@ impl ThrottleController {
                 ),
                 None => format!("Vapor CPU load {is} {}%", inputs.vapor_cpu_load_percent),
             },
-            ThrottleCause::DiskPressure if inputs.disk_pressure == ResourcePressure::Severe => {
-                match tense {
-                    Tense::Present => "the disk is almost full; downloads wait".to_string(),
-                    Tense::Past => "the disk was almost full".to_string(),
-                }
-            }
-            ThrottleCause::DiskPressure => {
-                format!("disk pressure {is} {}", inputs.disk_pressure.label())
-            }
             ThrottleCause::NetworkErrors => {
                 format!(
                     "network error rate {is} {}%",
@@ -719,7 +687,6 @@ mod tests {
             thermal_pressure: ThermalPressure::Serious,
             system_cpu_load_percent: 100,
             vapor_cpu_load_percent: 100,
-            disk_pressure: ResourcePressure::Severe,
             network_error_rate_percent: 100,
             user_active: true,
             ..ThrottleInputs::default()
@@ -742,30 +709,6 @@ mod tests {
         assert!(!decision.caps.allow_reconcile);
         assert_eq!(decision.caps.planner_workers, 0);
         assert_eq!(decision.caps.upload_concurrency, 0);
-    }
-
-    #[test]
-    fn a_disk_that_is_almost_full_holds_downloads_only() {
-        let mut controller = ThrottleController::default();
-        let decision = controller.evaluate(ThrottleInputs {
-            disk_pressure: ResourcePressure::Severe,
-            ..ThrottleInputs::default()
-        });
-
-        assert_eq!(decision.state, ThrottleState::Throttled);
-        assert_eq!(decision.cause, ThrottleCause::DiskPressure);
-        assert_eq!(decision.reason, "the disk is almost full; downloads wait");
-        assert!(!decision.caps.allow_downloads);
-        assert_eq!(decision.caps.download_concurrency, 0);
-        assert!(decision.caps.allow_uploads);
-        assert_eq!(decision.caps.upload_concurrency, 1);
-        assert!(decision.caps.allow_reconcile);
-
-        let decision = controller.evaluate(ThrottleInputs {
-            disk_pressure: ResourcePressure::High,
-            ..ThrottleInputs::default()
-        });
-        assert!(decision.caps.allow_downloads);
     }
 
     #[test]
@@ -858,7 +801,7 @@ mod tests {
         // Each input but the own CPU, alone: the host state of a daemon
         // over its ceiling is the state that a daemon under it gets.
         type Setup = fn(&mut ThrottleController, &mut ThrottleInputs);
-        let cases: [(&str, Setup, ThrottleState); 15] = [
+        let cases: [(&str, Setup, ThrottleState); 13] = [
             (
                 "low power",
                 |_, i| i.low_power_mode = true,
@@ -887,16 +830,6 @@ mod tests {
             (
                 "other CPU at 60%",
                 |_, i| i.system_cpu_load_percent = 100,
-                ThrottleState::Throttled,
-            ),
-            (
-                "elevated disk",
-                |_, i| i.disk_pressure = ResourcePressure::Elevated,
-                ThrottleState::Light,
-            ),
-            (
-                "severe disk",
-                |_, i| i.disk_pressure = ResourcePressure::Severe,
                 ThrottleState::Throttled,
             ),
             (

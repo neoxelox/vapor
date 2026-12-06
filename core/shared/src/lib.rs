@@ -20,6 +20,22 @@ pub fn duration_text(duration: Duration) -> String {
     }
 }
 
+/// A size in the unit a person would use: `512 B`, `3.0 MiB`.
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottleState {
     Idle,
@@ -101,29 +117,6 @@ impl ThermalPressure {
     }
 }
 
-/// Generic resource-pressure tiers (disk today; extendable) shared between
-/// the platform sampler and the throttle controller.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourcePressure {
-    #[default]
-    Nominal,
-    Elevated,
-    High,
-    Severe,
-}
-
-impl ResourcePressure {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Nominal => "nominal",
-            Self::Elevated => "elevated",
-            Self::High => "high",
-            Self::Severe => "severe",
-        }
-    }
-}
-
 /// One sample of every signal the throttle controller evaluates. Produced
 /// by `core/platform`'s `PlatformMetricsSampler` implementations and
 /// consumed by `core/daemon`'s throttle controller: a single shared type
@@ -136,7 +129,6 @@ pub struct ThrottleInputs {
     pub thermal_pressure: ThermalPressure,
     pub system_cpu_load_percent: u8,
     pub vapor_cpu_load_percent: u8,
-    pub disk_pressure: ResourcePressure,
     pub network_error_rate_percent: u8,
     /// The speed of the network link this device is on, as the OS
     /// reports it for the interface; `None` when the host has no reader
@@ -162,7 +154,6 @@ impl Default for ThrottleInputs {
             thermal_pressure: ThermalPressure::Nominal,
             system_cpu_load_percent: 10,
             vapor_cpu_load_percent: 2,
-            disk_pressure: ResourcePressure::Nominal,
             network_error_rate_percent: 0,
             link_speed_kbps: None,
             user_active: false,
@@ -231,6 +222,12 @@ pub enum ProviderErrorKind {
     /// user is told to free space. Downloads and deletions go on, and a
     /// deletion is what frees the room.
     StorageFull,
+    /// This device has no room for a download: the volume of the local
+    /// folder cannot hold its payload and still keep its reserve, or a
+    /// write of the payload found no room. Nothing is wrong with the
+    /// file: the download waits, with no try spent, and comes down when
+    /// the volume has room. Uploads go on.
+    DeviceFull,
     /// The file of a transfer changed while it was read, or a program
     /// still writes it. Nothing is wrong with the transfer: it waits,
     /// with no try spent, and the event of the file when it stays the
@@ -251,6 +248,7 @@ impl ProviderErrorKind {
             Self::NotFound => "not_found",
             Self::CloudRootUnavailable => "cloud_root_unavailable",
             Self::StorageFull => "storage_full",
+            Self::DeviceFull => "device_full",
             Self::SourceChanged => "source_changed",
             Self::Permanent => "permanent",
         }
@@ -272,9 +270,9 @@ impl ProviderErrorKind {
             // re-ensures the root, so the intent retries once sync
             // resumes instead of finalizing into failed_intents.
             Self::CloudRootUnavailable => RetryFailureKind::Transient,
-            // The executor waits on this kind itself, with no attempt
+            // The executor waits on these kinds itself, with no attempt
             // spent; a caller that only has the retry class retries.
-            Self::StorageFull => RetryFailureKind::Transient,
+            Self::StorageFull | Self::DeviceFull => RetryFailureKind::Transient,
             Self::SourceChanged => RetryFailureKind::Transient,
             Self::NotFound | Self::Permanent => RetryFailureKind::Permanent,
         }
@@ -427,7 +425,6 @@ mod tests {
     #[test]
     fn pressure_labels_are_lowercase_identifiers() {
         assert_eq!(ThermalPressure::Critical.label(), "critical");
-        assert_eq!(ResourcePressure::Severe.label(), "severe");
         assert_eq!(
             RetryFailureKind::RateLimited { retry_after: None }.label(),
             "rate_limited"

@@ -211,7 +211,7 @@ Mitigation, by what the items say:
 |---|---|---|
 | `retrying` | a transient failure or a rate limit | check the network; for a rate limit, runbook 3 |
 | `waiting-to-hash`, `waiting-to-upload`, `waiting-to-download` | the throttle admits less work now | read the throttle line of `vapor status`; only `suspended` (a critically hot device) stops sync |
-| run state `error` | the profile is on hold | the reason names the cause: a missing or replaced folder (a decision), a sign-in (runbook 2), a full cloud (free space, then `vapor reconcile` tries the waiting uploads at once, after a restart too; with no request they are tried each 15 minutes), a cloud folder that cannot be reached |
+| run state `error` | the profile is on hold | the reason names the cause: a missing or replaced folder (a decision), a sign-in (runbook 2), a full cloud (free space, then `vapor reconcile` tries the waiting uploads at once, after a restart too; with no request they are tried each 15 minutes), a device with no room for a download (`downloads wait:`; free room on the volume of the local folder, and the downloads come down by themselves within 15 seconds; a download whose write found no room, as under a quota, waits up to 15 minutes, and `vapor reconcile` tries it at once), a cloud folder that cannot be reached |
 | run state `paused` | a user paused sync | `vapor resume`, with `--profile <id>` for one profile |
 | a `failed` count above zero | items failed for good | the daemon log has an ERROR line for each, with the path and the error |
 
