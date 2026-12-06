@@ -122,6 +122,7 @@ in its pull request and in the documents under `docs/`.
 - The release gate measures what you wait for: a new file, an edit, a rename, a deletion, a burst, a large file, the catch-up after a pause, a restart. A build that is slower than the budget its runner measured does not ship.
 - The soak of the release gate renames and moves folders with files on both sides, and rewrites a folder of 200 files or more pass after pass while their transfers run, in every sync mode. Its report counts the storms that met a transfer.
 - A coordinated build keeps each stage short: a pull request opens when the local checks pass, the long runs go next to CI and the review, nothing runs again after a rebase with no conflict, and a pull request gets one reviewer. Every push names its branch.
+- The contributor rules forbid an agent to change a setting of the contributor's machine, and a Gemini Neon reviewer runs at the thinking level `high`. A coordinated pull request adds its changelog line after a line that the coordinator gives.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 
