@@ -106,6 +106,11 @@ name or a place that the cloud changed.
   *uses* deletion propagation as a first-class outcome (that is the
   point): what the source no longer has is removed from the other side,
   and the index row of the path is the evidence that it was synced.
+- **A change of mode** applies to the work that waits too. A revert that
+  `pull-only` queued and did not run yet runs under the new mode: under
+  `two-way`, a file that the user removed in that time is a removal made
+  on this device. The index row is the evidence, and the cloud copy goes
+  to the trash of the provider.
 
 ## Where it lives in the pipeline
 

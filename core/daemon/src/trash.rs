@@ -331,7 +331,23 @@ impl LocalTrash {
         now: SystemTime,
         root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, reason, now, true, root_is_there)
+        self.discard_as(path, path, reason, now, true, root_is_there)
+    }
+
+    /// [`Self::discard`] for an item that stands at `path` for a moment
+    /// only: the entry records it as the item at `recorded`, so a list
+    /// shows it under that name and a restore puts it back there. The
+    /// trash of the user names an item by the path it has; only an
+    /// entry of this trash records another one.
+    pub fn discard_recorded_as(
+        &self,
+        path: &Path,
+        recorded: &Path,
+        reason: &str,
+        now: SystemTime,
+        root_is_there: &dyn Fn() -> bool,
+    ) -> io::Result<Disposition> {
+        self.discard_as(path, recorded, reason, now, true, root_is_there)
     }
 
     /// [`Self::discard`] for the tick thread, which reads no file
@@ -347,12 +363,13 @@ impl LocalTrash {
         reason: &str,
         now: SystemTime,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, reason, now, false, &|| true)
+        self.discard_as(path, path, reason, now, false, &|| true)
     }
 
     fn discard_as(
         &self,
         path: &Path,
+        recorded: &Path,
         reason: &str,
         now: SystemTime,
         on_worker: bool,
@@ -411,10 +428,14 @@ impl LocalTrash {
                         // whose purge never enters one.
                         AfterTheMove::StaysWithTheDisk => Ok(self.take_from_the_user_trash(
                             path,
-                            metadata.is_dir(),
-                            size_bytes,
-                            reason,
-                            now,
+                            self.new_entry(
+                                path,
+                                recorded,
+                                metadata.is_dir(),
+                                size_bytes,
+                                reason,
+                                now,
+                            ),
                             landed,
                         )),
                     };
@@ -429,7 +450,7 @@ impl LocalTrash {
             }
         }
         let (id, entry_dir, destination) =
-            self.new_entry(path, metadata.is_dir(), size_bytes, reason, now)?;
+            self.new_entry(path, recorded, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
         let renamed = still_the_root().and_then(|()| self.rename_into_entry(path, &destination));
         let moved = match renamed {
@@ -486,12 +507,13 @@ impl LocalTrash {
     fn new_entry(
         &self,
         path: &Path,
+        recorded: &Path,
         is_dir: bool,
         size_bytes: u64,
         reason: &str,
         now: SystemTime,
     ) -> io::Result<(String, PathBuf, PathBuf)> {
-        let file_name = path
+        let file_name = recorded
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "item".to_string());
@@ -499,7 +521,7 @@ impl LocalTrash {
         let entry = TrashEntry {
             id: id.clone(),
             profile_id: self.profile_id.clone(),
-            original_path: path.to_path_buf(),
+            original_path: recorded.to_path_buf(),
             file_name: file_name.clone(),
             kind: if is_dir { "directory" } else { "file" }.to_string(),
             reason: reason.to_string(),
@@ -523,26 +545,21 @@ impl LocalTrash {
     }
 
     /// Moves an item that went to the trash of the user with a disk in
-    /// it, and could not go back, on to an entry of this trash. When
-    /// that fails too, it stays in the trash of the user.
+    /// it, and could not go back, on to `entry`, made for it in this
+    /// trash. When that fails too, it stays in the trash of the user.
     fn take_from_the_user_trash(
         &self,
         path: &Path,
-        is_dir: bool,
-        size_bytes: u64,
-        reason: &str,
-        now: SystemTime,
+        entry: io::Result<(String, PathBuf, PathBuf)>,
         landed: PathBuf,
     ) -> Disposition {
-        let taken = self
-            .new_entry(path, is_dir, size_bytes, reason, now)
-            .and_then(|(id, entry_dir, destination)| {
-                fs::rename(&landed, &destination)
-                    .map(|()| id)
-                    .inspect_err(|_| {
-                        let _ = fs_ops::remove_on_one_volume(&entry_dir);
-                    })
-            });
+        let taken = entry.and_then(|(id, entry_dir, destination)| {
+            fs::rename(&landed, &destination)
+                .map(|()| id)
+                .inspect_err(|_| {
+                    let _ = fs_ops::remove_on_one_volume(&entry_dir);
+                })
+        });
         match taken {
             Ok(id) => Disposition::Managed(id),
             Err(error) => {
@@ -1218,6 +1235,45 @@ mod tests {
         assert!(trash.list().is_empty(), "a restored entry leaves the trash");
     }
 
+    /// The version that an answer to a conflict replaced stands for a
+    /// moment under the name of the kept copy. Its entry names the file
+    /// it was, so a restore never makes a copy with a false label.
+    #[test]
+    fn an_item_discarded_from_a_passing_name_is_listed_and_restored_under_the_name_it_had() {
+        let temp = TempDir::new().expect("temp");
+        let trash = managed(&temp);
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let had = root.join("report.md");
+        let passing = root.join("report~conflict-other-mac-1750000000456.md");
+        fs::write(&passing, b"the old report").expect("seed");
+
+        let disposition = trash
+            .discard_recorded_as(
+                &passing,
+                &had,
+                constants::trash::REASON_CONFLICT,
+                at(100),
+                &|| true,
+            )
+            .expect("discard");
+        let Disposition::Managed(id) = disposition else {
+            panic!("expected the managed trash, got {disposition:?}");
+        };
+        assert!(!passing.exists());
+        let listed = trash.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].original_path, had);
+        assert_eq!(listed[0].file_name, "report.md");
+
+        // The kept version holds the name: the restore goes beside it.
+        fs::write(&had, b"the kept report").expect("kept");
+        let landed = trash.restore(&id).expect("restore");
+        assert_eq!(landed, restored_beside(&had, &id));
+        assert_eq!(fs::read(&landed).expect("restored"), b"the old report");
+        assert_eq!(fs::read(&had).expect("kept"), b"the kept report");
+    }
+
     /// A link at a folder of the root (one that the user made, or one
     /// on a disk mounted in the root) puts the paths under it in
     /// another folder. No item there goes to the trash, and no restore
@@ -1238,7 +1294,7 @@ mod tests {
         for path in [root.join("link/notes.txt"), root.join("link/folder")] {
             for on_worker in [false, true] {
                 let error = trash
-                    .discard_as(&path, "cloud-delete", at(100), on_worker, &|| true)
+                    .discard_as(&path, &path, "cloud-delete", at(100), on_worker, &|| true)
                     .expect_err("an item outside the root");
                 assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
             }

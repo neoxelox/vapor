@@ -1668,8 +1668,11 @@ impl DurableStateDb {
     /// Like [`Self::enqueue_intents_coalesced`], with the approval set
     /// on every row it inserts: the intent carries out a decision the
     /// user made (the merge after a root answer, the side of a clash
-    /// the user chose to remove). A row that already existed keeps its
-    /// own approval.
+    /// the user chose to remove). A pending row that the intent joins
+    /// takes the approval too, when it is the higher one: an approval
+    /// is added to a row, never taken from it. Without that, the answer
+    /// would run as the work that waited before it, which no answer
+    /// approved.
     pub fn enqueue_intents_coalesced_with(
         &mut self,
         intents: &[(PathBuf, PendingIntentKind, SystemTime)],
@@ -1717,6 +1720,12 @@ impl DurableStateDb {
                     transaction.execute(
                         "UPDATE queue_intents SET priority_rank = ? WHERE id = ?",
                         params![new_rank, existing_id],
+                    )?;
+                }
+                if approval != Approval::None {
+                    transaction.execute(
+                        "UPDATE queue_intents SET approved = MAX(approved, ?) WHERE id = ?",
+                        params![approval.stored(), existing_id],
                     )?;
                 }
                 continue;
@@ -7844,6 +7853,77 @@ mod tests {
             .expect("coalesced enqueue");
         assert_eq!(inserted, 1);
         assert_eq!(database.pending_depth().expect("pending depth"), 2);
+    }
+
+    #[test]
+    fn a_pending_row_takes_the_higher_approval_of_an_intent_that_joins_it() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let database_path = temp_dir.path().join("state/vapor.sqlite");
+        let mut database = DurableStateDb::open(&database_path).expect("open durable state db");
+        let path = PathBuf::from("/tmp/vapor-root/clash");
+        let other = PathBuf::from("/tmp/vapor-root/other");
+        let approval_of = |database: &DurableStateDb, path: &Path, kind: PendingIntentKind| {
+            let row = database
+                .list_queue_intents(16)
+                .expect("queue")
+                .into_iter()
+                .find(|intent| intent.path == path && intent.kind == kind)
+                .expect("the row");
+            (row.approved, row.names_path)
+        };
+        let fresh = crate::safeguards::IntentSource::Fresh;
+
+        // A deletion with no approval waits, and the answer that names
+        // the path joins it.
+        database
+            .enqueue_intents_coalesced(
+                &[
+                    (path.clone(), PendingIntentKind::Delete, timestamp_ms(100)),
+                    (path.clone(), PendingIntentKind::Upload, timestamp_ms(100)),
+                    (other.clone(), PendingIntentKind::Delete, timestamp_ms(100)),
+                ],
+                fresh,
+            )
+            .expect("work that waits");
+        let inserted = database
+            .enqueue_intents_coalesced_with(
+                &[(path.clone(), PendingIntentKind::Delete, timestamp_ms(200))],
+                fresh,
+                Approval::NamedPath,
+            )
+            .expect("the answer");
+        assert_eq!(inserted, 0, "the answer joins the row that waits");
+        assert_eq!(
+            approval_of(&database, &path, PendingIntentKind::Delete),
+            (true, true),
+            "the row carries the answer"
+        );
+        assert_eq!(
+            approval_of(&database, &path, PendingIntentKind::Upload),
+            (false, false),
+            "another kind at the path takes nothing"
+        );
+        assert_eq!(
+            approval_of(&database, &other, PendingIntentKind::Delete),
+            (false, false),
+            "another path takes nothing"
+        );
+
+        // Work with a lower approval, or none, takes nothing from it.
+        for approval in [Approval::Guards, Approval::None] {
+            database
+                .enqueue_intents_coalesced_with(
+                    &[(path.clone(), PendingIntentKind::Delete, timestamp_ms(300))],
+                    fresh,
+                    approval,
+                )
+                .expect("later work");
+            assert_eq!(
+                approval_of(&database, &path, PendingIntentKind::Delete),
+                (true, true),
+                "{approval:?} keeps the approval of the answer"
+            );
+        }
     }
 
     #[test]

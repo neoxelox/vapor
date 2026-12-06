@@ -1167,9 +1167,11 @@ impl DaemonRuntime {
         //
         // An upload leaves only after the commit: the record that this
         // device writes before an upload is then on disk, whatever stops
-        // the daemon while the upload is out.
+        // the daemon while the upload is out. A file that lost a race of
+        // uploads moves to its conflict name only after the commit too:
+        // its name is never empty while its index row is on disk.
         self.state_db.begin_batch()?;
-        self.staged_executor.hold_uploads();
+        self.staged_executor.hold_until_saved();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
             // After the last harvest of the tick and inside its batch:
@@ -1187,14 +1189,15 @@ impl DaemonRuntime {
         match outcome {
             Ok(report) => {
                 if let Err(error) = committed {
-                    self.staged_executor.discard_held_uploads();
+                    self.staged_executor.discard_held();
                     return Err(DaemonRuntimeError::TickNotSaved(error));
                 }
-                self.staged_executor.release_uploads();
+                self.staged_executor
+                    .release_after_save(&mut self.local_echoes, &self.tags);
                 report
             }
             Err(panic) => {
-                self.staged_executor.discard_held_uploads();
+                self.staged_executor.discard_held();
                 std::panic::resume_unwind(panic)
             }
         }
@@ -16814,6 +16817,192 @@ mod tests {
                 .expect("open")
                 .is_empty(),
             "no second question while the answer lands"
+        );
+    }
+
+    #[test]
+    fn a_prefer_local_answer_that_joins_a_deletion_in_the_queue_removes_the_cloud_side() {
+        // A deletion of the name, with no answer behind it, waits in the
+        // queue when the answer comes. The answer joins that row, and
+        // the row must carry the answer.
+        let fixture = OfflineFixture::new();
+        let local = mismatched_pair(&fixture, true);
+        let decision = open_mismatch(&fixture.run(&[]));
+        {
+            let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+            db.enqueue_intent(&local, PendingIntentKind::Delete, timestamp_ms(1))
+                .expect("a deletion that waits");
+            db.resolve_decision(decision.id, "prefer-local", timestamp_ms(1))
+                .expect("resolve");
+        }
+        let runtime = fixture.run(&[]);
+        assert!(local.is_dir(), "the local folder stays");
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("notes/inner.txt")).ok(),
+            Some(b"inside the local folder".to_vec()),
+            "the cloud file is gone and the folder went up"
+        );
+        assert!(
+            runtime
+                .state_db()
+                .decisions(false)
+                .expect("open")
+                .is_empty(),
+            "no second question"
+        );
+    }
+
+    #[test]
+    fn a_removal_whose_pull_only_revert_waits_reaches_the_cloud_once_the_mode_is_two_way() {
+        // In pull-only, the user removed a synced file, and the download
+        // that puts it back waits in the queue. Then the profile changes
+        // to two-way. The work of the queue follows the mode of now: the
+        // index row is the evidence of a removal made on this device,
+        // and the cloud copy goes to the trash of the provider.
+        let fixture = OfflineFixture::new();
+        std::fs::write(fixture.cloud_root.join("notes.txt"), b"from the cloud")
+            .expect("cloud file");
+        drop(fixture.run_in_mode(vapor_shared::SyncMode::PullOnly));
+        let local = fixture.watch_root.join("notes.txt");
+        assert_eq!(
+            std::fs::read(&local).ok().as_deref(),
+            Some(&b"from the cloud"[..])
+        );
+        std::fs::remove_file(&local).expect("the user removes the file");
+        {
+            let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+            db.enqueue_intent(&local, PendingIntentKind::Download, timestamp_ms(1))
+                .expect("the revert waits");
+        }
+
+        let runtime = fixture.run(&[]);
+
+        assert!(!local.exists(), "the revert of pull-only does not run");
+        assert!(
+            !fixture.cloud_root.join("notes.txt").exists(),
+            "the removal reaches the cloud"
+        );
+        let trash = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        assert!(
+            local_tree_state(&trash)
+                .into_iter()
+                .any(|(path, (is_dir, _, _))| !is_dir
+                    && std::fs::read(path).ok().as_deref() == Some(&b"from the cloud"[..])),
+            "the trash of the provider keeps the copy"
+        );
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+    }
+
+    #[test]
+    fn a_crash_between_the_renames_of_a_download_loses_neither_the_edit_nor_the_cloud_copy() {
+        // A download set aside the file, which held an edit, and the
+        // daemon stopped before the download took the name. Then the
+        // cloud copy holds the bytes of the last sync again (another
+        // device put them back). The empty name is no removal: the edit
+        // goes back to its name and up, and the cloud copy is not
+        // deleted.
+        let fixture = OfflineFixture::new();
+        let local = fixture.watch_root.join("plan.md");
+        std::fs::write(&local, b"synced").expect("seed");
+        drop(fixture.run(&[&local]));
+        let cloud = fixture.cloud_root.join("plan.md");
+        assert_eq!(std::fs::read(&cloud).ok().as_deref(), Some(&b"synced"[..]));
+        let aside = crate::conflict::aside_path(&local, "testdev-1-1");
+        std::fs::rename(&local, &aside).expect("the first rename of the download");
+        std::fs::write(&aside, b"an edit of the user").expect("the edit");
+
+        let runtime = fixture.run(&[]);
+
+        assert_eq!(
+            std::fs::read(&local).ok().as_deref(),
+            Some(&b"an edit of the user"[..]),
+            "the edit is back at its name"
+        );
+        assert_eq!(
+            std::fs::read(&cloud).ok().as_deref(),
+            Some(&b"an edit of the user"[..]),
+            "the cloud copy is not deleted, and the edit reaches it"
+        );
+        assert_eq!(
+            names_in(&fixture.watch_root),
+            ["plan.md"],
+            "no conflict copy"
+        );
+        let trash = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        assert!(
+            local_tree_state(&trash)
+                .into_iter()
+                .all(|(_, (is_dir, _, _))| is_dir),
+            "nothing went to the trash of the provider"
+        );
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+    }
+
+    #[test]
+    fn a_crash_after_a_conflict_was_saved_and_before_its_rename_loses_nothing() {
+        // A file lost a race of uploads. The tick saved its writes (the
+        // index row is gone, a download of the cloud version and an
+        // upload of the conflict copy wait), and the daemon stopped
+        // before the file moved to its conflict name. The start keeps
+        // both versions and deletes nothing in the cloud. The upload of
+        // a copy that is not there ends with no failure.
+        let fixture = OfflineFixture::new();
+        let local = fixture.watch_root.join("plan.md");
+        std::fs::write(&local, b"synced").expect("seed");
+        drop(fixture.run(&[&local]));
+        let cloud = fixture.cloud_root.join("plan.md");
+        std::fs::write(&cloud, b"the edit of another device").expect("their edit");
+        std::fs::write(&local, b"the edit of the user").expect("our edit");
+        let copy = crate::conflict::conflict_copy_path(&local, "testdev", 1_000, |_| false);
+        {
+            let mut db = DurableStateDb::open(&fixture.database_path).expect("open");
+            db.remove_sync_index(&local)
+                .expect("the row went with the save");
+            db.enqueue_intent(&local, PendingIntentKind::Download, timestamp_ms(1))
+                .expect("the download waits");
+            db.enqueue_intent(&copy, PendingIntentKind::Upload, timestamp_ms(1))
+                .expect("the upload of the copy waits");
+        }
+
+        let runtime = fixture.run(&[]);
+
+        let contents_in = |root: &Path| -> Vec<Vec<u8>> {
+            local_tree_state(root)
+                .into_iter()
+                .filter(|(_, (is_dir, _, _))| !is_dir)
+                .filter_map(|(path, _)| std::fs::read(path).ok())
+                .collect()
+        };
+        for version in [&b"the edit of the user"[..], b"the edit of another device"] {
+            for (side, root) in [
+                ("this device", &fixture.watch_root),
+                ("the cloud", &fixture.cloud_root),
+            ] {
+                assert!(
+                    contents_in(root).iter().any(|bytes| bytes == version),
+                    "{side} keeps {:?}: {:?}",
+                    String::from_utf8_lossy(version),
+                    names_in(root)
+                );
+            }
+        }
+        assert!(cloud.exists(), "the cloud file at the name stays");
+        let trash = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        assert!(
+            local_tree_state(&trash)
+                .into_iter()
+                .all(|(_, (is_dir, _, _))| is_dir),
+            "nothing went to the trash of the provider"
+        );
+        assert_eq!(runtime.state_db().failed_depth().expect("failed"), 0);
+        assert!(
+            runtime
+                .state_db()
+                .list_queue_intents(100)
+                .expect("queue")
+                .iter()
+                .all(|intent| intent.last_error.is_none()),
+            "no work failed on the way"
         );
     }
 

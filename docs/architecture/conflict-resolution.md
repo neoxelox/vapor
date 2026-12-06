@@ -157,13 +157,21 @@ copies from the cloud and from the other devices. The command:
    question is rewritten and the user looks again;
 2. claims the answer, which only succeeds while the question is still
    open, so two answers cannot both apply;
-3. moves the file under the name to the trash, moves the kept copy onto
-   the name with a rename that never replaces anything (a file that
-   lands there meanwhile stays, and the answer stops), and only then
-   moves the other copies to the trash;
-4. records the answer as applied. When a step fails, nothing is lost
-   (every removed version is in the trash) and the question opens again
-   with the versions there are then.
+3. puts the kept copy under the name and never leaves the name empty,
+   because a daemon would read an empty name as a removal and delete
+   the cloud file. The kept copy and the file under the name change
+   places in one exchange (`renamex_np` on macOS, `renameat2` on
+   Linux). A volume with no exchange sets the file under the name
+   aside under a temporary name that carries its name, then moves the
+   kept copy onto the name with a rename that never replaces anything
+   (a file that lands there meanwhile stays, and the answer stops). A
+   stop in that moment leaves the set-aside file, and the next scan
+   puts it back at its name. The replaced version then goes to the
+   trash under the name it had, and the other copies follow;
+4. records the answer as applied. When a step fails, nothing is lost:
+   the step before it is undone where it can be, every removed version
+   is in the trash, and the question opens again with the versions
+   there are then.
 
 An answer still recorded but not applied a minute later
 (`constants::conflict::ANSWER_GRACE_SECONDS`) belongs to a command that

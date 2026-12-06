@@ -437,13 +437,22 @@ impl ReconcileWalker {
         std::mem::take(&mut self.set_aside_dirs_listed)
     }
 
-    /// A local file is set aside under a temp name for the moment a
-    /// download takes its place, on the thread that also runs this
-    /// walk. One that the walk finds was left by a crash or a failed
-    /// apply, and it may hold an edit that exists nowhere else. It
-    /// comes back as a conflict copy and uploads like one. Bytes that
-    /// equal the file now at the original name are dropped instead;
-    /// `verdict` is that comparison, made off the tick thread.
+    /// A local file is set aside under a temp name for a moment: while
+    /// a download takes its place, on the thread that also runs this
+    /// walk, and while an answer to a conflict puts the kept copy at
+    /// its name on a volume with no exchange. One that the walk finds
+    /// was left by a crash or a failed step, and it may hold an edit
+    /// that exists nowhere else. The walk can also meet the file of an
+    /// answer that runs right then in another process: no rename on
+    /// either side replaces a file, so the file goes back or becomes a
+    /// copy, and the answer stops or leaves a copy to ask about. With
+    /// nothing at its name, the download never put its own file there:
+    /// the file goes back to its name and is compared again, so the
+    /// empty name is never read as a removal made on this device. With
+    /// other bytes at its name, it comes back as a conflict copy and
+    /// uploads like one. Bytes that equal the file now at the original
+    /// name are dropped instead; `verdict` is that comparison, made off
+    /// the tick thread.
     fn recover_set_aside_file(
         &mut self,
         state_db: &mut DurableStateDb,
@@ -467,6 +476,32 @@ impl ReconcileWalker {
         if verdict.still_same_as(&original) {
             let _ = fs::remove_file(aside);
             return Ok(());
+        }
+        if verdict.file.original_name.is_some() {
+            match vapor_platform::fs_ops::atomic_noclobber_rename(aside, &original) {
+                Ok(()) => {
+                    state_db.enqueue_intents_coalesced(
+                        &[(original.clone(), PendingIntentKind::Upload, now)],
+                        crate::safeguards::IntentSource::Fresh,
+                    )?;
+                    crate::logging::info(
+                        "Put a local file that was set aside before a crash back at its name",
+                        &[("path", original.display().to_string())],
+                    );
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    crate::logging::warning(
+                        "Could not put a local file that was set aside before a crash back at its name",
+                        &[
+                            ("path", aside.display().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                    return Ok(());
+                }
+            }
         }
         let millis = now
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -2683,12 +2718,48 @@ mod tests {
     }
 
     #[test]
+    fn a_file_set_aside_before_a_crash_goes_back_to_its_empty_name() {
+        let mut fixture = Fixture::new();
+        let original = fixture.local_root.join("plan.md");
+        // The crash came between the two renames of a download: the
+        // edit sits under the temp name, and nothing is at its name.
+        let aside = crate::conflict::aside_path(&original, "dev-1-1");
+        std::fs::write(&aside, b"an edit that exists nowhere else").expect("seed");
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert!(!aside.exists(), "the temp name is gone");
+        assert_eq!(
+            std::fs::read(&original).ok().as_deref(),
+            Some(&b"an edit that exists nowhere else"[..]),
+            "the edit is back at its name"
+        );
+        assert_eq!(
+            names_in(&fixture.local_root),
+            ["plan.md"],
+            "no conflict copy"
+        );
+        let queued = fixture.queued_kinds();
+        assert!(
+            queued.contains(&(original.clone(), PendingIntentKind::Upload)),
+            "the file is compared again: {queued:?}"
+        );
+        assert!(
+            !queued
+                .iter()
+                .any(|(_, kind)| *kind == PendingIntentKind::Delete),
+            "the empty name is no removal: {queued:?}"
+        );
+    }
+
+    #[test]
     fn a_file_set_aside_before_a_crash_comes_back_as_a_conflict_copy() {
         let mut fixture = Fixture::new();
         let original = fixture.local_root.join("plan.md");
-        // The crash came after the first rename: the edit sits under
-        // the temp name, last changed long ago, and nothing is at the
-        // original name.
+        // The crash came after the download took the name: the edit
+        // sits under the temp name, last changed long ago, and the file
+        // of the download is at its name.
+        std::fs::write(&original, b"what the download put here").expect("seed");
         let aside = crate::conflict::aside_path(&original, "dev-1-1");
         std::fs::write(&aside, b"an edit that exists nowhere else").expect("seed");
         let long_ago = SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3_600);
