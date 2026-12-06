@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::Failure;
 use crate::health::{HealthSample, HealthSummary};
-use crate::model::Violation;
+use crate::model::{CameBack, Violation};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -38,6 +38,9 @@ pub struct PhaseRecord {
     pub seconds: f64,
     pub converge_seconds: f64,
     pub violations: Vec<Violation>,
+    /// Removed paths that came back by right, for triage.
+    #[serde(default)]
+    pub came_back: Vec<CameBack>,
     pub faults: Vec<String>,
     /// Daemon warnings the driver did not expect, unique, capped.
     pub unexpected_warnings: Vec<String>,

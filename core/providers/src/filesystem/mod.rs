@@ -48,7 +48,7 @@ use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
 use crate::{
-    ChangesPoll, DownloadRequest, HashAlgorithm, LeftOut, LeftOutUnder, Provider,
+    ChangesPoll, DeleteOutcome, DownloadRequest, HashAlgorithm, LeftOut, LeftOutUnder, Provider,
     ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath,
     RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
 };
@@ -448,12 +448,13 @@ impl FilesystemProvider {
     /// cannot take the file (the file was deleted, made again, and
     /// deleted again, or a file of the day has the name of one of its
     /// folders), the file keeps its path under a folder of its own in
-    /// the day. Nothing in the trash is replaced. The error is
-    /// `NotFound` only when the file is gone.
-    fn move_to_trash(&self, root: &Path, resolved: &Path, now: SystemTime) -> io::Result<()> {
+    /// the day. Nothing in the trash is replaced. Returns where the
+    /// file is now. The error is `NotFound` only when the file is gone.
+    fn move_to_trash(&self, root: &Path, resolved: &Path, now: SystemTime) -> io::Result<PathBuf> {
         let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
         let day = cloud_trash_root(root).join(cloud_trash_day(now));
-        match place_in_trash(resolved, &day.join(relative)) {
+        let place = day.join(relative);
+        match place_in_trash(resolved, &place) {
             // Something has the place. Every other error (no
             // permission, a full volume) would fail in a folder of its
             // own too, and is the answer.
@@ -465,7 +466,7 @@ impl FilesystemProvider {
                         | io::ErrorKind::IsADirectory
                         | io::ErrorKind::DirectoryNotEmpty
                 ) => {}
-            placed => return placed,
+            placed => return placed.map(|()| place),
         }
         let millis = now
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -474,7 +475,10 @@ impl FilesystemProvider {
         for attempt in 0..constants::provider::CLOUD_TRASH_PLACE_ATTEMPTS {
             let own = day.join(format!("~{millis}-{attempt}"));
             match fs::create_dir(&own) {
-                Ok(()) => return place_in_trash(resolved, &own.join(relative)),
+                Ok(()) => {
+                    let place = own.join(relative);
+                    return place_in_trash(resolved, &place).map(|()| place);
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(no_place_in_trash(&error)),
             }
@@ -482,6 +486,80 @@ impl FilesystemProvider {
         Err(io::Error::other(
             "the trash of the cloud folder has no free place for the file",
         ))
+    }
+
+    /// Removes the file at `resolved`, and only the file that the
+    /// caller saw. The file leaves its name first, by one rename into
+    /// the trash of the cloud root, and what left is then compared
+    /// with `seen`: a look at the path before the rename could be out
+    /// of date by the time of the rename. A file that is not what the
+    /// caller saw goes back to its name. With `keep` unset (the trash
+    /// is off) the trash is only the place of the comparison, and the
+    /// file that was seen is removed from it.
+    fn take_out_file(
+        &self,
+        root: &Path,
+        resolved: &Path,
+        seen: Option<&RemoteEntry>,
+        keep: bool,
+    ) -> io::Result<DeleteOutcome> {
+        let taken = self.move_to_trash(root, resolved, SystemTime::now())?;
+        let outcome = match seen {
+            Some(seen) if !holds_what_was_seen(&taken, seen) => {
+                self.put_back(&taken, resolved, keep)?
+            }
+            _ => {
+                if !keep {
+                    match fs::remove_file(&taken) {
+                        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                            return Err(error);
+                        }
+                        _ => {}
+                    }
+                }
+                DeleteOutcome::Removed
+            }
+        };
+        if !keep {
+            remove_empty_trash_folders(root, &taken);
+        }
+        Ok(outcome)
+    }
+
+    /// Gives the file at `taken` its name `resolved` back and replaces
+    /// nothing. When a newer write has the name already, the file that
+    /// was taken out stays in the trash of the cloud root; with the
+    /// trash off it becomes a copy next to the name, as a version that
+    /// a write replaced unseen does.
+    fn put_back(&self, taken: &Path, resolved: &Path, keep: bool) -> io::Result<DeleteOutcome> {
+        if let Some(folder) = resolved.parent() {
+            // The folder can be gone by now: it held this one file.
+            fs::create_dir_all(folder)?;
+        }
+        match vapor_platform::fs_ops::atomic_noclobber_rename(taken, resolved) {
+            Ok(()) => {
+                crate::logging::info(
+                    "Put a cloud file back: it is not the file that the deletion compared",
+                    &[("path", resolved.display().to_string())],
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let kept_at = if keep {
+                    taken.to_path_buf()
+                } else {
+                    keep_replaced_version(taken, resolved, self.caps.as_ref())?
+                };
+                crate::logging::info(
+                    "Kept a cloud file that a deletion took out and did not compare: a newer file has its name",
+                    &[
+                        ("path", resolved.display().to_string()),
+                        ("kept_at", kept_at.display().to_string()),
+                    ],
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(DeleteOutcome::NotAsSeen)
     }
 
     /// Removes the day folders of the trash that are past the
@@ -1476,7 +1554,12 @@ impl Provider for FilesystemProvider {
         }))
     }
 
-    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        path: &RemotePath,
+        _op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
         let resolved = self.resolve_in_scope(path)?;
         if stored_under_another_spelling(&resolved).is_some() {
             // Another spelling of the name is another object; removing
@@ -1491,18 +1574,30 @@ impl Provider for FilesystemProvider {
             .deleted_retention
             .lock()
             .expect("filesystem provider retention mutex poisoned");
-        let is_file = fs::symlink_metadata(&resolved).is_ok_and(|metadata| metadata.is_file());
-        let removed = if retention.is_some() && is_file {
+        let metadata = fs::symlink_metadata(&resolved);
+        if let (Some(seen), Ok(metadata)) = (seen, &metadata)
+            && (metadata.is_dir() != (seen.kind == RemoteEntryKind::Directory)
+                || !(metadata.is_dir() || metadata.is_file()))
+        {
+            // A folder has the name of the file that the caller saw,
+            // or a file the name of the folder. Or the name is a link
+            // or a special file now: no listing shows one, so it is
+            // nothing that the caller saw.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        let is_file = metadata.is_ok_and(|metadata| metadata.is_file());
+        let removed = if is_file && (retention.is_some() || seen.is_some()) {
             let root = self.canonical_root()?;
-            self.move_to_trash(&root, &resolved, SystemTime::now())
+            self.take_out_file(&root, &resolved, seen, retention.is_some())
         } else {
-            fs::remove_file(&resolved)
+            fs::remove_file(&resolved).map(|()| DeleteOutcome::Removed)
         };
         match removed {
-            Ok(()) => {
+            Ok(DeleteOutcome::Removed) => {
                 let _ = self.tags.remove(&resolved);
-                Ok(())
+                Ok(DeleteOutcome::Removed)
             }
+            Ok(DeleteOutcome::NotAsSeen) => Ok(DeleteOutcome::NotAsSeen),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.still_in_scope(path)?;
                 Err(ProviderError::not_found(format!(
@@ -1522,7 +1617,7 @@ impl Provider for FilesystemProvider {
                 // the user is concerned.
                 reap_internal_files(&resolved);
                 match fs::remove_dir(&resolved) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => Ok(DeleteOutcome::Removed),
                     // All that is left in the folder is a disk that is
                     // mounted in it. No listing shows the disk, so the
                     // engine cannot empty the folder any further: it is
@@ -1533,7 +1628,17 @@ impl Provider for FilesystemProvider {
                             "Kept a cloud folder that holds nothing but a mounted disk",
                             &[("path", path.as_str().to_string())],
                         );
-                        Ok(())
+                        Ok(DeleteOutcome::Removed)
+                    }
+                    // The folder holds an entry that a listing shows.
+                    // The engine removes a folder that it saw empty, so
+                    // the entry came in after its look.
+                    Err(_)
+                        if self
+                            .list_children(path, &resolved)
+                            .is_ok_and(|(listing, _)| !listing.entries.is_empty()) =>
+                    {
+                        Ok(DeleteOutcome::NotAsSeen)
                     }
                     Err(dir_error) => Err(ProviderError::transient(format!(
                         "cannot delete remote directory {path}: {dir_error} (file path error: {error})"
@@ -1600,6 +1705,30 @@ fn no_place_in_trash(error: &io::Error) -> io::Error {
     io::Error::other(format!(
         "the trash of the cloud folder cannot take the file: {error}"
     ))
+}
+
+/// Removes the folders of the trash that held `taken` and hold nothing
+/// now, up to the cloud root. A folder that holds something stays.
+fn remove_empty_trash_folders(root: &Path, taken: &Path) {
+    let mut folder = taken.parent();
+    while let Some(current) = folder.filter(|folder| *folder != root && folder.starts_with(root)) {
+        if fs::remove_dir(current).is_err() {
+            return;
+        }
+        folder = current.parent();
+    }
+}
+
+/// Whether the file at `taken` is the file that `seen` describes: the
+/// size and the modification time that the caller read, which is the
+/// comparison the engine makes everywhere else.
+fn holds_what_was_seen(taken: &Path, seen: &RemoteEntry) -> bool {
+    fs::symlink_metadata(taken).is_ok_and(|metadata| {
+        metadata.is_file()
+            && seen.kind == RemoteEntryKind::File
+            && metadata.len() == seen.size_bytes
+            && metadata.modified().ok() == Some(seen.modified_at)
+    })
 }
 
 /// The name of the day folder for `at`, in UTC: `2026-11-29`. The
@@ -3602,6 +3731,41 @@ mod tests {
     }
 
     #[test]
+    fn a_page_cut_at_its_limit_says_that_more_changes_follow() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        fs::create_dir_all(&cloud).expect("cloud root");
+        let (provider, feed) = FilesystemProvider::with_manual_feed(
+            &cloud,
+            Arc::new(NativeFilesystemCapabilities::for_current_host()),
+        )
+        .expect("provider");
+        let cloud = vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud");
+        feed.set_poll_time(poll_time(0));
+        let ChangesPoll::Page(baseline) = provider.poll_changes(None, 100).expect("baseline")
+        else {
+            panic!("a baseline is a page");
+        };
+        assert!(!baseline.has_more);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let path = cloud.join(name);
+            fs::write(&path, name).expect("a file");
+            feed.emit_created(&path, poll_time(0));
+        }
+        let (_, cursor) = changes_at(&provider, &feed, &baseline.next_cursor, poll_time(0));
+        feed.set_poll_time(poll_time(1_000));
+        let page = |cursor: &str| match provider.poll_changes(Some(cursor), 2).expect("poll") {
+            ChangesPoll::Page(page) => page,
+            ChangesPoll::CursorExpired => panic!("the cursor expired"),
+        };
+
+        let first = page(&cursor);
+        assert_eq!((first.changes.len(), first.has_more), (2, true));
+        let last = page(&first.next_cursor);
+        assert_eq!((last.changes.len(), last.has_more), (1, false));
+    }
+
+    #[test]
     fn a_download_that_found_its_file_changed_waits_for_the_report_of_the_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let cloud = dir.path().join("cloud");
@@ -3878,12 +4042,12 @@ mod tests {
         fs::write(cloud.join("a.txt"), b"x").expect("seed");
 
         provider
-            .delete(&RemotePath::new("a.txt").expect("path"), "op-5")
+            .delete(&RemotePath::new("a.txt").expect("path"), "op-5", None)
             .expect("delete succeeds");
         assert!(!cloud.join("a.txt").exists());
 
         let error = provider
-            .delete(&RemotePath::new("a.txt").expect("path"), "op-6")
+            .delete(&RemotePath::new("a.txt").expect("path"), "op-6", None)
             .expect_err("second delete reports not found");
         assert_eq!(error.kind, vapor_shared::ProviderErrorKind::NotFound);
     }
@@ -3926,7 +4090,7 @@ mod tests {
         fs::create_dir_all(cloud.join("docs")).expect("folder");
 
         fs::write(&file, b"first").expect("seed");
-        provider.delete(&path, "op-1").expect("delete");
+        provider.delete(&path, "op-1", None).expect("delete");
         assert!(!file.exists(), "the file left the cloud folder");
         assert_eq!(
             trashed_files(&cloud),
@@ -3945,7 +4109,7 @@ mod tests {
         // The same name, deleted again on the same day: both versions
         // stay, each under the name it had.
         fs::write(&file, b"second").expect("made again");
-        provider.delete(&path, "op-2").expect("delete again");
+        provider.delete(&path, "op-2", None).expect("delete again");
         let kept = trashed_files(&cloud);
         assert_eq!(kept.len(), 2);
         assert!(kept.contains(&("docs/report.txt".to_string(), b"first".to_vec())));
@@ -3956,14 +4120,16 @@ mod tests {
         );
 
         let gone = provider
-            .delete(&path, "op-3")
+            .delete(&path, "op-3", None)
             .expect_err("nothing to delete");
         assert_eq!(gone.kind, vapor_shared::ProviderErrorKind::NotFound);
 
         // The user turned the trash off: a deletion is for good.
         provider.set_deleted_retention(None);
         fs::write(&file, b"third").expect("made again");
-        provider.delete(&path, "op-4").expect("delete for good");
+        provider
+            .delete(&path, "op-4", None)
+            .expect("delete for good");
         assert!(!file.exists());
         assert_eq!(trashed_files(&cloud).len(), 2);
     }
@@ -3974,7 +4140,8 @@ mod tests {
         let cloud = dir.path().join("cloud");
         let provider = provider_at(&cloud);
         provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
-        let delete = |path: &str| provider.delete(&RemotePath::new(path).expect("path"), "op");
+        let delete =
+            |path: &str| provider.delete(&RemotePath::new(path).expect("path"), "op", None);
 
         // A file is deleted, a folder takes its name, and a file of
         // that folder is deleted: the trash holds a file where the
@@ -4032,7 +4199,7 @@ mod tests {
             fs::set_permissions(cloud.join("locked"), writable).expect("unlock");
             return;
         }
-        let refused: Vec<_> = (0..3).map(|_| provider.delete(&path, "op")).collect();
+        let refused: Vec<_> = (0..3).map(|_| provider.delete(&path, "op", None)).collect();
         fs::set_permissions(cloud.join("locked"), writable).expect("unlock");
 
         for outcome in refused {
@@ -4067,7 +4234,7 @@ mod tests {
         fs::write(cloud.join("kept.txt"), b"kept").expect("seed");
 
         let error = provider
-            .delete(&RemotePath::new("kept.txt").expect("path"), "op-1")
+            .delete(&RemotePath::new("kept.txt").expect("path"), "op-1", None)
             .expect_err("no trash, no deletion");
 
         assert_ne!(
@@ -4079,6 +4246,255 @@ mod tests {
             fs::read(cloud.join("kept.txt")).expect("still there"),
             b"kept"
         );
+    }
+
+    /// The entry that a caller holds after a look at `path`.
+    fn seen_at(provider: &FilesystemProvider, path: &RemotePath) -> RemoteEntry {
+        provider.stat(path).expect("stat").expect("an object")
+    }
+
+    #[test]
+    fn a_delete_removes_the_file_that_the_caller_saw() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("docs/report.txt").expect("path");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        fs::write(cloud.join("docs/report.txt"), b"seen").expect("seed");
+        let seen = seen_at(&provider, &path);
+
+        assert_eq!(
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete"),
+            DeleteOutcome::Removed
+        );
+
+        assert!(!cloud.join("docs/report.txt").exists());
+        assert_eq!(
+            trashed_files(&cloud),
+            vec![("docs/report.txt".to_string(), b"seen".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_delete_puts_back_a_file_that_is_not_the_one_the_caller_saw() {
+        for trash_is_on in [true, false] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let cloud = dir.path().join("cloud");
+            let provider = provider_at(&cloud);
+            provider.set_deleted_retention(
+                trash_is_on.then(|| std::time::Duration::from_secs(30 * 86_400)),
+            );
+            let path = RemotePath::new("docs/report.txt").expect("path");
+            let file = cloud.join("docs/report.txt");
+            fs::create_dir_all(cloud.join("docs")).expect("folder");
+            fs::write(&file, b"seen").expect("seed");
+            let seen = seen_at(&provider, &path);
+            // Another device writes the file after the look.
+            fs::write(&file, b"written after the look").expect("the other writer");
+
+            assert_eq!(
+                provider.delete(&path, "op-1", Some(&seen)).expect("delete"),
+                DeleteOutcome::NotAsSeen,
+                "trash on: {trash_is_on}"
+            );
+
+            assert_eq!(
+                fs::read(&file).expect("at its name"),
+                b"written after the look",
+                "trash on: {trash_is_on}"
+            );
+            assert_eq!(trashed_files(&cloud), vec![], "trash on: {trash_is_on}");
+            if !trash_is_on {
+                assert!(
+                    !cloud.join(".vapor").exists(),
+                    "with the trash off the comparison leaves no folder"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_delete_compares_the_modification_time_of_a_file_of_the_same_size() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("a.txt").expect("path");
+        let file = cloud.join("a.txt");
+        fs::write(&file, b"one").expect("seed");
+        let seen = seen_at(&provider, &path);
+        fs::write(&file, b"two").expect("the other writer");
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(seen.modified_at + std::time::Duration::from_secs(5))
+            .expect("a later time");
+
+        assert_eq!(
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert_eq!(fs::read(&file).expect("at its name"), b"two");
+    }
+
+    #[test]
+    fn a_file_on_its_way_back_replaces_no_newer_file() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let root = vapor_shared::paths::canonicalize(&cloud).expect("root");
+        let file = root.join("a.txt");
+
+        // With a trash, the file that was taken out stays in it.
+        fs::write(&file, b"taken out").expect("seed");
+        let taken = provider
+            .move_to_trash(&root, &file, SystemTime::now())
+            .expect("taken out");
+        fs::write(&file, b"newer").expect("a write got the name first");
+        assert_eq!(
+            provider.put_back(&taken, &file, true).expect("way back"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert_eq!(fs::read(&file).expect("the newer file"), b"newer");
+        assert_eq!(
+            trashed_files(&cloud),
+            vec![("a.txt".to_string(), b"taken out".to_vec())]
+        );
+
+        // With the trash off, it becomes a copy next to the name.
+        let other = root.join("b.txt");
+        fs::write(&other, b"taken out").expect("seed");
+        let taken = provider
+            .move_to_trash(&root, &other, SystemTime::now())
+            .expect("taken out");
+        fs::write(&other, b"newer").expect("a write got the name first");
+        assert_eq!(
+            provider.put_back(&taken, &other, false).expect("way back"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert_eq!(fs::read(&other).expect("the newer file"), b"newer");
+        let copies: Vec<_> = fs::read_dir(&root)
+            .expect("listing")
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("b") && name != "b.txt"
+            })
+            .map(|entry| fs::read(entry.path()).expect("a copy"))
+            .collect();
+        assert_eq!(copies, vec![b"taken out".to_vec()]);
+    }
+
+    #[test]
+    fn a_delete_keeps_a_folder_that_holds_something_the_caller_did_not_see() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let path = RemotePath::new("docs").expect("path");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        let seen = seen_at(&provider, &path);
+        fs::write(cloud.join("docs/new.txt"), b"arrived after the look").expect("a new file");
+
+        assert_eq!(
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert_eq!(
+            fs::read(cloud.join("docs/new.txt")).expect("kept"),
+            b"arrived after the look"
+        );
+
+        fs::remove_file(cloud.join("docs/new.txt")).expect("empty again");
+        assert_eq!(
+            provider.delete(&path, "op-2", Some(&seen)).expect("delete"),
+            DeleteOutcome::Removed
+        );
+        assert!(!cloud.join("docs").exists());
+    }
+
+    #[test]
+    fn a_delete_keeps_an_object_of_another_kind_than_the_caller_saw() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let path = RemotePath::new("thing").expect("path");
+        fs::write(cloud.join("thing"), b"a file").expect("seed");
+        let seen_file = seen_at(&provider, &path);
+        fs::remove_file(cloud.join("thing")).expect("gone");
+        fs::create_dir_all(cloud.join("thing")).expect("a folder has the name now");
+
+        assert_eq!(
+            provider
+                .delete(&path, "op-1", Some(&seen_file))
+                .expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert!(cloud.join("thing").is_dir());
+
+        let seen_folder = seen_at(&provider, &path);
+        fs::remove_dir(cloud.join("thing")).expect("gone");
+        fs::write(cloud.join("thing"), b"a file again").expect("a file has the name now");
+        assert_eq!(
+            provider
+                .delete(&path, "op-2", Some(&seen_folder))
+                .expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert_eq!(
+            fs::read(cloud.join("thing")).expect("kept"),
+            b"a file again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_keeps_a_link_that_has_the_name_of_the_file_the_caller_saw() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        let path = RemotePath::new("thing").expect("path");
+        fs::write(cloud.join("thing"), b"a file").expect("seed");
+        let seen_file = seen_at(&provider, &path);
+        // A link that leads out of the cloud folder is refused before
+        // this point. This one leads to a file in the folder.
+        let other = cloud.join("other.txt");
+        fs::write(&other, b"another file of the folder").expect("target");
+        fs::remove_file(cloud.join("thing")).expect("gone");
+        std::os::unix::fs::symlink(&other, cloud.join("thing")).expect("a link has the name");
+
+        assert_eq!(
+            provider
+                .delete(&path, "op-1", Some(&seen_file))
+                .expect("delete"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert!(
+            fs::symlink_metadata(cloud.join("thing")).is_ok_and(|link| link.is_symlink()),
+            "a link that no deletion compared was removed"
+        );
+        assert!(other.is_file());
+    }
+
+    #[test]
+    fn a_compared_delete_with_the_trash_off_is_for_good_and_leaves_no_folder() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(None);
+        let path = RemotePath::new("docs/report.txt").expect("path");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        fs::write(cloud.join("docs/report.txt"), b"seen").expect("seed");
+        let seen = seen_at(&provider, &path);
+
+        assert_eq!(
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete"),
+            DeleteOutcome::Removed
+        );
+
+        assert!(!cloud.join("docs/report.txt").exists());
+        assert!(!cloud.join(".vapor").exists());
     }
 
     #[test]
@@ -4126,7 +4542,7 @@ mod tests {
         fs::write(cloud.join("gone/.vapor-tmp-orphan"), b"partial").expect("temp");
         fs::write(cloud.join("gone/old.txt.vapor-meta.json"), b"{}").expect("side");
         provider
-            .delete(&RemotePath::new("gone").expect("path"), "op-1")
+            .delete(&RemotePath::new("gone").expect("path"), "op-1", None)
             .expect("an empty-but-for-internals directory deletes");
         assert!(!cloud.join("gone").exists());
 
@@ -4134,10 +4550,12 @@ mod tests {
         fs::create_dir_all(cloud.join("kept")).expect("dirs");
         fs::write(cloud.join("kept/.vapor-tmp-orphan"), b"partial").expect("temp");
         fs::write(cloud.join("kept/user.txt"), b"mine").expect("user");
-        let error = provider
-            .delete(&RemotePath::new("kept").expect("path"), "op-2")
-            .expect_err("a directory with user content stays");
-        assert_eq!(error.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert_eq!(
+            provider
+                .delete(&RemotePath::new("kept").expect("path"), "op-2", None)
+                .expect("a directory with user content stays"),
+            DeleteOutcome::NotAsSeen
+        );
         assert!(cloud.join("kept/user.txt").exists());
     }
 
@@ -4300,7 +4718,10 @@ mod tests {
             vapor_shared::ProviderErrorKind::NotFound
         );
         assert_eq!(
-            provider.delete(&other, "op").expect_err("delete").kind,
+            provider
+                .delete(&other, "op", None)
+                .expect_err("delete")
+                .kind,
             vapor_shared::ProviderErrorKind::NotFound
         );
         assert!(root.join("Report.txt").exists(), "the stored object stays");
@@ -4557,7 +4978,7 @@ mod tests {
             provider.stat(&kept).err(),
             provider.stat(&remote("docs")).err(),
             provider.content_hash(&kept).err(),
-            provider.delete(&kept, "op-delete").err(),
+            provider.delete(&kept, "op-delete", None).err(),
             provider
                 .move_object(&remote("beside.txt"), &remote("docs/beside.txt"), "op-move")
                 .err(),
@@ -4903,7 +5324,7 @@ mod tests {
         );
         transient(
             disk_after(1)
-                .delete(&hidden, "op-delete")
+                .delete(&hidden, "op-delete", None)
                 .expect_err("the delete says nothing"),
             "delete",
         );
@@ -4952,19 +5373,22 @@ mod tests {
         provider.set_deleted_retention(None);
 
         // The folder still holds an object: it is not empty, as before.
-        let refusal = provider
-            .delete(&remote("parent"), "op-delete")
-            .expect_err("a folder with a file in it is not removed");
-        assert_eq!(refusal.kind, vapor_shared::ProviderErrorKind::Transient);
+        assert_eq!(
+            provider
+                .delete(&remote("parent"), "op-delete", None)
+                .expect("a folder with a file in it is not removed"),
+            DeleteOutcome::NotAsSeen
+        );
+        assert!(cloud.join("parent/synced.txt").is_file());
 
         // The engine removed the object. What is left is the disk,
         // which no listing shows: the folder stays, and the removal is
         // done.
         provider
-            .delete(&remote("parent/synced.txt"), "op-delete")
+            .delete(&remote("parent/synced.txt"), "op-delete", None)
             .expect("the file is removed");
         provider
-            .delete(&remote("parent"), "op-delete")
+            .delete(&remote("parent"), "op-delete", None)
             .expect("the folder is as removed as it can be");
         assert!(cloud.join("parent/disk/of-the-disk.txt").is_file());
     }
@@ -4990,27 +5414,26 @@ mod tests {
         ));
         fs::write(&in_flight, b"partly sent").expect("temp file");
         let refused = |why: &str| {
-            let refusal = provider
-                .delete(&remote("parent"), "op-delete")
-                .expect_err(why);
             assert_eq!(
-                refusal.kind,
-                vapor_shared::ProviderErrorKind::Transient,
+                provider
+                    .delete(&remote("parent"), "op-delete", None)
+                    .expect(why),
+                DeleteOutcome::NotAsSeen,
                 "{why}"
             );
         };
 
         refused("a file two folders down is an object");
         provider
-            .delete(&remote("parent/sub/synced.txt"), "op-delete")
+            .delete(&remote("parent/sub/synced.txt"), "op-delete", None)
             .expect("the file is removed");
         refused("a folder with no disk under it is an entry of a listing");
         provider
-            .delete(&remote("parent/plain"), "op-delete")
+            .delete(&remote("parent/plain"), "op-delete", None)
             .expect("the plain folder is removed");
 
         provider
-            .delete(&remote("parent"), "op-delete")
+            .delete(&remote("parent"), "op-delete", None)
             .expect("all that is left is on the way to a disk");
         assert!(cloud.join("parent/sub/disk").is_dir());
         assert!(cloud.join("parent/other/deep/disk").is_dir());

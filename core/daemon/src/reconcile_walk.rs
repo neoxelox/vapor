@@ -382,6 +382,12 @@ impl ReconcileWalker {
         verdict: &SetAsideVerdict,
         now: SystemTime,
     ) -> Result<(), WalkError> {
+        // The comparison was made on a worker, a moment ago. In a root
+        // that is another folder now, the file is no file of the
+        // profile: it stays as it is.
+        if !crate::root_identity::local_root_is_adopted(state_db, &self.scope_root) {
+            return Ok(());
+        }
         let aside = verdict.file.aside.as_path();
         let Ok(metadata) = fs::symlink_metadata(aside) else {
             return Ok(());
@@ -584,6 +590,11 @@ impl ReconcileWalker {
                 ));
                 pairs.remove(local_name);
                 pairs.remove(remote_name);
+                continue;
+            }
+            // The listings are of an earlier tick. An entry of another
+            // folder at the path of the root keeps its name.
+            if !crate::root_identity::local_root_is_adopted(state_db, &self.scope_root) {
                 continue;
             }
             if let Err(error) = fs::rename(&local_path, &cloud_spelled) {
@@ -2569,6 +2580,87 @@ mod tests {
         );
     }
 
+    /// Adopts the local root, then puts another, empty folder where it
+    /// is: the disk of the root left, and another one came at its path.
+    fn swap_the_adopted_local_root(fixture: &mut Fixture) {
+        crate::root_identity::check_local_root(
+            &mut fixture.state_db,
+            &fixture.local_root,
+            "testdev",
+            ts(0),
+        )
+        .expect("adopt");
+        std::fs::rename(
+            &fixture.local_root,
+            fixture.local_root.with_file_name("local-that-went-away"),
+        )
+        .expect("the root leaves");
+        std::fs::create_dir(&fixture.local_root).expect("another folder at its path");
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("list")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_under_a_set_aside_name_in_a_root_that_is_another_folder_stays_as_it_is() {
+        let mut fixture = Fixture::new();
+        swap_the_adopted_local_root(&mut fixture);
+        // The other folder holds two files under the temp name of a
+        // file that was set aside: one with an edit, and one whose
+        // bytes equal the file at the original name.
+        let original = fixture.local_root.join("plan.md");
+        let aside = crate::conflict::aside_path(&original, "dev-1-1");
+        std::fs::write(&aside, b"an edit that exists nowhere else").expect("seed");
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3_600);
+        std::fs::File::options()
+            .write(true)
+            .open(&aside)
+            .and_then(|file| file.set_modified(long_ago))
+            .expect("old mtime");
+        let replaced = fixture.local_root.join("same.md");
+        std::fs::write(&replaced, b"identical").expect("seed");
+        let identical_aside = crate::conflict::aside_path(&replaced, "dev-1-2");
+        std::fs::write(&identical_aside, b"identical").expect("seed");
+        let before = names_in(&fixture.local_root);
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert_eq!(
+            names_in(&fixture.local_root),
+            before,
+            "the walk renamed or removed a file of another folder"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_a_root_that_is_another_folder_keeps_its_spelling() {
+        let mut fixture = Fixture::new();
+        if !crate::name_collision::folds_case_at(&fixture.local_root) {
+            // A volume that keeps spellings apart holds two names, and
+            // the walk renames nothing there.
+            return;
+        }
+        seed_synced(&mut fixture, "notes.txt", b"minutes", None);
+        std::fs::write(fixture.cloud_root.join("Notes.txt"), b"minutes").expect("cloud");
+        swap_the_adopted_local_root(&mut fixture);
+        std::fs::write(fixture.local_root.join("notes.txt"), b"minutes").expect("a file there");
+
+        fixture.run_walk(SyncMode::TwoWay);
+
+        assert_eq!(
+            names_in(&fixture.local_root),
+            ["notes.txt"],
+            "the walk gave a file of another folder the spelling of the cloud"
+        );
+    }
+
     #[test]
     fn the_walk_compares_a_set_aside_file_off_the_calling_thread() {
         let mut fixture = Fixture::new();
@@ -2584,11 +2676,8 @@ mod tests {
         let reads_before = crate::local_hash::content_reads_on_this_thread();
         let mode = ProviderCallMode::Threaded { waker: None };
         let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
-        // Bounded by iteration count: the loop ends as soon as the
-        // threads deliver.
-        let mut done = false;
-        for _ in 0..1_000_000 {
-            done = walker
+        crate::test_wait::until("the end of the walk", || {
+            walker
                 .process(
                     fixture.provider.clone(),
                     &mode,
@@ -2598,14 +2687,9 @@ mod tests {
                     ts(0),
                     &|| true,
                 )
-                .expect("walk step");
-            if done {
-                break;
-            }
-            std::thread::yield_now();
-        }
+                .expect("walk step")
+        });
 
-        assert!(done);
         assert!(!identical_aside.exists(), "identical bytes are dropped");
         assert!(!edit_aside.exists(), "the edit left the temp name");
         assert!(
@@ -2840,8 +2924,13 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
             Err(ProviderError::not_found("listing provider cannot download"))
         }
-        fn delete(&self, _: &RemotePath, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn delete(
+            &self,
+            _: &RemotePath,
+            _: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,
@@ -2909,8 +2998,13 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
             Err(ProviderError::not_found("gated provider cannot download"))
         }
-        fn delete(&self, _: &RemotePath, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn delete(
+            &self,
+            _: &RemotePath,
+            _: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,
@@ -2951,16 +3045,10 @@ mod tests {
 
         // The root is compared, and the walk waits for its first
         // folder. Four listings are on their way, and no fifth one.
-        // Bounded by iteration count: the loop ends as soon as the
-        // threads are at the gate.
-        for _ in 0..1_000_000 {
+        crate::test_wait::until("four listings at the gate", || {
             assert!(!step(&mut walker, &mut fixture));
-            if gated.waiting.load(Ordering::SeqCst) == 4 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(gated.waiting.load(Ordering::SeqCst), 4);
+            gated.waiting.load(Ordering::SeqCst) == 4
+        });
         assert!(walker.waits_for_a_listing());
         for _ in 0..3 {
             assert!(!step(&mut walker, &mut fixture));
@@ -2975,15 +3063,7 @@ mod tests {
         // the walk, as a walk that asks for one listing at a time does.
         *gated.open.lock().expect("gate") = true;
         gated.opened.notify_all();
-        let mut done = false;
-        for _ in 0..1_000_000 {
-            done = step(&mut walker, &mut fixture);
-            if done {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(done);
+        crate::test_wait::until("the end of the walk", || step(&mut walker, &mut fixture));
         assert!(!walker.waits_for_a_listing());
         assert_eq!(walker.stats().directories_compared, 7);
         assert_eq!(gated.started.load(Ordering::SeqCst), 7);
@@ -4249,8 +4329,13 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
             Err(ProviderError::not_found("no download"))
         }
-        fn delete(&self, _: &RemotePath, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn delete(
+            &self,
+            _: &RemotePath,
+            _: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,

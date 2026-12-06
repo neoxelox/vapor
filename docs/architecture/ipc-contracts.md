@@ -195,7 +195,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   locked, a cloud that does not answer), or that was put back that many
   times to wait for other work (a folder whose entries have to leave
   first). Failed tries and waits count together here and in `attempts`. They are not part of `queued`,
-  so a surface does not show "syncing" for them. `blockedFiles` names
+  so a surface does not show "syncing" for them. A deletion that waits
+  for the cloud to stop removing spends no try and never counts
+  (`data-flow.md` §Remote to local). `blockedFiles` names
   the first ten with the reason of the last try and the time of the
   next one; `vapor diagnostics` lists all. A new event for the path, a
   `vapor reconcile`, and an answer about the path make the next try due

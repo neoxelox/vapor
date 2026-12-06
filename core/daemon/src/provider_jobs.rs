@@ -246,6 +246,9 @@ pub(crate) enum ProviderJobKind {
     RemoteDelete {
         remote_path: RemotePath,
         op_id: String,
+        /// The object as the probe of this deletion read it. `None`
+        /// for a mirror, which removes whatever the path holds.
+        seen: Option<Box<vapor_providers::RemoteEntry>>,
     },
     /// A server-side move: the detected rename of a synced file.
     Move {
@@ -291,6 +294,9 @@ pub(crate) enum LocalWorkError {
     /// What it removes is a disk mounted inside the sync folder, or
     /// holds one: it waits for the disk to leave.
     OnAnotherVolume,
+    /// The folder at the local root is not the one that the profile
+    /// adopted: nothing moved, and the work waits for the root.
+    NotTheAdoptedRoot,
     /// Any other failure.
     Failed(String),
 }
@@ -298,7 +304,7 @@ pub(crate) enum LocalWorkError {
 pub(crate) enum ProviderJobOutcome {
     /// Boxed: by far the largest outcome.
     Probe(Box<ProbeResult>),
-    RemoteDelete(Result<(), ProviderError>),
+    RemoteDelete(Result<vapor_providers::DeleteOutcome, ProviderError>),
     Move(Result<(), ProviderError>),
     /// Session held at its checkpoint: a gate closed or the bandwidth
     /// bucket ran dry. The executor re-dispatches on a later tick (its
@@ -734,9 +740,15 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             };
             ProviderJobOutcome::Probe(Box::new(run_probe(&context, request, &may_hash)))
         }
-        ProviderJobKind::RemoteDelete { remote_path, op_id } => {
-            ProviderJobOutcome::RemoteDelete(context.provider.delete(&remote_path, &op_id))
-        }
+        ProviderJobKind::RemoteDelete {
+            remote_path,
+            op_id,
+            seen,
+        } => ProviderJobOutcome::RemoteDelete(context.provider.delete(
+            &remote_path,
+            &op_id,
+            seen.as_deref(),
+        )),
         ProviderJobKind::Move {
             from,
             to,
@@ -1266,10 +1278,15 @@ mod tests {
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
             Err(ProviderError::permanent("stub cannot download"))
         }
-        fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+        fn delete(
+            &self,
+            _path: &RemotePath,
+            _op_id: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
             self.delete_calls.fetch_add(1, Ordering::SeqCst);
             assert!(!self.panic_on_delete, "simulated provider bug");
-            Ok(())
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,
@@ -1280,6 +1297,8 @@ mod tests {
                 vapor_providers::RemoteChangesPage {
                     changes: Vec::new(),
                     next_cursor: String::new(),
+                    root_changed: false,
+                    has_more: false,
                 },
             ))
         }
@@ -1355,6 +1374,7 @@ mod tests {
             ProviderJobKind::RemoteDelete {
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
                 op_id: "op".to_string(),
+                seen: None,
             },
         );
         let completed = pool.harvest();
@@ -1362,7 +1382,7 @@ mod tests {
         assert_eq!(completed[0].intent_id, 7);
         assert!(matches!(
             completed[0].outcome,
-            ProviderJobOutcome::RemoteDelete(Ok(()))
+            ProviderJobOutcome::RemoteDelete(Ok(vapor_providers::DeleteOutcome::Removed))
         ));
     }
 
@@ -1377,6 +1397,7 @@ mod tests {
             ProviderJobKind::RemoteDelete {
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
                 op_id: "op".to_string(),
+                seen: None,
             },
         );
         // The waker unblocks as soon as the worker finishes; harvest then
@@ -1430,6 +1451,7 @@ mod tests {
             ProviderJobKind::RemoteDelete {
                 remote_path: path,
                 op_id: "op-delete".to_string(),
+                seen: None,
             },
         );
         let harvested = harvest_one(&mut pool);
@@ -1499,6 +1521,7 @@ mod tests {
             ProviderJobKind::RemoteDelete {
                 remote_path: RemotePath::root().join("a.txt").expect("path"),
                 op_id: "op".to_string(),
+                seen: None,
             },
         );
         let harvested = harvest_one(&mut pool);
@@ -1518,13 +1541,14 @@ mod tests {
             ProviderJobKind::RemoteDelete {
                 remote_path: RemotePath::root().join("b.txt").expect("path"),
                 op_id: "op".to_string(),
+                seen: None,
             },
         );
         let harvested = harvest_one(&mut pool);
         assert_eq!(harvested.len(), 1);
         assert!(matches!(
             harvested[0].outcome,
-            ProviderJobOutcome::RemoteDelete(Ok(()))
+            ProviderJobOutcome::RemoteDelete(Ok(vapor_providers::DeleteOutcome::Removed))
         ));
         assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 1);
     }

@@ -34,6 +34,7 @@ mod twins;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -43,10 +44,10 @@ use vapor_platform::SecretStore;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport};
 use crate::{
-    ChangesPoll, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash, Provider,
-    ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind, RemoteChangesPage,
-    RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath, RemotePrecondition, TransferOutcome,
-    TransferSession, TransferStep, UploadRequest, logging,
+    ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
+    Provider, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
+    RemoteChangesPage, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath,
+    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest, logging,
 };
 use oauth::StoredTokens;
 
@@ -62,6 +63,15 @@ const OP_ID_PROPERTY: &str = "vaporOpId";
 /// An upload leaves the property as it is, and its own op-id has
 /// another digest.
 const OP_MOVED_PROPERTY: &str = "vaporMoved";
+
+/// The body of a request that moves an entry out of a folder in the
+/// trash. Google Drive marks the entries of such a folder as in the
+/// trash a moment after the folder went. An entry that it marked stays
+/// in the trash in its new folder, where no listing of live entries
+/// shows it. This body takes the entry out with the move.
+fn out_of_the_trash() -> serde_json::Value {
+    serde_json::json!({ "trashed": false })
+}
 
 /// The value of [`OP_MOVED_PROPERTY`] for a move with the tag `op_id`.
 /// A digest, because Drive takes 124 bytes for the name and the value
@@ -133,6 +143,25 @@ struct Found {
 fn is_google_native_non_folder(mime_type: &str) -> bool {
     mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) && mime_type != FOLDER_MIME
 }
+
+/// Whether a listing shows the engine the entry `entry` of a folder. A
+/// Google Doc and a name that cannot be a segment of a path are in no
+/// listing.
+fn a_listing_shows(entry: &GdFile) -> bool {
+    is_a_path_segment(&entry.name) && !is_google_native_non_folder(&entry.mime_type)
+}
+
+/// Whether `now` is the object that the caller saw as `seen`: the same
+/// id and kind, and for a file the same bytes. The modification time
+/// is not compared: Drive sets it for changes that leave the bytes as
+/// they are.
+fn is_the_object_seen(now: &RemoteEntry, seen: &RemoteEntry) -> bool {
+    now.kind == seen.kind
+        && (seen.id.is_none() || now.id == seen.id)
+        && (now.kind == RemoteEntryKind::Directory
+            || (now.size_bytes == seen.size_bytes && now.content_hash == seen.content_hash))
+}
+
 /// Payloads at or under this size upload in one multipart request.
 const SIMPLE_UPLOAD_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Resumable chunks must be multiples of 256 KiB per the API contract.
@@ -556,6 +585,18 @@ struct GdFile {
     modified_time: Option<String>,
     #[serde(default, rename = "createdTime")]
     created_time: Option<String>,
+    /// The id of the version that holds the name. Asked for where a
+    /// check reads it ([`FILE_FIELDS_WITH_THE_VERSION`]).
+    #[serde(default, rename = "headRevisionId")]
+    head_revision_id: Option<String>,
+}
+
+impl GdFile {
+    /// The id of the version that holds the name, when the answer
+    /// carried one.
+    fn version_id(&self) -> Option<&str> {
+        self.head_revision_id.as_deref().filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,8 +633,20 @@ struct GdChangeList {
     new_start_page_token: Option<String>,
 }
 
-const FILE_FIELDS: &str =
-    "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime";
+macro_rules! file_fields {
+    () => {
+        "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime"
+    };
+}
+
+const FILE_FIELDS: &str = file_fields!();
+/// [`FILE_FIELDS`] and the id of the version that holds the name. The
+/// check for a version that an upload replaced knows a version by its
+/// id ([`ReplacedCheck`]), and the id comes in three answers that the
+/// provider reads anyway: the last look of an overwrite at its file,
+/// the answer of its commit, and the read of the file in the check. A
+/// listing and the feed do not ask for it.
+const FILE_FIELDS_WITH_THE_VERSION: &str = concat!(file_fields!(), ",headRevisionId");
 
 /// How old a folder that the feed reports, and that this provider never
 /// saw, may be to count as a new one. A new folder comes with an entry
@@ -661,6 +714,11 @@ enum ReplacedWork {
 /// A write that left no record at all gets the same check
 /// ([`Provider::note_unrecorded_write`]): nobody measured its commit,
 /// so [`UNRECORDED_COMMIT_TOOK`] stands for the time.
+///
+/// The check knows the two versions of the upload by their ids, where
+/// an answer of Drive gave them, and by their content where none did:
+/// a write whose answer did not come, a write that left no record, and
+/// a record that a build from before the ids stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplacedCheck {
@@ -693,6 +751,53 @@ struct ReplacedCheck {
     /// time of the version it wrote says how long it took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looked_at_ms: Option<u64>,
+    /// The id of the version that the upload meant to replace: the one
+    /// that held the name at its last look at the file. The same
+    /// content can be in the list of the versions more than one time,
+    /// and the id names one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_revision_id: Option<String>,
+    /// The id of the version that the upload wrote, from the answer of
+    /// its commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_revision_id: Option<String>,
+}
+
+impl ReplacedCheck {
+    /// What the upload meant to replace, as the check looks for it.
+    fn base(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.base_md5,
+            id: self.base_revision_id.as_deref(),
+        }
+    }
+
+    /// What the upload wrote, as the check looks for it.
+    fn own(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.own_md5,
+            id: self.own_revision_id.as_deref(),
+        }
+    }
+}
+
+/// One of the two versions of an upload, as its check knows it: by its
+/// content, and by its id when an answer of Drive gave one.
+#[derive(Clone, Copy, Debug)]
+struct WrittenVersion<'a> {
+    md5: &'a str,
+    id: Option<&'a str>,
+}
+
+impl WrittenVersion<'_> {
+    /// Whether `revision` is this version. With an id, the id decides:
+    /// another version with the same content is another write.
+    fn is(&self, revision: &GdRevision) -> bool {
+        match self.id {
+            Some(id) => revision.id == id,
+            None => revision.md5_checksum.as_deref() == Some(self.md5),
+        }
+    }
 }
 
 /// The check for a write whose outcome the daemon did not record
@@ -1029,6 +1134,24 @@ fn epoch_millis_now() -> u64 {
 /// ([`GoogleDriveProvider::own_writes`]).
 const OWN_WRITES_MAX: usize = 512;
 
+/// One upload that this provider made: the file, what it wrote, and
+/// the id of the version when the answer of the commit gave one.
+#[derive(Clone, Debug)]
+struct OwnWrite {
+    file_id: String,
+    md5: String,
+    revision_id: Option<String>,
+}
+
+impl OwnWrite {
+    fn version(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.md5,
+            id: self.revision_id.as_deref(),
+        }
+    }
+}
+
 /// What the versions of a file say about the moment of a guarded
 /// upload of it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1039,11 +1162,27 @@ struct SameMoment {
     /// can hold the name; each of the others is on no device under the
     /// name any more.
     others: Vec<GdRevision>,
+    /// The versions of that moment that hold the content of the base
+    /// and are not the base: another writer put that content back.
+    /// Only a check that knows the base by its id finds them. The
+    /// upload meant to replace that content, so none of them is kept
+    /// as a copy. One of them can hold the name, and then the upload's
+    /// own version was replaced unseen.
+    base_again: Vec<GdRevision>,
 }
 
 impl SameMoment {
-    /// The versions to keep as copies, given the content that holds
-    /// the name now.
+    /// Whether the list shows no write of another writer at that
+    /// moment: nothing was replaced unseen.
+    fn has_one_writer(&self) -> bool {
+        self.others.is_empty() && self.base_again.is_empty()
+    }
+
+    /// The versions to keep as copies, given the version that holds
+    /// the name now: its content, and its id when the read of the file
+    /// gave one. With an id, the id says which version that is: the
+    /// same content can be a write of this moment and a write of a
+    /// later day.
     ///
     /// Which of the writes of one moment holds the name is not in the
     /// list of the versions: the one that committed last does, and it
@@ -1059,40 +1198,61 @@ impl SameMoment {
     /// does not check what it replaces, or nothing says who wrote it,
     /// and nobody else is known to keep this version.
     ///
-    /// The name can also hold content that is not of this moment: the
+    /// A version of that moment with the content of the base can hold
+    /// the name too. No upload of a device that runs Vapor writes the
+    /// content that it found, so the upload that wrote that version did
+    /// not start from the base: its check looks at another moment and
+    /// keeps nothing of this one. The upload's own version is kept,
+    /// whatever tag the file has.
+    ///
+    /// The name can also hold a version that is not of this moment: the
     /// check ran late, and a later write is there. Nothing says which
     /// write of the moment that one replaced, so each of them is kept,
     /// the upload's own too. One of those copies is then of a version
     /// that its next writer saw. Only another writer in the moment
     /// leads here: with no such version, nothing is kept.
+    ///
+    /// A version whose content is under the name is never kept,
+    /// whichever version holds the name: nothing of it is missing.
     fn into_kept(
         self,
         head_md5: Option<&str>,
+        head_revision_id: Option<&str>,
         no_other_upload_tagged_the_head: bool,
     ) -> Vec<GdRevision> {
-        let another_writer_wrote_then = !self.others.is_empty();
-        let another_write_holds_the_name = head_md5.is_some_and(|head| {
-            self.others
-                .iter()
-                .any(|revision| revision.md5_checksum.as_deref() == Some(head))
-        });
-        let own_md5 = self
-            .own
-            .as_ref()
-            .and_then(|own| own.md5_checksum.as_deref());
-        let a_later_write_holds_the_name =
-            head_md5.is_some_and(|head| !another_write_holds_the_name && Some(head) != own_md5);
+        let holds_the_name = |revision: &GdRevision| match head_revision_id {
+            Some(id) => revision.id == id,
+            None => head_md5.is_some_and(|head| revision.md5_checksum.as_deref() == Some(head)),
+        };
+        let content_is_under_the_name = |revision: &GdRevision| {
+            head_md5.is_some_and(|head| revision.md5_checksum.as_deref() == Some(head))
+        };
+        let another_writer_wrote_then = !self.has_one_writer();
+        let another_write_holds_the_name = self.others.iter().any(holds_the_name);
+        let the_base_put_back_holds_the_name = self.base_again.iter().any(holds_the_name);
+        let own_holds_the_name = self.own.as_ref().is_some_and(holds_the_name);
+        let the_read_named_a_version = head_md5.is_some() || head_revision_id.is_some();
+        let a_later_write_holds_the_name = the_read_named_a_version
+            && !another_write_holds_the_name
+            && !the_base_put_back_holds_the_name
+            && !own_holds_the_name;
         let nobody_else_keeps_the_own_version = (another_write_holds_the_name
             && no_other_upload_tagged_the_head)
+            || the_base_put_back_holds_the_name
             || a_later_write_holds_the_name;
-        let mut keep: Vec<GdRevision> = self
-            .others
-            .into_iter()
-            .filter(|revision| revision.md5_checksum.as_deref() != head_md5)
-            .collect();
+        let mut keep: Vec<GdRevision> = Vec::new();
+        for revision in self.others {
+            if content_is_under_the_name(&revision) {
+                continue;
+            }
+            // One content gets one copy, of the version listed last.
+            keep.retain(|earlier| earlier.md5_checksum != revision.md5_checksum);
+            keep.push(revision);
+        }
         if another_writer_wrote_then
             && nobody_else_keeps_the_own_version
             && let Some(own) = self.own
+            && !content_is_under_the_name(&own)
         {
             keep.push(own);
         }
@@ -1101,23 +1261,27 @@ impl SameMoment {
 }
 
 /// Reads the list of a file's versions after a guarded upload of it:
-/// `base_md5` is what the upload meant to replace, `own_md5` what it
-/// wrote, and `commit` what is known of the time from its last look at
-/// the file to the answer of its write. `own_writes` holds the content
-/// of the other uploads of this file that this provider made: its next
-/// save is no write of another device, however soon it came. Versions
-/// with the content of the base or of the upload are not listed:
-/// nothing of them is missing.
+/// `base` is what the upload meant to replace, `own` what it wrote,
+/// and `commit` what is known of the time from its last look at the
+/// file to the answer of its write. `own_writes` holds the other
+/// uploads of this file that this provider made: its next save is no
+/// write of another device, however soon it came. A version with the
+/// content of the upload is not listed: nothing of it is missing.
+///
+/// A version with an id is that version and no other one. A version
+/// that the check knows by its content alone is the last one listed
+/// with that content, for the upload, and every one with that content,
+/// for the base and for the other uploads of this device.
 ///
 /// The answer holds no version of the upload when the list cannot say
 /// what the upload replaced: it has no version of the upload, or none
 /// of the base.
 fn versions_of_the_same_moment(
     revisions: &[GdRevision],
-    base_md5: &str,
-    own_md5: &str,
+    base: WrittenVersion<'_>,
+    own: WrittenVersion<'_>,
     commit: CommitSpan,
-    own_writes: &[String],
+    own_writes: &[WrittenVersion<'_>],
 ) -> SameMoment {
     // Drive lists the versions by their times, oldest first, and by
     // nothing else: no field of a version and no order of the ids says
@@ -1133,10 +1297,7 @@ fn versions_of_the_same_moment(
             .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|age| age.as_millis())
     };
-    let Some(own) = revisions
-        .iter()
-        .rposition(|revision| md5(revision) == own_md5)
-    else {
+    let Some(own_at) = revisions.iter().rposition(|revision| own.is(revision)) else {
         return SameMoment::default();
     };
     // The base is listed before the upload when Drive gave both their
@@ -1144,13 +1305,13 @@ fn versions_of_the_same_moment(
     // that is ahead) is listed after it: its place then says nothing,
     // and the times alone decide. With no version of the base in the
     // list (Drive dropped it), the list cannot say what came after it.
-    let base_before = revisions[..own]
+    let base_before = revisions[..own_at]
         .iter()
-        .rposition(|revision| md5(revision) == base_md5);
+        .rposition(|revision| base.is(revision));
     if base_before.is_none()
-        && !revisions[own + 1..]
+        && !revisions[own_at + 1..]
             .iter()
-            .any(|revision| md5(revision) == base_md5)
+            .any(|revision| base.is(revision))
     {
         return SameMoment::default();
     }
@@ -1162,7 +1323,7 @@ fn versions_of_the_same_moment(
     // the time of the commit, so its time is at most that long after
     // the time of the upload's own version, and not much longer before
     // it.
-    let own_ms = time_ms(&revisions[own]);
+    let own_ms = time_ms(&revisions[own_at]);
     let took = match commit {
         CommitSpan::Took(took) => took.as_millis(),
         // The time of the look is on the clock of Drive when the answer
@@ -1182,26 +1343,31 @@ fn versions_of_the_same_moment(
         }
         _ => true,
     };
-    let mut others: Vec<GdRevision> = Vec::new();
+    let mut moment = SameMoment {
+        own: Some(revisions[own_at].clone()),
+        ..SameMoment::default()
+    };
     for (index, revision) in revisions.iter().enumerate() {
         let content = md5(revision);
         if base_before.is_some_and(|base| index <= base)
-            || index == own
+            || index == own_at
             || content.is_empty()
-            || content == base_md5
-            || content == own_md5
-            || own_writes.contains(&content)
+            || base.is(revision)
+            || content == own.md5
+            || own_writes.iter().any(|write| write.is(revision))
             || !of_the_moment(revision)
         {
             continue;
         }
-        others.retain(|earlier| md5(earlier) != content);
-        others.push(revision.clone());
+        // The content of the base under another id: only a check that
+        // knows the base by its id comes here with it.
+        if content == base.md5 {
+            moment.base_again.push(revision.clone());
+        } else {
+            moment.others.push(revision.clone());
+        }
     }
-    SameMoment {
-        own: Some(revisions[own].clone()),
-        others,
-    }
+    moment
 }
 
 /// The address of the lookup of `name` in the folder `parent_id`.
@@ -1283,13 +1449,55 @@ const FOLDER_ID_TRUST: Duration = Duration::from_secs(60);
 /// finds no folder there and creates one, so the new file survives.
 const FOLDER_WRITE_TRUST: Duration = Duration::from_secs(5);
 
+/// A folder on the way to the cloud root, as a walk of the path found
+/// it. The changes feed says when this changes.
+#[derive(Clone, Debug)]
+struct RootFolder {
+    id: String,
+    name: String,
+    /// The id of the folder that holds it. A change names the top of
+    /// My Drive by its id, never by the alias `root` of a walk.
+    parent: String,
+}
+
+impl RootFolder {
+    /// `found` at `name` in the folder `parent`, as a walk found it.
+    fn found(found: &GdFile, name: &str, parent: &str) -> Self {
+        Self {
+            id: found.id.clone(),
+            name: name.to_string(),
+            parent: found
+                .parents
+                .first()
+                .cloned()
+                .unwrap_or_else(|| parent.to_string()),
+        }
+    }
+
+    /// Whether `file` has this folder's name in this folder's place.
+    fn place_is_taken_by(&self, file: &GdFile) -> bool {
+        file.name == self.name && file.parents.first() == Some(&self.parent)
+    }
+}
+
+/// The folders on the way to the cloud root, and the walk that found
+/// them.
+#[derive(Default)]
+struct RootChain {
+    /// The number of that walk: a walk takes the next one at its start.
+    walk: u64,
+    folders: Vec<RootFolder>,
+}
+
 pub struct GoogleDriveProvider {
     tokens: Arc<TokenManager>,
     /// Resolved id of the configured cloud root folder.
     root_id: Mutex<Option<String>>,
-    /// The id of each folder on the way to the cloud root, the root
-    /// last, as the last walk of its path found them.
-    root_chain: Mutex<Vec<String>>,
+    /// Each folder on the way to the cloud root, the root last, as the
+    /// walk of its path that started last found them.
+    root_chain: Mutex<RootChain>,
+    /// How many walks of the root's path have started.
+    root_walks: AtomicU64,
     /// Path → file-id cache; pruned on deletes/renames. A start fills
     /// it with the ids that the engine stored
     /// ([`Provider::restore_remote_ids`]).
@@ -1323,11 +1531,12 @@ pub struct GoogleDriveProvider {
     /// check ends with its last piece: two polls at a time could end
     /// it with a piece still running.
     replaced_running: Mutex<()>,
-    /// The file and the content of the last uploads this provider
-    /// made. The check for a replaced version reads it: the next save
-    /// of this device is in the list of the versions too, and it is no
+    /// The last uploads this provider made: the file, the content,
+    /// and the id of the version where the commit answered with one.
+    /// The check for a replaced version reads it: the next save of
+    /// this device is in the list of the versions too, and it is no
     /// write of another device.
-    own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
     /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
     own_version_listed_within: Duration,
     /// The creates of this provider whose checks are owed, and what
@@ -1361,7 +1570,8 @@ impl GoogleDriveProvider {
                 refreshing: Mutex::new(()),
             }),
             root_id: Mutex::new(None),
-            root_chain: Mutex::new(Vec::new()),
+            root_chain: Mutex::new(RootChain::default()),
+            root_walks: AtomicU64::new(0),
             id_by_path: Mutex::new(BTreeMap::new()),
             path_by_id: Mutex::new(BTreeMap::new()),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
@@ -1672,11 +1882,10 @@ impl GoogleDriveProvider {
                     file_id,
                     parent_id,
                     file_name,
-                    base_md5,
-                    own_md5,
                     op_id,
                     ..
                 } = check;
+                let (base, own) = (check.base(), check.own());
                 let revisions = match self.list_revisions(file_id) {
                     Ok(revisions) => revisions,
                     // The file is gone, and its versions with it.
@@ -1685,9 +1894,7 @@ impl GoogleDriveProvider {
                     }
                     Err(error) => return Err(error),
                 };
-                let own_is_listed = revisions
-                    .iter()
-                    .any(|revision| revision.md5_checksum.as_deref() == Some(own_md5.as_str()));
+                let own_is_listed = revisions.iter().any(|revision| own.is(revision));
                 if !own_is_listed {
                     // The write did not land, or the list is behind
                     // it. One read does not say which: the check asks
@@ -1708,20 +1915,22 @@ impl GoogleDriveProvider {
                     );
                     return Ok(Advance::done());
                 }
-                let own_writes: Vec<String> = self
+                let own_writes: Vec<OwnWrite> = self
                     .own_writes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter()
-                    .filter(|(file, content)| file == file_id && content != own_md5)
-                    .map(|(_, content)| content.clone())
+                    .filter(|write| write.file_id == *file_id)
+                    .cloned()
                     .collect();
+                let own_writes: Vec<WrittenVersion<'_>> =
+                    own_writes.iter().map(OwnWrite::version).collect();
                 let commit = match check.looked_at_ms {
                     Some(looked_at_ms) => CommitSpan::Since(looked_at_ms),
                     None => CommitSpan::Took(Duration::from_millis(check.commit_took_ms)),
                 };
                 let same_moment =
-                    versions_of_the_same_moment(&revisions, base_md5, own_md5, commit, &own_writes);
+                    versions_of_the_same_moment(&revisions, base, own, commit, &own_writes);
                 if same_moment.own.is_none() {
                     self.log_no_verdict(
                         owed,
@@ -1730,10 +1939,11 @@ impl GoogleDriveProvider {
                     return Ok(Advance::done());
                 }
                 // The common answer, and it costs the one request.
-                if same_moment.others.is_empty() {
+                if same_moment.has_one_writer() {
                     return Ok(Advance::done());
                 }
-                let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS}");
+                let url =
+                    format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS_WITH_THE_VERSION}");
                 let head: GdFile = match self.api_json("GET", url, None) {
                     Ok(head) => head,
                     Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
@@ -1770,6 +1980,7 @@ impl GoogleDriveProvider {
                     same_moment
                         .into_kept(
                             head.md5_checksum.as_deref(),
+                            head.version_id(),
                             no_other_upload_tagged_the_head,
                         )
                         .into_iter()
@@ -1846,6 +2057,8 @@ impl GoogleDriveProvider {
             op_id: at_path.op_id.clone(),
             landed_at_ms: at_path.noted_at_ms,
             looked_at_ms: None,
+            base_revision_id: None,
+            own_revision_id: None,
         }))
     }
 
@@ -1870,13 +2083,18 @@ impl GoogleDriveProvider {
     }
 
     /// Notes content that this device put into the file `file_id`
-    /// ([`Self::own_writes`]).
+    /// with a write that left no record, so no answer named its
+    /// version ([`Self::own_writes`]).
     fn remember_own_write(&self, file_id: &str, content_md5: &str) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        own_writes.push_back((file_id.to_string(), content_md5.to_string()));
+        own_writes.push_back(OwnWrite {
+            file_id: file_id.to_string(),
+            md5: content_md5.to_string(),
+            revision_id: None,
+        });
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
         }
@@ -2181,11 +2399,59 @@ impl GoogleDriveProvider {
 
     // -- Path/id resolution --------------------------------------------
 
-    fn remember_root_chain(&self, chain: Vec<String>) {
-        *self
+    /// The number of a walk of the root's path that starts now.
+    fn start_root_walk(&self) -> u64 {
+        self.root_walks.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Keeps what the walk `walk` found, unless a walk that started
+    /// after it was first: a probe that the engine gave up on still
+    /// ends, and it read the path before the change that the later one
+    /// saw.
+    fn remember_root_chain(&self, walk: u64, folders: Vec<RootFolder>) {
+        let mut chain = self
             .root_chain
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = chain;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if walk > chain.walk {
+            *chain = RootChain { walk, folders };
+        }
+    }
+
+    /// Whether `change` is about a folder on the way to the cloud root,
+    /// and whether it can move the root: that folder is gone, in the
+    /// trash, renamed, or moved, or another object took the name and
+    /// the place of one of them. A walk of the path could then find no
+    /// folder, or that object.
+    fn root_path_change(&self, change: &GdChange) -> (bool, bool) {
+        let chain = self
+            .root_chain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(folder) = chain
+            .folders
+            .iter()
+            .find(|folder| folder.id == change.file_id)
+        {
+            let still_there = !change.removed
+                && change
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| !file.trashed && folder.place_is_taken_by(file));
+            return (true, !still_there);
+        }
+        // A lookup of a name reads neither what is in the trash nor a
+        // Google document.
+        let twin = change.file.as_ref().is_some_and(|file| {
+            !change.removed
+                && !file.trashed
+                && !is_google_native_non_folder(&file.mime_type)
+                && chain
+                    .folders
+                    .iter()
+                    .any(|folder| folder.place_is_taken_by(file))
+        });
+        (false, twin)
     }
 
     fn require_root_id(&self) -> Result<String, ProviderError> {
@@ -2757,17 +3023,128 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, ProviderError> {
-        let created: GdFile = self.api_json(
+    fn create_folder(&self, parent_id: &str, name: &str) -> Result<GdFile, ProviderError> {
+        self.api_json(
             "POST",
-            format!("{API_BASE}/files?fields=id"),
+            format!("{API_BASE}/files?fields=id,parents"),
             Some(serde_json::json!({
                 "name": name,
                 "mimeType": FOLDER_MIME,
                 "parents": [parent_id],
             })),
-        )?;
-        Ok(created.id)
+        )
+    }
+
+    /// Takes the object `id` back out of the trash.
+    fn put_back_from_the_trash(&self, id: &str) -> Result<(), ProviderError> {
+        let restored: Result<GdFile, ProviderError> = self.api_json(
+            "PATCH",
+            format!("{API_BASE}/files/{id}?fields=id,trashed"),
+            Some(serde_json::json!({ "trashed": false })),
+        );
+        match restored {
+            // Gone for good by another hand: nothing is left to put back.
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => Ok(()),
+            restored => restored.map(|_| ()),
+        }
+    }
+
+    /// One page of what the folder query `query` answers, with what a
+    /// deletion of the folder needs of each entry.
+    fn page_of_a_folder(
+        &self,
+        query: &str,
+        page_token: Option<&str>,
+    ) -> Result<GdFileList, ProviderError> {
+        let mut url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed)&pageSize=1000",
+            oauth::url_encode(query)
+        );
+        if let Some(token) = page_token {
+            url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+        }
+        self.api_json("GET", url, None)
+    }
+
+    /// Whether the folder `folder_id` holds an entry that a listing
+    /// shows the engine. An entry in the trash is none. The pages are
+    /// read until one shows such an entry.
+    fn holds_something_that_syncs(&self, folder_id: &str) -> Result<bool, ProviderError> {
+        let query = format!(
+            "'{}' in parents and trashed = false",
+            escape_query(folder_id)
+        );
+        let mut page_token: Option<String> = None;
+        loop {
+            let list = self.page_of_a_folder(&query, page_token.as_deref())?;
+            if list.files.iter().any(a_listing_shows) {
+                return Ok(true);
+            }
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// The entries that the folder `folder_id` took into the trash
+    /// with it. An entry that a deletion removed before has
+    /// `explicitlyTrashed` set: it went by a request of its own. Any
+    /// other entry was in the folder when the folder went. The listing
+    /// has no filter for it, so every page is read.
+    fn went_with_the_folder(&self, folder_id: &str) -> Result<Vec<GdFile>, ProviderError> {
+        let query = format!("'{}' in parents", escape_query(folder_id));
+        let mut went = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let list = self.page_of_a_folder(&query, page_token.as_deref())?;
+            went.extend(
+                list.files
+                    .into_iter()
+                    .filter(|entry| !entry.explicitly_trashed),
+            );
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => return Ok(went),
+            }
+        }
+    }
+
+    /// Moves the entries `went`, which the folder `gone_id` took into
+    /// the trash with it, into a folder at `path` that is not in the
+    /// trash, made when the path has none. The request that moves an
+    /// entry takes it out of the trash too ([`out_of_the_trash`]).
+    ///
+    /// The folder that went stays in the trash. Drive brings a folder
+    /// back with every entry in it, also with the ones that went by a
+    /// request of their own before, so its way back would undo the
+    /// deletions of those entries.
+    fn move_out_of_the_folder_in_the_trash(
+        &self,
+        path: &RemotePath,
+        gone_id: &str,
+        went: &[GdFile],
+    ) -> Result<(), ProviderError> {
+        let inside = path
+            .join("entry")
+            .map_err(|error| ProviderError::permanent(format!("{path} takes no entry: {error}")))?;
+        let home = self.ensure_parent_id(&inside)?;
+        for entry in went {
+            // The entry and the folder it goes into are not taken out
+            // while this request runs.
+            let _open = twins::OpenUpload::begin(&self.twins, Some(&entry.id), Some(&home))?;
+            let _: GdFile = self.api_json(
+                "PATCH",
+                format!(
+                    "{API_BASE}/files/{}?fields=id&addParents={}&removeParents={}",
+                    entry.id,
+                    oauth::url_encode(&home),
+                    oauth::url_encode(gone_id)
+                ),
+                Some(out_of_the_trash()),
+            )?;
+        }
+        Ok(())
     }
 
     fn entry_from_file(path: &RemotePath, file: &GdFile) -> RemoteEntry {
@@ -3039,12 +3416,13 @@ impl Provider for GoogleDriveProvider {
     }
 
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError> {
+        let walk = self.start_root_walk();
         let segments = cloud_root_segments(cloud_root)?;
         let mut parent_id = "root".to_string();
         let mut chain = Vec::with_capacity(segments.len());
         for segment in &segments {
-            parent_id = match self.find_child(&parent_id, segment)? {
-                Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
+            let folder = match self.find_child(&parent_id, segment)? {
+                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
                 Some(_) => {
                     return Err(ProviderError::permanent(format!(
                         "cloudRoot component '{segment}' exists in Drive but is not a folder"
@@ -3052,9 +3430,10 @@ impl Provider for GoogleDriveProvider {
                 }
                 None => self.create_folder(&parent_id, segment)?,
             };
-            chain.push(parent_id.clone());
+            chain.push(RootFolder::found(&folder, segment, &parent_id));
+            parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         let was = {
             let mut root_id = self
                 .root_id
@@ -3133,11 +3512,12 @@ impl Provider for GoogleDriveProvider {
     fn root_identity(&self, cloud_root: &str) -> Result<Option<String>, ProviderError> {
         // The folder id is the identity: a folder re-created at the
         // same path gets a new id, and a renamed folder keeps its own.
+        let walk = self.start_root_walk();
         let mut parent_id = "root".to_string();
         let mut chain = Vec::new();
         for segment in cloud_root_segments(cloud_root)? {
-            parent_id = match self.find_child(&parent_id, segment)? {
-                Some(existing) if existing.mime_type == FOLDER_MIME => existing.id,
+            let folder = match self.find_child(&parent_id, segment)? {
+                Some(existing) if existing.mime_type == FOLDER_MIME => existing,
                 Some(_) => {
                     return Err(ProviderError::permanent(format!(
                         "cloudRoot component '{segment}' exists in Drive but is not a folder"
@@ -3149,9 +3529,10 @@ impl Provider for GoogleDriveProvider {
                     )));
                 }
             };
-            chain.push(parent_id.clone());
+            chain.push(RootFolder::found(&folder, segment, &parent_id));
+            parent_id = folder.id;
         }
-        self.remember_root_chain(chain);
+        self.remember_root_chain(walk, chain);
         Ok(Some(parent_id))
     }
 
@@ -3159,7 +3540,10 @@ impl Provider for GoogleDriveProvider {
         self.root_chain
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .folders
+            .iter()
+            .map(|folder| folder.id.clone())
+            .collect()
     }
 
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -3465,6 +3849,7 @@ impl Provider for GoogleDriveProvider {
             op_id: request.op_id.clone(),
             reverified_at: None,
             looked_at_ms: None,
+            base_revision_id: None,
             begun: None,
             root_id: self
                 .root_id
@@ -3511,20 +3896,87 @@ impl Provider for GoogleDriveProvider {
         }))
     }
 
-    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        path: &RemotePath,
+        _op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
         self.no_merge_is_under_way_at(path.as_str())?;
         let file = self.resolve_to_write(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} was already gone"))
         })?;
+        if seen.is_some_and(|seen| !is_the_object_seen(&Self::entry_from_file(path, &file), seen)) {
+            // The lookup found another object under the name, or other
+            // content in it. Nothing is taken out.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        if seen.is_some()
+            && file.mime_type == FOLDER_MIME
+            && self.holds_something_that_syncs(&file.id)?
+        {
+            // The caller saw the folder empty, and it holds an entry
+            // now. Nothing is taken out.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
         // Trash, don't purge: recoverable removal fits the
-        // data-preservation posture.
-        let _: GdFile = self.api_json(
+        // data-preservation posture. The answer is the object as it
+        // went, which is what the caller's look is compared with: a
+        // look before the request can be out of date when the request
+        // lands.
+        let gone: GdFile = self.api_json(
             "PATCH",
-            format!("{API_BASE}/files/{}?fields=id,trashed", file.id),
+            format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", file.id),
             Some(serde_json::json!({ "trashed": true })),
         )?;
         self.evict_path(path.as_str());
-        Ok(())
+        let Some(seen) = seen else {
+            // A mirror: the path goes with whatever it holds.
+            return Ok(DeleteOutcome::Removed);
+        };
+        if gone.mime_type == FOLDER_MIME {
+            // Drive takes a folder with everything in it. An entry
+            // that came in after the listing above went with it. When
+            // this listing fails, the folder stays in the trash on the
+            // listing of a moment before: its way back would bring
+            // back every entry that a deletion removed from it.
+            let went = self.went_with_the_folder(&gone.id)?;
+            if !went.iter().any(a_listing_shows) {
+                return Ok(DeleteOutcome::Removed);
+            }
+            if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
+                // The entries have no other way out of the trash than
+                // with the folder. Keeping them wins over the
+                // deletions that come back with it.
+                logging::warning(
+                    "Took a folder back out of the trash of Google Drive with every entry in it: an entry that no deletion compared could not move out of it",
+                    &[
+                        ("path", path.as_str().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                self.put_back_from_the_trash(&gone.id)?;
+                self.evict_path(path.as_str());
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            logging::info(
+                "Moved entries out of a folder in the trash of Google Drive: they came in after the deletion saw the folder empty",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("entries", went.len().to_string()),
+                ],
+            );
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        if is_the_object_seen(&Self::entry_from_file(path, &gone), seen) {
+            return Ok(DeleteOutcome::Removed);
+        }
+        self.put_back_from_the_trash(&gone.id)?;
+        logging::info(
+            "Took an object back out of the trash of Google Drive: it is not the object that the deletion compared",
+            &[("path", path.as_str().to_string())],
+        );
+        Ok(DeleteOutcome::NotAsSeen)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
@@ -3580,7 +4032,11 @@ impl Provider for GoogleDriveProvider {
             // A check that knows its file by the path adds its own
             // when the poll has read the id.
             if let FollowUpRecord::ReplacedCheck(check) = &origin.check {
-                own_writes.push_back((check.file_id.clone(), check.own_md5.clone()));
+                own_writes.push_back(OwnWrite {
+                    file_id: check.file_id.clone(),
+                    md5: check.own_md5.clone(),
+                    revision_id: check.own_revision_id.clone(),
+                });
             }
         }
         while own_writes.len() > OWN_WRITES_MAX {
@@ -3663,6 +4119,8 @@ impl Provider for GoogleDriveProvider {
                     op_id: op_id.to_string(),
                     landed_at_ms: epoch_millis_now(),
                     looked_at_ms: None,
+                    base_revision_id: None,
+                    own_revision_id: None,
                 })
             }
             _ => FollowUpRecord::ReplacedCheckAtPath(ReplacedCheckAtPath {
@@ -3767,6 +4225,8 @@ impl Provider for GoogleDriveProvider {
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: start.start_page_token,
+                root_changed: false,
+                has_more: false,
             }));
         };
 
@@ -3793,8 +4253,16 @@ impl Provider for GoogleDriveProvider {
         // read. The feed does not report it again, so the engine is
         // told to compare everything.
         let mut place_unknown = false;
+        let mut root_changed = false;
         let mut changes = Vec::new();
         for change in &list.changes {
+            let (on_the_root_path, moves_the_root) = self.root_path_change(change);
+            root_changed |= moves_the_root;
+            if on_the_root_path {
+                // The root and the folders above it are no path under
+                // the root.
+                continue;
+            }
             let removed = change.removed
                 || change
                     .file
@@ -4086,6 +4554,7 @@ impl Provider for GoogleDriveProvider {
         // response missing both is not progress: reusing the old cursor
         // would durably re-poll the identical page forever. Surface it as
         // transient so the poll retries instead of wedging.
+        let has_more = list.next_page_token.is_some();
         let Some(next_cursor) = list.next_page_token.or(list.new_start_page_token) else {
             return Err(ProviderError::transient(
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
@@ -4099,6 +4568,8 @@ impl Provider for GoogleDriveProvider {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,
+            root_changed,
+            has_more,
         }))
     }
 }
@@ -4161,6 +4632,13 @@ fn execute_authed_with(
     let body: Arc<Vec<u8>> = body.into();
     loop {
         let token = tokens.access_token()?;
+        logging::debug(
+            "Sending a request to Google Drive",
+            &[
+                ("method", method.to_string()),
+                ("endpoint", endpoint_for_log(&url)),
+            ],
+        );
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         let response = tokens
@@ -4181,6 +4659,39 @@ fn execute_authed_with(
         }
         return Ok(response);
     }
+}
+
+/// The endpoint of a Drive request for the log: the path of the URL,
+/// with `{id}` for each segment that is not a name of the API, and no
+/// query. An id and a query (which holds file names) say what is in a
+/// user's Drive.
+fn endpoint_for_log(url: &str) -> String {
+    const API_NAMES: [&str; 8] = [
+        "upload",
+        "drive",
+        "v3",
+        "files",
+        "changes",
+        "startPageToken",
+        "revisions",
+        "about",
+    ];
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let path = match address.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => address,
+    };
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            if API_NAMES.contains(&segment) {
+                segment
+            } else {
+                "{id}"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 // ---------------------------------------------------------------------
@@ -4234,7 +4745,7 @@ struct GdriveUploadSession {
     /// The cloud root this upload writes into.
     root_id: Option<String>,
     /// Shared with the provider ([`GoogleDriveProvider::own_writes`]).
-    own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
     /// The tag this upload puts on the file.
     op_id: String,
     /// When the last re-verification before a commit began, on the
@@ -4246,6 +4757,9 @@ struct GdriveUploadSession {
     /// that dates the versions, or the time of this device when the
     /// answer carried none.
     looked_at_ms: Option<u64>,
+    /// The id of the version that held the name at that
+    /// re-verification: the one that this upload means to replace.
+    base_revision_id: Option<String>,
     /// The check that this upload reported before its commit went out
     /// ([`Self::report_the_check_before_the_commit`]), until the
     /// commit has an outcome.
@@ -4298,7 +4812,7 @@ impl GdriveUploadSession {
             return Ok(());
         };
         self.reverified_at = Some((std::time::Instant::now(), SystemTime::now()));
-        let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS}");
+        let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS_WITH_THE_VERSION}");
         let response = self
             .handle()
             .execute_authed("GET", url, Vec::new(), Vec::new())?;
@@ -4326,6 +4840,7 @@ impl GdriveUploadSession {
                 .and_then(parse_http_date_millis)
                 .unwrap_or_else(epoch_millis_now),
         );
+        self.base_revision_id = current.version_id().map(str::to_string);
         Ok(())
     }
 
@@ -4336,11 +4851,14 @@ impl GdriveUploadSession {
     /// wait for the answer.
     ///
     /// This is the check as a record, for an upload that wrote
-    /// `own_md5`. `None` for an upload that owes none: one that is no
-    /// guarded overwrite of a file, or one that wrote what was there.
+    /// `own_md5` as the version `own_revision_id`, when an answer of
+    /// its commit named the version. `None` for an upload that owes
+    /// none: one that is no guarded overwrite of a file, or one that
+    /// wrote what was there.
     fn replaced_check(
         &self,
         own_md5: &str,
+        own_revision_id: Option<&str>,
         commit_took: Duration,
         looked_at_ms: Option<u64>,
     ) -> Option<ReplacedCheck> {
@@ -4372,17 +4890,23 @@ impl GdriveUploadSession {
             op_id: self.op_id.clone(),
             landed_at_ms: epoch_millis_now(),
             looked_at_ms,
+            base_revision_id: self.base_revision_id.clone(),
+            own_revision_id: own_revision_id.map(str::to_string),
         })
     }
 
-    /// Notes what this upload wrote as content of this device
+    /// Notes what this upload wrote as a write of this device
     /// ([`GoogleDriveProvider::own_writes`]).
-    fn remember_own_write(&self, file_id: &str, own_md5: &str) {
+    fn remember_own_write(&self, check: &ReplacedCheck) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        own_writes.push_back((file_id.to_string(), own_md5.to_string()));
+        own_writes.push_back(OwnWrite {
+            file_id: check.file_id.clone(),
+            md5: check.own_md5.clone(),
+            revision_id: check.own_revision_id.clone(),
+        });
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
         }
@@ -4409,7 +4933,8 @@ impl GdriveUploadSession {
         let Some(looked_at_ms) = self.looked_at_ms else {
             return;
         };
-        let Some(check) = self.replaced_check(own_md5, Duration::ZERO, Some(looked_at_ms)) else {
+        let Some(check) = self.replaced_check(own_md5, None, Duration::ZERO, Some(looked_at_ms))
+        else {
             return;
         };
         let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
@@ -4447,14 +4972,17 @@ impl GdriveUploadSession {
     /// before the commit. The daemon is told of the new record first
     /// and of the end of the old one after it: whenever it stops
     /// between the two, it holds a record of this write.
-    fn check_for_a_replaced_version(&mut self, own_md5: &str) {
+    ///
+    /// `own_revision_id` is the id of the version that the answer of
+    /// the commit named, and `None` for a commit with no answer.
+    fn check_for_a_replaced_version(&mut self, own_md5: &str, own_revision_id: Option<&str>) {
         let commit_took = self
             .reverified_at
             .map(|(at, wall)| at.elapsed().max(wall.elapsed().unwrap_or_default()))
             .unwrap_or_default();
-        let check = self.replaced_check(own_md5, commit_took, None);
+        let check = self.replaced_check(own_md5, own_revision_id, commit_took, None);
         if let Some(check) = &check {
-            self.remember_own_write(&check.file_id, own_md5);
+            self.remember_own_write(check);
         }
         let begun = self.begun.take();
         let mut state = self
@@ -4559,7 +5087,7 @@ impl GdriveUploadSession {
     /// did not come, with the hash of the bytes that went out.
     fn check_after_a_lost_answer(&mut self) {
         if let Some(sent) = self.hash_of_every_byte() {
-            self.check_for_a_replaced_version(&sent);
+            self.check_for_a_replaced_version(&sent, None);
         }
     }
 
@@ -4717,7 +5245,9 @@ impl GdriveUploadSession {
         let (method, url): (&'static str, String) = match &self.file_id {
             Some(id) => (
                 "PATCH",
-                format!("{UPLOAD_BASE}/files/{id}?uploadType=multipart&fields={FILE_FIELDS}"),
+                format!(
+                    "{UPLOAD_BASE}/files/{id}?uploadType=multipart&fields={FILE_FIELDS_WITH_THE_VERSION}"
+                ),
             ),
             None => (
                 "POST",
@@ -4751,7 +5281,7 @@ impl GdriveUploadSession {
             Ok(file) => file,
             Err(error) => {
                 if Self::commit_can_have_landed(&error) {
-                    self.check_for_a_replaced_version(&content_md5);
+                    self.check_for_a_replaced_version(&content_md5, None);
                     self.the_new_file_landed(None, &content_md5);
                 } else {
                     self.the_new_file_was_refused();
@@ -4765,11 +5295,12 @@ impl GdriveUploadSession {
         // The file can have another size by now than when the upload
         // began: what counts is what the object holds.
         let stored_bytes = stored_size(&file).unwrap_or(sent_bytes);
+        let version_id = file.version_id().map(str::to_string);
         let content_hash = file
             .md5_checksum
             .filter(|md5| !md5.is_empty())
             .unwrap_or(content_md5);
-        self.check_for_a_replaced_version(&content_hash);
+        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
         Ok(TransferOutcome {
             bytes_total: stored_bytes,
@@ -4787,7 +5318,9 @@ impl GdriveUploadSession {
         let (method, url): (&'static str, String) = match &self.file_id {
             Some(id) => (
                 "PATCH",
-                format!("{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields={FILE_FIELDS}"),
+                format!(
+                    "{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields={FILE_FIELDS_WITH_THE_VERSION}"
+                ),
             ),
             None => (
                 "POST",
@@ -5006,6 +5539,7 @@ impl TransferSession for GdriveUploadSession {
                         self.state = UploadState::Done;
                         let remote_id = self.written_file_id(&file);
                         let stored_bytes = stored_size(&file).unwrap_or(self.total_bytes);
+                        let version_id = file.version_id().map(str::to_string);
                         // The hash that Drive reports for the object is
                         // what the transfer reports, also when it is not
                         // the hash of the bytes that were sent: the
@@ -5017,7 +5551,7 @@ impl TransferSession for GdriveUploadSession {
                             .filter(|checksum| !checksum.is_empty())
                             .or_else(|| self.hash_of_every_byte())
                             .unwrap_or_default();
-                        self.check_for_a_replaced_version(&content_hash);
+                        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
                         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
                         Ok(TransferStep::Completed(TransferOutcome {
                             bytes_total: stored_bytes,

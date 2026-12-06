@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vapor_providers::tags::OpIdTagStore;
 use vapor_providers::{
-    ChangesPoll, ProviderError, RemoteChange, RemoteChangeKind, RemoteEntryKind,
+    ChangesPoll, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
+    RemoteEntryKind,
 };
 use vapor_shared::{SyncMode, ThrottleState, constants};
 
@@ -61,6 +62,9 @@ pub struct RemotePollReport {
     /// Files and folders that got another name or place in the cloud
     /// and were renamed on this device in one step this poll.
     pub renamed_on_device: usize,
+    /// The page holds a change that can move the cloud root
+    /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
+    pub root_changed: bool,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -113,15 +117,46 @@ pub struct RemotePoller {
     /// taken, and a change between the two would be in neither. The
     /// wait ends with the answer of that poll, whatever it is.
     awaiting_cursor: bool,
-    /// The last page held as many changes as a page can: more wait.
-    page_was_full: bool,
+    /// The provider said that more changes follow the last page.
+    more_pages: bool,
     /// When a change was last near (`note_activity`).
     last_activity_inst: Option<Instant>,
+    /// The cadence that the poll in flight kept.
+    in_flight_cadence: Option<Duration>,
+    /// When the last page landed, and the cadence that its poll kept.
+    last_page: Option<(Instant, Duration)>,
+    /// The last poll failed, or the provider refused it.
+    last_poll_failed: bool,
+    /// When the page that gave the cursor its start landed. `None` for
+    /// a cursor of an earlier run, which is older than anything that
+    /// this run did.
+    cursor_origin: Option<Instant>,
     /// The wait ended with a poll that failed, so a walk may have
     /// started with no cursor. The baseline that answers later is
     /// newer than the listings of that walk, and a change between the
     /// two is in neither: one more whole-scope reconcile finds it.
     walk_may_predate_cursor: bool,
+    /// When the cloud was last seen to remove an entry: the time of the
+    /// last page that held a removal which this daemon did not make.
+    /// The first page counts as one, so a removal that began before
+    /// the start is given the same time to end. `None` while the feed
+    /// has no place to report from: no page answered since the start,
+    /// or since the feed lost its place.
+    last_removal_inst: Option<Instant>,
+    /// A feed that is a network call is asked less often than the
+    /// quiet is long, so it is read one more time when the quiet after
+    /// a removal is over, ahead of its cadence: a removal that still
+    /// goes on restarts the quiet. Set until that read answered. A
+    /// feed that a watcher feeds is read several times in each quiet,
+    /// and owes nothing.
+    settle_poll_owed: bool,
+    /// The read that `settle_poll_owed` asks for failed. It stays
+    /// owed, and it comes again at the cadence, not ahead of it.
+    settle_poll_failed: bool,
+    /// The poll in flight is the read that `settle_poll_owed` asks for.
+    in_flight_settles: bool,
+    /// What the provider said about its feed at the last poll.
+    feed_is_watched: bool,
 }
 
 impl RemotePoller {
@@ -141,9 +176,18 @@ impl RemotePoller {
             discard_history: false,
             refused_sign_in: None,
             awaiting_cursor: true,
-            page_was_full: false,
+            more_pages: false,
             last_activity_inst: None,
+            in_flight_cadence: None,
+            last_page: None,
+            last_poll_failed: false,
+            cursor_origin: None,
             walk_may_predate_cursor: false,
+            last_removal_inst: None,
+            settle_poll_owed: false,
+            settle_poll_failed: false,
+            in_flight_settles: false,
+            feed_is_watched: false,
         }
     }
 
@@ -167,6 +211,7 @@ impl RemotePoller {
         self.cursor_loaded = true;
         self.last_poll_inst = None;
         self.awaiting_cursor = true;
+        self.last_removal_inst = None;
     }
 
     /// Whether a reconcile walk has to wait for a poll before it
@@ -176,10 +221,79 @@ impl RemotePoller {
     }
 
     /// Whether the feed has changes it has not handed over yet: a poll
-    /// is in flight, or the last page was full and the next one is
-    /// asked for at once.
+    /// is in flight, or more pages follow the last one and the next one
+    /// is asked for at once.
     pub fn more_changes_expected(&self) -> bool {
-        self.in_flight.is_some() || self.page_was_full
+        self.in_flight.is_some() || self.more_pages
+    }
+
+    /// Whether the feed vouches for the cloud root at `now_inst`, so
+    /// that the root check can wait for its report. It does when the
+    /// provider reports each change that can move the root, the feed
+    /// polls in this throttle state, and each change since the probe
+    /// that last found the root (`root_found`, when it started) is in a
+    /// page that this poller applied or in the next one:
+    ///
+    /// 1. The probe saw the root as it was at its start or later.
+    /// 2. The cursor is older than that start, so each change after it
+    ///    is in a page of the feed; no page is left to read, and no
+    ///    poll failed.
+    /// 3. The last page landed less than two cadences ago, which limits
+    ///    the wait for the page with the next change.
+    pub fn covers_the_root(
+        &self,
+        capabilities: ProviderCapabilities,
+        state: ThrottleState,
+        now_inst: Instant,
+        root_found: Option<Instant>,
+    ) -> bool {
+        let (Some(probe_started), Some((page_landed, kept))) = (root_found, self.last_page) else {
+            return false;
+        };
+        let Some(cadence) = Self::cadence_for(
+            state,
+            capabilities.changes_feed_is_watched,
+            self.change_is_near(now_inst),
+        ) else {
+            return false;
+        };
+        // A poll that kept a slower cadence than this state's is not
+        // late until that cadence ran out twice.
+        let fresh = now_inst.saturating_duration_since(page_landed) <= 2 * cadence.max(kept);
+        capabilities.changes_feed_reports_the_root
+            && fresh
+            && self.cursor.is_some()
+            && !self.awaiting_cursor
+            && !self.discard_history
+            && !self.last_poll_failed
+            && !self.more_pages
+            && self
+                .cursor_origin
+                .is_none_or(|origin| origin < probe_started)
+    }
+
+    /// How long a deletion that the cloud made waits, from `now_inst`,
+    /// before it is looked at again: the cloud may still be removing.
+    /// `None` when the feed says that it stopped: the quiet after the
+    /// last removal is over, no page is left to read, and the read that
+    /// a network feed owes after the quiet has answered.
+    pub fn removals_settle_in(&self, now_inst: Instant) -> Option<Duration> {
+        let quiet = Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS);
+        let left = match self.last_removal_inst {
+            Some(last) => quiet.saturating_sub(now_inst.saturating_duration_since(last)),
+            None => quiet,
+        };
+        if !left.is_zero() {
+            return Some(left);
+        }
+        if self.settle_poll_failed {
+            // The read comes again at the cadence. Until it answers,
+            // the deletion looks again after each quiet.
+            return Some(quiet);
+        }
+        // The next page is asked for at the coming tick, and its answer
+        // wakes the loop: the deletion looks again at each tick.
+        (self.more_pages || self.settle_poll_owed).then_some(Duration::ZERO)
     }
 
     /// Collisions found since the last call, for the timeline.
@@ -262,15 +376,23 @@ impl RemotePoller {
                 return Ok(report);
             };
             self.in_flight = None;
+            let kept = self.in_flight_cadence.take();
+            let settles = std::mem::take(&mut self.in_flight_settles);
             if self.discard_history {
                 // Started before the recovery: whatever it carries is
                 // the outage's history.
                 return Ok(report);
             }
             report.polled = true;
-            if let Some(poll) = self.unwrap_poll(result, &mut report) {
-                self.apply_poll(poll, state_db, &mut env, now, &mut report)?;
-            }
+            self.take_answer(
+                result,
+                settles,
+                state_db,
+                &mut env,
+                now,
+                (clock.now(), kept),
+                &mut report,
+            )?;
             return Ok(report);
         }
         let capabilities = app.provider().capabilities();
@@ -289,11 +411,18 @@ impl RemotePoller {
         if !app.remote_poll_allowed() {
             return Ok(report);
         }
+        self.feed_is_watched = capabilities.changes_feed_is_watched;
+        let settles = self.settle_poll_owed
+            && self.last_removal_inst.is_some_and(|last| {
+                now_inst.saturating_duration_since(last)
+                    >= Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS)
+            });
         let due = self
             .last_poll_inst
             .map(|last| now_inst.saturating_duration_since(last) >= cadence)
             .unwrap_or(true);
-        if !due {
+        // A read that failed is not asked again ahead of the cadence.
+        if !due && !(settles && !self.settle_poll_failed) {
             return Ok(report);
         }
         self.last_poll_inst = Some(now_inst);
@@ -302,6 +431,7 @@ impl RemotePoller {
             self.cursor = state_db
                 .state(&self.cursor_state_key)?
                 .map(|entry| entry.value);
+            self.cursor_origin = None;
             self.cursor_loaded = true;
         }
         if self.discard_history {
@@ -324,13 +454,51 @@ impl RemotePoller {
         });
         let Some(result) = call.take() else {
             self.in_flight = Some(call);
+            self.in_flight_cadence = Some(cadence);
+            self.in_flight_settles = settles;
             return Ok(report);
         };
         report.polled = true;
-        if let Some(poll) = self.unwrap_poll(result, &mut report) {
-            self.apply_poll(poll, state_db, &mut env, now, &mut report)?;
-        }
+        self.take_answer(
+            result,
+            settles,
+            state_db,
+            &mut env,
+            now,
+            (clock.now(), Some(cadence)),
+            &mut report,
+        )?;
         Ok(report)
+    }
+
+    /// Works the answer of a poll. `settles` says that the poll was
+    /// the read that a network feed owes after the quiet of a removal.
+    /// `landed` is when the answer landed, and the cadence that its
+    /// poll kept.
+    #[allow(clippy::too_many_arguments)]
+    fn take_answer(
+        &mut self,
+        result: Result<Result<ChangesPoll, ProviderError>, String>,
+        settles: bool,
+        state_db: &mut DurableStateDb,
+        env: &mut PollEnv<'_>,
+        now: SystemTime,
+        landed: (Instant, Option<Duration>),
+        report: &mut RemotePollReport,
+    ) -> Result<(), StateDbError> {
+        let poll = self.unwrap_poll(result, report);
+        if settles {
+            // An answer with a removal sets the read as owed again. A
+            // poll that failed says nothing about what the cloud
+            // removes: the read stays owed, and the deletions wait for
+            // the one that comes at the cadence.
+            self.settle_poll_failed = poll.is_none();
+            self.settle_poll_owed = self.settle_poll_failed;
+        }
+        match poll {
+            Some(poll) => self.apply_poll(poll, state_db, env, now, landed, report),
+            None => Ok(()),
+        }
     }
 
     /// Logs a failed poll (provider error or a panic on the poll thread)
@@ -344,11 +512,13 @@ impl RemotePoller {
         match result {
             Ok(Ok(poll)) => Some(poll),
             Ok(Err(error)) if error.kind == vapor_shared::ProviderErrorKind::Authentication => {
+                self.last_poll_failed = true;
                 report.sign_in_refused = true;
                 self.refused_sign_in = Some(error.message);
                 None
             }
             Ok(Err(error)) => {
+                self.last_poll_failed = true;
                 self.end_wait_without_cursor();
                 logging::warning(
                     "Remote changes poll failed; will retry on the next cadence",
@@ -360,6 +530,7 @@ impl RemotePoller {
                 None
             }
             Err(panic) => {
+                self.last_poll_failed = true;
                 self.end_wait_without_cursor();
                 logging::error(
                     "Remote changes poll panicked; will retry on the next cadence",
@@ -370,17 +541,22 @@ impl RemotePoller {
         }
     }
 
+    /// Works one answer of the feed. `landed` is when it landed, and
+    /// the cadence that its poll kept.
     fn apply_poll(
         &mut self,
         poll: ChangesPoll,
         state_db: &mut DurableStateDb,
         env: &mut PollEnv<'_>,
         now: SystemTime,
+        landed: (Instant, Option<Duration>),
         report: &mut RemotePollReport,
     ) -> Result<(), StateDbError> {
         let Some(local_root) = env.local_root else {
             return Ok(());
         };
+        let (landed_at, kept) = landed;
+        let landed = kept.map(|kept| (landed_at, kept));
         let (path_filter, sync_mode) = (env.path_filter, env.sync_mode);
         let first_poll = !self.first_poll_done;
         self.first_poll_done = true;
@@ -429,9 +605,21 @@ impl RemotePoller {
                 self.cursor = None;
                 self.awaiting_cursor = true;
                 self.last_poll_inst = None;
+                // What the cloud removed in the gap is not known.
+                self.last_removal_inst = None;
             }
             ChangesPoll::Page(mut page) => {
                 self.awaiting_cursor = false;
+                self.last_poll_failed = false;
+                report.root_changed = page.root_changed;
+                if self.cursor.is_none() {
+                    self.cursor_origin = landed.map(|(at, _)| at);
+                }
+                self.last_page = landed;
+                // The first page since the feed has a place again
+                // counts as a removal: one that began before it gets
+                // the same quiet.
+                let mut cloud_removed = self.last_removal_inst.is_none();
                 // A page for a poll with a cursor holds every change
                 // since that cursor, so only a baseline leaves a gap.
                 if std::mem::take(&mut self.walk_may_predate_cursor) && self.cursor.is_none() {
@@ -449,15 +637,18 @@ impl RemotePoller {
                     )?;
                 }
                 report.observed_changes = page.changes.len();
-                // A full page means more changes are pending right now.
-                // Keep draining on the next tick (one page per tick stays
-                // interruptible) instead of waiting out the whole cadence,
-                // so a large remote burst enqueues in seconds, not minutes.
-                let page_was_full =
-                    page.changes.len() >= constants::engine::REMOTE_CHANGES_PAGE_MAX;
+                // More pages follow: keep draining on the next tick (one
+                // page per tick stays interruptible) instead of waiting
+                // out the whole cadence, so a large remote burst enqueues
+                // in seconds, not minutes. The provider says so, because
+                // the changes it leaves out (outside the root) do not show
+                // in the length of the page.
+                let more_pages = page.has_more;
                 let mut batch = Vec::new();
                 let mut changes: std::collections::VecDeque<RemoteChange> =
                     std::mem::take(&mut page.changes).into();
+                // Where this page renamed an entry on this device.
+                let mut renamed_to: Vec<PathBuf> = Vec::new();
                 while let Some(change) = changes.pop_front() {
                     let change = &change;
                     if let RemoteChangeKind::Moved { from, entry_kind } = &change.kind {
@@ -469,8 +660,12 @@ impl RemotePoller {
                         // One object under another name or in another
                         // place. A move that is not settled here is
                         // worked as the changes it stands for.
+                        let renamed_before = report.renamed_on_device;
                         let unsettled =
                             settle_move(state_db, env, change, from, *entry_kind, now, report)?;
+                        if report.renamed_on_device > renamed_before {
+                            renamed_to.push(change.path.to_local(local_root));
+                        }
                         for change in unsettled.into_iter().rev() {
                             changes.push_front(change);
                         }
@@ -487,6 +682,9 @@ impl RemotePoller {
                         .map(|filter| filter.should_ignore(&local_target))
                         .unwrap_or(false)
                     {
+                        // A name that does not sync leaves with a root
+                        // that is removed, as every other name does.
+                        cloud_removed |= change.kind == RemoteChangeKind::Removed;
                         report.ignored_changes += 1;
                         continue;
                     }
@@ -640,6 +838,7 @@ impl RemotePoller {
                                 report.suppressed_echoes += 1;
                                 continue;
                             }
+                            cloud_removed = true;
                             if sync_mode == SyncMode::PushOnly {
                                 // A remote deletion of backed-up content is
                                 // divergence too: restore from local.
@@ -673,10 +872,21 @@ impl RemotePoller {
                                 }
                                 continue;
                             }
+                            // The index rows under an entry that
+                            // this page renamed on this device are new
+                            // at their path from `now` on. A removal
+                            // that the page names under it is no older
+                            // than they are.
+                            let removed_at =
+                                if renamed_to.iter().any(|to| local_target.starts_with(to)) {
+                                    event_time.max(now)
+                                } else {
+                                    event_time
+                                };
                             batch.push((
                                 local_target,
                                 PendingIntentKind::ApplyRemoteDelete,
-                                event_time,
+                                removed_at,
                             ));
                         }
                     }
@@ -688,8 +898,13 @@ impl RemotePoller {
                     state_db.set_state(&self.cursor_state_key, &page.next_cursor, now)?;
                     self.cursor = Some(page.next_cursor);
                 }
-                self.page_was_full = page_was_full;
-                if page_was_full {
+                if cloud_removed {
+                    self.last_removal_inst = Some(landed_at);
+                    self.settle_poll_owed = !self.feed_is_watched;
+                    self.settle_poll_failed = false;
+                }
+                self.more_pages = more_pages;
+                if more_pages {
                     // Re-poll immediately on the next tick to continue
                     // draining the known backlog.
                     self.last_poll_inst = None;
@@ -1247,7 +1462,12 @@ mod tests {
     /// A feed that answers with the changes a test hands it, as a
     /// provider whose feed has one entry for a folder does.
     struct ScriptedFeed {
-        pages: std::sync::Mutex<Vec<Vec<vapor_providers::RemoteChange>>>,
+        /// What each poll with a cursor answers, in order: the changes
+        /// of a page, or a failure.
+        pages: std::sync::Mutex<Vec<Result<Vec<vapor_providers::RemoteChange>, ProviderError>>>,
+        /// Whether a watcher on this device feeds the feed. A feed
+        /// that is a network call is asked less often.
+        watched: bool,
     }
 
     impl vapor_providers::Provider for ScriptedFeed {
@@ -1255,7 +1475,9 @@ mod tests {
             "scripted"
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
-            vapor_providers::ProviderCapabilities::FILESYSTEM
+            let mut capabilities = vapor_providers::ProviderCapabilities::FILESYSTEM;
+            capabilities.changes_feed_is_watched = self.watched;
+            capabilities
         }
         fn ensure_cloud_root(&self, _dir: &str) -> Result<(), ProviderError> {
             Ok(())
@@ -1294,8 +1516,9 @@ mod tests {
             &self,
             _path: &vapor_providers::RemotePath,
             _op_id: &str,
-        ) -> Result<(), ProviderError> {
-            Ok(())
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,
@@ -1306,11 +1529,13 @@ mod tests {
             let changes = if cursor.is_none() || pages.is_empty() {
                 Vec::new()
             } else {
-                pages.remove(0)
+                pages.remove(0)?
             };
             Ok(ChangesPoll::Page(vapor_providers::RemoteChangesPage {
                 changes,
                 next_cursor: format!("left-{}", pages.len()),
+                root_changed: false,
+                has_more: false,
             }))
         }
     }
@@ -1338,10 +1563,11 @@ mod tests {
         };
         let provider = ScriptedFeed {
             pages: std::sync::Mutex::new(vec![
-                vec![moved("work/Reports"), moved("work/reports")],
-                vec![moved("work/reports"), moved("reports")],
-                vec![place_unknown],
+                Ok(vec![moved("work/Reports"), moved("work/reports")]),
+                Ok(vec![moved("work/reports"), moved("reports")]),
+                Ok(vec![place_unknown]),
             ]),
+            watched: true,
         };
         let clock = Arc::new(ManualClock::at_now());
         let mut app = DaemonApp::new_with_clock(Box::new(provider), clock.clone());
@@ -1407,6 +1633,248 @@ mod tests {
             .expect("a walk");
         assert_eq!(intent.kind, PendingIntentKind::ReconcileSubtree);
         assert_eq!(intent.path, local_root);
+    }
+
+    fn quiet() -> Duration {
+        Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS)
+    }
+
+    #[test]
+    fn the_cloud_counts_as_removing_until_a_quiet_passed_after_the_first_page() {
+        use crate::clock::Clock as _;
+        let mut fixture = Fixture::new();
+        // No page yet: what the cloud removes is not known.
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+        // The first page starts a quiet, with or without a removal: one
+        // that began before the start gets the same time to end.
+        fixture.poll(ts(0));
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+        fixture.clock.advance(quiet() - Duration::from_millis(1));
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(Duration::from_millis(1))
+        );
+        // A feed that a watcher feeds was read in that time.
+        fixture.clock.advance(Duration::from_millis(1));
+        assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
+
+        // A feed that lost its place knows nothing again.
+        fixture
+            .state_db
+            .set_state("provider.changes_cursor.default", "999999", ts(11))
+            .expect("poison cursor");
+        fixture.poller.cursor_loaded = false;
+        assert!(fixture.poll(ts(20)).cursor_expired);
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+    }
+
+    #[test]
+    fn a_removal_in_the_cloud_restarts_the_quiet_and_the_daemons_own_delete_does_not() {
+        use crate::clock::Clock as _;
+        let mut fixture = Fixture::new();
+        fixture.path_filter = Some(Arc::new(SharedEventPathFilter::new(
+            &fixture.local_root,
+            crate::path_filter::EventPathFilterOptions::default(),
+        )));
+        fixture.poll(ts(0));
+        fixture.clock.advance(quiet());
+        assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
+        let removed = |fixture: &Fixture, name: &str, at: u64| {
+            fixture.feed.emit(
+                fixture.cloud_root.join(name),
+                WatchEventKind::Removed,
+                ts(at),
+            );
+        };
+
+        // The echo of a delete that the daemon made says nothing about
+        // what the cloud does.
+        fixture.remote_echoes.record_delete("mine.txt", ts(5));
+        removed(&fixture, "mine.txt", 6);
+        assert_eq!(fixture.poll(ts(10)).suppressed_echoes, 1);
+        assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
+
+        // A removal of somebody else does.
+        removed(&fixture, "gone.txt", 20);
+        assert_eq!(fixture.poll(ts(30)).enqueued_intents, 1);
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+        fixture.clock.advance(quiet());
+        assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
+
+        // So does the removal of a name that does not sync: it leaves
+        // with a root that is removed, as every other name does.
+        removed(&fixture, ".DS_Store", 50);
+        let report = fixture.poll(ts(60));
+        assert_eq!((report.ignored_changes, report.enqueued_intents), (1, 0));
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+    }
+
+    #[test]
+    fn a_network_feed_is_read_again_when_the_quiet_after_a_removal_is_over() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let local_root = temp.path().join("local");
+        std::fs::create_dir_all(&local_root).expect("local root");
+        let removed = vapor_providers::RemoteChange {
+            path: vapor_providers::RemotePath::new("gone.txt").expect("path"),
+            kind: RemoteChangeKind::Removed,
+            observed_at: ts(10),
+            op_id: None,
+            content_hash: None,
+            size_bytes: None,
+            modified_at: None,
+            id: None,
+        };
+        let provider = ScriptedFeed {
+            pages: std::sync::Mutex::new(vec![Ok(vec![removed]), Ok(Vec::new()), Ok(Vec::new())]),
+            watched: false,
+        };
+        let clock = Arc::new(ManualClock::at_now());
+        let mut app = DaemonApp::new_with_clock(Box::new(provider), clock.clone());
+        let mut state_db =
+            DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open state db");
+        let mut poller = RemotePoller::new("default");
+        let mut echoes = SelfWriteCache::new();
+        let mut local_echoes = SelfWriteCache::new();
+        let cadence = RemotePoller::cadence_for(app.snapshot().throttle_state, false, false)
+            .expect("this state polls");
+        // A poll after `wait`, when one is due. Returns whether it ran
+        // and what the poller says about removals after it.
+        let mut poll_after = |wait: Duration, now: SystemTime| {
+            clock.advance(wait);
+            let shared: SharedClock = clock.clone();
+            let report = poller
+                .poll_if_due(
+                    &mut app,
+                    &mut state_db,
+                    PollEnv {
+                        remote_echoes: &mut echoes,
+                        local_echoes: &mut local_echoes,
+                        tags: None,
+                        local_root: Some(&local_root),
+                        path_filter: None,
+                        sync_mode: SyncMode::TwoWay,
+                        volumes: None,
+                    },
+                    &shared,
+                    now,
+                    &ProviderCallMode::Inline,
+                )
+                .expect("poll");
+            (report.polled, poller.removals_settle_in(shared.now()))
+        };
+        assert!(quiet() < cadence, "the case of this test");
+        assert_eq!(poll_after(Duration::ZERO, ts(0)), (true, Some(quiet())));
+
+        // The quiet after the first page is over before the cadence
+        // is: the feed is read at once, and that page holds a removal.
+        let short = Duration::from_secs(1);
+        assert_eq!(
+            poll_after(quiet() - short, ts(1)),
+            (false, Some(short)),
+            "the quiet is not over"
+        );
+        assert_eq!(poll_after(short, ts(2)), (true, Some(quiet())));
+        // The page after the next quiet holds none: the cloud stopped.
+        assert_eq!(poll_after(quiet(), ts(3)), (true, None));
+        // From here on the feed keeps its cadence.
+        assert_eq!(poll_after(cadence - short, ts(4)), (false, None));
+        assert_eq!(poll_after(short, ts(5)), (true, None));
+    }
+
+    #[test]
+    fn a_read_after_the_quiet_that_fails_stays_owed_and_comes_again_at_the_cadence() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let local_root = temp.path().join("local");
+        std::fs::create_dir_all(&local_root).expect("local root");
+        // The read after the quiet of the first page fails one time.
+        let provider = ScriptedFeed {
+            pages: std::sync::Mutex::new(vec![
+                Err(ProviderError::transient("the request timed out")),
+                Ok(Vec::new()),
+            ]),
+            watched: false,
+        };
+        let clock = Arc::new(ManualClock::at_now());
+        let mut app = DaemonApp::new_with_clock(Box::new(provider), clock.clone());
+        let mut state_db =
+            DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("open state db");
+        let mut poller = RemotePoller::new("default");
+        let mut echoes = SelfWriteCache::new();
+        let mut local_echoes = SelfWriteCache::new();
+        let cadence = RemotePoller::cadence_for(app.snapshot().throttle_state, false, false)
+            .expect("this state polls");
+        let mut poll_after = |wait: Duration, now: SystemTime| {
+            clock.advance(wait);
+            let shared: SharedClock = clock.clone();
+            let report = poller
+                .poll_if_due(
+                    &mut app,
+                    &mut state_db,
+                    PollEnv {
+                        remote_echoes: &mut echoes,
+                        local_echoes: &mut local_echoes,
+                        tags: None,
+                        local_root: Some(&local_root),
+                        path_filter: None,
+                        sync_mode: SyncMode::TwoWay,
+                        volumes: None,
+                    },
+                    &shared,
+                    now,
+                    &ProviderCallMode::Inline,
+                )
+                .expect("poll");
+            (report.polled, poller.removals_settle_in(shared.now()))
+        };
+        let short = Duration::from_secs(1);
+        assert!(quiet() + short < cadence, "the case of this test");
+        assert_eq!(poll_after(Duration::ZERO, ts(0)), (true, Some(quiet())));
+
+        // The read that the quiet asks for fails. It said nothing
+        // about what the cloud removes, so a deletion still waits.
+        assert_eq!(poll_after(quiet(), ts(1)), (true, Some(quiet())));
+        // It is not asked again ahead of the cadence.
+        assert_eq!(poll_after(short, ts(2)), (false, Some(quiet())));
+        // The read of the cadence answers with no removal: the cloud
+        // stopped, and the deletion goes on.
+        assert_eq!(poll_after(cadence - short, ts(3)), (true, None));
+    }
+
+    #[test]
+    fn a_deletion_waits_for_the_read_that_a_network_feed_owes_after_the_quiet() {
+        use crate::clock::Clock as _;
+        let clock = ManualClock::at_now();
+        let mut poller = RemotePoller::new("default");
+        // A page with a removal came from a feed that is a network
+        // call, and the quiet after it is over.
+        poller.last_removal_inst = Some(clock.now());
+        poller.settle_poll_owed = true;
+        clock.advance(quiet());
+        assert_eq!(
+            poller.removals_settle_in(clock.now()),
+            Some(Duration::ZERO),
+            "the deletion looks again at the next tick, until the read answered"
+        );
+        poller.settle_poll_owed = false;
+        assert_eq!(poller.removals_settle_in(clock.now()), None);
+        // The provider says that more changes wait in the feed.
+        poller.more_pages = true;
+        assert_eq!(poller.removals_settle_in(clock.now()), Some(Duration::ZERO));
     }
 
     #[test]
@@ -1544,6 +2012,35 @@ mod tests {
         // It is asked for one time.
         let next = fixture.poll(ts(30));
         assert_eq!(next.enqueued_intents, 0);
+    }
+
+    #[test]
+    fn a_cursor_taken_in_the_tick_of_a_probe_does_not_vouch_for_what_the_probe_found() {
+        use crate::clock::Clock;
+        let capabilities = ProviderCapabilities {
+            changes_feed_reports_the_root: true,
+            ..ProviderCapabilities::FILESYSTEM
+        };
+        let mut fixture = Fixture::new();
+        fixture.poll(ts(0)); // baseline
+        let tick = fixture.clock.now();
+
+        // The probe of a tick starts before its poll: a change between
+        // the two is in neither the probe nor the feed.
+        assert!(!fixture.poller.covers_the_root(
+            capabilities,
+            ThrottleState::Idle,
+            tick,
+            Some(tick)
+        ));
+        fixture.clock.advance(Duration::from_secs(1));
+        let later = fixture.clock.now();
+        assert!(fixture.poller.covers_the_root(
+            capabilities,
+            ThrottleState::Idle,
+            later,
+            Some(later)
+        ));
     }
 
     #[test]

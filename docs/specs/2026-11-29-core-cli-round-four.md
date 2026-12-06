@@ -148,6 +148,7 @@ a default, not a ban.
 | D21 | A task list has two states. A task that must be done is TODO. An idea that may be done is BACKLOG, and it never holds work back. A bug or an improvement that a change finds, and that is related to that change, is fixed in the same change: it gets no task of its own (owner, 2026-12-05). |
 | D22 | The key `autoLaunch` and the registered service always agree, at every door. `vapor config set autoLaunch false` removes the login job and the supervisor job, as `vapor service uninstall` does. `vapor config set autoLaunch true` registers them, as `vapor service install` does. `vapor init --auto-launch off` does the same when a job is registered. Before D22 the CLI wrote the key only, and the daemon still started at the next login (owner, 2026-12-05). |
 | D23 | `vapor service install` copies `VAPOR_SECRETS_COMMAND` from the environment of the command into the service definition (the launchd job, the systemd unit), as it does for `VAPOR_DIR`. The daemon that the service starts then uses the same secret store as `vapor auth login`. The command line is readable in that file, so the documents say that it must hold no secret. Vapor has no `vapor.json` key for the program: a hand edit of that file must not be able to start a program (owner, 2026-12-05). |
+| D24 | A cloud folder that the user deletes on the device can hold files that Vapor does not sync and that the device never showed: Google Docs, Sheets, and Slides, shortcuts, and files with `/` in the name. Vapor does not send them to the trash with the folder. The files that sync go to the trash. The folder stays in the cloud with the other files, and Vapor asks one question: remove them too? Until the user answers, the folder is back on the device, empty. The rule that Vapor never deletes a cloud object that it did not compare has no exception for these files (owner, 2026-12-05). The owner saw three options: leave it, so that the folder goes with those files and nothing asks; keep the folder and ask; keep the folder and never ask, so that it comes back each time. The owner chose the second. |
 
 ## Design
 
@@ -256,6 +257,39 @@ D22 is built as the coordinator approved it on 2026-12-05.
   again. A cloud folder of another provider at the same path ends it
   too, since the confirmation names the paths and not the provider.
   This applies the rule of 2026-11-14; it is no new decision.
+- A removal acts on a look of that moment. Four gaps had one cause: a
+  removal that acted on an answer of an earlier moment. The build
+  applies two rules of 2026-11-14 (`AGENTS.md` §1 and §4): a missing
+  root is never mirrored as deletions, and Vapor never deletes a cloud
+  object that it did not compare. It is no new decision.
+  A cloud root that was removed with all its files changed this
+  device before the root counted as missing. The task for it proposed
+  a check of the identity of the cloud root before a cloud deletion
+  is applied. That check was in the code already, and it passed in
+  the run that failed: the files of a root go first and its marker
+  last, so the root was still the adopted one when the first deletion
+  was applied. The build waits for a quiet cloud before it applies a
+  cloud deletion (`docs/architecture/data-flow.md` §Remote to local).
+  Its two numbers are design values of the build, not decisions of
+  the owner. The quiet is 3 seconds: three reads of a watched feed,
+  which is read each second, and for a feed that is a network call
+  one read more that the engine makes when the quiet is over. The
+  bound is 60 seconds, so a cloud that never stops removing slows a
+  deletion and does not stop it. Two cases stay outside the rule, and
+  in both the files go to the trash of the device: a remover that
+  pauses for more than 3 seconds between two files of a root, and the
+  removal of a root that takes more than 60 seconds.
+  A deletion in the cloud removed whatever the path held when the
+  request landed. The request now carries the object that the probe
+  read, and each provider removes that object and no other
+  (`docs/architecture/provider-onboarding.md`, `delete()`).
+  A local folder was removed on an answer of the cloud that was older
+  than an upload into the folder. The removal now compares the time
+  of the question with the sync index and asks again.
+  The rows of the sync index under a folder that left both sides
+  stayed until the next scan, and a file that came back in the folder
+  went to the trash. The planner now removes them with the row of the
+  folder.
 
 ## Verification
 

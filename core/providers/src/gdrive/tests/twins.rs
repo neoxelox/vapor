@@ -2105,8 +2105,9 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
         body_of(&sent[11]),
         serde_json::json!({"trashed": true, "appProperties": {"vaporTwin": "fy"}})
     );
+    let asked = sent[12].url.split("&fields=").next().unwrap_or_default();
     assert!(
-        !sent[12].url.contains("trashed"),
+        asked.contains("in%20parents") && !asked.contains("trashed"),
         "the listing after the removal has no filter for the trash: {}",
         sent[12].url
     );
@@ -2310,7 +2311,7 @@ fn a_child_that_this_device_did_not_make_is_never_put_in_the_trash() {
 }
 
 #[test]
-fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
+fn a_child_that_arrives_during_the_merge_is_moved() {
     // Between the last move and the listing that follows it: the child
     // is listed, and it moves like any other. The poll may spend no
     // more by then, so the move is the work of the next one.
@@ -2374,10 +2375,81 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
         changes,
         vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
     );
+}
 
-    // Between the listing that shows the folder empty and the request
-    // that puts it in the trash: the listing after the request shows
-    // the child, and the folder comes back.
+/// A poll that moves the two files of the own folder, lists it empty,
+/// and puts it in the trash: the answers up to the listing of what the
+/// folder holds after that request.
+fn a_merge_up_to_the_trash(token: &str) -> Vec<(u16, String)> {
+    answers(&[
+        vec![ok(two_folders(token))],
+        a_pass(token),
+        vec![
+            ok(listed(&[own_a(), own_z()])),
+            ok(nothing_listed()),
+            ok(moved()),
+            ok(moved()),
+            ok(first_folder()),
+            ok(nothing_listed()),
+            ok(first_folder()),
+            ok(folder_in_the_trash(token)),
+        ],
+    ])
+}
+
+/// A file that another device put into the own folder after the
+/// listing that showed it empty.
+fn late_file() -> String {
+    file("yl", "late.txt", "fx", b"late", "dev-y-op9", &LATER)
+}
+
+/// The requests that take an object back out of the trash in the
+/// folder that it has.
+fn back_out_of_the_trash(sent: &[HttpRequest]) -> Vec<String> {
+    sent.iter()
+        .filter(|request| {
+            request.method == "PATCH"
+                && !request.url.contains("addParents")
+                && body_of(request)["trashed"] == serde_json::json!(false)
+        })
+        .map(|request| request.url.clone())
+        .collect()
+}
+
+/// The objects that leave the trash with the request that moves them
+/// into the folder that stays. Drive can mark what a folder in the
+/// trash holds as in the trash too, and an object with that mark
+/// keeps it in its new folder.
+fn leave_the_trash_as_they_move(sent: &[HttpRequest]) -> Vec<String> {
+    let take_out: Vec<HttpRequest> = sent
+        .iter()
+        .filter(|request| {
+            request.method == "PATCH" && body_of(request)["trashed"] == serde_json::json!(false)
+        })
+        .cloned()
+        .collect();
+    moves_into_the_first_folder(&take_out)
+}
+
+/// The requests that move an object from the own folder into the
+/// folder that stays.
+fn moves_into_the_first_folder(sent: &[HttpRequest]) -> Vec<String> {
+    sent.iter()
+        .filter(|request| request.url.contains("addParents=fy&removeParents=fx"))
+        .map(|request| {
+            let id = request.url.split("/files/").nth(1).unwrap_or_default();
+            id.split('?').next().unwrap_or_default().to_string()
+        })
+        .collect()
+}
+
+/// Drive brings a folder back from its trash with every entry in it,
+/// also the entries that went by a request of their own. So a child
+/// that came in between the listing that showed the folder empty and
+/// the request that put it in the trash moves into the folder that
+/// stays, and the own folder stays in the trash.
+#[test]
+fn a_child_that_came_in_as_the_folder_went_moves_and_the_folder_stays_in_the_trash() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let (provider, token, _stored) = after_a_new_folder(&transport);
     let before = transport.recorded_requests().len();
@@ -2385,21 +2457,116 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
         &provider,
         &transport,
         &answers(&[
-            vec![ok(two_folders(&token))],
-            a_pass(&token),
+            a_merge_up_to_the_trash(&token),
             vec![
-                ok(listed(&[own_a(), own_z()])),
+                // Drive can show what a folder in the trash holds as
+                // in the trash too. The child did not go there by a
+                // request of its own, and that is what counts.
+                ok(listed(&[late_file()])),
+                ok(first_folder()),
+                // The name is free in the folder that stays.
                 ok(nothing_listed()),
                 ok(moved()),
-                ok(moved()),
-                ok(first_folder()),
+                // Nothing more came in while it moved.
                 ok(nothing_listed()),
             ],
-            // Drive can show what a folder in the trash holds as in
-            // the trash too. The child did not go there by a request
-            // of its own, and that is what counts.
-            the_folder_goes(&token, &[("yl", false)]),
+        ]),
+        "",
+        &[],
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(moves_into_the_first_folder(&sent), ["xa", "xz", "yl"]);
+    assert_eq!(
+        leave_the_trash_as_they_move(&sent),
+        ["yl"],
+        "only the child that went into the trash with the folder"
+    );
+    assert_eq!(
+        back_out_of_the_trash(&sent),
+        Vec::<String>::new(),
+        "the folder stays in the trash"
+    );
+    assert_eq!(
+        changes,
+        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
+        "the merge ended, and the path is walked"
+    );
+}
+
+/// The same for the pass that finds the folder in the trash: a pass
+/// before it put the folder there and did not see its end.
+#[test]
+fn a_pass_that_finds_the_folder_in_the_trash_moves_what_came_into_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, stored) = after_a_new_folder(&transport);
+    // The listing after the request fails: the folder is in the trash
+    // with the mark, and the merge is still owed.
+    poll(
+        &provider,
+        &transport,
+        &answers(&[a_merge_up_to_the_trash(&token), vec![(500, String::new())]]),
+        "",
+        &[],
+    );
+    let stored = stored_after(&provider, stored);
+    let moved_files = listed(&[
+        in_the_first_folder("xa", "a.txt", b"content of a", "dev-x-op1"),
+        in_the_first_folder("xz", "z.txt", b"content of z", "dev-x-op2"),
+    ]);
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &[
+            ok(moved_files),
+            ok(folder_in_the_trash(&token)),
+            ok(first_folder()),
+            ok(listed(&[late_file()])),
+            ok(nothing_listed()),
+            ok(moved()),
+            ok(nothing_listed()),
+        ],
+        "",
+        &[],
+    );
+    let sent = requests_from(&transport, before);
+    assert_eq!(moves_into_the_first_folder(&sent), ["yl"]);
+    assert_eq!(leave_the_trash_as_they_move(&sent), ["yl"]);
+    assert_eq!(
+        back_out_of_the_trash(&sent),
+        Vec::<String>::new(),
+        "the folder stays in the trash"
+    );
+    assert_eq!(
+        changes,
+        vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    assert!(
+        !stored_after(&provider, stored)
+            .iter()
+            .any(|record| record.contains("newFolder")),
+        "the merge ended"
+    );
+}
+
+/// A child that came in and whose name the folder that stays holds
+/// cannot move. The own folder comes back with everything in it, and
+/// stays: keeping the child wins over a clean trash.
+#[test]
+fn a_child_that_came_in_under_a_taken_name_brings_the_folder_back() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, token, _stored) = after_a_new_folder(&transport);
+    let theirs = file("zl", "late.txt", "fy", b"other", "dev-z-op1", &FIRST);
+    let before = transport.recorded_requests().len();
+    let changes = poll(
+        &provider,
+        &transport,
+        &answers(&[
+            a_merge_up_to_the_trash(&token),
             vec![
+                ok(listed(&[late_file()])),
+                ok(first_folder()),
+                ok(listed(&[theirs])),
                 ok(r#"{"id":"fx","trashed":false}"#.to_string()),
                 // The folder stays, so its token goes.
                 ok(without_its_token()),
@@ -2409,12 +2576,14 @@ fn a_child_that_arrives_during_the_merge_is_moved_or_keeps_the_folder() {
         &[],
     );
     let sent = requests_from(&transport, before);
-    assert!(sent[13].url.contains("/files/fx?"));
     assert_eq!(
-        body_of(&sent[13]),
-        serde_json::json!({"trashed": false, "appProperties": {"vaporTwin": null}}),
-        "the folder is out of the trash again, with what came into it"
+        moves_into_the_first_folder(&sent),
+        ["xa", "xz"],
+        "the child that came in did not move"
     );
+    let back = back_out_of_the_trash(&sent);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].contains("/files/fx?"));
     assert_eq!(
         changes,
         vec![("docs".to_string(), RemoteChangeKind::FolderMoved)],
@@ -2465,7 +2634,11 @@ fn an_upload_on_its_way_into_the_later_folder_lands_before_the_merge() {
             })
             .err(),
         provider
-            .delete(&RemotePath::new("docs/a.txt").expect("path"), "dev-x-op7")
+            .delete(
+                &RemotePath::new("docs/a.txt").expect("path"),
+                "dev-x-op7",
+                None,
+            )
             .err(),
         provider
             .move_object(
@@ -2576,7 +2749,11 @@ fn a_first_folder_that_left_the_name_ends_the_merge() {
     transport.push_response(200, listed(&[own_a()]));
     transport.push_response(200, r#"{"id":"xa","trashed":true}"#);
     provider
-        .delete(&RemotePath::new("docs/a.txt").expect("path"), "dev-x-op9")
+        .delete(
+            &RemotePath::new("docs/a.txt").expect("path"),
+            "dev-x-op9",
+            None,
+        )
         .expect("the deletion goes through");
 
     // The same at the last step: the other folder is read one more
@@ -3144,7 +3321,7 @@ fn a_write_to_an_object_in_a_later_folder_waits_for_the_merge() {
         .expect("the save waits");
     look_up_b();
     let removed = provider
-        .delete(&b, "dev-x-op9")
+        .delete(&b, "dev-x-op9", None)
         .expect_err("the removal waits");
     look_up_b();
     let moved = provider
@@ -3604,23 +3781,37 @@ fn a_removal_that_a_stopped_daemon_left_for_a_folder_is_finished_after_the_start
         let other = folder("fy", "docs", ROOT, "token-y", &FIRST);
         let before = transport.recorded_requests().len();
         if came_in {
-            poll(
+            let changes = poll(
                 &provider,
                 &transport,
                 &[
                     ok(listed(std::slice::from_ref(&other))),
                     ok(folder_in_the_trash(&token)),
                     ok(first_folder()),
-                    // Something came into the folder: it comes back.
-                    ok(held(&[("xa", true), ("yl", false)])),
-                    ok(r#"{"id":"fx","trashed":false}"#.to_string()),
+                    // Something came into the folder as it went. It
+                    // moves into the folder that stays, and the own
+                    // folder stays in the trash: Drive would bring it
+                    // back with every file in it.
+                    ok(listed(&[late_file()])),
+                    ok(nothing_listed()),
+                    ok(moved()),
+                    ok(nothing_listed()),
                 ],
                 "",
                 &[],
             );
             let sent = requests_from(&transport, before);
-            assert!(sent[4].url.contains("/files/fx?"));
-            assert_eq!(body_of(&sent[4])["trashed"], false);
+            assert_eq!(moves_into_the_first_folder(&sent), ["yl"]);
+            assert_eq!(leave_the_trash_as_they_move(&sent), ["yl"]);
+            assert_eq!(
+                back_out_of_the_trash(&sent),
+                Vec::<String>::new(),
+                "the folder stays in the trash"
+            );
+            assert_eq!(
+                changes,
+                vec![("docs".to_string(), RemoteChangeKind::FolderMoved)]
+            );
         } else {
             let changes = poll(
                 &provider,
