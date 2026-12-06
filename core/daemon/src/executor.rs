@@ -501,7 +501,8 @@ struct TransferPlan {
     /// The content hash the sync index recorded at the last transfer,
     /// when the path has one. After a guard of this upload failed, the
     /// hash that the upload was to replace: the one base that the
-    /// second look of the upload gate compares both sides with.
+    /// second look of the upload gate compares both sides with. For a
+    /// deletion, the row that its plan compared the cloud object with.
     last_synced_hash: Option<String>,
     /// The planner found no remote object where the index says one was
     /// synced. A local copy still equal to `last_synced_hash` then
@@ -2096,6 +2097,11 @@ impl StagedExecutor {
                         now,
                     );
                     forget_deleted_path(state_db, &source.path);
+                    // The move took the object from the old name: the
+                    // deletion of that name that waits in the queue
+                    // has nothing left to remove, and would only ask.
+                    state_db
+                        .discard_queued_of_kind_under(&source.path, PendingIntentKind::Delete)?;
                     // The object is the same one, so its id is too.
                     record_remote_id(state_db, &plan.local_path, source.remote_id.as_deref());
                     crate::logging::info(
@@ -3217,6 +3223,32 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
+        if intent.kind == PendingIntentKind::Delete {
+            // A provider that knows its objects by id finds the object
+            // under the path, then removes it by its id. A move that
+            // takes the object from the path in that time would give
+            // the deletion the file under its new name. The deletion
+            // waits for the move, and when the row that its plan
+            // compared is no longer the row of the path, it is planned
+            // again: the move took the object, or another write came.
+            if self.a_move_takes_from(&intent.path) {
+                return Ok(Some(ActiveExecution {
+                    intent,
+                    stage: ActiveStage::WaitingForUpload { plan },
+                    stage_started_inst,
+                }));
+            }
+            let row = state_db.sync_index(&intent.path)?;
+            if row.map(|row| row.content_hash) != plan.last_synced_hash {
+                state_db.requeue_leased(
+                    intent.id,
+                    now,
+                    Some("the index row of the path changed while the deletion waited"),
+                )?;
+                report.retried += 1;
+                return Ok(None);
+            }
+        }
         // A deletion in the cloud moves no bytes.
         let small = intent.kind == PendingIntentKind::Delete
             || plan
@@ -3335,11 +3367,29 @@ impl StagedExecutor {
             report.retried += 1;
             return Ok(None);
         }
-        if let Some(source) = move_source_for(state_db, env, app, &intent, &plan) {
+        // The deletion of the old path, once it is on its way, takes
+        // whatever object it finds there: with ids, also the object
+        // that a move gave another name in that time. The file goes as
+        // an upload then, and the deletion removes the old object.
+        let source = move_source_for(state_db, env, app, &intent, &plan).filter(|source| {
+            let deletion_on_its_way = self.deletion_is_on_its_way(&source.path);
+            if deletion_on_its_way {
+                crate::logging::info(
+                    "Uploading a renamed file instead of moving its cloud object: the deletion of its old name is on its way",
+                    &[
+                        ("path", plan.local_path.display().to_string()),
+                        ("from", source.path.display().to_string()),
+                    ],
+                );
+            }
+            !deletion_on_its_way
+        });
+        if let Some(source) = source {
             // The same bytes were synced under a path that is gone
             // now: a rename or move. One provider call instead of a
-            // re-upload; the stale Delete of the old path converges as
-            // a no-op when it runs.
+            // re-upload. The deletion of the old path that waits in
+            // the queue goes when the move lands, and one that waits
+            // for a slot waits for the move.
             let from = match state_db
                 .alias_remote_for_local(&source.path)
                 .ok()
@@ -3659,6 +3709,27 @@ impl StagedExecutor {
         self.folder_pairs.forget_answers_about(&intent.path);
         report.completed += 1;
         Ok(())
+    }
+
+    /// Whether the deletion of `path` in the cloud is past its plan:
+    /// its look at the cloud, its wait for a slot, or its request.
+    fn deletion_is_on_its_way(&self, path: &Path) -> bool {
+        self.active.values().any(|execution| {
+            execution.intent.kind == PendingIntentKind::Delete
+                && execution.intent.path == path
+                && !matches!(execution.stage, ActiveStage::Planner { .. })
+        })
+    }
+
+    /// Whether a move in the cloud takes the object of `path` from it
+    /// now.
+    fn a_move_takes_from(&self, path: &Path) -> bool {
+        self.active.values().any(|execution| {
+            matches!(
+                &execution.stage,
+                ActiveStage::MoveRunning { source, .. } if source.path == path
+            )
+        })
     }
 
     /// What is in work at, under, or above the two names of an entry
@@ -4873,7 +4944,7 @@ fn plan_delete(
     remote_path: RemotePath,
     op_id: String,
 ) -> PlanOutcome {
-    let plan = TransferPlan {
+    let mut plan = TransferPlan {
         remote_path,
         op_id,
         local_path: intent.path.clone(),
@@ -4906,6 +4977,10 @@ fn plan_delete(
             };
         }
     };
+    // The row that the deletion compares the cloud object with. The
+    // last look before its request sees whether the row is still the
+    // row of the path.
+    plan.last_synced_hash = index.as_ref().map(|row| row.content_hash.clone());
     // A synced file that vanished may be the other half of a rename.
     // The upload's move detection needs the cloud object still there,
     // so the deletion waits while the create may still come: on its
@@ -15649,7 +15724,8 @@ mod tests {
     #[derive(Default)]
     struct HeldState {
         hold: bool,
-        /// Whether a move waits too, as a deletion and an upload do.
+        /// Whether a move waits too. The test can let the moves go
+        /// before the rest of the work ([`Held::release_moves`]).
         hold_moves: bool,
         /// Whether each upload fails before it begins, in a way that a
         /// later try can repair.
@@ -15657,15 +15733,27 @@ mod tests {
         /// Whether the answer of a `stat` waits after the cloud was
         /// read: an answer that is on its way while the cloud changes.
         hold_answers: bool,
+        /// Whether a deletion takes the object that its path held when
+        /// the request came, also when a move gave the object another
+        /// name while the request waited: a provider that knows its
+        /// objects by id finds the object by its path, then removes it
+        /// by its id.
+        delete_by_id: bool,
         waiting: usize,
         moves: Vec<(String, String)>,
+        /// The path of each `stat`, in order.
+        stats: Vec<String>,
     }
 
     impl Held {
         fn wait_while_held(&self) {
+            self.wait_while(|state| state.hold);
+        }
+
+        fn wait_while(&self, held: impl Fn(&HeldState) -> bool) {
             let mut state = self.state.lock().expect("held");
             state.waiting += 1;
-            while state.hold {
+            while held(&state) {
                 state = self.let_go.wait(state).expect("held");
             }
             state.waiting -= 1;
@@ -15674,11 +15762,23 @@ mod tests {
         fn release(&self) {
             // A test that failed with the lock in its hands must still
             // let the workers go.
-            self.state
+            let mut state = self
+                .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .hold = false;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.hold = false;
+            state.hold_moves = false;
+            drop(state);
             self.let_go.notify_all();
+        }
+
+        fn release_moves(&self) {
+            self.state.lock().expect("held").hold_moves = false;
+            self.let_go.notify_all();
+        }
+
+        fn stats(&self) -> Vec<String> {
+            self.state.lock().expect("held").stats.clone()
         }
 
         fn waiting(&self) -> usize {
@@ -15692,7 +15792,8 @@ mod tests {
 
     /// Wraps the filesystem provider, holds each deletion and each
     /// upload in the cloud until the test lets it go, and keeps the
-    /// moves that were made: work that is in flight while ticks run.
+    /// moves that were made and the paths of the stats: work that is
+    /// in flight while ticks run.
     struct HoldingProvider {
         inner: FilesystemProvider,
         held: Arc<Held>,
@@ -15719,7 +15820,11 @@ mod tests {
             path: &RemotePath,
         ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
             let answer = self.inner.stat(path);
-            if self.held.state.lock().expect("held").hold_answers {
+            let mut state = self.held.state.lock().expect("held");
+            state.stats.push(path.as_str().to_string());
+            let hold_answers = state.hold_answers;
+            drop(state);
+            if hold_answers {
                 self.held.wait_while_held();
             }
             answer
@@ -15749,8 +15854,19 @@ mod tests {
             op_id: &str,
             seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            let moves_before = self.held.moves().len();
             self.held.wait_while_held();
-            self.inner.delete(path, op_id, seen)
+            let state = self.held.state.lock().expect("held");
+            let mut target = path.clone();
+            if state.delete_by_id {
+                for (from, to) in &state.moves[moves_before..] {
+                    if from == target.as_str() {
+                        target = RemotePath::new(to.clone()).expect("a cloud path");
+                    }
+                }
+            }
+            drop(state);
+            self.inner.delete(&target, op_id, seen)
         }
         fn move_object(
             &self,
@@ -15758,9 +15874,7 @@ mod tests {
             to: &RemotePath,
             op_id: &str,
         ) -> Result<(), ProviderError> {
-            if self.held.state.lock().expect("held").hold_moves {
-                self.held.wait_while_held();
-            }
+            self.held.wait_while(|state| state.hold_moves);
             self.inner.move_object(from, to, op_id)?;
             self.held
                 .state
@@ -16294,6 +16408,151 @@ mod tests {
                 .sync_index(&photos.join("f00.txt"))
                 .expect("read")
                 .is_some()
+        );
+    }
+
+    /// The fixture of [`fixture_with_a_synced_folder_and_held_work`]
+    /// with one file, renamed on this device from `Photos/f00.txt` to
+    /// `Photos/g00.txt`, and a provider that removes by id.
+    fn fixture_with_a_renamed_file_and_deletion_by_id() -> (Fixture, HeldWork, PathBuf, PathBuf) {
+        let (fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.state.lock().expect("held").delete_by_id = true;
+        let (old, new) = (
+            fixture.local_root.join("Photos/f00.txt"),
+            fixture.local_root.join("Photos/g00.txt"),
+        );
+        std::fs::rename(&old, &new).expect("local rename");
+        (fixture, held, old, new)
+    }
+
+    /// Leases the deletion of `path` with its waits for the create of
+    /// a rename spent: it looks at the cloud when it is planned.
+    fn lease_the_deletion_that_waited(fixture: &mut Fixture, path: &Path) -> DurableIntentRecord {
+        let mut leased = fixture.enqueue_and_lease(path, PendingIntentKind::Delete);
+        while leased.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS {
+            fixture
+                .state_db
+                .defer_leased(leased.id, timestamp_ms(0), "settled")
+                .expect("defer");
+            leased = fixture
+                .state_db
+                .lease_next_ready(fixture_now())
+                .expect("lease")
+                .expect("the deletion");
+        }
+        leased
+    }
+
+    fn start(fixture: &mut Fixture, intent: DurableIntentRecord) {
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+    }
+
+    #[test]
+    fn a_renamed_file_is_uploaded_when_the_deletion_of_its_old_name_is_on_its_way() {
+        let (mut fixture, held, old, new) = fixture_with_a_renamed_file_and_deletion_by_id();
+        // The deletion of the old name compared the cloud object, and
+        // its request is at the provider.
+        let deletion = lease_the_deletion_that_waited(&mut fixture, &old);
+        start(&mut fixture, deletion);
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        // The file under the new name is sent as an upload, which waits
+        // at the provider too. A move would land at once.
+        fixture.run_on_worker_threads_until(|fixture| {
+            held.waiting() == 2
+                || (!held.moves().is_empty() && fixture.executor.snapshot().active_total == 1)
+        });
+        held.release();
+        fixture.run_on_worker_threads();
+
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/g00.txt")).expect("the new name"),
+            b"file number 0"
+        );
+        assert!(!fixture.cloud_root.join("Photos/f00.txt").exists());
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+    }
+
+    #[test]
+    fn the_deletion_of_an_old_name_waits_for_the_move_that_takes_its_object() {
+        let (mut fixture, held, old, new) = fixture_with_a_renamed_file_and_deletion_by_id();
+        held.state.lock().expect("held").hold_moves = true;
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        // The move of the cloud object is at the provider. The deletion
+        // of the old name compares the object, which is still there.
+        let deletion = lease_the_deletion_that_waited(&mut fixture, &old);
+        start(&mut fixture, deletion);
+        fixture.run_on_worker_threads_until(|fixture| {
+            held.waiting() == 2 || fixture.executor.snapshot().waiting_for_upload == 1
+        });
+        held.release_moves();
+        fixture.run_on_worker_threads_until(|fixture| {
+            held.moves().len() == 1 && fixture.executor.snapshot().upload_running <= 1
+        });
+        held.release();
+        fixture.run_on_worker_threads();
+        // The deletion went back to the queue when the move took the
+        // row of its path. Its new plan finds nothing to remove.
+        while let Some(next) = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(60))
+            .expect("lease")
+        {
+            start(&mut fixture, next);
+            fixture.run_on_worker_threads();
+        }
+
+        assert_eq!(
+            held.moves(),
+            vec![("Photos/f00.txt".to_string(), "Photos/g00.txt".to_string())]
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/g00.txt")).expect("the new name"),
+            b"file number 0"
+        );
+        assert!(!fixture.cloud_root.join("Photos/f00.txt").exists());
+    }
+
+    #[test]
+    fn a_move_withdraws_the_deletion_of_the_old_name_that_waits_in_the_queue() {
+        let (mut fixture, held, old, new) = fixture_with_a_renamed_file_and_deletion_by_id();
+        held.release();
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("enqueue the deletion");
+        fixture.run_on_worker_threads();
+        assert_eq!(held.moves().len(), 1);
+        while let Some(next) = fixture
+            .state_db
+            .lease_next_ready(fixture_now() + Duration::from_secs(60))
+            .expect("lease")
+        {
+            start(&mut fixture, next);
+            fixture.run_on_worker_threads();
+        }
+
+        // The deletion had nothing left to remove, and asked nothing.
+        assert!(
+            !held.stats().contains(&"Photos/f00.txt".to_string()),
+            "{:?}",
+            held.stats()
+        );
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/g00.txt")).expect("the new name"),
+            b"file number 0"
         );
     }
 

@@ -2871,8 +2871,10 @@ impl DurableStateDb {
 
     /// Removes every intent of `kind` that waits at `path` or under it.
     /// A rename of the folder that a scan read as removals withdraws
-    /// them this way. An intent that is in work stays: no rename is
-    /// made while one is ([`Self::intents_in_the_way_at_or_under`]).
+    /// them this way, and so does the move of a file's cloud object.
+    /// An intent that is in work stays: no rename of a folder is made
+    /// while one is ([`Self::intents_in_the_way_at_or_under`]), and a
+    /// deletion that waits for a slot waits for a move of its object.
     pub fn discard_queued_of_kind_under(
         &mut self,
         path: &Path,
