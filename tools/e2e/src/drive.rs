@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use vapor_platform::{InMemorySecretStore, SecretStore};
@@ -27,7 +27,7 @@ use vapor_providers::gdrive::{GdriveConfig, GoogleDriveProvider, oauth};
 use vapor_providers::http::{
     HttpRequest, HttpResponse, HttpTransport, HttpTransportError, NativeHttpTransport,
 };
-use vapor_providers::{Provider, ProviderError, RemotePath};
+use vapor_providers::{Provider, ProviderError, RemoteEntry, RemotePath};
 use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
@@ -54,6 +54,9 @@ const HARNESS_PROFILE: &str = "e2e-harness";
 /// What a run writes down about its folder, in its run directory, for
 /// the next run to read if this one is stopped hard.
 const RECORD_FILE: &str = "drive-run.json";
+
+/// Where the harness sends its own requests to Google Drive.
+const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
 
 const ACCESS_TOKEN: &str = "accessToken";
 const REFRESH_TOKEN: &str = "refreshToken";
@@ -531,6 +534,62 @@ impl DriveRun {
         Ok(sign_in)
     }
 
+    /// One request of the harness itself to the Drive API, for what no
+    /// call of a provider does: a folder that goes to the trash with
+    /// what it holds, and an entry that another client puts into a
+    /// folder that is in the trash. `path_and_query` comes after
+    /// `/drive/v3`. The request carries the access token of the run,
+    /// so a failure names the status and the path, and never the
+    /// request.
+    fn ask_drive(
+        &self,
+        method: &'static str,
+        path_and_query: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, Failure> {
+        let what = format!(
+            "{method} {}",
+            path_and_query.split('?').next().unwrap_or_default()
+        );
+        let sign_in = self.sign_in()?;
+        let mut headers = vec![(
+            "Authorization".to_string(),
+            format!("Bearer {}", sign_in.access_token),
+        )];
+        let body = match body {
+            Some(body) => {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+                serde_json::to_vec(&body)?
+            }
+            None => Vec::new(),
+        };
+        let transport = CountedTransport {
+            inner: NativeHttpTransport::default(),
+            requests: self.requests.clone(),
+        };
+        let response = transport
+            .execute(HttpRequest {
+                method,
+                url: format!("{DRIVE_API}{path_and_query}"),
+                headers,
+                body: Arc::new(body),
+            })
+            .map_err(|error| {
+                Failure::new(format!(
+                    "Google Drive did not answer ({what}): {}",
+                    error.message
+                ))
+            })?;
+        if !(200..300).contains(&response.status) {
+            return Err(Failure::new(format!(
+                "Google Drive answered {} ({what})",
+                response.status
+            )));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|_| Failure::new(format!("Google Drive answered no JSON ({what})")))
+    }
+
     /// Moves the run folder to the trash of the account. Safe to call
     /// twice. The call names the folder by the id that this provider
     /// got when it made the folder.
@@ -546,8 +605,8 @@ impl DriveRun {
         else {
             return Ok(());
         };
-        match root.delete(&RemotePath::root(), "e2e-end-of-run") {
-            Ok(()) => {}
+        match root.delete(&RemotePath::root(), "e2e-end-of-run", None) {
+            Ok(_) => {}
             Err(error) if error.kind == ProviderErrorKind::NotFound => {}
             Err(error) => {
                 return Err(Failure::new(format!(
@@ -606,8 +665,8 @@ impl DriveRun {
                     .and_then(|same| {
                         if same {
                             provider
-                                .delete(&RemotePath::root(), "e2e-stopped-run")
-                                .map(|()| "moved to the trash of the test account")
+                                .delete(&RemotePath::root(), "e2e-stopped-run", None)
+                                .map(|_| "moved to the trash of the test account")
                         } else {
                             Ok("left alone: the folder of that name is another folder now")
                         }
@@ -747,6 +806,198 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
         listing.files.keys().collect::<Vec<_>>()
     );
     step("listed the folder", started)?;
+
+    // The engine removes in the cloud only what it compared. Each case
+    // below is a look, a change by another device, and then the
+    // deletion with that look.
+    let seen = |path: &str| -> Result<RemoteEntry, Failure> {
+        cloud
+            .entry(path)?
+            .ok_or_else(|| Failure::new(format!("the cloud has nothing at {path}")))
+    };
+    // A list of Google Drive can show an object that came back from
+    // the trash a moment late.
+    let reads_as = |path: &str, expected: &[u8]| -> Result<bool, Failure> {
+        for _ in 0..10 {
+            if cloud.read(path)?.as_deref() == Some(expected) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Ok(false)
+    };
+
+    let started = clock();
+    cloud.write("old/c.txt", b"what the deletion compared\n")?;
+    let compared = seen("old/c.txt")?;
+    cloud.write("old/c.txt", b"what another device wrote after the look\n")?;
+    crate::ensure!(
+        !cloud.remove_what_was_seen("old/c.txt", &compared)?,
+        "a deletion removed a file that is not the file it compared"
+    );
+    crate::ensure!(
+        reads_as("old/c.txt", b"what another device wrote after the look\n")?,
+        "the file that a deletion did not compare is not at its path"
+    );
+    step(
+        "kept a file that changed after the look of its deletion",
+        started,
+    )?;
+
+    let started = clock();
+    cloud.write("empty/first.txt", b"leaves before the look\n")?;
+    cloud.remove("empty/first.txt")?;
+    let compared = seen("empty")?;
+    cloud.write("empty/late.txt", b"came in after the look\n")?;
+    crate::ensure!(
+        !cloud.remove_what_was_seen("empty", &compared)?,
+        "a deletion removed a folder that got a file after it was seen empty"
+    );
+    crate::ensure!(
+        reads_as("empty/late.txt", b"came in after the look\n")?,
+        "the file that came into the folder is not in it: it went with the folder"
+    );
+    step(
+        "kept a folder that got a file after the look of its deletion",
+        started,
+    )?;
+
+    let started = clock();
+    let compared = seen("old/c.txt")?;
+    crate::ensure!(
+        cloud.remove_what_was_seen("old/c.txt", &compared)?,
+        "a deletion kept the file that it compared"
+    );
+    // The folder holds nothing now but the two files that went to the
+    // trash by a request of their own. Google Drive brings a folder
+    // back from its trash with every file in it, so the deletion above
+    // must not have taken the folder out and put it back.
+    cloud.remove("empty/late.txt")?;
+    crate::ensure!(
+        cloud.entry("empty/first.txt")?.is_none(),
+        "a file that was removed before is back in the folder: the deletion that kept the folder undid its removal"
+    );
+    let compared = seen("empty")?;
+    crate::ensure!(
+        cloud.remove_what_was_seen("empty", &compared)?,
+        "a deletion kept the empty folder that it compared"
+    );
+    step(
+        "removed the file and the empty folder that a deletion compared",
+        started,
+    )?;
+
+    // What the provider builds on when it leaves a folder in the trash
+    // of Google Drive: the deletion of a folder that was seen empty,
+    // and the merge of two folders that two devices made under one
+    // name. Both move out what came into the folder as it went, and
+    // neither takes the folder back out, because Drive brings a folder
+    // back with every entry in it. No call of a provider makes this
+    // order of events, so the harness sends the requests.
+    let started = clock();
+    let id = |path: &str| -> Result<String, Failure> {
+        cloud
+            .id_of(path)?
+            .ok_or_else(|| Failure::new(format!("the cloud has no id for {path}")))
+    };
+    cloud.write("goes/removed-before.txt", b"went by a request of its own\n")?;
+    cloud.write("stays/there.txt", b"in the folder that stays\n")?;
+    let removed_before = id("goes/removed-before.txt")?;
+    cloud.remove("goes/removed-before.txt")?;
+    let goes = id("goes")?;
+    let stays = id("stays")?;
+    run.ask_drive(
+        "PATCH",
+        &format!("/files/{goes}?fields=id"),
+        Some(serde_json::json!({ "trashed": true })),
+    )?;
+    // Another client still names the folder by its id.
+    let late = run.ask_drive(
+        "POST",
+        "/files?fields=id",
+        Some(serde_json::json!({ "name": "late.txt", "parents": [goes] })),
+    )?;
+    let late = late["id"]
+        .as_str()
+        .ok_or_else(|| Failure::new("Google Drive gave the late file no id"))?
+        .to_string();
+    let held = run.ask_drive(
+        "GET",
+        &format!(
+            "/files?q={}&fields=files(id,explicitlyTrashed)",
+            oauth::url_encode(&format!("'{goes}' in parents"))
+        ),
+        None,
+    )?;
+    let went_by_its_own_request = |id: &str| {
+        held["files"].as_array().and_then(|files| {
+            files
+                .iter()
+                .find(|file| file["id"] == id)
+                .map(|file| file["explicitlyTrashed"] == true)
+        })
+    };
+    crate::ensure!(
+        went_by_its_own_request(&late) == Some(false)
+            && went_by_its_own_request(&removed_before) == Some(true),
+        "a listing of a folder in the trash does not tell the file that came in from the file \
+         that was removed before: {held}"
+    );
+    let trashed = |id: &str| -> Result<serde_json::Value, Failure> {
+        run.ask_drive(
+            "GET",
+            &format!("/files/{id}?fields=trashed,explicitlyTrashed"),
+            None,
+        )
+    };
+    // Google Drive marks what is in a folder in the trash a moment
+    // after the folder went. A file that it marked stays in the trash
+    // when it moves out, unless the request that moves it takes it
+    // out. The check waits for the mark, so that each run moves a file
+    // that has it.
+    let mut looks = 0;
+    while trashed(&late)?["trashed"] != true {
+        looks += 1;
+        crate::ensure!(
+            looks < 60,
+            "Google Drive did not mark a file as in the trash {looks} seconds after it came \
+             into a folder there"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let moved = run.ask_drive(
+        "PATCH",
+        &format!("/files/{late}?fields=parents&addParents={stays}&removeParents={goes}"),
+        Some(serde_json::json!({ "trashed": false })),
+    )?;
+    crate::ensure!(
+        moved["parents"] == serde_json::json!([stays.as_str()]),
+        "a file that moved out of a folder in the trash is not in its new folder: {moved}"
+    );
+    let now = trashed(&late)?;
+    crate::ensure!(
+        now["trashed"] == false && now["explicitlyTrashed"] == false,
+        "a file that moved out of a folder in the trash is still in the trash: {now}"
+    );
+    crate::ensure!(
+        cloud.entry("stays/late.txt")?.is_some(),
+        "a file that moved out of a folder in the trash is not at its new path"
+    );
+    crate::ensure!(
+        trashed(&goes)?["trashed"] == true && cloud.entry("goes")?.is_none(),
+        "a folder in the trash came back when a file moved out of it"
+    );
+    crate::ensure!(
+        trashed(&removed_before)?["explicitlyTrashed"] == true,
+        "a file that was removed before came back when another file moved out of its folder"
+    );
+    cloud.remove("stays/late.txt")?;
+    cloud.remove("stays/there.txt")?;
+    cloud.remove("stays")?;
+    step(
+        "moved a late file out of a folder in the trash; the folder stayed there",
+        started,
+    )?;
 
     let started = clock();
     cloud.remove("old/b.txt")?;

@@ -22,7 +22,8 @@ relies on.
 
 `format` first because `lint` fails on unformatted code. Run all of them
 again after the last edit; a green run from before an edit proves
-nothing.
+nothing. A rebase is not an edit of yours: `vapor-pr` step 2 says what
+runs again after one.
 
 ## Which tier a change needs
 
@@ -34,6 +35,10 @@ nothing.
 | `apps/macos`, the packaging scripts, or the installer | `format`, `lint`, `test`, `vm`; hand the owner the screenshots of the run and a list of what to judge, since an agent verifies behaviour and never the look |
 | Performance-sensitive engine changes | the above plus `./scripts/perf.sh` (Tier 2, release gate; not a PR gate: the property tests at 4 000 cases each, one release-profile soak cell with the SLO checks, and the latency suite, which gates on a host only with `--budgets <class>`; `--only <groups>` runs a part of the suite for a second look) |
 | Changes to the executor, reconcile, deletion, or conflict paths | the above plus a soak (`vapor-soak` skill); quote its report |
+
+The long runs (`vm`, a soak, `perf`, a check with the Google Drive test
+account) can start after the PR opens, next to CI and the review
+(`vapor-pr` step 3).
 
 ## Tier 1 rules
 
@@ -85,6 +90,9 @@ nothing.
   2; report that as a blocker, and do not install Tart or pull the
   image unless the owner asked.
 - The packaged app starts inside a guest only, never on the host.
+- The whole suite is for a change to the app or its install. A change
+  in another place that adds or changes a scenario runs that scenario
+  only (`--only Vxx`).
 - A change that adds behaviour a user sees in the app or in the
   install adds a scenario under `tools/vm/src/scenarios/` in the same
   change set: it must fail before the change and pass after.

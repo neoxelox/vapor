@@ -22,7 +22,7 @@
 //! root at another path takes the queue with it. Design:
 //! `docs/architecture/data-flow.md` §Root identity.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use vapor_providers::root_marker;
@@ -733,6 +733,83 @@ pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
     }
 }
 
+/// The local root as a worker compares it right before it moves or
+/// removes something in it: the folder, and the identity that the
+/// profile adopted. A job can wait for a worker, and what it does to a
+/// folder can take time. The periodic check has not seen a root that
+/// was swapped meanwhile (a disk that left, and another one mounted at
+/// the same path), and an item of the other root at the same relative
+/// path is not the item that the planner judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedLocalRoot {
+    root: PathBuf,
+    identity: String,
+}
+
+impl AdoptedLocalRoot {
+    /// What the profile recorded for `root`, read from the state
+    /// database: no file is read, so the tick thread can call it.
+    /// `Ok(None)` for a profile that adopted no root, and for a root
+    /// that could hold no marker: there is nothing to compare.
+    pub fn recorded(state_db: &DurableStateDb, root: &Path) -> Result<Option<Self>, StateDbError> {
+        Ok(recorded_identity(state_db, RootSide::Local)?
+            .filter(|identity| !identity.is_empty())
+            .map(|identity| Self {
+                root: root.to_path_buf(),
+                identity,
+            }))
+    }
+
+    /// Whether the folder at the path carries the adopted identity
+    /// now. Reads the marker, so it runs on a worker. A folder with no
+    /// marker, a marker of another identity, and a marker that cannot
+    /// be read all answer no: none of them vouches for the root.
+    pub fn is_there(&self) -> bool {
+        matches!(
+            read_marker_seen(&self.root),
+            Ok(Some(seen)) if seen.root_id == self.identity
+        )
+    }
+
+    /// Why the marker cannot be read, when it cannot. That says
+    /// nothing about which folder is at the path, and the reason names
+    /// what the user can change. `None` for a marker that reads, and
+    /// for a folder with none.
+    pub fn unreadable(&self) -> Option<String> {
+        read_marker_seen(&self.root).err()
+    }
+}
+
+/// Why an intent waits when the folder at the local root is not known
+/// to be the one that the profile adopted. `vapor diagnostics` shows it
+/// with the intent.
+pub const LOCAL_ROOT_NOT_ADOPTED: &str = "the local root is not the folder this profile adopted";
+
+/// What a removal answers when it found another folder at the local
+/// root than the one that the profile adopted, and so moved nothing.
+#[derive(Debug)]
+pub struct NotTheAdoptedRoot;
+
+impl std::fmt::Display for NotTheAdoptedRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LOCAL_ROOT_NOT_ADOPTED)
+    }
+}
+
+impl std::error::Error for NotTheAdoptedRoot {}
+
+/// The error of [`NotTheAdoptedRoot`].
+pub fn not_the_adopted_root() -> std::io::Error {
+    std::io::Error::other(NotTheAdoptedRoot)
+}
+
+/// Whether `error` says that the local root is not the adopted one.
+pub fn is_not_the_adopted_root(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NotTheAdoptedRoot>())
+}
+
 /// Re-adopts the local root after a `reattach` or a `recreate` answer:
 /// the folder that a worker adopted ([`LocalRootTask::Answer`]) becomes
 /// the profile's root, whatever marker it carried.
@@ -1143,6 +1220,90 @@ mod tests {
                 .as_deref(),
             Some(there.as_str())
         );
+    }
+
+    #[test]
+    fn a_worker_tells_the_adopted_root_from_a_folder_put_at_its_path() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Disk");
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt"),
+            RootStatus::Ready
+        );
+        let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("an identity to compare");
+        assert!(adopted.is_there());
+
+        // The disk leaves: nothing is at the path.
+        let away = temp.path().join("away");
+        std::fs::rename(&root, &away).expect("the disk leaves");
+        assert!(!adopted.is_there(), "a missing root vouches for nothing");
+
+        // Another disk at the same path, with no marker, then with the
+        // marker of another root.
+        std::fs::create_dir_all(&root).expect("another disk");
+        assert!(
+            !adopted.is_there(),
+            "a folder with no marker is another root"
+        );
+        root_marker::write_marker(&root, "another-device", at(2)).expect("its marker");
+        assert!(
+            !adopted.is_there(),
+            "a marker of another identity is another root"
+        );
+
+        // The adopted disk is back.
+        std::fs::remove_dir_all(&root).expect("the other disk leaves");
+        std::fs::rename(&away, &root).expect("the disk is back");
+        assert!(adopted.is_there());
+
+        // A root that could hold no marker has nothing to compare.
+        record_identity(&mut state_db, RootSide::Local, "", at(3)).expect("record");
+        assert_eq!(
+            AdoptedLocalRoot::recorded(&state_db, &root).expect("read"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_read_is_told_from_a_folder_with_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Disk");
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt"),
+            RootStatus::Ready
+        );
+        let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("an identity to compare");
+        assert_eq!(adopted.unreadable(), None);
+
+        let marker = root_marker::marker_path(&root);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read(&marker).is_ok() {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let reason = adopted.unreadable();
+        let there = adopted.is_there();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).expect("unlock");
+        assert!(!there, "a marker that cannot be read vouches for nothing");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("permission denied")),
+            "the reason names what the user can change: {reason:?}"
+        );
+
+        // A folder with no marker is another root, and it reads well.
+        std::fs::remove_file(&marker).expect("no marker");
+        assert!(!adopted.is_there());
+        assert_eq!(adopted.unreadable(), None);
     }
 
     #[test]

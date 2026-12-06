@@ -66,6 +66,7 @@ in its pull request and in the documents under `docs/`.
 - After a conflict with a slow download, the version that won is no longer deleted from the cloud.
 - Two devices that send the same new file or folder to Google Drive in the same moment no longer leave it there twice: one stays, and no question opens. Of two objects with one name that are in Drive already, the older one has the name now, not the one with the lower id.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
+- A file or a folder is now removed, on this device or in the cloud, only when a look at that moment still confirms it. A cloud folder that goes with all its files, a file that another device wrote a moment before, and a disk that takes the place of the sync folder lose nothing.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
@@ -84,6 +85,7 @@ in its pull request and in the documents under `docs/`.
 - A folder moved in with a `.gitignore` of its own no longer uploads the files that those rules hide.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept after a restart during a slow upload, after one more save, and for a file that moved since. Its copy goes next to the file where the file is now.
 - A file saved again after Vapor stopped during its upload no longer becomes a conflict copy of your own edit, and a file deleted after such a stop no longer comes back. A `push-only` mirror sends only what the cloud lacks, and a file renamed there is one move. A cloud edit that kept Vapor's tag is no longer deleted unseen.
+- An edit that another device puts in the cloud with the same content, while this device still sends it, no longer makes a conflict copy.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
@@ -98,6 +100,7 @@ in its pull request and in the documents under `docs/`.
 - A setting that is changed in the first seconds after Vapor starts no longer waits for the next change to take effect.
 - Files that your rules hide no longer sync from a tree with many ignore files, and an ignore file with a byte that is not text, or an editor's mark at its start, still hides what it lists. Names with `\` or `[`, a `vapor.json` saved by Notepad, and a large answer to the CLI work too.
 - A folder or a file that gets a name in other capitals while files in it still upload or download keeps one copy of each file under the new name. Before, a file could get a conflict copy of an edit that nobody made.
+- Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept when the file gets the same content again later, when another program puts the old content back in that moment, and when a program changed the file again before Vapor started after a crash.
 
 ### Docs
 
@@ -120,6 +123,8 @@ in its pull request and in the documents under `docs/`.
 - Tier VM: `V28` runs the contract of the service installer against the real launchd of a guest. `./scripts/vm.sh --help` prints the usage, and an option that the harness does not know builds nothing.
 - The release gate measures what you wait for: a new file, an edit, a rename, a deletion, a burst, a large file, the catch-up after a pause, a restart. A build that is slower than the budget its runner measured does not ship.
 - The soak of the release gate renames and moves folders with files on both sides, and rewrites a folder of 200 files or more pass after pass while their transfers run, in every sync mode. Its report counts the storms that met a transfer.
+- A coordinated build keeps each stage short: a pull request opens when the local checks pass, the long runs go next to CI and the review, nothing runs again after a rebase with no conflict, and a pull request gets one reviewer. Every push names its branch.
+- The contributor rules forbid an agent to change a setting of the contributor's machine, and a Gemini Neon reviewer runs at the thinking level `high`. A coordinated pull request adds its changelog line after a line that the coordinator gives.
 
 ## [0.2.0-alpha.3] - 2026-03-10
 

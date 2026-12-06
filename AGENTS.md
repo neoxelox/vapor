@@ -363,10 +363,13 @@ Linux app window exists (owner, 2026-11-21). Expected controls:
     TODO task under `docs/tasks/`.
   - A finding is fixed where it is found. A bug or an improvement
     that a change finds, and that is related to that change, is fixed
-    in the same change, with no task of its own. A finding that the
-    change cannot hold goes under `docs/tasks/` in that change set and
-    into the report: a TODO task when it must be done, a BACKLOG entry
-    when it is an idea (owner, 2026-12-05).
+    in the same change, with no task of its own. In a coordinated
+    build, a finding outside the functions that a stage changes is
+    fixed in a small pull request of its own right after, so that an
+    open pull request does not grow (owner, 2026-12-05). A finding
+    that the change cannot hold goes under `docs/tasks/` in that
+    change set and into the report: a TODO task when it must be done,
+    a BACKLOG entry when it is an idea (owner, 2026-12-05).
 - Swift (macOS app only)
   - Prefer structured concurrency and explicit actor boundaries.
   - Keep UI/state surfaces deterministic and reason-first.
@@ -621,7 +624,9 @@ reviewer.
   level in the call: `xhigh`, or the highest level that its model
   lists on that instance when it has no `xhigh` (owner, 2026-11-26).
   With no level in the call, it starts at the default of the model,
-  which is lower.
+  which is lower. A Gemini Neon reviewer gets `high`, not `xhigh`: at
+  `high` it reviews about as well, with fewer tokens and in less time
+  (owner, 2026-12-05).
 - "Latest" is the highest version of the family that the provider
   lists at that time. Model ids change, so an agent reads them from
   that list and never from memory.
@@ -1059,6 +1064,15 @@ for what is already granted nor acts on what is not.
   account, above, is the one exception), or run agent work on a
   provider account that is not one of the owner's personal ones
   (§8.12).
+- Never change a setting of the contributor's machine (owner,
+  2026-12-05). On a Mac: no `defaults write`, `defaults delete`, or
+  `defaults import`, also not with the path of a private file, because
+  `defaults` takes a path that ends in `.GlobalPreferences` as the
+  global settings of the user; no `launchctl setenv`, `systemsetup`,
+  `languagesetup`, `scutil --set`, `networksetup -set...`, `pmset`, or
+  `tccutil`; and no script that drives System Settings. A command that
+  reads a setting is fine. Work that must change a setting runs in a
+  Tier VM guest (§9.9).
 
 ## 11) Definition of done
 

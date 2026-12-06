@@ -311,8 +311,27 @@ impl LocalTrash {
     /// is put back. A path that a link on the way takes out of the sync
     /// root names no item of the root, and fails with `NotFound`. Runs
     /// on a worker: a folder is walked.
-    pub fn discard(&self, path: &Path, reason: &str, now: SystemTime) -> io::Result<Disposition> {
-        self.discard_as(path, reason, now, true)
+    ///
+    /// The sync root can be another folder by the time a worker runs:
+    /// a disk that left, and another one mounted at the same path. A
+    /// device number does not tell the two apart. `root_is_there` says
+    /// whether the root is the folder that the profile adopted. It is
+    /// asked before the first look at the item, and again right before
+    /// each step that moves or removes by path: the call of the user
+    /// trash, the rename into an entry, the removal when the trash is
+    /// off, and the removal of the original after a copy. On a no,
+    /// nothing moves, and the error is the one of
+    /// [`crate::root_identity::not_the_adopted_root`]. The time from a
+    /// yes to the system call that follows it stays open: the trash of
+    /// the user takes a path, so no open folder can pin the item.
+    pub fn discard(
+        &self,
+        path: &Path,
+        reason: &str,
+        now: SystemTime,
+        root_is_there: &dyn Fn() -> bool,
+    ) -> io::Result<Disposition> {
+        self.discard_as(path, reason, now, true, root_is_there)
     }
 
     /// [`Self::discard`] for the tick thread, which reads no file
@@ -320,14 +339,15 @@ impl LocalTrash {
     /// copy can move (the volume of the item refuses a trash folder,
     /// so the item has to go to the runtime directory on another
     /// volume), are not moved, and the error is `CrossesDevices`. The
-    /// caller then runs [`Self::discard`] on a worker.
+    /// caller then runs [`Self::discard`] on a worker. The tick thread
+    /// looks at the sync root itself, right before this call.
     pub fn discard_without_copy(
         &self,
         path: &Path,
         reason: &str,
         now: SystemTime,
     ) -> io::Result<Disposition> {
-        self.discard_as(path, reason, now, false)
+        self.discard_as(path, reason, now, false, &|| true)
     }
 
     fn discard_as(
@@ -336,7 +356,18 @@ impl LocalTrash {
         reason: &str,
         now: SystemTime,
         on_worker: bool,
+        root_is_there: &dyn Fn() -> bool,
     ) -> io::Result<Disposition> {
+        // Before the first look at the item: in another root the item
+        // is missing, and "missing" would read as "gone already".
+        let still_the_root = || {
+            if root_is_there() {
+                Ok(())
+            } else {
+                Err(crate::root_identity::not_the_adopted_root())
+            }
+        };
+        still_the_root()?;
         let metadata = fs::symlink_metadata(path)?;
         if self.leaves_the_root(path)? {
             return Err(through_a_link(path));
@@ -357,6 +388,7 @@ impl LocalTrash {
             None
         };
         if !self.settings.enabled {
+            still_the_root()?;
             fs_ops::remove_on_volume(path, &volume)?;
             return Ok(Disposition::Removed);
         }
@@ -367,6 +399,7 @@ impl LocalTrash {
         };
         if self.settings.use_system {
             self.run_before_move();
+            still_the_root()?;
             match self.system.trash(path) {
                 Ok(landed) => {
                     return match self.look_after_the_move(path, &volume, folder.as_deref(), &landed)
@@ -398,7 +431,8 @@ impl LocalTrash {
         let (id, entry_dir, destination) =
             self.new_entry(path, metadata.is_dir(), size_bytes, reason, now)?;
         self.run_before_move();
-        let moved = match self.rename_into_entry(path, &destination) {
+        let renamed = still_the_root().and_then(|()| self.rename_into_entry(path, &destination));
+        let moved = match renamed {
             Ok(()) => {
                 match self.look_after_the_move(path, &volume, folder.as_deref(), &destination) {
                     AfterTheMove::Clear | AfterTheMove::StaysWithTheDisk => Ok(()),
@@ -407,9 +441,14 @@ impl LocalTrash {
                     }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::CrossesDevices && on_worker => {
-                self.copy_then_remove(path, &destination, &volume, folder.as_deref())
-            }
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices && on_worker => self
+                .copy_then_remove(
+                    path,
+                    &destination,
+                    &volume,
+                    folder.as_deref(),
+                    root_is_there,
+                ),
             Err(error) => Err(MoveError::NothingMoved(error)),
         };
         match moved {
@@ -559,15 +598,7 @@ impl LocalTrash {
         else {
             return Ok(false);
         };
-        let root = vapor_shared::paths::canonicalize(root)?;
-        let Some(folder) = path
-            .ancestors()
-            .skip(1)
-            .find(|folder| fs::symlink_metadata(folder).is_ok())
-        else {
-            return Ok(false);
-        };
-        Ok(!vapor_shared::paths::canonicalize(folder)?.starts_with(&root))
+        vapor_shared::paths::leaves_through_a_link(root, path)
     }
 
     /// Makes the folder that a restored item goes in. In the sync root,
@@ -678,19 +709,28 @@ impl LocalTrash {
     }
 
     /// Moves `path` to `destination` on another volume: a copy, a look
-    /// at the mounts, then the removal of the original.
+    /// at the mounts and at the sync root, then the removal of the
+    /// original.
     fn copy_then_remove(
         &self,
         path: &Path,
         destination: &Path,
         volume: &fs_ops::VolumeId,
         folder: Option<&Path>,
+        root_is_there: &dyn Fn() -> bool,
     ) -> Result<(), MoveError> {
         copy_then_remove(path, destination, volume, || {
+            // The copy took time, and the removal goes by path: in
+            // another root it would take another item.
+            if !root_is_there() {
+                return Some(crate::root_identity::not_the_adopted_root());
+            }
             // A disk mounted in the folder while it was copied: the
             // copy did not read it, and the removal would stop at it.
             // The copy goes, and the folder stays whole.
-            folder.is_some_and(|folder| self.holds_a_disk_now(folder))
+            folder
+                .is_some_and(|folder| self.holds_a_disk_now(folder))
+                .then(|| fs_ops::on_another_volume(path))
         })
     }
 
@@ -805,7 +845,7 @@ impl LocalTrash {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
                 let volume = fs_ops::volume_of(&payload)?;
-                copy_then_remove(&payload, &target, &volume, || false)
+                copy_then_remove(&payload, &target, &volume, || None)
                     .map_err(MoveError::into_error)?;
             }
             Err(error) => return Err(error),
@@ -919,17 +959,18 @@ impl MoveError {
 /// Moves `path` to `destination` on another volume: a copy, then the
 /// removal of the original. Both take only what is on `volume`, the
 /// volume of `path` as it was looked at. A copy that fails leaves the
-/// original untouched, and so does a copy after which `holds_a_disk`
-/// says yes: a disk was mounted in the folder while it was copied.
+/// original untouched, and so does a copy after which `stays` names a
+/// reason: a disk was mounted in the folder while it was copied, or
+/// the sync root is another folder now.
 fn copy_then_remove(
     path: &Path,
     destination: &Path,
     volume: &fs_ops::VolumeId,
-    holds_a_disk: impl FnOnce() -> bool,
+    stays: impl FnOnce() -> Option<io::Error>,
 ) -> Result<(), MoveError> {
     fs_ops::copy_on_volume(path, destination, volume).map_err(MoveError::NothingMoved)?;
-    if holds_a_disk() {
-        return Err(MoveError::NothingMoved(fs_ops::on_another_volume(path)));
+    if let Some(reason) = stays() {
+        return Err(MoveError::NothingMoved(reason));
     }
     fs_ops::remove_on_volume(path, volume).map_err(MoveError::CopiedNotRemoved)
 }
@@ -1137,7 +1178,7 @@ mod tests {
 
         // A worker asks: the copy is made and the original goes.
         trash
-            .discard(&file, "cloud-delete", at(100))
+            .discard(&file, "cloud-delete", at(100), &|| true)
             .expect("the copy moves it");
         assert!(!file.exists());
         assert_eq!(trash.list().len(), 1);
@@ -1152,7 +1193,12 @@ mod tests {
         fs::write(&file, b"keep me").expect("seed");
 
         let disposition = trash
-            .discard(&file, constants::trash::REASON_CLOUD_DELETE, at(100))
+            .discard(
+                &file,
+                constants::trash::REASON_CLOUD_DELETE,
+                at(100),
+                &|| true,
+            )
             .expect("discard");
         let Disposition::Managed(id) = disposition else {
             panic!("expected the managed trash, got {disposition:?}");
@@ -1192,7 +1238,7 @@ mod tests {
         for path in [root.join("link/notes.txt"), root.join("link/folder")] {
             for on_worker in [false, true] {
                 let error = trash
-                    .discard_as(&path, "cloud-delete", at(100), on_worker)
+                    .discard_as(&path, "cloud-delete", at(100), on_worker, &|| true)
                     .expect_err("an item outside the root");
                 assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
             }
@@ -1206,7 +1252,12 @@ mod tests {
 
         // The folder of an entry is now a link out of the root.
         let Disposition::Managed(id) = trash
-            .discard(&root.join("kept/notes.txt"), "cloud-delete", at(100))
+            .discard(
+                &root.join("kept/notes.txt"),
+                "cloud-delete",
+                at(100),
+                &|| true,
+            )
             .expect("a file of the root")
         else {
             panic!("managed");
@@ -1280,13 +1331,13 @@ mod tests {
         fs::write(root.join("b/notes.txt"), b"from b").expect("seed");
 
         let Disposition::Managed(one) = first
-            .discard(&root.join("a/notes.txt"), "cloud-delete", at(100))
+            .discard(&root.join("a/notes.txt"), "cloud-delete", at(100), &|| true)
             .expect("discard")
         else {
             panic!("managed");
         };
         let Disposition::Managed(two) = second
-            .discard(&root.join("b/notes.txt"), "cloud-delete", at(100))
+            .discard(&root.join("b/notes.txt"), "cloud-delete", at(100), &|| true)
             .expect("discard")
         else {
             panic!("managed");
@@ -1320,7 +1371,7 @@ mod tests {
                 },
                 Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
             )
-            .discard(&file, "cloud-delete", at(at_seconds))
+            .discard(&file, "cloud-delete", at(at_seconds), &|| true)
             .expect("discard");
         };
         discard("running", "a.txt", 100);
@@ -1353,7 +1404,7 @@ mod tests {
             let file = root.join(name);
             fs::write(&file, b"the user's own file").expect("seed");
             let Disposition::Managed(id) = trash
-                .discard(&file, "cloud-delete", at(100))
+                .discard(&file, "cloud-delete", at(100), &|| true)
                 .expect("discard")
             else {
                 panic!("the managed trash holds it");
@@ -1384,7 +1435,7 @@ mod tests {
         fs::create_dir_all(destination.parent().unwrap()).expect("entry");
 
         let volume = fs_ops::volume_of(&folder).expect("volume");
-        let moved = copy_then_remove(&folder, &destination, &volume, || false);
+        let moved = copy_then_remove(&folder, &destination, &volume, || None);
         fs::set_permissions(folder.join("locked"), fs::Permissions::from_mode(0o755)).ok();
         if moved.is_ok() {
             // Running as a user that permissions do not stop.
@@ -1405,7 +1456,11 @@ mod tests {
         let trash = managed(&temp);
         // Nothing is at the path any more when the move runs.
         let gone = temp.path().join("root/gone.txt");
-        assert!(trash.discard(&gone, "cloud-delete", at(100)).is_err());
+        assert!(
+            trash
+                .discard(&gone, "cloud-delete", at(100), &|| true)
+                .is_err()
+        );
         assert!(trash.list().is_empty());
         let leftovers = fs::read_dir(trash.root())
             .map(|entries| entries.count())
@@ -1421,7 +1476,7 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).expect("root");
         fs::write(&file, b"kept").expect("seed");
         let Disposition::Managed(kept) = trash
-            .discard(&file, "cloud-delete", at(10_000))
+            .discard(&file, "cloud-delete", at(10_000), &|| true)
             .expect("discard")
         else {
             panic!("managed");
@@ -1473,7 +1528,12 @@ mod tests {
         fs::write(&on_volume, b"on the volume").expect("seed");
 
         let Disposition::Managed(id) = trash
-            .discard(&on_volume, constants::trash::REASON_CLOUD_DELETE, at(100))
+            .discard(
+                &on_volume,
+                constants::trash::REASON_CLOUD_DELETE,
+                at(100),
+                &|| true,
+            )
             .expect("discard")
         else {
             panic!("expected the managed trash");
@@ -1520,7 +1580,12 @@ mod tests {
         // one on the volume is not.
         fs::write(&on_volume, b"again").expect("seed again");
         trash
-            .discard(&on_volume, constants::trash::REASON_CLOUD_DELETE, at(5_000))
+            .discard(
+                &on_volume,
+                constants::trash::REASON_CLOUD_DELETE,
+                at(5_000),
+                &|| true,
+            )
             .expect("discard again");
         assert_eq!(trash.purge_expired(at(5_000)), 1);
         assert_eq!(trash.list().len(), 1);
@@ -1536,7 +1601,12 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).expect("root");
         fs::write(&file, b"old").expect("seed");
         let Disposition::Managed(id) = trash
-            .discard(&file, constants::trash::REASON_CLOUD_DELETE, at(100))
+            .discard(
+                &file,
+                constants::trash::REASON_CLOUD_DELETE,
+                at(100),
+                &|| true,
+            )
             .expect("discard")
         else {
             panic!("managed");
@@ -1559,7 +1629,12 @@ mod tests {
         fs::create_dir_all(dir.join("src")).expect("dir");
         fs::write(dir.join("src/main.rs"), b"fn main() {}").expect("file");
         let Disposition::Managed(id) = trash
-            .discard(&dir, constants::trash::REASON_MIRROR_DELETE, at(100))
+            .discard(
+                &dir,
+                constants::trash::REASON_MIRROR_DELETE,
+                at(100),
+                &|| true,
+            )
             .expect("discard")
         else {
             panic!("managed");
@@ -1589,7 +1664,9 @@ mod tests {
         let trash = LocalTrash::new("default", temp.path().join("trash"), settings, bin.clone());
         let file = temp.path().join("a.txt");
         fs::write(&file, b"a").expect("seed");
-        let disposition = trash.discard(&file, "test", at(1)).expect("discard");
+        let disposition = trash
+            .discard(&file, "test", at(1), &|| true)
+            .expect("discard");
         assert!(
             matches!(disposition, Disposition::System(_)),
             "{disposition:?}"
@@ -1605,7 +1682,9 @@ mod tests {
         );
         let other = temp.path().join("b.txt");
         fs::write(&other, b"b").expect("seed");
-        let disposition = refusing.discard(&other, "test", at(2)).expect("discard");
+        let disposition = refusing
+            .discard(&other, "test", at(2), &|| true)
+            .expect("discard");
         assert!(
             matches!(disposition, Disposition::Managed(_)),
             "{disposition:?}"
@@ -1624,11 +1703,97 @@ mod tests {
         let file = temp.path().join("gone.txt");
         fs::write(&file, b"x").expect("seed");
         assert_eq!(
-            trash.discard(&file, "test", at(1)).expect("discard"),
+            trash
+                .discard(&file, "test", at(1), &|| true)
+                .expect("discard"),
             Disposition::Removed
         );
         assert!(!file.exists());
         assert!(trash.list().is_empty());
+    }
+
+    #[test]
+    fn a_sync_root_that_is_another_folder_stops_the_discard_at_each_step() {
+        // Each way to discard, with the number of times that it asks
+        // for the sync root: before its first look at the item, and
+        // right before each step that moves or removes the item.
+        type Make = fn(&TempDir) -> LocalTrash;
+        let ways: [(&str, Make, usize); 4] = [
+            ("the managed trash", |temp| managed(temp), 2),
+            (
+                "the trash is off",
+                |temp| {
+                    let mut trash = managed(temp);
+                    trash.configure(TrashSettings {
+                        enabled: false,
+                        ..TrashSettings::default()
+                    });
+                    trash
+                },
+                2,
+            ),
+            (
+                "the user trash",
+                |temp| {
+                    LocalTrash::new(
+                        "default",
+                        temp.path().join("trash"),
+                        TrashSettings {
+                            enabled: true,
+                            retention: Duration::from_secs(60),
+                            use_system: true,
+                        },
+                        Arc::new(vapor_platform::InMemoryTrashBin::new(
+                            temp.path().join("bin"),
+                        )),
+                    )
+                },
+                2,
+            ),
+            (
+                "a copy to another volume",
+                |temp| {
+                    let mut trash = managed(temp);
+                    trash.rename_crosses_devices = true;
+                    trash
+                },
+                3,
+            ),
+        ];
+        for (way, make, questions) in ways {
+            // The root is the adopted folder for `yes` questions, and
+            // another folder from then on.
+            for yes in 0..=questions {
+                let temp = TempDir::new().expect("temp");
+                let trash = make(&temp);
+                let file = temp.path().join("root/a.txt");
+                fs::create_dir_all(file.parent().unwrap()).expect("root");
+                fs::write(&file, b"a").expect("seed");
+                let asked = std::cell::Cell::new(0);
+                let root_is_there = || {
+                    asked.set(asked.get() + 1);
+                    asked.get() <= yes
+                };
+
+                let result = trash.discard(&file, "test", at(1), &root_is_there);
+
+                let case = format!("{way}, the root left after {yes} of {questions} looks");
+                if yes == questions {
+                    result.expect("the root stayed: the item goes");
+                    assert_eq!(asked.get(), questions, "{case}");
+                    assert!(!file.exists(), "{case}");
+                    continue;
+                }
+                let error = result.expect_err("the root left");
+                assert!(
+                    crate::root_identity::is_not_the_adopted_root(&error),
+                    "{case}: {error}"
+                );
+                assert_eq!(asked.get(), yes + 1, "{case}: a step ran after the no");
+                assert_eq!(fs::read(&file).expect("the item stays"), b"a", "{case}");
+                assert!(trash.list().is_empty(), "{case}: an entry for no item");
+            }
+        }
     }
 
     /// A trash over a folder of `temp` as its sync root, with a list of
@@ -1668,6 +1833,7 @@ mod tests {
                 &root.join("folder"),
                 constants::trash::REASON_MIRROR_DELETE,
                 at(100),
+                &|| true,
             )
             .expect_err("a disk is inside");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
@@ -1692,6 +1858,7 @@ mod tests {
                 &root.join("folder"),
                 constants::trash::REASON_MIRROR_DELETE,
                 at(100),
+                &|| true,
             )
             .expect_err("the disk went with the folder");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
@@ -1720,6 +1887,7 @@ mod tests {
                 &root.join("folder"),
                 constants::trash::REASON_MIRROR_DELETE,
                 at(100),
+                &|| true,
             )
             .expect_err("a disk came during the copy");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
@@ -1754,6 +1922,7 @@ mod tests {
                 &root.join("folder"),
                 constants::trash::REASON_MIRROR_DELETE,
                 at(100),
+                &|| true,
             )
             .expect("the folder moved, with the disk")
         else {
@@ -1781,7 +1950,7 @@ mod tests {
             ..TrashSettings::default()
         });
         let error = trash
-            .discard(&root.join("folder"), "test", at(100))
+            .discard(&root.join("folder"), "test", at(100), &|| true)
             .expect_err("a disk is inside");
         assert!(fs_ops::is_on_another_volume(&error), "{error}");
         assert!(
@@ -1822,6 +1991,7 @@ mod tests {
                 &root.join("folder"),
                 constants::trash::REASON_MIRROR_DELETE,
                 at(100),
+                &|| true,
             )
             .expect("the folder moved, with the disk")
         else {
@@ -1845,7 +2015,7 @@ mod tests {
         let (trash, root, mounts) = guarded(&temp);
         mounts.set_misses_volumes(true);
         assert!(matches!(
-            trash.discard(&root.join("folder"), "test", at(100)),
+            trash.discard(&root.join("folder"), "test", at(100), &|| true),
             Ok(Disposition::Managed(_))
         ));
         assert!(!root.join("folder").exists());
@@ -1874,7 +2044,7 @@ mod tests {
         );
         assert_eq!(
             trash
-                .discard(&root.join("folder"), "test", at(100))
+                .discard(&root.join("folder"), "test", at(100), &|| true)
                 .expect("a worker removes it"),
             Disposition::Removed
         );
@@ -2027,6 +2197,7 @@ mod tests {
                     &root.join("folder"),
                     constants::trash::REASON_MIRROR_DELETE,
                     at(100),
+                    &|| true,
                 )
                 .expect_err("the disk went with the folder");
             assert!(fs_ops::is_on_another_volume(&error), "{error}");
@@ -2076,6 +2247,7 @@ mod tests {
                     &root.join("folder"),
                     constants::trash::REASON_MIRROR_DELETE,
                     at(100),
+                    &|| true,
                 )
                 .expect_err("a disk came before the copy");
             assert!(fs_ops::is_on_another_volume(&error), "{error}");
@@ -2112,7 +2284,12 @@ mod tests {
             }));
 
             let error = trash
-                .discard(&item, constants::trash::REASON_MIRROR_DELETE, at(100))
+                .discard(
+                    &item,
+                    constants::trash::REASON_MIRROR_DELETE,
+                    at(100),
+                    &|| true,
+                )
                 .expect_err("the item of the disk stays");
             assert!(fs_ops::is_on_another_volume(&error), "{error}");
             assert_eq!(
@@ -2146,14 +2323,14 @@ mod tests {
             disk.attach_at(&root.join("folder/sub"));
 
             let error = trash
-                .discard(&root.join("folder"), "test", at(100))
+                .discard(&root.join("folder"), "test", at(100), &|| true)
                 .expect_err("a disk is in the folder");
             assert!(fs_ops::is_on_another_volume(&error), "{error}");
             assert!(root.join("folder/sub/of-the-disk.txt").is_file());
 
             disk.detach();
             assert!(matches!(
-                trash.discard(&root.join("folder"), "test", at(100)),
+                trash.discard(&root.join("folder"), "test", at(100), &|| true),
                 Ok(Disposition::Managed(_))
             ));
         }
@@ -2166,7 +2343,12 @@ mod tests {
             let item = root.join("folder/sub/synced.txt");
             let trash = managed(&temp).with_sync_root(Some(root.clone()));
             let Disposition::Managed(id) = trash
-                .discard(&item, constants::trash::REASON_CLOUD_DELETE, at(100))
+                .discard(
+                    &item,
+                    constants::trash::REASON_CLOUD_DELETE,
+                    at(100),
+                    &|| true,
+                )
                 .expect("the file goes")
             else {
                 panic!("managed");
@@ -2204,6 +2386,7 @@ mod tests {
                     &root.join("folder"),
                     constants::trash::REASON_MIRROR_DELETE,
                     at(100),
+                    &|| true,
                 )
                 .expect("the folder goes")
             else {

@@ -149,6 +149,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
         },
         Scenario {
+            id: "S139",
+            name: "drive-cloud-file-replaced-before-its-deletion",
+            proves: "with Google Drive, a file that is deleted on this device, and that another device writes again while the deletion waits for a place to run, stays in the cloud with the content of the other device and comes back to this device: the deletion removes only the object that it compared",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_file_replaced_before_its_deletion(ctx)),
+        },
+        Scenario {
             id: "S146",
             name: "drive-folder-case-rename-during-an-upload",
             proves: "with Google Drive, a synced folder that gets a name in other capitals on this device while a large file in it uploads is one move of the cloud folder: the folder and the files that it held keep their ids, the large file is in the cloud one time under the new name, and nothing is kept twice or removed",
@@ -681,6 +689,95 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud folder holds more than the one upload: {:?} {:?}",
         listing.files.keys().collect::<Vec<_>>(),
         listing.unsyncable
+    );
+    Ok(())
+}
+
+/// The stage that `vapor diagnostics` shows for the work on the file
+/// whose path ends with `name`, when the daemon holds such work.
+fn stage_of(cli: &crate::cli::Cli, name: &str) -> Option<String> {
+    let report = cli.json(&["diagnostics", "--json"]).ok()?;
+    report["items"].as_array()?.iter().find_map(|item| {
+        item["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with(name))
+            .then(|| item["stage"].as_str().map(str::to_string))
+            .flatten()
+    })
+}
+
+fn cloud_file_replaced_before_its_deletion(ctx: &mut Ctx) -> Result<(), Failure> {
+    const ONE_SLOW_TRANSFER: &str = r#"{"concurrentTransfers": 1, "bandwidthPercent": 1}"#;
+    const ONE_FAST_TRANSFER: &str = r#"{"concurrentTransfers": 1, "bandwidthPercent": 100}"#;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let local = home.local.join("doc.txt");
+    let synced = document("the version that this device synced");
+    let written = document("the version that the other device wrote");
+    let mark = ctx.mark();
+    write_file(&local, &synced)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "doc.txt", Some(&synced), "a new file")?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // One transfer at a time, and a slow one. With Google Drive a
+    // deletion runs in the same places as an upload, so the large
+    // upload keeps the one place while the deletion waits for it, with
+    // the answer of the cloud about doc.txt already in hand.
+    cli.config_set("resourceLimits", ONE_SLOW_TRANSFER)?;
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(3))
+        .collect();
+    write_file(&home.local.join("footage.bin"), &payload)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of footage.bin to be on its way",
+        || stage_of(&cli, "footage.bin").as_deref() == Some(constants::intent::STAGE_UPLOADING),
+    )?;
+    let started = Instant::now();
+    fs::remove_file(&local)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the deletion of doc.txt to wait for a place to run, after the cloud was asked",
+        || stage_of(&cli, "doc.txt").as_deref() == Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+    )?;
+    measured(ctx, "a deletion to its wait behind an upload", started);
+
+    cloud.write("doc.txt", &written)?;
+    ensure!(
+        cloud.entry("footage.bin")?.is_none()
+            && stage_of(&cli, "doc.txt").as_deref()
+                == Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+        "the large upload ended before the other device wrote doc.txt: the deletion did not \
+         wait with an old answer, so this run proves nothing. Run the scenario again"
+    );
+
+    let started = Instant::now();
+    cli.config_set("resourceLimits", ONE_FAST_TRANSFER)?;
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    wait_for_the_cloud(LARGE_UPLOAD, "the large file in the cloud", || {
+        Ok(cloud
+            .entry("footage.bin")?
+            .is_some_and(|entry| entry.content_hash.as_deref() == Some(expected.as_str())))
+    })?;
+    measured(ctx, "the rest of a 24 MiB upload", started);
+    // The deletion has its place now. The queue is empty when it is
+    // over, with or without the file.
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        cloud.read("doc.txt")?.as_deref() == Some(&written[..]),
+        "the cloud does not hold the version that the other device wrote: it went with the \
+         deletion of the version that this device compared"
+    );
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the version of the other device on this device",
+        || file_holds(&local, &written),
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a file of this device went to the trash"
     );
     Ok(())
 }
