@@ -245,7 +245,7 @@ gave it.
 | `ten-thousand` | 10 000 files of 1 KiB wait in the durable queue when the daemon is killed, three times, each time with a daemon that never ran before. From the next start: the first file that moves, 9 500 files in the cloud folder, all of them, and the most memory the daemon held (`replay-begins`, `replay-95`, `sync-10k`, `sync-10k-rss`). Then ten minutes idle on the throttle inputs of the host (`idle-10k-cpu-avg`, `idle-10k-cpu-p95`, `idle-10k-disk-p95`, `idle-suspended`). |
 | `remote-apply` | 8 000 new files in the cloud folder, three times, each batch put there whole by one rename. The time of a batch, and the time of its last quarter against its second quarter, which is 1 when the cost of a file does not grow with the number of files (`remote-apply-8k`, `remote-apply-growth`). The two quarters run on the same host in the same half minute, and the wait before the first file is in neither. |
 | `adapter` | In the tool's own process: 200 uploads of 1 KiB through `FilesystemProvider`, against the same bytes written under a temporary name, flushed to the drive, and renamed (`adapter-upload`, `adapter-overhead`). |
-| `supervisor` | On a GitHub-hosted runner only. `vapor service install` registers the daemon and its supervisor with the service manager, and the daemon is killed three times. The figure is the time from the kill to a new daemon that answers as running (`supervisor-restart`). The crash history is cleared between kills, so each one is a first crash. After a restart, the supervisor looks again only at its next tick, 30 s later, so a daemon killed in that time waits for that tick: the first kill after the install takes about 10 s, the two after it about 27 s. The budget records that behaviour, which is a fault (`docs/tasks/cli.md`). |
+| `supervisor` | On a GitHub-hosted runner only. `vapor service install` registers the daemon and its supervisor with the service manager, and the daemon is killed three times. The figure is the time from the kill to a new daemon that answers as running (`supervisor-restart`). The crash history is cleared between kills, so each one is a first crash. After a restart the supervisor looks again soon, so a daemon that crashes again is seen then: the first kill after the install takes about 10 s, the two after it about 7.5 s. |
 
 Each group has a sandbox and a daemon of its own. Every group that
 syncs must pass the tree oracle: a figure of a run that left the two
@@ -454,15 +454,15 @@ The runs that the figures come from:
 | [47690682516](https://github.com/neoxelox/vapor/actions/runs/47690682516) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
 | [47690691855](https://github.com/neoxelox/vapor/actions/runs/47690691855) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
 
-The twelve figures with two runs in the column "Runs", all but
-`remote-apply-growth`, rest on the two runs of 2026-12-06. Each one
+Twelve of the thirteen figures with two runs in the column "Runs",
+all but `remote-apply-growth`, rest on the two runs of 2026-12-06. Each one
 moved since the runs before, and its old rounds left the file:
 
 - Ten moved when the changes feed of a cloud folder on a disk began
   to report a file when it stays the same, on 2026-12-05: each change
   in the cloud folder reaches this device about one second later.
   `new-file-down`, `edit-down`, `file-5mb-down`, and
-  `in-use-new-file-down` read about 2.0 s, where they read 0.9 to
+  `in-use-new-file-down` read about 2.0 s, where they read 0.8 to
   1.0 s. The others are `catch-up-pause`, `rename-down`,
   `delete-down`, `remote-apply-8k`, `large-file-down`, and
   `large-file-down-ratio`.
@@ -474,9 +474,17 @@ moved since the runs before, and its old rounds left the file:
   25.9 s. Since 2026-12-06 a storm of writes is compacted in its own
   folder, so the first save next to it does not wait for the storm.
 
+The two runs also widen four budgets of figures that did not move on
+purpose: `burst-last` from 4.83 to 5.19 s, `replay-95` from 17.0 to
+21.0 s, `sync-10k` from 17.8 to 22.0 s, and `idle-10k-cpu-p95` from
+0.82 to 0.92 %. Their new rounds read higher, and so did the control
+`host-fsync` (median 3.38 ms, where it read 2.97 ms), so these
+runners were probably slower. Each new round is inside the old
+budget.
+
 `delete-down` reads 8.0 to 9.2 s in its 42 samples, where it read
-about 1.0 s before 2026-12-05. A deletion in the cloud folder waits
-three times more than it did:
+about 1.0 s before 2026-12-05. A deletion in the cloud folder now has
+three waits that it did not have:
 
 1. The feed reports the removal when the path stayed the same for
    1 s, the quiet window of a file that was written in one go. The
