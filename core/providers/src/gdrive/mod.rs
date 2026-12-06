@@ -557,6 +557,18 @@ struct GdFile {
     modified_time: Option<String>,
     #[serde(default, rename = "createdTime")]
     created_time: Option<String>,
+    /// The id of the version that holds the name. Asked for where a
+    /// check reads it ([`FILE_FIELDS_WITH_THE_VERSION`]).
+    #[serde(default, rename = "headRevisionId")]
+    head_revision_id: Option<String>,
+}
+
+impl GdFile {
+    /// The id of the version that holds the name, when the answer
+    /// carried one.
+    fn version_id(&self) -> Option<&str> {
+        self.head_revision_id.as_deref().filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -593,8 +605,20 @@ struct GdChangeList {
     new_start_page_token: Option<String>,
 }
 
-const FILE_FIELDS: &str =
-    "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime";
+macro_rules! file_fields {
+    () => {
+        "id,name,mimeType,size,md5Checksum,appProperties,parents,trashed,modifiedTime,createdTime"
+    };
+}
+
+const FILE_FIELDS: &str = file_fields!();
+/// [`FILE_FIELDS`] and the id of the version that holds the name. The
+/// check for a version that an upload replaced knows a version by its
+/// id ([`ReplacedCheck`]), and the id comes in three answers that the
+/// provider reads anyway: the last look of an overwrite at its file,
+/// the answer of its commit, and the read of the file in the check. A
+/// listing and the feed do not ask for it.
+const FILE_FIELDS_WITH_THE_VERSION: &str = concat!(file_fields!(), ",headRevisionId");
 
 /// How old a folder that the feed reports, and that this provider never
 /// saw, may be to count as a new one. A new folder comes with an entry
@@ -662,6 +686,11 @@ enum ReplacedWork {
 /// A write that left no record at all gets the same check
 /// ([`Provider::note_unrecorded_write`]): nobody measured its commit,
 /// so [`UNRECORDED_COMMIT_TOOK`] stands for the time.
+///
+/// The check knows the two versions of the upload by their ids, where
+/// an answer of Drive gave them, and by their content where none did:
+/// a write whose answer did not come, a write that left no record, and
+/// a record that a build from before the ids stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplacedCheck {
@@ -694,6 +723,53 @@ struct ReplacedCheck {
     /// time of the version it wrote says how long it took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looked_at_ms: Option<u64>,
+    /// The id of the version that the upload meant to replace: the one
+    /// that held the name at its last look at the file. The same
+    /// content can be in the list of the versions more than one time,
+    /// and the id names one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_revision_id: Option<String>,
+    /// The id of the version that the upload wrote, from the answer of
+    /// its commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_revision_id: Option<String>,
+}
+
+impl ReplacedCheck {
+    /// What the upload meant to replace, as the check looks for it.
+    fn base(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.base_md5,
+            id: self.base_revision_id.as_deref(),
+        }
+    }
+
+    /// What the upload wrote, as the check looks for it.
+    fn own(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.own_md5,
+            id: self.own_revision_id.as_deref(),
+        }
+    }
+}
+
+/// One of the two versions of an upload, as its check knows it: by its
+/// content, and by its id when an answer of Drive gave one.
+#[derive(Clone, Copy, Debug)]
+struct WrittenVersion<'a> {
+    md5: &'a str,
+    id: Option<&'a str>,
+}
+
+impl WrittenVersion<'_> {
+    /// Whether `revision` is this version. With an id, the id decides:
+    /// another version with the same content is another write.
+    fn is(&self, revision: &GdRevision) -> bool {
+        match self.id {
+            Some(id) => revision.id == id,
+            None => revision.md5_checksum.as_deref() == Some(self.md5),
+        }
+    }
 }
 
 /// The check for a write whose outcome the daemon did not record
@@ -1030,6 +1106,24 @@ fn epoch_millis_now() -> u64 {
 /// ([`GoogleDriveProvider::own_writes`]).
 const OWN_WRITES_MAX: usize = 512;
 
+/// One upload that this provider made: the file, what it wrote, and
+/// the id of the version when the answer of the commit gave one.
+#[derive(Clone, Debug)]
+struct OwnWrite {
+    file_id: String,
+    md5: String,
+    revision_id: Option<String>,
+}
+
+impl OwnWrite {
+    fn version(&self) -> WrittenVersion<'_> {
+        WrittenVersion {
+            md5: &self.md5,
+            id: self.revision_id.as_deref(),
+        }
+    }
+}
+
 /// What the versions of a file say about the moment of a guarded
 /// upload of it.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1040,11 +1134,27 @@ struct SameMoment {
     /// can hold the name; each of the others is on no device under the
     /// name any more.
     others: Vec<GdRevision>,
+    /// The versions of that moment that hold the content of the base
+    /// and are not the base: another writer put that content back.
+    /// Only a check that knows the base by its id finds them. The
+    /// upload meant to replace that content, so none of them is kept
+    /// as a copy. One of them can hold the name, and then the upload's
+    /// own version was replaced unseen.
+    base_again: Vec<GdRevision>,
 }
 
 impl SameMoment {
-    /// The versions to keep as copies, given the content that holds
-    /// the name now.
+    /// Whether the list shows no write of another writer at that
+    /// moment: nothing was replaced unseen.
+    fn has_one_writer(&self) -> bool {
+        self.others.is_empty() && self.base_again.is_empty()
+    }
+
+    /// The versions to keep as copies, given the version that holds
+    /// the name now: its content, and its id when the read of the file
+    /// gave one. With an id, the id says which version that is: the
+    /// same content can be a write of this moment and a write of a
+    /// later day.
     ///
     /// Which of the writes of one moment holds the name is not in the
     /// list of the versions: the one that committed last does, and it
@@ -1060,40 +1170,61 @@ impl SameMoment {
     /// does not check what it replaces, or nothing says who wrote it,
     /// and nobody else is known to keep this version.
     ///
-    /// The name can also hold content that is not of this moment: the
+    /// A version of that moment with the content of the base can hold
+    /// the name too. No upload of a device that runs Vapor writes the
+    /// content that it found, so the upload that wrote that version did
+    /// not start from the base: its check looks at another moment and
+    /// keeps nothing of this one. The upload's own version is kept,
+    /// whatever tag the file has.
+    ///
+    /// The name can also hold a version that is not of this moment: the
     /// check ran late, and a later write is there. Nothing says which
     /// write of the moment that one replaced, so each of them is kept,
     /// the upload's own too. One of those copies is then of a version
     /// that its next writer saw. Only another writer in the moment
     /// leads here: with no such version, nothing is kept.
+    ///
+    /// A version whose content is under the name is never kept,
+    /// whichever version holds the name: nothing of it is missing.
     fn into_kept(
         self,
         head_md5: Option<&str>,
+        head_revision_id: Option<&str>,
         no_other_upload_tagged_the_head: bool,
     ) -> Vec<GdRevision> {
-        let another_writer_wrote_then = !self.others.is_empty();
-        let another_write_holds_the_name = head_md5.is_some_and(|head| {
-            self.others
-                .iter()
-                .any(|revision| revision.md5_checksum.as_deref() == Some(head))
-        });
-        let own_md5 = self
-            .own
-            .as_ref()
-            .and_then(|own| own.md5_checksum.as_deref());
-        let a_later_write_holds_the_name =
-            head_md5.is_some_and(|head| !another_write_holds_the_name && Some(head) != own_md5);
+        let holds_the_name = |revision: &GdRevision| match head_revision_id {
+            Some(id) => revision.id == id,
+            None => head_md5.is_some_and(|head| revision.md5_checksum.as_deref() == Some(head)),
+        };
+        let content_is_under_the_name = |revision: &GdRevision| {
+            head_md5.is_some_and(|head| revision.md5_checksum.as_deref() == Some(head))
+        };
+        let another_writer_wrote_then = !self.has_one_writer();
+        let another_write_holds_the_name = self.others.iter().any(holds_the_name);
+        let the_base_put_back_holds_the_name = self.base_again.iter().any(holds_the_name);
+        let own_holds_the_name = self.own.as_ref().is_some_and(holds_the_name);
+        let the_read_named_a_version = head_md5.is_some() || head_revision_id.is_some();
+        let a_later_write_holds_the_name = the_read_named_a_version
+            && !another_write_holds_the_name
+            && !the_base_put_back_holds_the_name
+            && !own_holds_the_name;
         let nobody_else_keeps_the_own_version = (another_write_holds_the_name
             && no_other_upload_tagged_the_head)
+            || the_base_put_back_holds_the_name
             || a_later_write_holds_the_name;
-        let mut keep: Vec<GdRevision> = self
-            .others
-            .into_iter()
-            .filter(|revision| revision.md5_checksum.as_deref() != head_md5)
-            .collect();
+        let mut keep: Vec<GdRevision> = Vec::new();
+        for revision in self.others {
+            if content_is_under_the_name(&revision) {
+                continue;
+            }
+            // One content gets one copy, of the version listed last.
+            keep.retain(|earlier| earlier.md5_checksum != revision.md5_checksum);
+            keep.push(revision);
+        }
         if another_writer_wrote_then
             && nobody_else_keeps_the_own_version
             && let Some(own) = self.own
+            && !content_is_under_the_name(&own)
         {
             keep.push(own);
         }
@@ -1102,23 +1233,27 @@ impl SameMoment {
 }
 
 /// Reads the list of a file's versions after a guarded upload of it:
-/// `base_md5` is what the upload meant to replace, `own_md5` what it
-/// wrote, and `commit` what is known of the time from its last look at
-/// the file to the answer of its write. `own_writes` holds the content
-/// of the other uploads of this file that this provider made: its next
-/// save is no write of another device, however soon it came. Versions
-/// with the content of the base or of the upload are not listed:
-/// nothing of them is missing.
+/// `base` is what the upload meant to replace, `own` what it wrote,
+/// and `commit` what is known of the time from its last look at the
+/// file to the answer of its write. `own_writes` holds the other
+/// uploads of this file that this provider made: its next save is no
+/// write of another device, however soon it came. A version with the
+/// content of the upload is not listed: nothing of it is missing.
+///
+/// A version with an id is that version and no other one. A version
+/// that the check knows by its content alone is the last one listed
+/// with that content, for the upload, and every one with that content,
+/// for the base and for the other uploads of this device.
 ///
 /// The answer holds no version of the upload when the list cannot say
 /// what the upload replaced: it has no version of the upload, or none
 /// of the base.
 fn versions_of_the_same_moment(
     revisions: &[GdRevision],
-    base_md5: &str,
-    own_md5: &str,
+    base: WrittenVersion<'_>,
+    own: WrittenVersion<'_>,
     commit: CommitSpan,
-    own_writes: &[String],
+    own_writes: &[WrittenVersion<'_>],
 ) -> SameMoment {
     // Drive lists the versions by their times, oldest first, and by
     // nothing else: no field of a version and no order of the ids says
@@ -1134,10 +1269,7 @@ fn versions_of_the_same_moment(
             .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|age| age.as_millis())
     };
-    let Some(own) = revisions
-        .iter()
-        .rposition(|revision| md5(revision) == own_md5)
-    else {
+    let Some(own_at) = revisions.iter().rposition(|revision| own.is(revision)) else {
         return SameMoment::default();
     };
     // The base is listed before the upload when Drive gave both their
@@ -1145,13 +1277,13 @@ fn versions_of_the_same_moment(
     // that is ahead) is listed after it: its place then says nothing,
     // and the times alone decide. With no version of the base in the
     // list (Drive dropped it), the list cannot say what came after it.
-    let base_before = revisions[..own]
+    let base_before = revisions[..own_at]
         .iter()
-        .rposition(|revision| md5(revision) == base_md5);
+        .rposition(|revision| base.is(revision));
     if base_before.is_none()
-        && !revisions[own + 1..]
+        && !revisions[own_at + 1..]
             .iter()
-            .any(|revision| md5(revision) == base_md5)
+            .any(|revision| base.is(revision))
     {
         return SameMoment::default();
     }
@@ -1163,7 +1295,7 @@ fn versions_of_the_same_moment(
     // the time of the commit, so its time is at most that long after
     // the time of the upload's own version, and not much longer before
     // it.
-    let own_ms = time_ms(&revisions[own]);
+    let own_ms = time_ms(&revisions[own_at]);
     let took = match commit {
         CommitSpan::Took(took) => took.as_millis(),
         // The time of the look is on the clock of Drive when the answer
@@ -1183,26 +1315,31 @@ fn versions_of_the_same_moment(
         }
         _ => true,
     };
-    let mut others: Vec<GdRevision> = Vec::new();
+    let mut moment = SameMoment {
+        own: Some(revisions[own_at].clone()),
+        ..SameMoment::default()
+    };
     for (index, revision) in revisions.iter().enumerate() {
         let content = md5(revision);
         if base_before.is_some_and(|base| index <= base)
-            || index == own
+            || index == own_at
             || content.is_empty()
-            || content == base_md5
-            || content == own_md5
-            || own_writes.contains(&content)
+            || base.is(revision)
+            || content == own.md5
+            || own_writes.iter().any(|write| write.is(revision))
             || !of_the_moment(revision)
         {
             continue;
         }
-        others.retain(|earlier| md5(earlier) != content);
-        others.push(revision.clone());
+        // The content of the base under another id: only a check that
+        // knows the base by its id comes here with it.
+        if content == base.md5 {
+            moment.base_again.push(revision.clone());
+        } else {
+            moment.others.push(revision.clone());
+        }
     }
-    SameMoment {
-        own: Some(revisions[own].clone()),
-        others,
-    }
+    moment
 }
 
 /// The address of the lookup of `name` in the folder `parent_id`.
@@ -1366,11 +1503,12 @@ pub struct GoogleDriveProvider {
     /// check ends with its last piece: two polls at a time could end
     /// it with a piece still running.
     replaced_running: Mutex<()>,
-    /// The file and the content of the last uploads this provider
-    /// made. The check for a replaced version reads it: the next save
-    /// of this device is in the list of the versions too, and it is no
+    /// The last uploads this provider made: the file, the content,
+    /// and the id of the version where the commit answered with one.
+    /// The check for a replaced version reads it: the next save of
+    /// this device is in the list of the versions too, and it is no
     /// write of another device.
-    own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
     /// [`OWN_VERSION_LISTED_WITHIN`], as a value that a test can set.
     own_version_listed_within: Duration,
     /// The creates of this provider whose checks are owed, and what
@@ -1716,11 +1854,10 @@ impl GoogleDriveProvider {
                     file_id,
                     parent_id,
                     file_name,
-                    base_md5,
-                    own_md5,
                     op_id,
                     ..
                 } = check;
+                let (base, own) = (check.base(), check.own());
                 let revisions = match self.list_revisions(file_id) {
                     Ok(revisions) => revisions,
                     // The file is gone, and its versions with it.
@@ -1729,9 +1866,7 @@ impl GoogleDriveProvider {
                     }
                     Err(error) => return Err(error),
                 };
-                let own_is_listed = revisions
-                    .iter()
-                    .any(|revision| revision.md5_checksum.as_deref() == Some(own_md5.as_str()));
+                let own_is_listed = revisions.iter().any(|revision| own.is(revision));
                 if !own_is_listed {
                     // The write did not land, or the list is behind
                     // it. One read does not say which: the check asks
@@ -1752,20 +1887,22 @@ impl GoogleDriveProvider {
                     );
                     return Ok(Advance::done());
                 }
-                let own_writes: Vec<String> = self
+                let own_writes: Vec<OwnWrite> = self
                     .own_writes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .iter()
-                    .filter(|(file, content)| file == file_id && content != own_md5)
-                    .map(|(_, content)| content.clone())
+                    .filter(|write| write.file_id == *file_id)
+                    .cloned()
                     .collect();
+                let own_writes: Vec<WrittenVersion<'_>> =
+                    own_writes.iter().map(OwnWrite::version).collect();
                 let commit = match check.looked_at_ms {
                     Some(looked_at_ms) => CommitSpan::Since(looked_at_ms),
                     None => CommitSpan::Took(Duration::from_millis(check.commit_took_ms)),
                 };
                 let same_moment =
-                    versions_of_the_same_moment(&revisions, base_md5, own_md5, commit, &own_writes);
+                    versions_of_the_same_moment(&revisions, base, own, commit, &own_writes);
                 if same_moment.own.is_none() {
                     self.log_no_verdict(
                         owed,
@@ -1774,10 +1911,11 @@ impl GoogleDriveProvider {
                     return Ok(Advance::done());
                 }
                 // The common answer, and it costs the one request.
-                if same_moment.others.is_empty() {
+                if same_moment.has_one_writer() {
                     return Ok(Advance::done());
                 }
-                let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS}");
+                let url =
+                    format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS_WITH_THE_VERSION}");
                 let head: GdFile = match self.api_json("GET", url, None) {
                     Ok(head) => head,
                     Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
@@ -1814,6 +1952,7 @@ impl GoogleDriveProvider {
                     same_moment
                         .into_kept(
                             head.md5_checksum.as_deref(),
+                            head.version_id(),
                             no_other_upload_tagged_the_head,
                         )
                         .into_iter()
@@ -1890,6 +2029,8 @@ impl GoogleDriveProvider {
             op_id: at_path.op_id.clone(),
             landed_at_ms: at_path.noted_at_ms,
             looked_at_ms: None,
+            base_revision_id: None,
+            own_revision_id: None,
         }))
     }
 
@@ -1914,13 +2055,18 @@ impl GoogleDriveProvider {
     }
 
     /// Notes content that this device put into the file `file_id`
-    /// ([`Self::own_writes`]).
+    /// with a write that left no record, so no answer named its
+    /// version ([`Self::own_writes`]).
     fn remember_own_write(&self, file_id: &str, content_md5: &str) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        own_writes.push_back((file_id.to_string(), content_md5.to_string()));
+        own_writes.push_back(OwnWrite {
+            file_id: file_id.to_string(),
+            md5: content_md5.to_string(),
+            revision_id: None,
+        });
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
         }
@@ -3563,6 +3709,7 @@ impl Provider for GoogleDriveProvider {
             op_id: request.op_id.clone(),
             reverified_at: None,
             looked_at_ms: None,
+            base_revision_id: None,
             begun: None,
             root_id: self
                 .root_id
@@ -3678,7 +3825,11 @@ impl Provider for GoogleDriveProvider {
             // A check that knows its file by the path adds its own
             // when the poll has read the id.
             if let FollowUpRecord::ReplacedCheck(check) = &origin.check {
-                own_writes.push_back((check.file_id.clone(), check.own_md5.clone()));
+                own_writes.push_back(OwnWrite {
+                    file_id: check.file_id.clone(),
+                    md5: check.own_md5.clone(),
+                    revision_id: check.own_revision_id.clone(),
+                });
             }
         }
         while own_writes.len() > OWN_WRITES_MAX {
@@ -3761,6 +3912,8 @@ impl Provider for GoogleDriveProvider {
                     op_id: op_id.to_string(),
                     landed_at_ms: epoch_millis_now(),
                     looked_at_ms: None,
+                    base_revision_id: None,
+                    own_revision_id: None,
                 })
             }
             _ => FollowUpRecord::ReplacedCheckAtPath(ReplacedCheckAtPath {
@@ -4385,7 +4538,7 @@ struct GdriveUploadSession {
     /// The cloud root this upload writes into.
     root_id: Option<String>,
     /// Shared with the provider ([`GoogleDriveProvider::own_writes`]).
-    own_writes: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+    own_writes: Arc<Mutex<std::collections::VecDeque<OwnWrite>>>,
     /// The tag this upload puts on the file.
     op_id: String,
     /// When the last re-verification before a commit began, on the
@@ -4397,6 +4550,9 @@ struct GdriveUploadSession {
     /// that dates the versions, or the time of this device when the
     /// answer carried none.
     looked_at_ms: Option<u64>,
+    /// The id of the version that held the name at that
+    /// re-verification: the one that this upload means to replace.
+    base_revision_id: Option<String>,
     /// The check that this upload reported before its commit went out
     /// ([`Self::report_the_check_before_the_commit`]), until the
     /// commit has an outcome.
@@ -4449,7 +4605,7 @@ impl GdriveUploadSession {
             return Ok(());
         };
         self.reverified_at = Some((std::time::Instant::now(), SystemTime::now()));
-        let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS}");
+        let url = format!("{API_BASE}/files/{file_id}?fields={FILE_FIELDS_WITH_THE_VERSION}");
         let response = self
             .handle()
             .execute_authed("GET", url, Vec::new(), Vec::new())?;
@@ -4477,6 +4633,7 @@ impl GdriveUploadSession {
                 .and_then(parse_http_date_millis)
                 .unwrap_or_else(epoch_millis_now),
         );
+        self.base_revision_id = current.version_id().map(str::to_string);
         Ok(())
     }
 
@@ -4487,11 +4644,14 @@ impl GdriveUploadSession {
     /// wait for the answer.
     ///
     /// This is the check as a record, for an upload that wrote
-    /// `own_md5`. `None` for an upload that owes none: one that is no
-    /// guarded overwrite of a file, or one that wrote what was there.
+    /// `own_md5` as the version `own_revision_id`, when an answer of
+    /// its commit named the version. `None` for an upload that owes
+    /// none: one that is no guarded overwrite of a file, or one that
+    /// wrote what was there.
     fn replaced_check(
         &self,
         own_md5: &str,
+        own_revision_id: Option<&str>,
         commit_took: Duration,
         looked_at_ms: Option<u64>,
     ) -> Option<ReplacedCheck> {
@@ -4523,17 +4683,23 @@ impl GdriveUploadSession {
             op_id: self.op_id.clone(),
             landed_at_ms: epoch_millis_now(),
             looked_at_ms,
+            base_revision_id: self.base_revision_id.clone(),
+            own_revision_id: own_revision_id.map(str::to_string),
         })
     }
 
-    /// Notes what this upload wrote as content of this device
+    /// Notes what this upload wrote as a write of this device
     /// ([`GoogleDriveProvider::own_writes`]).
-    fn remember_own_write(&self, file_id: &str, own_md5: &str) {
+    fn remember_own_write(&self, check: &ReplacedCheck) {
         let mut own_writes = self
             .own_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        own_writes.push_back((file_id.to_string(), own_md5.to_string()));
+        own_writes.push_back(OwnWrite {
+            file_id: check.file_id.clone(),
+            md5: check.own_md5.clone(),
+            revision_id: check.own_revision_id.clone(),
+        });
         while own_writes.len() > OWN_WRITES_MAX {
             own_writes.pop_front();
         }
@@ -4560,7 +4726,8 @@ impl GdriveUploadSession {
         let Some(looked_at_ms) = self.looked_at_ms else {
             return;
         };
-        let Some(check) = self.replaced_check(own_md5, Duration::ZERO, Some(looked_at_ms)) else {
+        let Some(check) = self.replaced_check(own_md5, None, Duration::ZERO, Some(looked_at_ms))
+        else {
             return;
         };
         let origin = Arc::new(ReplacedOrigin::new(FollowUpRecord::ReplacedCheck(check)));
@@ -4598,14 +4765,17 @@ impl GdriveUploadSession {
     /// before the commit. The daemon is told of the new record first
     /// and of the end of the old one after it: whenever it stops
     /// between the two, it holds a record of this write.
-    fn check_for_a_replaced_version(&mut self, own_md5: &str) {
+    ///
+    /// `own_revision_id` is the id of the version that the answer of
+    /// the commit named, and `None` for a commit with no answer.
+    fn check_for_a_replaced_version(&mut self, own_md5: &str, own_revision_id: Option<&str>) {
         let commit_took = self
             .reverified_at
             .map(|(at, wall)| at.elapsed().max(wall.elapsed().unwrap_or_default()))
             .unwrap_or_default();
-        let check = self.replaced_check(own_md5, commit_took, None);
+        let check = self.replaced_check(own_md5, own_revision_id, commit_took, None);
         if let Some(check) = &check {
-            self.remember_own_write(&check.file_id, own_md5);
+            self.remember_own_write(check);
         }
         let begun = self.begun.take();
         let mut state = self
@@ -4710,7 +4880,7 @@ impl GdriveUploadSession {
     /// did not come, with the hash of the bytes that went out.
     fn check_after_a_lost_answer(&mut self) {
         if let Some(sent) = self.hash_of_every_byte() {
-            self.check_for_a_replaced_version(&sent);
+            self.check_for_a_replaced_version(&sent, None);
         }
     }
 
@@ -4868,7 +5038,9 @@ impl GdriveUploadSession {
         let (method, url): (&'static str, String) = match &self.file_id {
             Some(id) => (
                 "PATCH",
-                format!("{UPLOAD_BASE}/files/{id}?uploadType=multipart&fields={FILE_FIELDS}"),
+                format!(
+                    "{UPLOAD_BASE}/files/{id}?uploadType=multipart&fields={FILE_FIELDS_WITH_THE_VERSION}"
+                ),
             ),
             None => (
                 "POST",
@@ -4902,7 +5074,7 @@ impl GdriveUploadSession {
             Ok(file) => file,
             Err(error) => {
                 if Self::commit_can_have_landed(&error) {
-                    self.check_for_a_replaced_version(&content_md5);
+                    self.check_for_a_replaced_version(&content_md5, None);
                     self.the_new_file_landed(None, &content_md5);
                 } else {
                     self.the_new_file_was_refused();
@@ -4916,11 +5088,12 @@ impl GdriveUploadSession {
         // The file can have another size by now than when the upload
         // began: what counts is what the object holds.
         let stored_bytes = stored_size(&file).unwrap_or(sent_bytes);
+        let version_id = file.version_id().map(str::to_string);
         let content_hash = file
             .md5_checksum
             .filter(|md5| !md5.is_empty())
             .unwrap_or(content_md5);
-        self.check_for_a_replaced_version(&content_hash);
+        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
         Ok(TransferOutcome {
             bytes_total: stored_bytes,
@@ -4938,7 +5111,9 @@ impl GdriveUploadSession {
         let (method, url): (&'static str, String) = match &self.file_id {
             Some(id) => (
                 "PATCH",
-                format!("{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields={FILE_FIELDS}"),
+                format!(
+                    "{UPLOAD_BASE}/files/{id}?uploadType=resumable&fields={FILE_FIELDS_WITH_THE_VERSION}"
+                ),
             ),
             None => (
                 "POST",
@@ -5157,6 +5332,7 @@ impl TransferSession for GdriveUploadSession {
                         self.state = UploadState::Done;
                         let remote_id = self.written_file_id(&file);
                         let stored_bytes = stored_size(&file).unwrap_or(self.total_bytes);
+                        let version_id = file.version_id().map(str::to_string);
                         // The hash that Drive reports for the object is
                         // what the transfer reports, also when it is not
                         // the hash of the bytes that were sent: the
@@ -5168,7 +5344,7 @@ impl TransferSession for GdriveUploadSession {
                             .filter(|checksum| !checksum.is_empty())
                             .or_else(|| self.hash_of_every_byte())
                             .unwrap_or_default();
-                        self.check_for_a_replaced_version(&content_hash);
+                        self.check_for_a_replaced_version(&content_hash, version_id.as_deref());
                         self.the_new_file_landed(remote_id.as_deref(), &content_hash);
                         Ok(TransferStep::Completed(TransferOutcome {
                             bytes_total: stored_bytes,
