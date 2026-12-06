@@ -6038,9 +6038,9 @@ fn last_sync_the_remote_may_still_hold(
 }
 
 /// A regular file is at the target, or nothing at all when
-/// `a_removal_counts`: the file was removed on this device then, and
-/// its deletion takes the cloud copy. A row that an ignore rule hid
-/// says nothing about a removal.
+/// `a_removal_counts`: the file was removed on this device then, and a
+/// scan of its folder decides what the removal does. A row that an
+/// ignore rule hid says nothing about a removal.
 fn a_download_may_leave(state_db: &DurableStateDb, target: &Path, a_removal_counts: bool) -> bool {
     match fs::symlink_metadata(target) {
         Ok(metadata) => metadata.is_file() && crate::name_collision::exactly_present(target),
@@ -6152,7 +6152,7 @@ fn continue_download_own_write_check(
 /// ends with nothing fetched, and the upload of the local file is
 /// queued. The upload gate sends the file over the object, guarded, or
 /// records the pair when the file still holds those bytes. A local
-/// file that was removed since gets its deletion instead.
+/// file that was removed since gets a scan of its folder instead.
 fn send_the_local_save_instead(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -6161,7 +6161,7 @@ fn send_the_local_save_instead(
     if fs::symlink_metadata(local_path)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        return match the_removal_here_takes_the_cloud_copy(state_db, local_path, now) {
+        return match a_scan_decides_the_removal(state_db, local_path, now) {
             Ok(()) => PlanOutcome::Noop("the file was removed on this device"),
             Err(message) => PlanOutcome::Fail {
                 failure: RetryFailureKind::Transient,
@@ -6231,7 +6231,7 @@ fn record_unchanged_remote(
         .as_ref()
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        return the_removal_here_takes_the_cloud_copy(state_db, local_path, now);
+        return a_scan_decides_the_removal(state_db, local_path, now);
     }
     let local_changed = local.is_ok_and(|metadata| {
         metadata.is_file() && !index.matches_local(metadata.len(), metadata.modified().ok())
@@ -6255,23 +6255,24 @@ fn record_unchanged_remote(
 }
 
 /// A download found the file removed on this device and the cloud copy
-/// as this device last synced or sent it: nothing comes down. The
-/// deletion of the path takes the cloud copy. It is queued here too,
-/// for a removal that a scan found and the watcher never reported; a
-/// deletion that waits already absorbs it.
-fn the_removal_here_takes_the_cloud_copy(
+/// as this device last synced or sent it: nothing comes down. A scan of
+/// its folder decides what the removal does, as for a file removed
+/// while no daemon watched. The watcher may never have reported it, and
+/// a download is no place to decide a deletion.
+fn a_scan_decides_the_removal(
     state_db: &mut DurableStateDb,
     local_path: &Path,
     now: SystemTime,
 ) -> Result<(), String> {
+    let folder = local_path.parent().unwrap_or(local_path).to_path_buf();
     state_db
         .enqueue_intents_coalesced(
-            &[(local_path.to_path_buf(), PendingIntentKind::Delete, now)],
+            &[(folder, PendingIntentKind::ReconcileSubtree, now)],
             crate::safeguards::IntentSource::Fresh,
         )
-        .map_err(|error| format!("cannot queue the deletion of a file removed here: {error}"))?;
+        .map_err(|error| format!("cannot schedule the scan of a file removed here: {error}"))?;
     crate::logging::info(
-        "The file was removed on this device and the cloud copy holds what this device last synced or sent; nothing to download, the deletion takes the cloud copy",
+        "The file was removed on this device and the cloud copy holds what this device last synced or sent; nothing to download, a scan of its folder takes the removal to the cloud",
         &[("path", local_path.display().to_string())],
     );
     Ok(())
@@ -9179,7 +9180,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_download_of_a_file_removed_here_brings_nothing_and_the_deletion_reaches_the_cloud() {
+    fn a_late_download_of_a_file_removed_here_brings_nothing_and_asks_for_a_scan() {
         // The row and the cloud object are the last upload of the file.
         // A change of the feed from before that upload asks for a
         // download, and the user removed the file in that time. The
@@ -9217,18 +9218,46 @@ mod tests {
                     "{case}: the row takes the time of the object"
                 );
                 assert_eq!(
-                    fixture.state_db.queue_depth().expect("depth"),
-                    1,
-                    "{case}: one deletion waits"
-                );
-                run_what_waits(&mut fixture);
-                assert!(!local.exists(), "{case}");
-                assert!(
-                    !fixture.cloud_root.join("doc.txt").exists(),
-                    "{case}: the deletion reaches the cloud"
+                    queued_kinds(&fixture),
+                    the_scan_of_the_root_and(&fixture, a_deletion_waits),
+                    "{case}: a scan of the folder decides the removal"
                 );
             }
         }
+    }
+
+    /// The kinds and paths of the intents in the queue, in one order.
+    fn queued_kinds(fixture: &Fixture) -> Vec<(PendingIntentKind, PathBuf)> {
+        let mut queued: Vec<_> = fixture
+            .state_db
+            .list_queue_intents(16)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.kind, intent.path))
+            .collect();
+        queued.sort_by_key(|(kind, path)| (format!("{kind:?}"), path.clone()));
+        queued
+    }
+
+    /// A scan of the local root, and the deletion of `doc.txt` that the
+    /// watcher queued when `with_a_deletion`. No deletion comes from the
+    /// download itself.
+    fn the_scan_of_the_root_and(
+        fixture: &Fixture,
+        with_a_deletion: bool,
+    ) -> Vec<(PendingIntentKind, PathBuf)> {
+        let mut expected = vec![(
+            PendingIntentKind::ReconcileSubtree,
+            fixture.local_root.clone(),
+        )];
+        if with_a_deletion {
+            expected.push((
+                PendingIntentKind::Delete,
+                fixture.local_root.join("doc.txt"),
+            ));
+        }
+        expected.sort_by_key(|(kind, path)| (format!("{kind:?}"), path.clone()));
+        expected
     }
 
     #[test]
@@ -14106,12 +14135,6 @@ mod tests {
     /// until the queue is empty.
     fn run_intent_and_what_it_queued(fixture: &mut Fixture, path: &Path, kind: PendingIntentKind) {
         run_intent(fixture, path, kind);
-        run_what_waits(fixture);
-    }
-
-    /// Runs each intent in the queue, and each one that they queue,
-    /// until the queue is empty.
-    fn run_what_waits(fixture: &mut Fixture) {
         for _ in 0..8 {
             let Some(next) = fixture
                 .state_db
@@ -15084,8 +15107,8 @@ mod tests {
         // A save went up, the daemon stopped before it stored the
         // outcome, and the user removed the file. A change of the feed
         // for that upload asks for a download. The object holds what the
-        // record says that upload sent: nothing comes down, and the
-        // deletion reaches the cloud.
+        // record says that upload sent: nothing comes down, and a scan
+        // of the folder decides the removal.
         for hashes_in_stat in [false, true] {
             for with_a_row in [true, false] {
                 let case =
@@ -15107,15 +15130,20 @@ mod tests {
                 );
                 std::fs::remove_file(&local).expect("the user removes the file");
 
-                run_intent_and_what_it_queued(&mut fixture, &local, PendingIntentKind::Download);
+                run_intent(&mut fixture, &local, PendingIntentKind::Download);
 
                 assert!(
                     !local.exists(),
                     "{case}: the download brought the file back"
                 );
                 assert!(
-                    !fixture.cloud_root.join("doc.txt").exists(),
-                    "{case}: the deletion reaches the cloud"
+                    fixture.cloud_root.join("doc.txt").exists(),
+                    "{case}: a download deletes nothing"
+                );
+                assert_eq!(
+                    queued_kinds(&fixture),
+                    the_scan_of_the_root_and(&fixture, false),
+                    "{case}: a scan of the folder decides the removal"
                 );
                 assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
             }
