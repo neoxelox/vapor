@@ -4375,9 +4375,9 @@ fn landed_overwrite(provider: &GoogleDriveProvider, transport: &ScriptedHttpTran
 }
 
 #[test]
-fn a_version_that_an_upload_replaced_unseen_is_kept_as_a_copy_at_the_next_poll() {
+fn a_version_that_an_upload_replaced_unseen_is_kept_as_a_copy() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let uploads_before = transport.recorded_requests().len();
 
@@ -4396,12 +4396,26 @@ fn a_version_that_an_upload_replaced_unseen_is_kept_as_a_copy_at_the_next_poll()
     );
     // The file holds this upload: the other version is the replaced one.
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert_eq!(
+        transport.recorded_requests().len() - uploads_before,
+        3,
+        "the poll reads the versions, the head, and the feed, and moves no bytes"
+    );
+
+    // The engine runs the copy as one of its transfers.
     transport.push_response(200, r#"{"files":[]}"#); // no copy of that name yet
     transport.push_response(200, "their edit"); // the content of r1
     transport.push_response(200, r#"{"id":"copy-id"}"#); // the copy is created
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
-
-    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let outcome = run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
+    assert_eq!(
+        (outcome.bytes_total, outcome.content_hash.as_str()),
+        (10, theirs.as_str())
+    );
+    assert!(provider.clone().take_owed_transfer().is_none());
 
     let requests = transport.recorded_requests();
     let work = &requests[uploads_before..];
@@ -4413,9 +4427,10 @@ fn a_version_that_an_upload_replaced_unseen_is_kept_as_a_copy_at_the_next_poll()
     );
     assert!(work[0].url.contains("/files/doc-id/revisions?"));
     assert!(work[1].url.contains("/files/doc-id?fields="));
-    assert!(work[3].url.contains("/files/doc-id/revisions/r1?alt=media"));
-    assert_eq!(work[4].method, "POST");
-    let created = String::from_utf8_lossy(&work[4].body);
+    assert!(work[2].url.contains("/changes?"));
+    assert!(work[4].url.contains("/files/doc-id/revisions/r1?alt=media"));
+    assert_eq!(work[5].method, "POST");
+    let created = String::from_utf8_lossy(&work[5].body);
     // 2026-11-23T10:00:05.100Z in epoch milliseconds.
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
@@ -4426,7 +4441,6 @@ fn a_version_that_an_upload_replaced_unseen_is_kept_as_a_copy_at_the_next_poll()
         "{created}"
     );
     assert!(created.contains("their edit"));
-    assert!(work[5].url.contains("/changes?"));
 
     // The work is done: the next poll reads the feed and nothing else.
     transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
@@ -4469,7 +4483,7 @@ fn an_upload_that_replaced_only_its_base_makes_no_copy() {
 #[test]
 fn an_upload_that_holds_the_name_keeps_a_version_that_drive_lists_after_it() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let uploads_before = transport.recorded_requests().len();
 
@@ -4488,11 +4502,14 @@ fn an_upload_that_holds_the_name_keeps_a_version_that_drive_lists_after_it() {
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[uploads_before..];
@@ -4606,7 +4623,7 @@ fn the_next_saves_of_this_device_make_no_copies() {
 #[test]
 fn an_upload_that_another_program_replaced_keeps_its_own_version() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let uploads_before = transport.recorded_requests().len();
 
@@ -4630,11 +4647,12 @@ fn an_upload_that_another_program_replaced_keeps_its_own_version() {
             r#"{{"id":"doc-id","md5Checksum":"{theirs}","appProperties":{{"vaporOpId":"dev-op-doc"}}}}"#
         ),
     );
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "our edit"); // the content of r1
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
 
     let requests = transport.recorded_requests();
     let work = &requests[uploads_before..];
@@ -4697,7 +4715,7 @@ fn a_device_that_runs_vapor_and_holds_the_name_is_left_to_keep_the_other_version
 #[test]
 fn a_commit_whose_answer_is_lost_still_gets_its_check() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     // The write lands, and its answer does not come.
     let ours = md5_hex_of_bytes(b"our edit");
     transport.push_response(
@@ -4740,11 +4758,14 @@ fn a_commit_whose_answer_is_lost_still_gets_its_check() {
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert!(
         transport.recorded_requests().iter().any(|request| {
             request.method == "POST"
@@ -4868,7 +4889,7 @@ fn an_upload_that_another_write_replaced_makes_no_copy_of_the_file() {
 #[test]
 fn a_check_that_fails_is_tried_again_and_a_copy_that_is_there_is_not_made_twice() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
 
     // The first poll cannot read the versions.
@@ -4891,21 +4912,24 @@ fn a_check_that_fails_is_tried_again_and_a_copy_that_is_there_is_not_made_twice(
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     transport.push_response(
         200,
         format!(
             r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     assert_eq!(
         requests.len() - before,
         4,
-        "the versions, the head, the name, the feed"
+        "the versions, the head, the feed, the name"
     );
     assert!(
         !requests
@@ -4922,7 +4946,7 @@ fn a_check_that_fails_is_tried_again_and_a_copy_that_is_there_is_not_made_twice(
 #[test]
 fn a_check_waits_through_an_outage_of_any_length() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
 
     // The cloud cannot be reached for far more polls than the check
@@ -4947,11 +4971,14 @@ fn a_check_waits_through_an_outage_of_any_length() {
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     assert!(
         transport.recorded_requests().iter().any(|request| {
@@ -4964,9 +4991,9 @@ fn a_check_waits_through_an_outage_of_any_length() {
 }
 
 #[test]
-fn a_large_replaced_version_is_copied_one_chunk_for_each_poll() {
+fn a_large_replaced_version_is_copied_one_chunk_for_each_step() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let size = CHUNK_START + 1000;
 
@@ -4981,6 +5008,17 @@ fn a_large_replaced_version_is_copied_one_chunk_for_each_poll() {
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    provider.poll_changes(Some("t1"), 100).expect("first poll");
+
+    // The copy is a transfer of the engine: the poll moves none of its
+    // bytes, and each step of the session sends one chunk.
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("a copy is owed");
+    assert_eq!(copy.remaining_bytes(), Some(size));
+    assert_eq!(copy.step_bytes(), CHUNK_START);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response_with_headers(
         200,
@@ -4990,20 +5028,45 @@ fn a_large_replaced_version_is_copied_one_chunk_for_each_poll() {
             "https://upload.example/copy-session".to_string(),
         )],
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
-    provider.poll_changes(Some("t1"), 100).expect("first poll");
-
-    // One step of the copy for each poll: the bytes are outside the
-    // budgets of the engine, and the feed must not wait for them.
+    assert_eq!(
+        copy.step(u64::MAX).expect("the session opens"),
+        TransferStep::Progressed {
+            bytes_transferred: 0
+        }
+    );
     transport.push_response(206, vec![1_u8; CHUNK_START as usize]); // the first range
     transport.push_response(308, ""); // accepted, not the end
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    assert_eq!(
+        copy.step(u64::MAX).expect("the first chunk"),
+        TransferStep::Progressed {
+            bytes_transferred: CHUNK_START
+        }
+    );
+    assert_eq!(copy.remaining_bytes(), Some(1000));
+
+    // A poll in the meantime reads the feed alone, and one copy is out
+    // at a time.
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
+    let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t2"), 100).expect("second poll");
+    assert_eq!(transport.recorded_requests().len(), before + 1);
+    assert!(provider.clone().take_owed_transfer().is_none());
+
+    // A copy that the engine lets go at a checkpoint (a gate closed,
+    // the profile stopped) is owed again, from where it was.
+    drop(copy);
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("the copy is owed again");
+    assert_eq!(copy.remaining_bytes(), Some(1000));
 
     transport.push_response(206, vec![1_u8; 1000]); // the rest
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
-    provider.poll_changes(Some("t2"), 100).expect("third poll");
+    assert!(matches!(
+        copy.step(u64::MAX),
+        Ok(TransferStep::Completed(_))
+    ));
 
     let requests = transport.recorded_requests();
     let ranges: Vec<&str> = requests
@@ -5020,10 +5083,80 @@ fn a_large_replaced_version_is_copied_one_chunk_for_each_poll() {
         ]
     );
     // Nothing is left to do.
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t4"}"#);
-    let before = transport.recorded_requests().len();
-    provider.poll_changes(Some("t3"), 100).expect("third poll");
-    assert_eq!(transport.recorded_requests().len(), before + 1);
+    drop(copy);
+    assert!(provider.clone().take_owed_transfer().is_none());
+}
+
+#[test]
+fn a_step_of_a_copy_moves_no_more_than_its_grant() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    let ours = landed_overwrite(&provider, &transport);
+    let size = CHUNK_START + 1000;
+
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"big-md5","modifiedTime":"2026-11-23T10:00:05.100Z","size":"{size}"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:05.300Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    provider.poll_changes(Some("t1"), 100).expect("first poll");
+
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("a copy is owed");
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response_with_headers(
+        200,
+        "",
+        vec![(
+            "Location".to_string(),
+            "https://upload.example/copy-session".to_string(),
+        )],
+    );
+    copy.step(u64::MAX).expect("the session opens");
+
+    // A grant of one and a half units moves one unit.
+    transport.push_response(206, vec![1_u8; CHUNK_GRANULARITY as usize]);
+    transport.push_response(308, "");
+    assert_eq!(
+        copy.step(CHUNK_GRANULARITY * 3 / 2).expect("one unit"),
+        TransferStep::Progressed {
+            bytes_transferred: CHUNK_GRANULARITY
+        }
+    );
+    // A grant under one unit still moves one: Drive takes no smaller
+    // chunk but the last.
+    transport.push_response(206, vec![1_u8; CHUNK_GRANULARITY as usize]);
+    transport.push_response(308, "");
+    assert_eq!(
+        copy.step(1).expect("the least chunk"),
+        TransferStep::Progressed {
+            bytes_transferred: CHUNK_GRANULARITY
+        }
+    );
+
+    let requests = transport.recorded_requests();
+    let ranges: Vec<&str> = requests
+        .iter()
+        .flat_map(|request| request.headers.iter())
+        .filter(|(name, _)| name == "Range")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            format!("bytes=0-{}", CHUNK_GRANULARITY - 1).as_str(),
+            format!("bytes={CHUNK_GRANULARITY}-{}", 2 * CHUNK_GRANULARITY - 1).as_str(),
+        ]
+    );
 }
 
 /// The records that the daemon holds when it has stored what
@@ -5096,15 +5229,18 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start_and_makes_the_copy() 
     // The daemon stops before a poll made the check.
     drop(provider);
 
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#); // no copy of that name yet
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[before..];
@@ -5115,9 +5251,9 @@ fn a_check_that_a_stopped_daemon_left_runs_after_the_start_and_makes_the_copy() 
         work.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
     assert!(work[0].url.contains("/files/doc-id/revisions?"));
-    assert!(work[3].url.contains("/files/doc-id/revisions/r1?alt=media"));
-    assert_eq!(work[4].method, "POST");
-    let created = String::from_utf8_lossy(&work[4].body);
+    assert!(work[4].url.contains("/files/doc-id/revisions/r1?alt=media"));
+    assert_eq!(work[5].method, "POST");
+    let created = String::from_utf8_lossy(&work[5].body);
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
         "the copy has the name it has with no stop: {created}"
@@ -5177,14 +5313,17 @@ fn a_commit_whose_answer_is_lost_leaves_a_check_that_survives_a_stop() {
     assert_eq!(records.len(), 1);
     drop(provider);
 
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert!(
         transport.recorded_requests().iter().any(|request| {
             request.method == "POST"
@@ -5202,14 +5341,18 @@ fn a_commit_whose_answer_is_lost_leaves_a_check_that_survives_a_stop() {
 #[test]
 fn a_copy_that_a_stop_cut_is_finished_after_the_start_and_made_one_time() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let records = started_records(&provider);
     let size = CHUNK_START + 1000;
     let theirs = md5_hex_of_bytes(b"their edit");
-    let open_a_session = |transport: &ScriptedHttpTransport| {
+    // A poll makes the check, and the check owes the copy.
+    let check = |transport: &ScriptedHttpTransport| {
         transport.push_response(200, versions_with_their_edit(&ours, size));
         transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+        transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    };
+    let open_a_session = |transport: &ScriptedHttpTransport| {
         transport.push_response(200, r#"{"files":[]}"#); // no copy under the name
         transport.push_response_with_headers(
             200,
@@ -5219,44 +5362,66 @@ fn a_copy_that_a_stop_cut_is_finished_after_the_start_and_made_one_time() {
                 "https://upload.example/copy-session".to_string(),
             )],
         );
-        transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     };
 
     // The first daemon reads the versions, opens the session of the
     // copy, and stops before a byte of it is in.
-    open_a_session(&transport);
+    check(&transport);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    open_a_session(&transport);
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("a copy is owed");
+    assert_eq!(
+        copy.step(u64::MAX).expect("the session opens"),
+        TransferStep::Progressed {
+            bytes_transferred: 0
+        }
+    );
     assert!(
         provider.take_follow_up_changes().is_empty(),
         "the work of the record has not ended, and the address of the session is not for the daemon to store"
     );
     assert!(!records[0].contains("upload.example"));
+    drop(copy);
     drop(provider);
 
     // The second daemon starts the copy again, sends its first chunk,
     // and stops too.
-    let provider = provider_after_a_stop(&transport, &records);
-    open_a_session(&transport);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
+    check(&transport);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    open_a_session(&transport);
     transport.push_response(206, vec![1_u8; CHUNK_START as usize]);
     transport.push_response(308, "");
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
-    provider.poll_changes(Some("t2"), 100).expect("poll");
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("a copy is owed");
+    copy.step(u64::MAX).expect("the session opens");
+    assert_eq!(
+        copy.step(u64::MAX).expect("the first chunk"),
+        TransferStep::Progressed {
+            bytes_transferred: CHUNK_START
+        }
+    );
     assert!(provider.take_follow_up_changes().is_empty());
+    drop(copy);
     drop(provider);
 
     // The third daemon makes the whole copy.
-    let provider = provider_after_a_stop(&transport, &records);
-    open_a_session(&transport);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
+    check(&transport);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    open_a_session(&transport);
     transport.push_response(206, vec![1_u8; CHUNK_START as usize]);
     transport.push_response(308, "");
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
-    provider.poll_changes(Some("t2"), 100).expect("poll");
     transport.push_response(206, vec![1_u8; 1000]);
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
-    provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(
         provider.take_follow_up_changes(),
         vec![FollowUpChange::Finished(records[0].clone())]
@@ -5266,22 +5431,25 @@ fn a_copy_that_a_stop_cut_is_finished_after_the_start_and_made_one_time() {
     // A daemon that stopped after the copy was in and before it stored
     // the end of the record gets the record once more. The copy is
     // under its name, and no second one is made.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, size));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t4"}"#);
     transport.push_response(
         200,
         format!(
             r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t4"}"#);
     provider.poll_changes(Some("t3"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(
         transport.recorded_requests().len() - before,
         4,
-        "the versions, the head, the name, the feed"
+        "the versions, the head, the feed, the name"
     );
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -5518,13 +5686,39 @@ fn the_daemon_finds_its_content_in_the_cloud(
     let seen = provider.stat(&path).expect("stat").expect("the file");
     assert_eq!(seen.content_hash.as_deref(), Some(ours.as_str()));
     let before = transport.recorded_requests().len();
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
     assert_eq!(
         transport.recorded_requests().len(),
         before,
         "the call runs on the tick thread: it makes no request"
     );
     ours
+}
+
+/// Runs the next copy that the provider owes as the engine runs a
+/// transfer, step by step to its end. `None` when none is owed.
+fn run_owed_copy(
+    provider: &Arc<GoogleDriveProvider>,
+) -> Option<Result<TransferOutcome, ProviderError>> {
+    let mut session = provider.clone().take_owed_transfer()?;
+    loop {
+        match session.step(u64::MAX) {
+            Ok(TransferStep::Progressed { .. }) => {}
+            Ok(TransferStep::Completed(outcome)) => return Some(Ok(outcome)),
+            Err(error) => return Some(Err(error)),
+        }
+    }
+}
+
+/// Runs every copy that the provider owes, each to its end, and
+/// answers how many there were. A copy that fails fails the test.
+fn run_owed_copies(provider: &Arc<GoogleDriveProvider>) -> usize {
+    let mut copies = 0;
+    while let Some(copy) = run_owed_copy(provider) {
+        copy.expect("the copy ends");
+        copies += 1;
+    }
+    copies
 }
 
 /// How many requests created a file with the bytes `their edit`.
@@ -5547,7 +5741,7 @@ fn a_write_whose_outcome_no_daemon_recorded_gets_its_check_and_the_other_version
     // killed before it stored the outcome: no record of a check is
     // left. The provider of the next start has nothing in memory.
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = provider_after_a_stop(&transport, &[]);
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
     let ours = the_daemon_finds_its_content_in_the_cloud(&provider, &transport);
 
     // The check is owed from the call on, so the daemon stores it in
@@ -5563,11 +5757,14 @@ fn a_write_whose_outcome_no_daemon_recorded_gets_its_check_and_the_other_version
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#); // no copy of that name yet
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[before..];
@@ -5579,9 +5776,9 @@ fn a_write_whose_outcome_no_daemon_recorded_gets_its_check_and_the_other_version
     );
     assert!(work[0].url.contains("/files/doc-id/revisions?"));
     assert!(work[1].url.contains("/files/doc-id?fields="));
-    assert!(work[3].url.contains("/files/doc-id/revisions/r1?alt=media"));
-    assert_eq!(work[4].method, "POST");
-    let created = String::from_utf8_lossy(&work[4].body);
+    assert!(work[4].url.contains("/files/doc-id/revisions/r1?alt=media"));
+    assert_eq!(work[5].method, "POST");
+    let created = String::from_utf8_lossy(&work[5].body);
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
         "the copy has the name it has for a recorded write: {created}"
@@ -5653,27 +5850,282 @@ fn a_write_with_no_recorded_outcome_that_replaced_its_base_costs_one_request_and
     );
 }
 
+/// What the daemon does at a start for the record of an upload of
+/// `our edit` over `base-md5` whose outcome no run stored: it tells
+/// the provider, with the time when it recorded the upload, whatever
+/// the object at the path holds. The ids of the file come from a
+/// lookup here.
+/// Returns the checksum of the content and the record of the check.
+fn the_daemon_tells_the_record(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    recorded_at: SystemTime,
+) -> (String, String) {
+    let ours = md5_hex_of_bytes(b"our edit");
+    transport.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
+    let path = RemotePath::new("doc.txt").expect("path");
+    provider.stat(&path).expect("stat").expect("the file");
+    let before = transport.recorded_requests().len();
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", Some(recorded_at));
+    assert_eq!(transport.recorded_requests().len(), before, "no request");
+    let records = started_records(provider);
+    assert_eq!(records.len(), 1, "one check for one record");
+    (ours, records[0].clone())
+}
+
+/// The answers after the list of versions for a poll whose check owes
+/// a copy of `their edit` (version `r1`), and for that copy.
+fn answers_of_a_check_that_copies(transport: &ScriptedHttpTransport, ours: &str) {
+    transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, "their edit");
+    transport.push_response(200, r#"{"id":"copy-id"}"#);
+}
+
+#[test]
+fn a_write_from_the_record_whose_commit_was_slow_keeps_the_version_it_replaced() {
+    // The upload left after its record, two minutes before the list
+    // of versions, which is dated 10:02:00 on the clock of Drive: after
+    // 10:00:00. Its commit took 90 seconds. Another device wrote `their
+    // edit` ten seconds after the upload left. A commit that nobody
+    // measured counts as ten seconds long: from that alone, the write
+    // of the other device is not of the moment of the upload.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
+    let recorded_at = SystemTime::now() - Duration::from_secs(120);
+    let (ours, record) = the_daemon_tells_the_record(&provider, &transport, recorded_at);
+
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response_with_headers(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T09:59:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:10.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:01:30.000Z","size":"8"}}
+            ]}}"#
+        ),
+        vec![(
+            "Date".to_string(),
+            "Mon, 23 Nov 2026 10:02:00 GMT".to_string(),
+        )],
+    );
+    answers_of_a_check_that_copies(&transport, &ours);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
+
+    assert_eq!(copies_of_their_edit(&transport), 1, "the version is kept");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_version_of_the_sent_content_from_before_the_upload_left_is_not_the_upload() {
+    // The clock of Drive is far behind the one of this device: the
+    // answer to the list of versions is dated 10:00:05 on 23 November.
+    // The upload left after its record, two minutes ago on this device,
+    // which is after 09:58:05 on the clock of Drive.
+    let dated = || {
+        vec![(
+            "Date".to_string(),
+            "Mon, 23 Nov 2026 10:00:05 GMT".to_string(),
+        )]
+    };
+    let versions = |their_at: &str, ours_at: &str, ours: &str| {
+        let theirs = md5_hex_of_bytes(b"their edit");
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T09:50:05.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"{their_at}","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"{ours_at}","size":"8"}}
+            ]}}"#
+        )
+    };
+
+    // A version with the content of the upload is dated before that:
+    // an earlier write of the same bytes. The upload did not land, and
+    // a second read says so.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let mut provider = provider_after_a_stop(&transport, &[]);
+    provider.own_version_listed_within = Duration::ZERO;
+    let two_minutes_ago = SystemTime::now() - Duration::from_secs(120);
+    let (ours, record) = the_daemon_tells_the_record(&provider, &transport, two_minutes_ago);
+    let before = transport.recorded_requests().len();
+    for _ in 0..2 {
+        transport.push_response_with_headers(
+            200,
+            versions(
+                "2026-11-23T09:55:03.000Z",
+                "2026-11-23T09:55:05.000Z",
+                &ours,
+            ),
+            dated(),
+        );
+        transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+        provider.poll_changes(Some("t1"), 100).expect("poll");
+    }
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        4,
+        "the versions and the feed, two times"
+    );
+    assert_eq!(copies_of_their_edit(&transport), 0);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+
+    // The same with the version of the upload dated after it: the
+    // upload landed, and the write that it replaced is kept.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
+    let (ours, record) = the_daemon_tells_the_record(&provider, &transport, two_minutes_ago);
+    transport.push_response_with_headers(
+        200,
+        versions(
+            "2026-11-23T09:59:03.000Z",
+            "2026-11-23T09:59:05.000Z",
+            &ours,
+        ),
+        dated(),
+    );
+    answers_of_a_check_that_copies(&transport, &ours);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
+    assert_eq!(copies_of_their_edit(&transport), 1);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_write_from_an_old_record_whose_version_the_list_shows_late_keeps_what_it_replaced() {
+    // The record is two minutes old, and the list of versions is behind
+    // the commit at the first read. The age of the record says nothing
+    // of when the commit landed: the second read lists it, with the
+    // write of another device inside its moment.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let mut provider = provider_after_a_stop(&transport, &[]);
+    provider.own_version_listed_within = Duration::ZERO;
+    let provider = Arc::new(provider);
+    let two_minutes_ago = SystemTime::now() - Duration::from_secs(120);
+    let (ours, record) = the_daemon_tells_the_record(&provider, &transport, two_minutes_ago);
+    let dated = || {
+        vec![(
+            "Date".to_string(),
+            "Mon, 23 Nov 2026 10:02:00 GMT".to_string(),
+        )]
+    };
+    transport.push_response_with_headers(
+        200,
+        r#"{"revisions":[
+            {"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T09:59:00.000Z","size":"4"}
+        ]}"#,
+        dated(),
+    );
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    provider.poll_changes(Some("t1"), 100).expect("first poll");
+    assert!(
+        provider.take_follow_up_changes().is_empty(),
+        "one read is not the answer"
+    );
+
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response_with_headers(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T09:59:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:30.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:00:31.000Z","size":"8"}}
+            ]}}"#
+        ),
+        dated(),
+    );
+    answers_of_a_check_that_copies(&transport, &ours);
+    provider.poll_changes(Some("t2"), 100).expect("second poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
+    assert_eq!(copies_of_their_edit(&transport), 1, "the version is kept");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_time_of_the_record_that_drive_cannot_place_does_not_widen_the_moment() {
+    // The answer carries no time, and the clock of this device is an
+    // hour behind the one of Drive: the record says 10:00:00, and the
+    // upload committed at 11:00:05 on the clock of Drive. The write of
+    // another device 20 minutes before is not of the moment of the
+    // upload: the upload saw it, or it came long before the look.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
+    let recorded_at =
+        SystemTime::UNIX_EPOCH + Duration::from_millis(ms("2026-11-23T10:00:00.000Z"));
+    let (ours, record) = the_daemon_tells_the_record(&provider, &transport, recorded_at);
+
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:20:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:40:00.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T11:00:05.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    assert_eq!(
+        transport.recorded_requests().len() - before,
+        2,
+        "the versions and the feed: one writer needs no other read"
+    );
+    assert!(provider.clone().take_owed_transfer().is_none(), "no copy");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
 #[test]
 fn a_second_call_for_one_write_makes_no_second_check_and_no_second_copy() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = provider_after_a_stop(&transport, &[]);
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
     let ours = the_daemon_finds_its_content_in_the_cloud(&provider, &transport);
     let path = RemotePath::new("doc.txt").expect("path");
 
     // The call comes again while the check waits for its poll: a tick
     // that the database did not save, and the upload that ran again.
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
     let records = started_records(&provider);
     assert_eq!(records.len(), 1, "one check is owed for one write");
 
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(
         transport.recorded_requests().len() - before,
         6,
@@ -5687,25 +6139,26 @@ fn a_second_call_for_one_write_makes_no_second_check_and_no_second_copy() {
     // The call comes once more after the check has ended. The check
     // is made again, finds the copy under its name, and makes no
     // second one.
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
     let again = started_records(&provider);
     assert_eq!(again.len(), 1);
     let theirs = md5_hex_of_bytes(b"their edit");
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     transport.push_response(
         200,
         format!(
             r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copies(&provider);
     assert_eq!(
         transport.recorded_requests().len() - before,
         4,
-        "the versions, the head, the name, the feed"
+        "the versions, the head, the feed, the name"
     );
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -5753,7 +6206,7 @@ fn a_write_that_a_stored_check_names_gets_no_second_check_from_the_call() {
     // The next daemon takes the check back. Its upload runs again,
     // finds its content in the cloud, and says so: the stored check is
     // the check for that write.
-    let provider = provider_after_a_stop(&transport, &stored);
+    let provider = Arc::new(provider_after_a_stop(&transport, &stored));
     let ours = the_daemon_finds_its_content_in_the_cloud(&provider, &transport);
     assert!(
         provider.take_follow_up_changes().is_empty(),
@@ -5763,11 +6216,14 @@ fn a_write_that_a_stored_check_names_gets_no_second_check_from_the_call() {
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(
         transport.recorded_requests().len() - before,
         6,
@@ -5792,36 +6248,40 @@ fn the_check_for_a_write_with_no_recorded_outcome_survives_the_next_stops() {
 
     // The second daemon makes the copy, and stops before it stored the
     // end of the record.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(copies_of_their_edit(&transport), 1);
     drop(provider);
 
     // The third daemon gets the record once more. The copy is under
     // its name, and no second one is made.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let theirs = md5_hex_of_bytes(b"their edit");
     let before = transport.recorded_requests().len();
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     transport.push_response(
         200,
         format!(
             r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copies(&provider);
     assert_eq!(
         transport.recorded_requests().len() - before,
         4,
-        "the versions, the head, the name, the feed"
+        "the versions, the head, the feed, the name"
     );
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -5836,12 +6296,12 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
     // the lookup of the daemon and its call: the call has no id to
     // name the file by, and it makes no request to read one.
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = provider_after_a_stop(&transport, &[]);
+    let provider = Arc::new(provider_after_a_stop(&transport, &[]));
     let ours = md5_hex_of_bytes(b"our edit");
     let path = RemotePath::new("notes/doc.txt").expect("path");
     let before = transport.recorded_requests().len();
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost");
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-lost", None);
     assert_eq!(transport.recorded_requests().len(), before, "no request");
     let records = started_records(&provider);
     assert_eq!(records.len(), 1, "one check for one write");
@@ -5853,7 +6313,7 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
     let file = format!(
         r#"{{"files":[{{"id":"doc-id","name":"doc.txt","mimeType":"text/plain","md5Checksum":"{ours}","size":"8","parents":["notes-id"]}}]}}"#
     );
-    let script_the_check = |transport: &ScriptedHttpTransport, name_lookup: String| {
+    let script_the_check = |transport: &ScriptedHttpTransport, feed: &str| {
         transport.push_response(200, folder);
         transport.push_response(200, file.clone());
         transport.push_response(200, versions_with_their_edit(&ours, 10));
@@ -5863,6 +6323,9 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
                 r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["notes-id"]}}"#
             ),
         );
+        transport.push_response(200, feed.to_string());
+    };
+    let script_the_copy = |transport: &ScriptedHttpTransport, name_lookup: String| {
         // The folder of the file is read: it is under the cloud root.
         transport.push_response(
             200,
@@ -5870,11 +6333,14 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
         );
         transport.push_response(200, name_lookup);
     };
-    script_the_check(&transport, r#"{"files":[]}"#.to_string());
+    script_the_check(&transport, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+    script_the_copy(&transport, r#"{"files":[]}"#.to_string());
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[before..];
@@ -5885,9 +6351,9 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
         work.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
     assert!(work[2].url.contains("/files/doc-id/revisions?"));
-    assert!(work[4].url.contains("/files/notes-id?fields="));
-    assert!(work[6].url.contains("/files/doc-id/revisions/r1?alt=media"));
-    let created = String::from_utf8_lossy(&work[7].body);
+    assert!(work[5].url.contains("/files/notes-id?fields="));
+    assert!(work[7].url.contains("/files/doc-id/revisions/r1?alt=media"));
+    let created = String::from_utf8_lossy(&work[8].body);
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
         "{created}"
@@ -5904,16 +6370,19 @@ fn a_file_known_by_its_path_only_gets_its_check_when_the_poll_has_read_its_ids()
 
     // A daemon that stopped before it stored the end of the record
     // reads the ids again, and finds the copy.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let theirs = md5_hex_of_bytes(b"their edit");
-    script_the_check(
+    script_the_check(&transport, r#"{"changes":[],"newStartPageToken":"t3"}"#);
+    script_the_copy(
         &transport,
         format!(
             r#"{{"files":[{{"id":"copy-id","name":"doc~conflict-replaced-1795428005100.txt","mimeType":"text/plain","md5Checksum":"{theirs}"}}]}}"#
         ),
     );
-    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t3"}"#);
     provider.poll_changes(Some("t2"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(
         provider.take_follow_up_changes(),
         vec![FollowUpChange::Finished(records[0].clone())]
@@ -5980,7 +6449,7 @@ fn made_a_copy(requests: &[HttpRequest]) -> bool {
 #[test]
 fn a_check_with_no_version_of_its_upload_in_the_list_asks_again() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let records = started_records(&provider);
     assert_eq!(records.len(), 1);
@@ -6013,11 +6482,14 @@ fn a_check_with_no_version_of_its_upload_in_the_list_asks_again() {
     // The next poll asks again, and the list holds the upload now.
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(copies_of_their_edit(&transport), 1);
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -6076,6 +6548,51 @@ fn a_check_for_a_write_that_did_not_land_ends_when_the_list_had_its_time() {
 }
 
 #[test]
+fn a_check_from_before_its_commit_with_no_time_of_drive_counts_a_commit_that_left_no_record() {
+    // Neither the last look at the file nor the list of versions
+    // carried a time of Drive, so the time of the look is on the clock
+    // of this device, which can be far behind. The commit counts as one
+    // that left no record, and not as one that took no time: a write
+    // of another device 40 seconds before the upload's own version is
+    // of its moment.
+    let check = check_of(&record_from_before_the_commit());
+    assert_eq!(check.commit_took_ms, 0, "nobody measured the commit");
+    let record = serde_json::to_string(&FollowUpRecord::ReplacedCheck(ReplacedCheck {
+        looked_at_ms: None,
+        sent_after_ms: Some(ms("2026-11-23T09:00:00.000Z")),
+        ..check
+    }))
+    .expect("a record");
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_after_a_stop(
+        &transport,
+        std::slice::from_ref(&record),
+    ));
+    let ours = md5_hex_of_bytes(b"our edit");
+    let theirs = md5_hex_of_bytes(b"their edit");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"revisions":[
+                {{"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T09:59:00.000Z","size":"4"}},
+                {{"id":"r1","md5Checksum":"{theirs}","modifiedTime":"2026-11-23T10:00:25.000Z","size":"10"}},
+                {{"id":"r2","md5Checksum":"{ours}","modifiedTime":"2026-11-23T10:01:05.000Z","size":"8"}}
+            ]}}"#
+        ),
+    );
+    answers_of_a_check_that_copies(&transport, &ours);
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
+    assert_eq!(copies_of_their_edit(&transport), 1, "the version is kept");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
 fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times_before_it_ends() {
     // The record is from before a slow commit, and the daemon comes
     // back long after it was made. The age of the record says nothing
@@ -6085,6 +6602,7 @@ fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times_before_it_end
     let transport = Arc::new(ScriptedHttpTransport::new());
     let mut provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
     provider.own_version_listed_within = Duration::ZERO;
+    let provider = Arc::new(provider);
     let only_the_base = r#"{"revisions":[
         {"id":"r0","md5Checksum":"base-md5","modifiedTime":"2026-11-23T10:00:00.000Z","size":"4"}
     ]}"#;
@@ -6111,11 +6629,14 @@ fn an_old_record_whose_write_is_not_in_the_list_is_asked_two_times_before_it_end
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(copies_of_their_edit(&transport), 1);
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -6418,7 +6939,7 @@ fn created_copy(requests: &[HttpRequest]) -> String {
 #[test]
 fn a_copy_goes_next_to_the_file_where_the_file_is_now() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let uploads_before = transport.recorded_requests().len();
 
@@ -6431,7 +6952,8 @@ fn a_copy_goes_next_to_the_file_where_the_file_is_now() {
             r#"{{"id":"doc-id","name":"report.txt","md5Checksum":"{ours}","parents":["archive-id"]}}"#
         ),
     );
-    // Each folder on the way to the cloud root is read.
+    transport.push_response(200, FEED);
+    // The copy reads each folder on the way to the cloud root.
     transport.push_response(
         200,
         r#"{"id":"archive-id","name":"archive","parents":["year-id"]}"#,
@@ -6443,8 +6965,10 @@ fn a_copy_goes_next_to_the_file_where_the_file_is_now() {
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[uploads_before..];
@@ -6454,12 +6978,12 @@ fn a_copy_goes_next_to_the_file_where_the_file_is_now() {
         "{:?}",
         work.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
-    assert!(work[2].url.contains("/files/archive-id?fields="));
-    assert!(work[3].url.contains("/files/year-id?fields="));
+    assert!(work[3].url.contains("/files/archive-id?fields="));
+    assert!(work[4].url.contains("/files/year-id?fields="));
     assert!(
-        work[4].url.contains("archive-id"),
+        work[5].url.contains("archive-id"),
         "the name is looked up in the folder of the file: {}",
-        work[4].url
+        work[5].url
     );
     let created = created_copy(work);
     assert!(
@@ -6543,7 +7067,7 @@ fn a_copy_for_a_file_with_no_place_goes_to_the_folder_of_the_upload_or_to_the_ro
     } in cases
     {
         let transport = Arc::new(ScriptedHttpTransport::new());
-        let provider = ensured_provider(transport.clone());
+        let provider = Arc::new(ensured_provider(transport.clone()));
         let ours = landed_overwrite_in_a_folder(&provider, &transport);
         let uploads_before = transport.recorded_requests().len();
 
@@ -6552,6 +7076,7 @@ fn a_copy_for_a_file_with_no_place_goes_to_the_folder_of_the_upload_or_to_the_ro
             200,
             format!(r#"{{"id":"doc-id","md5Checksum":"{ours}",{file_now}}}"#),
         );
+        transport.push_response(200, FEED);
         let reads = folders.len();
         for (status, folder) in folders {
             transport.push_response(status, folder);
@@ -6559,8 +7084,10 @@ fn a_copy_for_a_file_with_no_place_goes_to_the_folder_of_the_upload_or_to_the_ro
         transport.push_response(200, r#"{"files":[]}"#);
         transport.push_response(200, "their edit");
         transport.push_response(200, r#"{"id":"copy-id"}"#);
-        transport.push_response(200, FEED);
         provider.poll_changes(Some("t1"), 100).expect("poll");
+        run_owed_copy(&provider)
+            .expect("a copy is owed")
+            .expect("the copy ends");
 
         let requests = transport.recorded_requests();
         let work = &requests[uploads_before..];
@@ -6586,7 +7113,7 @@ fn a_copy_for_a_file_with_no_place_goes_to_the_folder_of_the_upload_or_to_the_ro
 #[test]
 fn a_copy_that_is_tried_again_reads_again_where_the_file_is() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
 
     // The first try reads the place from the check, and the bytes of
@@ -6598,10 +7125,11 @@ fn a_copy_that_is_tried_again_reads_again_where_the_file_is() {
             r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["root-folder"]}}"#
         ),
     );
-    transport.push_response(200, r#"{"files":[]}"#);
-    transport.push_response(503, "");
     transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(503, "");
+    assert!(run_owed_copy(&provider).expect("a copy is owed").is_err());
 
     // Before the next try the file gets another folder.
     let before = transport.recorded_requests().len();
@@ -6618,8 +7146,9 @@ fn a_copy_that_is_tried_again_reads_again_where_the_file_is() {
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
-    provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("the copy is owed again")
+        .expect("the copy ends");
 
     let requests = transport.recorded_requests();
     let work = &requests[before..];
@@ -6893,7 +7422,7 @@ fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
         Some("dev-op-move"),
         "the engine still reads the tag of the move"
     );
-    provider.note_unrecorded_write(&path, "base-md5", &content, "dev-op-move");
+    provider.note_unrecorded_write(&path, "base-md5", &content, "dev-op-move", None);
     let records = started_records(&provider);
     assert_eq!(records.len(), 1);
 
@@ -6935,7 +7464,7 @@ fn a_mark_of_an_earlier_move_does_not_end_the_check_of_a_later_upload() {
     // of this device wrote it after that. An upload leaves the mark of
     // the move on the file, and the mark names another op-id.
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let mark = md5_hex_of_bytes(b"dev-op-an-earlier-move");
     transport.push_response(200, versions_with_their_edit(&ours, 10));
@@ -6945,11 +7474,14 @@ fn a_mark_of_an_earlier_move_does_not_end_the_check_of_a_later_upload() {
             r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{ours}","parents":["root-folder"],"appProperties":{{"vaporOpId":"dev-op-doc","vaporMoved":"{mark}"}}}}"#
         ),
     );
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(copies_of_their_edit(&transport), 1);
 }
 
@@ -7208,7 +7740,10 @@ fn a_stop_while_a_slow_commit_is_on_its_way_still_finds_the_version_it_replaced(
     let ours = md5_hex_of_bytes(b"our edit");
     let theirs = md5_hex_of_bytes(b"their edit");
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    let provider = Arc::new(provider_after_a_stop(
+        &transport,
+        std::slice::from_ref(&record),
+    ));
     transport.push_response(
         200,
         format!(
@@ -7220,11 +7755,14 @@ fn a_stop_while_a_slow_commit_is_on_its_way_still_finds_the_version_it_replaced(
         ),
     );
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copy(&provider)
+        .expect("a copy is owed")
+        .expect("the copy ends");
     assert_eq!(copies_of_their_edit(&transport), 1);
     assert_eq!(
         provider.take_follow_up_changes(),
@@ -7372,7 +7910,9 @@ fn the_last_chunk_of_a_resumable_upload_reports_its_check_before_it_goes_out() {
         panic!("{:?}", at_each_write[2]);
     };
     assert_eq!(ended, first_try);
-    assert!(check_of(second_try).looked_at_ms.is_some());
+    // The scripted answers carry no time: the look is on the clock of
+    // this device.
+    assert!(check_of(second_try).sent_after_ms.is_some());
     // The daemon ends up with the one check that the commit left.
     let held = started_records_of(provider.take_follow_up_changes());
     assert_eq!(held.len(), 1);
@@ -7418,7 +7958,7 @@ fn the_time_of_an_answer_is_read_from_its_date() {
 #[test]
 fn a_tag_from_a_move_does_not_hide_a_program_that_replaced_the_upload() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
 
     // A program that is not Vapor wrote at the same moment, and its
@@ -7444,11 +7984,12 @@ fn a_tag_from_a_move_does_not_hide_a_program_that_replaced_the_upload() {
             r#"{{"id":"doc-id","name":"doc.txt","md5Checksum":"{theirs}","parents":["root-folder"],"appProperties":{{"vaporOpId":"other-device-op-move","vaporMoved":"{mark}"}}}}"#
         ),
     );
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "our edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
     let created = created_copy(&transport.recorded_requests());
     assert!(
         created.contains(r#""name":"doc~conflict-replaced-1795428005100.txt""#),
@@ -7460,7 +8001,7 @@ fn a_tag_from_a_move_does_not_hide_a_program_that_replaced_the_upload() {
 #[test]
 fn a_copy_whose_session_is_gone_starts_again() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite(&provider, &transport);
     let records = started_records(&provider);
     let size = CHUNK_START + 1000;
@@ -7475,27 +8016,27 @@ fn a_copy_whose_session_is_gone_starts_again() {
         );
     };
 
-    // The check, and the session of the copy.
+    // The check.
     transport.push_response(200, versions_with_their_edit(&ours, size));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
-    transport.push_response(200, r#"{"files":[]}"#);
-    session(&transport);
     transport.push_response(200, FEED);
     provider.poll_changes(Some("t1"), 100).expect("poll");
 
-    // Drive no longer knows the session: it answers 404 for the chunk.
-    // The version is still there, so the copy is not given up.
+    // The copy opens its session, and Drive no longer knows it at the
+    // first chunk: it answers 404. The version is still there, so the
+    // copy is not given up.
+    transport.push_response(200, r#"{"files":[]}"#);
+    session(&transport);
     transport.push_response(206, vec![1_u8; CHUNK_START as usize]);
     transport.push_response(404, "");
-    transport.push_response(200, FEED);
-    provider.poll_changes(Some("t1"), 100).expect("poll");
+    assert!(run_owed_copy(&provider).expect("a copy is owed").is_err());
     assert!(
         provider.take_follow_up_changes().is_empty(),
         "the copy is still owed"
     );
 
-    // The next poll starts it again: where the file is, the name, a
-    // new session.
+    // The next try starts it again: where the file is, the name, a new
+    // session.
     let before = transport.recorded_requests().len();
     transport.push_response(
         200,
@@ -7505,8 +8046,11 @@ fn a_copy_whose_session_is_gone_starts_again() {
     );
     transport.push_response(200, r#"{"files":[]}"#);
     session(&transport);
-    transport.push_response(200, FEED);
-    provider.poll_changes(Some("t1"), 100).expect("poll");
+    let mut copy = provider
+        .clone()
+        .take_owed_transfer()
+        .expect("the copy is owed again");
+    copy.step(u64::MAX).expect("a new session");
     let requests = transport.recorded_requests();
     let work = &requests[before..];
     assert!(
@@ -7694,7 +8238,7 @@ fn a_step_that_never_came_to_an_outcome_hands_its_record_to_the_line() {
     // makes its check: the next poll reads the versions of the file.
     let held = started_records(&provider);
     assert_eq!(held.len(), 1);
-    assert!(check_of(&held[0]).looked_at_ms.is_some());
+    assert!(check_of(&held[0]).sent_after_ms.is_some());
     inner.push_response(
         200,
         r#"{"revisions":[
@@ -7869,7 +8413,7 @@ fn a_return_to_the_content_of_an_upload_still_finds_the_write_of_its_first_momen
     // in the moment of the upload. Later the file got other content,
     // and then the content of the upload again: the list holds that
     // content two times, and the later one holds the name.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let theirs = md5_hex_of_bytes(b"their edit");
     let next = md5_hex_of_bytes(b"the next save");
     transport.push_response(
@@ -7885,12 +8429,13 @@ fn a_return_to_the_content_of_an_upload_still_finds_the_write_of_its_first_momen
         ),
     );
     transport.push_response(200, doc_under_the_name("again-v", &ours, "dev-op-later"));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
 
     let requests = transport.recorded_requests();
     let work = &requests[before..];
@@ -7915,7 +8460,7 @@ fn a_return_to_the_content_of_an_upload_still_finds_the_write_of_its_first_momen
 #[test]
 fn a_program_that_puts_the_base_back_over_an_upload_leaves_the_upload_as_a_copy() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     let ours = landed_overwrite_of_named_versions(&provider, &transport);
 
     // A program that does not look at what it replaces wrote the
@@ -7934,12 +8479,13 @@ fn a_program_that_puts_the_base_back_over_an_upload_leaves_the_upload_as_a_copy(
         ),
     );
     transport.push_response(200, doc_under_the_name("back-v", "base-md5", "dev-op-doc"));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "our edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
 
     let requests = transport.recorded_requests();
     let copies = copies_made(&requests[before..]);
@@ -7999,7 +8545,7 @@ fn a_late_check_knows_the_version_under_the_name_by_its_id() {
     // which write of the moment it replaced, so the version of the
     // upload is kept. The content of the other write is under the
     // name, and needs no copy.
-    let provider = provider_after_a_stop(&transport, &records);
+    let provider = Arc::new(provider_after_a_stop(&transport, &records));
     let theirs = md5_hex_of_bytes(b"their edit");
     transport.push_response(
         200,
@@ -8016,12 +8562,13 @@ fn a_late_check_knows_the_version_under_the_name_by_its_id() {
         200,
         doc_under_the_name("their-later-v", &theirs, "other-device-op"),
     );
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "our edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
 
     let requests = transport.recorded_requests();
     let copies = copies_made(&requests[before..]);
@@ -8077,15 +8624,19 @@ fn a_record_from_before_the_version_ids_runs_its_check_by_content() {
     // The next start takes it back, and its check finds the version
     // that the upload replaced, by the content of the two versions.
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    let provider = Arc::new(provider_after_a_stop(
+        &transport,
+        std::slice::from_ref(&record),
+    ));
     transport.push_response(200, versions_with_their_edit(&ours, 10));
     transport.push_response(200, format!(r#"{{"id":"doc-id","md5Checksum":"{ours}"}}"#));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
     let before = transport.recorded_requests().len();
     provider.poll_changes(Some("t1"), 100).expect("poll");
+    run_owed_copies(&provider);
 
     let requests = transport.recorded_requests();
     let copies = copies_made(&requests[before..]);
@@ -8101,7 +8652,7 @@ fn a_record_from_before_the_version_ids_runs_its_check_by_content() {
 #[test]
 fn a_write_with_no_record_is_checked_at_the_version_that_it_sent() {
     let transport = Arc::new(ScriptedHttpTransport::new());
-    let provider = ensured_provider(transport.clone());
+    let provider = Arc::new(ensured_provider(transport.clone()));
     // The lookup of the engine left the id of the file here.
     transport.push_response(200, format!(r#"{{"files":[{DOC_WITH_THE_BASE}]}}"#));
     let path = RemotePath::new("doc.txt").expect("path");
@@ -8113,7 +8664,7 @@ fn a_write_with_no_record_is_checked_at_the_version_that_it_sent() {
     // the upload sent, and the check looks at the moment of that
     // version, where another device wrote too.
     let ours = md5_hex_of_bytes(b"our edit");
-    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-doc");
+    provider.note_unrecorded_write(&path, "base-md5", &ours, "dev-op-doc", None);
     let theirs = md5_hex_of_bytes(b"their edit");
     let later = md5_hex_of_bytes(b"a later edit of the program");
     transport.push_response(
@@ -8128,18 +8679,17 @@ fn a_write_with_no_record_is_checked_at_the_version_that_it_sent() {
         ),
     );
     transport.push_response(200, doc_under_the_name("r3", &later, "dev-op-doc"));
+    transport.push_response(200, FEED);
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "their edit");
     transport.push_response(200, r#"{"id":"copy-id"}"#);
-    transport.push_response(200, FEED);
-    let before = transport.recorded_requests().len();
-    provider.poll_changes(Some("t1"), 100).expect("poll");
-    // A poll makes one copy.
     transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, "our edit");
     transport.push_response(200, r#"{"id":"copy-id-2"}"#);
-    transport.push_response(200, FEED);
-    provider.poll_changes(Some("t2"), 100).expect("second poll");
+    let before = transport.recorded_requests().len();
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+    // The engine runs one copy at a time.
+    assert_eq!(run_owed_copies(&provider), 2);
 
     // A later write holds the name, so both writes of the moment are
     // kept: the one of the other device, and the one of this device.

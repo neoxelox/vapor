@@ -98,7 +98,7 @@ decides the order; this is the order by what a user loses.
   The perf gate measures E-31 since 2026-11-29, so a slower build
   fails it. Its cases for Google Drive (P-9) join with the Drive leg,
   `core.md` TR-8.
-- The rest: `core.md` E-44, P-12, P-14, P-15, P-16, CT-12,
+- The rest: `core.md` E-44, P-14, P-15, P-16, CT-12,
   `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
@@ -123,8 +123,6 @@ decides the order; this is the order by what a user loses.
 - Left by the review of the reads of the local root on a worker
   (2026-12-05): `core.md` E-117 (an answer whose try fails can turn
   into a second question).
-- Left by the Drive check for a replaced version (2026-11-29): what
-  stays of `core.md` P-12.
 - Left by the Drive check after a create (2026-11-29): `core.md`
   P-25 says what the check changed for two cloud root folders.
 - Real providers in a guest: `macos.md` MT-6.

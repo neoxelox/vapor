@@ -88,6 +88,9 @@ pub struct StagedExecutorSnapshot {
     pub upload_running: usize,
     pub waiting_for_download: usize,
     pub download_running: usize,
+    /// A transfer that the provider owes after a write runs or waits
+    /// for its gates or its bucket.
+    pub owed_transfer: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -388,6 +391,49 @@ pub struct StagedExecutor {
     folder_pairs: crate::remote_move::FolderPairs,
     /// The reads of the cloud root's identity, shared by the workers.
     root_identity: Arc<crate::provider_jobs::RootIdentityReads>,
+    /// The transfer that the provider owes after a write and that runs
+    /// now (`Provider::take_owed_transfer`). One at a time.
+    owed_transfer: Option<OwedTransfer>,
+    /// Whether a new owed transfer may start: not while the profile
+    /// leases no new work. One that runs goes on.
+    owed_transfers_may_start: bool,
+    /// The owed transfers that failed in a row, and the time before
+    /// which no new one starts. A transfer that failed waits as an
+    /// intent does, by the retry policy: the provider gives the same
+    /// piece back at once.
+    owed_transfer_failures: u32,
+    owed_transfer_waits_until: Option<Instant>,
+}
+
+/// The job id of the owed transfer. The ids of intents are row ids of
+/// the queue, which are never below one.
+const OWED_TRANSFER_JOB: i64 = -1;
+
+/// How long the next owed transfer waits after `failures` in a row
+/// that failed as `failure`.
+fn owed_transfer_wait(failures: u32, failure: RetryFailureKind, now: SystemTime) -> Duration {
+    crate::retry::RetryPolicy::default()
+        .decide(OWED_TRANSFER_JOB, failures, failure, now)
+        .delay
+        .unwrap_or(Duration::from_millis(
+            constants::engine::RETRY_BASE_DELAY_MILLIS,
+        ))
+}
+
+/// Where the owed transfer is. It holds an upload permit, as an upload
+/// does: its bytes go up and come down inside the slots and the
+/// ceilings of the profile.
+enum OwedTransfer {
+    Running {
+        permit: crate::workgate::WorkPermit,
+    },
+    /// Handed back at its checkpoint: a gate closed, or a bandwidth
+    /// bucket ran dry.
+    Held {
+        permit: crate::workgate::WorkPermit,
+        session: Box<dyn TransferSession>,
+        resume_at: Option<Instant>,
+    },
 }
 
 /// What is in work at the two names of a folder whose move in the
@@ -774,6 +820,10 @@ impl StagedExecutor {
             respells_running: BTreeMap::new(),
             folder_pairs: crate::remote_move::FolderPairs::default(),
             root_identity: Arc::default(),
+            owed_transfer: None,
+            owed_transfers_may_start: true,
+            owed_transfer_failures: 0,
+            owed_transfer_waits_until: None,
         }
     }
 
@@ -811,6 +861,12 @@ impl StagedExecutor {
         self.jobs.discard_held_uploads();
     }
 
+    /// Lets a new transfer that the provider owes start, or holds it,
+    /// as the profile leases new work or does not.
+    pub(crate) fn let_owed_transfers_start(&mut self, may: bool) {
+        self.owed_transfers_may_start = may;
+    }
+
     pub fn snapshot(&self) -> StagedExecutorSnapshot {
         let mut snapshot = StagedExecutorSnapshot::default();
         for execution in self.active.values() {
@@ -825,6 +881,7 @@ impl StagedExecutor {
                 ExecutionStage::Download => snapshot.download_running += 1,
             }
         }
+        snapshot.owed_transfer = self.owed_transfer.is_some();
         snapshot
     }
 
@@ -946,9 +1003,165 @@ impl StagedExecutor {
                 }
             }
         }
+        self.advance_owed_transfer(app, env);
 
         self.harvest_jobs(app, state_db, env, now, report)?;
         Ok(())
+    }
+
+    /// Starts the transfer that the provider owes when none runs, or
+    /// sends a held one on when its gates and its bucket allow it. The
+    /// session comes first and the permit second: taking a permit
+    /// refreshes the caps, and nothing is owed on most ticks.
+    fn advance_owed_transfer(&mut self, app: &mut DaemonApp, env: &ExecutionEnv<'_>) {
+        let caps = app.workgate_snapshot().caps;
+        let open = caps.allow_uploads && caps.allow_downloads;
+        let (permit, session) = match self.owed_transfer.take() {
+            Some(OwedTransfer::Held {
+                permit,
+                session,
+                resume_at,
+            }) => {
+                if !open || resume_at.is_some_and(|at| self.clock.now() < at) {
+                    self.owed_transfer = Some(OwedTransfer::Held {
+                        permit,
+                        session,
+                        resume_at,
+                    });
+                    return;
+                }
+                (permit, session)
+            }
+            Some(running) => {
+                self.owed_transfer = Some(running);
+                return;
+            }
+            None => {
+                let waits = self
+                    .owed_transfer_waits_until
+                    .is_some_and(|until| self.clock.now() < until);
+                if !open || !self.owed_transfers_may_start || waits {
+                    return;
+                }
+                let Some(session) = app.provider_arc().take_owed_transfer() else {
+                    return;
+                };
+                // With no slot free, the dropped session goes back to
+                // the provider, and a later tick takes it again.
+                let Ok(permit) = app.try_acquire_work(WorkClass::Upload) else {
+                    return;
+                };
+                (permit, session)
+            }
+        };
+        self.jobs.dispatch(
+            OWED_TRANSFER_JOB,
+            job_context(app, env, &self.clock, &self.root_identity),
+            ProviderJobKind::OwedTransfer(session),
+        );
+        self.owed_transfer = Some(OwedTransfer::Running { permit });
+    }
+
+    /// Applies what the job of the owed transfer answered. The session
+    /// keeps the books of its work with the provider: the executor
+    /// gives back the permit, and holds a session that waits. A failure
+    /// reports what an upload reports, and the next owed transfer
+    /// waits. True when the transfer ended.
+    fn apply_owed_transfer_outcome(
+        &mut self,
+        app: &mut DaemonApp,
+        outcome: ProviderJobOutcome,
+        now: SystemTime,
+        report: &mut StagedExecutorReport,
+    ) -> bool {
+        let Some(OwedTransfer::Running { permit }) = self.owed_transfer.take() else {
+            abort_outcome_session(outcome);
+            return false;
+        };
+        let ended = matches!(outcome, ProviderJobOutcome::TransferCompleted { .. });
+        match outcome {
+            ProviderJobOutcome::TransferHeld {
+                session,
+                resume_after,
+            } => {
+                self.owed_transfer = Some(OwedTransfer::Held {
+                    permit,
+                    session,
+                    resume_at: resume_after.map(|wait| self.clock.now() + wait),
+                });
+                return false;
+            }
+            ProviderJobOutcome::TransferFailed { error, .. } => {
+                match error.kind {
+                    vapor_shared::ProviderErrorKind::Authentication => {
+                        report
+                            .authentication_required
+                            .get_or_insert_with(|| error.message.clone());
+                    }
+                    vapor_shared::ProviderErrorKind::StorageFull => {
+                        report
+                            .cloud_storage_full
+                            .get_or_insert_with(|| error.message.clone());
+                    }
+                    vapor_shared::ProviderErrorKind::CloudRootUnavailable => {
+                        report.cloud_root_unavailable += 1;
+                    }
+                    _ => {}
+                }
+                let wait = self.owed_transfer_failed(&error.kind, now);
+                crate::logging::debug(
+                    "A transfer that the provider owes after a write failed; the provider tries it again",
+                    &[
+                        ("error", error.message),
+                        ("wait_ms", wait.as_millis().to_string()),
+                    ],
+                );
+            }
+            ProviderJobOutcome::Panicked(message) => {
+                self.owed_transfer_failed(&vapor_shared::ProviderErrorKind::Transient, now);
+                crate::logging::error(
+                    "A transfer that the provider owes after a write panicked",
+                    &[("panic", message)],
+                );
+            }
+            _ => {}
+        }
+        if ended {
+            self.owed_transfer_failures = 0;
+            self.owed_transfer_waits_until = None;
+        }
+        app.release_work(permit);
+        ended
+    }
+
+    /// Counts a failed owed transfer and returns how long the next one
+    /// waits: a full cloud as long as an upload waits for room, any
+    /// other failure by the retry policy.
+    fn owed_transfer_failed(
+        &mut self,
+        kind: &vapor_shared::ProviderErrorKind,
+        now: SystemTime,
+    ) -> Duration {
+        self.owed_transfer_failures = self.owed_transfer_failures.saturating_add(1);
+        let wait = match kind {
+            vapor_shared::ProviderErrorKind::StorageFull => {
+                Duration::from_secs(constants::engine::CLOUD_FULL_RETRY_SECONDS)
+            }
+            vapor_shared::ProviderErrorKind::RateLimited { retry_after } => owed_transfer_wait(
+                self.owed_transfer_failures,
+                RetryFailureKind::RateLimited {
+                    retry_after: *retry_after,
+                },
+                now,
+            ),
+            _ => owed_transfer_wait(
+                self.owed_transfer_failures,
+                RetryFailureKind::Transient,
+                now,
+            ),
+        };
+        self.owed_transfer_waits_until = Some(self.clock.now() + wait);
+        wait
     }
 
     /// Drains completed provider jobs and applies their outcomes.
@@ -970,6 +1183,15 @@ impl StagedExecutor {
             }
             let now_inst = self.clock.now();
             for job in completed {
+                if job.intent_id == OWED_TRANSFER_JOB {
+                    // The next one the provider owes starts in the same
+                    // harvest, so a run of them does not go at the
+                    // cadence of an idle tick.
+                    if self.apply_owed_transfer_outcome(app, job.outcome, now, report) {
+                        self.advance_owed_transfer(app, env);
+                    }
+                    continue;
+                }
                 let Some(execution) = self.active.remove(&job.intent_id) else {
                     // The execution was dropped while its job ran; the
                     // durable row is requeued or re-leased elsewhere.
@@ -3822,6 +4044,20 @@ impl StagedExecutor {
         self.jobs.abort_in_flight();
         for job in self.jobs.harvest() {
             abort_outcome_session(job.outcome);
+        }
+        match self.owed_transfer.take() {
+            Some(OwedTransfer::Running { permit }) => {
+                app.release_work(permit);
+            }
+            Some(OwedTransfer::Held {
+                permit,
+                mut session,
+                ..
+            }) => {
+                session.abort();
+                app.release_work(permit);
+            }
+            None => {}
         }
         let active = std::mem::take(&mut self.active);
         self.active_paths.clear();
@@ -6690,13 +6926,16 @@ fn note_own_write_the_index_does_not_know(
     if base_hash == content_hash {
         return;
     }
-    let sent_hash = upload_record(state_db, &plan.local_path).and_then(|record| {
-        record
-            .uploads
-            .into_iter()
-            .find(|(op_id, _)| op_id == cloud_op_id)
-            .map(|(_, sent_hash)| sent_hash)
-    });
+    let (sent_hash, sent_after) = upload_record(state_db, &plan.local_path)
+        .and_then(|record| {
+            let sent_after = record.left_after(cloud_op_id);
+            record
+                .uploads
+                .into_iter()
+                .find(|(op_id, _)| op_id == cloud_op_id)
+                .map(|(_, sent_hash)| (Some(sent_hash), sent_after))
+        })
+        .unwrap_or_default();
     crate::logging::debug(
         "The cloud holds a write of this device that the sync index did not record; telling the provider",
         &[("path", plan.local_path.display().to_string())],
@@ -6706,6 +6945,7 @@ fn note_own_write_the_index_does_not_know(
         base_hash,
         sent_hash.as_deref().unwrap_or(content_hash),
         cloud_op_id,
+        sent_after,
     );
 }
 
@@ -8296,7 +8536,8 @@ mod tests {
                 total.mirror_reverts += report.mirror_reverts;
                 total.cloud_root_suspect |= report.cloud_root_suspect;
                 total.local_root_suspect |= report.local_root_suspect;
-                if self.executor.snapshot().active_total == 0 {
+                let snapshot = self.executor.snapshot();
+                if snapshot.active_total == 0 && !snapshot.owed_transfer {
                     break;
                 }
             }
@@ -12582,6 +12823,9 @@ mod tests {
     #[derive(Clone, Default)]
     struct Noted {
         writes: Arc<std::sync::Mutex<Vec<[String; 4]>>>,
+        /// The time after which each told write left, in the order of
+        /// `writes`.
+        sent_after: Arc<std::sync::Mutex<Vec<Option<SystemTime>>>>,
         /// The creates that the engine told of: the path, the content,
         /// and the tag of each one.
         creates: Arc<std::sync::Mutex<Vec<[String; 3]>>>,
@@ -12615,6 +12859,80 @@ mod tests {
         /// The next uploads land nothing, as when a program writes their
         /// file while it is read.
         source_changes_left: Arc<std::sync::atomic::AtomicUsize>,
+        /// The copies that the provider owes after a write
+        /// ([`OwedCopy`]), how many of them the engine took, and how
+        /// many ended.
+        copies_owed: Arc<std::sync::atomic::AtomicUsize>,
+        copies_taken: Arc<std::sync::atomic::AtomicUsize>,
+        copies_done: Arc<std::sync::atomic::AtomicUsize>,
+        /// Each step of a copy fails, and the copy is owed again.
+        copies_fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// The length of each [`OwedCopy`].
+    const OWED_COPY_BYTES: u64 = 12_000;
+
+    /// A copy that a provider owes after a write. One that stops before
+    /// its end is owed again, as the books of a provider keep it.
+    struct OwedCopy {
+        noted: Noted,
+        moved: u64,
+        ended: bool,
+    }
+
+    impl vapor_providers::TransferSession for OwedCopy {
+        fn step(
+            &mut self,
+            max_bytes: u64,
+        ) -> Result<vapor_providers::TransferStep, vapor_providers::ProviderError> {
+            if self
+                .noted
+                .copies_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                vapor_providers::TransferSession::abort(self);
+                return Err(vapor_providers::ProviderError::transient("the copy failed"));
+            }
+            let moved = max_bytes.min(OWED_COPY_BYTES - self.moved);
+            self.moved += moved;
+            if self.moved < OWED_COPY_BYTES {
+                return Ok(vapor_providers::TransferStep::Progressed {
+                    bytes_transferred: moved,
+                });
+            }
+            self.ended = true;
+            self.noted
+                .copies_done
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vapor_providers::TransferStep::Completed(
+                vapor_providers::TransferOutcome {
+                    bytes_total: OWED_COPY_BYTES,
+                    content_hash: String::new(),
+                    remote_modified_at: None,
+                    remote_id: None,
+                },
+            ))
+        }
+        fn step_bytes(&self) -> u64 {
+            OWED_COPY_BYTES
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            Some((OWED_COPY_BYTES - self.moved).max(1))
+        }
+        fn abort(&mut self) {
+            if !self.ended {
+                self.ended = true;
+                self.noted
+                    .copies_owed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Drop for OwedCopy {
+        fn drop(&mut self) {
+            vapor_providers::TransferSession::abort(self);
+        }
     }
 
     /// An upload that lands and whose answer does not come.
@@ -12695,6 +13013,10 @@ mod tests {
             self.writes.lock().expect("noted").clone()
         }
 
+        fn sent_after(&self) -> Vec<Option<SystemTime>> {
+            self.sent_after.lock().expect("noted").clone()
+        }
+
         fn uploads(&self) -> usize {
             self.uploads.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -12705,6 +13027,11 @@ mod tests {
 
         fn hash_requests(&self) -> usize {
             self.hash_requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn copies(&self) -> [usize; 3] {
+            [&self.copies_owed, &self.copies_taken, &self.copies_done]
+                .map(|count| count.load(std::sync::atomic::Ordering::SeqCst))
         }
     }
 
@@ -12864,6 +13191,7 @@ mod tests {
             base_hash: &str,
             content_hash: &str,
             op_id: &str,
+            sent_after: Option<SystemTime>,
         ) {
             self.noted.writes.lock().expect("noted").push([
                 path.as_str().to_string(),
@@ -12871,6 +13199,11 @@ mod tests {
                 content_hash.to_string(),
                 op_id.to_string(),
             ]);
+            self.noted
+                .sent_after
+                .lock()
+                .expect("noted")
+                .push(sent_after);
         }
         fn note_unrecorded_create(&self, path: &RemotePath, content_hash: &str, op_id: &str) {
             self.noted.creates.lock().expect("noted").push([
@@ -12879,6 +13212,153 @@ mod tests {
                 op_id.to_string(),
             ]);
         }
+        fn take_owed_transfer(
+            self: Arc<Self>,
+        ) -> Option<Box<dyn vapor_providers::TransferSession>> {
+            self.noted
+                .copies_owed
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .ok()?;
+            self.noted
+                .copies_taken
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Box::new(OwedCopy {
+                noted: self.noted.clone(),
+                moved: 0,
+                ended: false,
+            }))
+        }
+    }
+
+    /// A fixture whose provider owes `copies` transfers after a write.
+    fn fixture_that_owes_copies(copies: usize) -> (Fixture, Noted) {
+        let noted = Noted::default();
+        noted
+            .copies_owed
+            .store(copies, std::sync::atomic::Ordering::SeqCst);
+        let handle = noted.clone();
+        let fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(NotingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                noted,
+            })
+        });
+        (fixture, handle)
+    }
+
+    #[test]
+    fn a_transfer_that_the_provider_owes_runs_in_an_upload_slot_while_both_directions_may_run() {
+        let (mut fixture, noted) = fixture_that_owes_copies(2);
+
+        fixture.executor.let_owed_transfers_start(false);
+        fixture.run_to_quiescence(3);
+        assert_eq!(noted.copies(), [2, 0, 0], "paused: nothing is taken");
+        fixture.executor.let_owed_transfers_start(true);
+
+        fixture.app.apply_throttle_inputs(ThrottleInputs {
+            thermal_pressure: crate::throttle::ThermalPressure::Critical,
+            ..ThrottleInputs::default()
+        });
+        fixture.run_to_quiescence(3);
+        assert_eq!(noted.copies(), [2, 0, 0], "suspended: nothing is taken");
+
+        fixture.clock.advance(Duration::from_secs(2));
+        fixture.app.apply_throttle_inputs(ThrottleInputs::default());
+        let mut slots = Vec::new();
+        while let Ok(permit) = fixture.app.try_acquire_work(WorkClass::Upload) {
+            slots.push(permit);
+        }
+        fixture.run_to_quiescence(3);
+        let [owed, _, done] = noted.copies();
+        assert_eq!(
+            (owed, done),
+            (2, 0),
+            "with no upload slot free, the copy stays with the provider"
+        );
+
+        for permit in slots {
+            fixture.app.release_work(permit);
+        }
+        fixture.run_to_quiescence(1);
+        // Three takes: the one with no slot free went back.
+        assert_eq!(
+            noted.copies(),
+            [0, 3, 2],
+            "the second copy starts when the first ends, in the same tick"
+        );
+        assert_eq!(
+            fixture.app.workgate_snapshot().active_uploads,
+            0,
+            "the slot is free again"
+        );
+    }
+
+    #[test]
+    fn a_transfer_that_the_provider_owes_waits_for_the_download_bucket_and_goes_on_where_it_held() {
+        let (mut fixture, noted) = fixture_that_owes_copies(1);
+        // No probe of the link: the two buckets alone decide.
+        fixture.bandwidth.pin_capacity_kbps(1_000_000);
+        *fixture.bandwidth.shaper(TransferDirection::Upload) =
+            vapor_providers::BandwidthShaper::unlimited();
+        *fixture.bandwidth.shaper(TransferDirection::Download) =
+            vapor_providers::BandwidthShaper::with_rate(4_000);
+
+        fixture.run_to_quiescence(1);
+        assert_eq!(
+            noted.copies(),
+            [0, 1, 0],
+            "the copy holds for the download bucket"
+        );
+        assert_eq!(fixture.app.workgate_snapshot().active_uploads, 1);
+
+        // A quarter of a second of rate for each tick: 4 000 bytes
+        // first, then 1 000 for each tick.
+        fixture.run_to_quiescence(12);
+        assert_eq!(
+            noted.copies(),
+            [0, 1, 1],
+            "the held copy goes on, and the provider was asked once"
+        );
+        assert_eq!(fixture.app.workgate_snapshot().active_uploads, 0);
+    }
+
+    #[test]
+    fn a_transfer_that_the_provider_owes_and_that_failed_waits_for_the_retry_policy() {
+        let (mut fixture, noted) = fixture_that_owes_copies(1);
+        noted
+            .copies_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.run_to_quiescence(1);
+        assert_eq!(
+            noted.copies(),
+            [1, 1, 0],
+            "one try, and the provider owes the copy again"
+        );
+
+        // Each tick of the fixture is a quarter of a second.
+        let wait = owed_transfer_wait(1, RetryFailureKind::Transient, fixture_now());
+        let ticks = usize::try_from(wait.as_millis() / 250).expect("ticks");
+        for _ in 1..ticks {
+            fixture.run_to_quiescence(1);
+        }
+        assert_eq!(
+            noted.copies(),
+            [1, 1, 0],
+            "no try before the wait of the retry policy"
+        );
+
+        noted
+            .copies_fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            fixture.run_to_quiescence(1);
+        }
+        assert_eq!(noted.copies(), [0, 2, 1], "the next try, after the wait");
+        assert_eq!(fixture.app.workgate_snapshot().active_uploads, 0);
     }
 
     /// A tag as this device gives it out for the profile of the
@@ -13196,6 +13676,39 @@ mod tests {
                 "{kind:?}: the content of the lost upload, not of the object: {told:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_lost_upload_is_told_with_the_time_when_it_was_recorded() {
+        // Each upload of a record keeps the time when it was recorded,
+        // and the provider gets that time: the upload left after it.
+        let told = |later: Option<bool>| {
+            let (mut fixture, noted, local) = fixture_after_an_unrecorded_upload(b"our edit");
+            std::fs::write(&local, b"our edit").expect("the file as sent");
+            if let Some(failed_before_its_commit) = later {
+                record_the_upload(
+                    &mut fixture,
+                    &local,
+                    "a-later-try",
+                    b"a later edit",
+                    timestamp_ms(2),
+                );
+                if failed_before_its_commit {
+                    fixture
+                        .state_db
+                        .forget_upload_of_record(&local, "a-later-try")
+                        .expect("forget the try");
+                }
+            }
+            run_intent(&mut fixture, &local, PendingIntentKind::Upload);
+            assert_eq!(noted.writes(), the_lost_write());
+            noted.sent_after()
+        };
+        assert_eq!(told(None), vec![Some(timestamp_ms(1))]);
+        // A later upload of the same path does not change that time,
+        // and a later try that landed nothing leaves it too.
+        assert_eq!(told(Some(false)), vec![Some(timestamp_ms(1))]);
+        assert_eq!(told(Some(true)), vec![Some(timestamp_ms(1))]);
     }
 
     /// Writes the record of an upload of `path` that sent `body` with

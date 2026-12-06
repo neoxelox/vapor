@@ -178,26 +178,38 @@ pub mod state {
     }
 
     /// The value of an upload record: the local path on the first line,
-    /// then one line for each upload, its op-id and the content hash of
-    /// what it sent, newest first.
-    pub fn upload_record_value(local_path: &str, uploads: &[(String, String)]) -> String {
+    /// then one line for each upload, newest first: its op-id, the
+    /// content hash of what it sent, and the time in milliseconds when
+    /// it was recorded, which it left after.
+    pub fn upload_record_value(local_path: &str, uploads: &[(String, String, i64)]) -> String {
         let mut value = local_path.to_string();
-        for (op_id, content_hash) in uploads {
+        for (op_id, content_hash, recorded_at_ms) in uploads {
             value.push('\n');
             value.push_str(op_id);
             value.push(' ');
             value.push_str(content_hash);
+            value.push(' ');
+            value.push_str(&recorded_at_ms.to_string());
         }
         value
     }
 
+    /// One upload of an upload record: its op-id, the content hash of
+    /// what it sent, and when it was recorded, in milliseconds since
+    /// the Unix epoch.
+    pub type RecordedUpload<'a> = (&'a str, &'a str, i64);
+
     /// The path and the uploads of an upload record; `None` for a value
     /// that is not one.
-    pub fn parse_upload_record(value: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    pub fn parse_upload_record(value: &str) -> Option<(&str, Vec<RecordedUpload<'_>>)> {
         let mut lines = value.split('\n');
         let path = lines.next().filter(|path| !path.is_empty())?;
         let uploads = lines
-            .map(|line| line.split_once(' '))
+            .map(|line| {
+                let mut fields = line.split(' ');
+                let upload = (fields.next()?, fields.next()?, fields.next()?.parse().ok()?);
+                fields.next().is_none().then_some(upload)
+            })
             .collect::<Option<Vec<_>>>()?;
         Some((path, uploads))
     }

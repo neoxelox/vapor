@@ -15,10 +15,11 @@
 //! The engine never reads a record. The key of its entry is a hash of
 //! the text, so the same text names the same entry in every run.
 
+use std::path::Path;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use vapor_providers::{FollowUpChange, Provider};
+use vapor_providers::{FollowUpChange, Provider, RemotePath};
 use vapor_shared::constants;
 
 use crate::state_db::{DurableStateDb, StateDbError};
@@ -43,6 +44,68 @@ pub(crate) fn resume(
         crate::logging::info(
             "Forgot the work of an earlier run that the provider does not take back",
             &[("records", not_taken.len().to_string())],
+        );
+    }
+    Ok(())
+}
+
+/// Tells `provider` of each upload that a record holds and whose
+/// outcome no run stored, when the index row of its path holds what
+/// the upload was to replace (`Provider::note_unrecorded_write`). The
+/// provider finds out itself whether the write landed, and what it
+/// replaced. Called one time for a provider, at its first tick with a
+/// ready cloud root, after the stored ids went back to it. A start with
+/// no record calls nothing.
+///
+/// The record decides, and not the object at the path: another device
+/// can have written over the upload since, and the content of the last
+/// sync can be back. Only the newest upload of a record is told, with
+/// the time when it was recorded. A path with no row is a create, which
+/// the first look at the path tells the provider of.
+pub(crate) fn note_lost_uploads(
+    state_db: &DurableStateDb,
+    provider: &dyn Provider,
+    local_root: Option<&Path>,
+) -> Result<(), StateDbError> {
+    let Some(local_root) = local_root else {
+        return Ok(());
+    };
+    let mut told = 0_usize;
+    for (path, record) in state_db.upload_records()? {
+        let Some((op_id, sent_hash)) = record.uploads.first() else {
+            continue;
+        };
+        let Some(row) = state_db.sync_index(&path)? else {
+            continue;
+        };
+        // A row written after the record stored an outcome since.
+        if row.updated_at > record.recorded_at
+            || row.last_op_id == *op_id
+            || row.content_hash.is_empty()
+            || row.content_hash == *sent_hash
+        {
+            continue;
+        }
+        let remote = match state_db.alias_remote_for_local(&path)? {
+            Some(text) => RemotePath::new(text).ok(),
+            None => RemotePath::from_local(local_root, &path),
+        };
+        let Some(remote) = remote else {
+            continue;
+        };
+        provider.note_unrecorded_write(
+            &remote,
+            &row.content_hash,
+            sent_hash,
+            op_id,
+            record.left_after(op_id),
+        );
+        told += 1;
+    }
+    if told > 0 {
+        crate::logging::info(
+            "Told the provider of uploads whose outcome no run stored",
+            &[("uploads", told.to_string())],
         );
     }
     Ok(())

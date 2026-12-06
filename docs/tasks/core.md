@@ -509,94 +509,6 @@ a task costs a user.
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
-- [ ] P-12 Finish the Drive check for a replaced version. The check
-      outlives the daemon: the provider gives the engine a record of
-      each check, the engine stores it with the outcome of the
-      transfer, and the next start hands it back (`data-flow.md`
-      §Conflict handling; the follow-up rows of the contract in
-      `provider-onboarding.md`). A stop that left no record is covered
-      too. Drive committed the write and the daemon stopped before the
-      record was saved: a kill before the answer came, a kill after it
-      and before the tick that follows it ended, a tick whose writes
-      the database did not take, or a clean stop while the commit was
-      on its way. At the next start the engine knows that write by its
-      tag: the cloud object carries an op-id of this device and this
-      profile that the index row does not hold. The engine tells the
-      provider (`note_unrecorded_write`), whatever the local file
-      holds, and the provider owes the check from there. Closed on
-      2026-11-29: a list with no version of the upload, a base that is
-      listed after the upload, a check that runs late, the place of a
-      late copy, the time of a slow commit (the upload reports its
-      check before the commit), the order of the checks of one file
-      across a stop, and a tag that came from a move. Closed on
-      2026-12-05: the check knows the two versions of an upload and
-      the version under the name by their ids, so the same content in
-      the list two times is two versions; and a lost write that a
-      program which keeps the tag wrote over is checked at the content
-      that the upload sent, from the record of the engine. The limits of
-      the Drive API and what a database that is set aside drops are in
-      `data-flow.md` (§The check after a Google Drive overwrite) and
-      `provider-onboarding.md` (§What the Drive version list says).
-      What is still open:
-      - The object was written again before this device started, by
-        another device that runs Vapor. Its tag replaced the tag of
-        this device: nothing marks the lost write, and no check is
-        made. A version that the lost write replaced unseen is only in
-        the version history of the file in Google Drive. The record of
-        the upload, with the hash that it sent, names the lost write:
-        the engine would have to tell the provider from that record,
-        whatever tag the object carries. The same holds when a program
-        that keeps the tag put the content of the last sync back: the
-        object reads as unchanged, and the engine makes no call.
-      - The copy of a replaced version moves its bytes inside the
-        changes poll, one step for each poll, outside the transfer
-        caps and the bandwidth ceiling. With the record stored, the
-        copy can run as a transfer.
-      - The copy is made by the device whose upload holds the name,
-        so the other device's edit is only in the version history
-        until that device polls: a device that goes to sleep right
-        after its upload keeps the copy waiting.
-      - A profile that is composed again in a running daemon (a
-        change of its settings, a retry after a failure) gets a new
-        provider, and that provider takes the stored records. A poll
-        of the old provider can still be at work for a moment. If
-        both copy the same version in that moment, Drive holds two
-        files of one name: one syncs, and the other is reported as a
-        duplicate. Reasoned from the code; no run showed it.
-      - A slow commit that left no record. The daemon stores the
-        record that an upload reports before its commit at the end of
-        the tick. A tick whose writes the database did not take, or a
-        tick that ends later than the commit lands in a daemon that
-        is then killed, leaves none, and 10 seconds stand for the
-        commit. The same 10 seconds count when the answer of the last
-        look carried no time and the clock of this device is ahead of
-        the clock of Drive. A version that a slower commit replaced
-        unseen is then only in the version history of the file in
-        Google Drive. Reasoned from the code; no run showed it.
-      - A file that moves between two tries of one copy. The daemon
-        made the copy next to the file and stopped before it stored
-        the end of the record, or the answer of the request that made
-        the copy did not come, and the file got another folder or
-        another name before the next try. The check then looks for
-        the copy where the file is now, finds none, and makes a
-        second one there. No data is lost. Found while the place of a
-        late copy was built, 2026-11-29.
-      - A check with no id for the version of its upload goes by
-        content: an upload whose answer did not come, and a write
-        that left no record. When the list holds that content two
-        times, the check takes the last one for the upload, and a
-        write of the moment of the first one is not found. No answer
-        named the version of such a write.
-      - After a stop the provider knows the saves of this device
-        whose checks are still owed, and no others. With a base that
-        carries a time its writer set, an earlier save of this device
-        that is inside the window of the check is kept as a copy. A
-        check that knows its file by the path and one that knows it
-        by the id are not held in one order. The records that come
-        back are put in the order of the clock of the device, so a
-        clock that was set back between two saves reverses them. No
-        data is lost in any of the three. Found by the review of the
-        pull request, 2026-11-29.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the
@@ -1030,6 +942,24 @@ is not counted as open work (`README.md`).
       folder with a file that only this device holds stays under the
       old name. A name that both sides changed in that time ends as
       two folders, each with every file.
+- [ ] P-57 The device that lost the write keeps its own version, with
+      no wait for the other device. Today the device whose upload holds
+      the name makes the copy, so the lost version waits in the version
+      history of Google Drive until that device runs its check.
+- [ ] P-59 Close two gaps of the Google Drive check after an
+      overwrite. In both, no data is lost.
+      - A file that gets another folder or another name between two
+        tries of one copy gets a second copy at its new place. The
+        check looks for the copy where the file is now.
+      - After a stop, the provider knows only the saves of this device
+        whose checks are still owed. An earlier save inside the window
+        of a check is kept as a copy when the base carries a time that
+        its writer set. A check that knows its file by the path and
+        one that knows it by the id are not held in one order. The
+        records that come back go in the order of the clock of the
+        device, so a clock that was set back between two saves
+        reverses them.
+      Found by the review of the pull request, 2026-11-29.
 - [ ] P-48 Check the new Google Drive objects whose record a kill
       lost and that no check reaches: a folder, and three kinds of
       file.

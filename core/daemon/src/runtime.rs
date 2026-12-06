@@ -811,6 +811,11 @@ pub struct DaemonRuntime {
     /// folders. It gets them when the cloud root is the folder they
     /// were read in: ready, and held for no question.
     remote_ids_restored: bool,
+    /// The polls of earlier runtimes of this profile that are still
+    /// out. A provider does its follow-up work inside a poll, and the
+    /// provider of this run holds the same stored work: it polls only
+    /// after them.
+    earlier_polls: Vec<crate::remote_sync::EarlierPoll>,
     last_cloud_root_attempt_inst: Option<Instant>,
     /// When the probe of the cloud root that is on its way started.
     cloud_probe_started_inst: Option<Instant>,
@@ -1024,6 +1029,7 @@ impl DaemonRuntime {
             || report.remote_poll.enqueued_intents > 0;
         if report_saw_work
             || report.staged_executor.active_total > 0
+            || report.staged_executor.owed_transfer
             || self.running_reconcile_intent_id.is_some()
             || self.scheduler.pending_count() > 0
             || !self.folders_waiting_for_rules.is_empty()
@@ -1197,6 +1203,11 @@ impl DaemonRuntime {
                 self.app.provider(),
                 self.sync_scope.local_root.as_deref(),
             )?;
+            crate::follow_ups::note_lost_uploads(
+                &self.state_db,
+                self.app.provider(),
+                self.sync_scope.local_root.as_deref(),
+            )?;
             self.remote_ids_restored = true;
         }
         let mut report = RuntimeTickReport {
@@ -1216,8 +1227,12 @@ impl DaemonRuntime {
         // throttle-aware cadence and durably enqueue surviving changes.
         // Requires an ensured cloud root; a paused daemon also skips
         // polling (nothing would be leased anyway) but keeps every
-        // already-enqueued intent durable.
-        let feed_open = self.cloud_root_ready && !paused;
+        // already-enqueued intent durable. A poll of an earlier runtime
+        // of this profile that is still out can do the follow-up work
+        // that the provider of this run holds too: this runtime polls
+        // after it, and syncs the changes of the device meanwhile.
+        self.earlier_polls.retain_mut(|poll| !poll.ended());
+        let feed_open = self.cloud_root_ready && !paused && self.earlier_polls.is_empty();
         self.changes_feed_read = feed_open
             && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
             && self.app.remote_poll_allowed();
@@ -1317,6 +1332,7 @@ impl DaemonRuntime {
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
+            self.staged_executor.let_owed_transfers_start(!paused);
             self.staged_executor
                 .advance(&mut self.app, &mut self.state_db, &mut env, now)?
         };
@@ -2509,6 +2525,7 @@ impl DaemonRuntime {
             user_paused: false,
             first_cloud_probe_pending,
             remote_ids_restored: false,
+            earlier_polls: Vec::new(),
             last_cloud_root_attempt_inst: None,
             cloud_probe_started_inst: None,
             cloud_root_found: None,
@@ -6924,6 +6941,22 @@ impl DaemonRuntime {
         self.app.set_run_state(RunState::Error, reason.into());
     }
 
+    /// The polls that are still out for this profile, for the runtime
+    /// that is composed next for it: the poll of this runtime, and the
+    /// polls of earlier runtimes that this one waits for.
+    pub(crate) fn take_polls_in_flight(&mut self) -> Vec<crate::remote_sync::EarlierPoll> {
+        let mut polls = std::mem::take(&mut self.earlier_polls);
+        polls.retain_mut(|poll| !poll.ended());
+        polls.extend(self.remote_poller.take_poll_in_flight());
+        polls
+    }
+
+    /// The polls of earlier runtimes of this profile that are still
+    /// out: this runtime polls after them.
+    pub(crate) fn poll_after(&mut self, polls: Vec<crate::remote_sync::EarlierPoll>) {
+        self.earlier_polls.extend(polls);
+    }
+
     /// Reclaims every shared-workgate permit this runtime holds when it is
     /// being suspended (panic or repeated tick failures): the staged
     /// executor's in-flight sessions and a running reconcile would
@@ -8722,7 +8755,45 @@ mod tests {
     struct OwedWork {
         changes: Arc<Mutex<Vec<vapor_providers::FollowUpChange>>>,
         resumed: Arc<Mutex<Vec<String>>>,
+        told: Arc<Mutex<Vec<ToldWrite>>>,
+        poll_gate: Arc<PollGate>,
     }
+
+    /// A gate in each poll of an [`OwingUploads`] provider: a test
+    /// holds a poll open on its thread, and lets it go.
+    #[derive(Default)]
+    struct PollGate {
+        held: Mutex<bool>,
+        opened: std::sync::Condvar,
+        polls: Mutex<usize>,
+    }
+
+    impl PollGate {
+        fn hold(&self) {
+            *self.held.lock().expect("lock") = true;
+        }
+
+        fn release(&self) {
+            *self.held.lock().expect("lock") = false;
+            self.opened.notify_all();
+        }
+
+        fn pass(&self) {
+            *self.polls.lock().expect("lock") += 1;
+            let mut held = self.held.lock().expect("lock");
+            while *held {
+                held = self.opened.wait(held).expect("lock");
+            }
+        }
+
+        fn polls(&self) -> usize {
+            *self.polls.lock().expect("lock")
+        }
+    }
+
+    /// A write with no recorded outcome that the engine told of: its
+    /// record, and the time after which it left.
+    type ToldWrite = (String, Option<SystemTime>);
 
     impl OwedWork {
         fn report(&self, change: vapor_providers::FollowUpChange) {
@@ -8731,6 +8802,10 @@ mod tests {
 
         fn resumed(&self) -> Vec<String> {
             self.resumed.lock().expect("lock").clone()
+        }
+
+        fn told(&self) -> Vec<ToldWrite> {
+            self.told.lock().expect("lock").clone()
         }
     }
 
@@ -8858,6 +8933,7 @@ mod tests {
             cursor: Option<&str>,
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            self.owed.poll_gate.pass();
             self.inner.poll_changes(cursor, max)
         }
         fn take_follow_up_changes(&self) -> Vec<vapor_providers::FollowUpChange> {
@@ -8873,10 +8949,16 @@ mod tests {
             base_hash: &str,
             content_hash: &str,
             op_id: &str,
+            sent_after: Option<SystemTime>,
         ) {
-            self.owed.report(vapor_providers::FollowUpChange::Started(
-                unrecorded_write_record(path.as_str(), base_hash, content_hash, op_id),
-            ));
+            let record = unrecorded_write_record(path.as_str(), base_hash, content_hash, op_id);
+            self.owed
+                .told
+                .lock()
+                .expect("lock")
+                .push((record.clone(), sent_after));
+            self.owed
+                .report(vapor_providers::FollowUpChange::Started(record));
         }
     }
 
@@ -9193,6 +9275,200 @@ mod tests {
         let runtime = build(last.clone());
         assert_eq!(last.resumed(), ["check late.txt"]);
         drop(runtime);
+    }
+
+    /// Stops the daemon of `fixture` and builds the next one on the
+    /// same database, with an [`OwingUploads`] provider that has
+    /// nothing in memory. Returns the temporary directory that holds
+    /// both trees, the next runtime, what its provider sees, and the
+    /// time of the test.
+    fn start_again(fixture: BidirectionalFixture) -> (TempDir, DaemonRuntime, OwedWork, u64) {
+        let BidirectionalFixture {
+            _temp: temp,
+            watch_root,
+            cloud_root,
+            mut runtime,
+            clock,
+            now_ms,
+            ..
+        } = fixture;
+        runtime
+            .flush_for_shutdown(timestamp_ms(now_ms))
+            .expect("shutdown flush");
+        drop(runtime);
+        let owed = OwedWork::default();
+        let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
+            Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
+        let (provider, _feed) =
+            vapor_providers::FilesystemProvider::with_manual_feed(&cloud_root, caps)
+                .expect("manual-feed provider");
+        let runtime = DaemonRuntime::build(
+            SyncScope {
+                local_root: Some(watch_root),
+                cloud_root: cloud_root.to_string_lossy().into_owned(),
+                sync_mode: vapor_shared::SyncMode::TwoWay,
+            },
+            EventPathFilterOptions::default(),
+            DurableStateDb::open(temp.path().join("state/vapor.sqlite")).expect("reopen"),
+            Box::new(OwingUploads {
+                inner: provider,
+                owed: owed.clone(),
+            }),
+            Arc::new(StaticMetricsSampler::default()),
+            clock,
+            false,
+        )
+        .expect("the next runtime");
+        (temp, runtime, owed, now_ms)
+    }
+
+    /// A fixture with `doc.txt` synced as "base", and no work owed.
+    /// Returns its index hash too.
+    fn fixture_with_a_synced_base() -> (BidirectionalFixture, PathBuf, String) {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        fixture.tick(6_000);
+        let file = fixture.watch_root.join("doc.txt");
+        std::fs::write(&file, b"base").expect("seed");
+        fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the base is synced");
+        owed.report(vapor_providers::FollowUpChange::Finished(
+            "check doc.txt".to_string(),
+        ));
+        fixture.tick(6_000);
+        let base = fixture
+            .runtime
+            .state_db()
+            .sync_index(&file)
+            .expect("index")
+            .expect("an index row")
+            .content_hash;
+        (fixture, file, base)
+    }
+
+    #[test]
+    fn a_start_tells_the_provider_of_an_upload_whose_outcome_no_run_stored() {
+        let (mut fixture, file, base) = fixture_with_a_synced_base();
+        // An edit went up, and the daemon was killed before it stored
+        // the outcome: the record of the upload is in the database.
+        // Another device wrote over the object since, with no tag of
+        // this device, so no look at the object finds the upload.
+        let lost_op_id = format!(
+            "{}77-a0-t1",
+            crate::executor::own_op_id_prefix(
+                &fixture.runtime.device_id,
+                &fixture.runtime.profile_id
+            )
+        );
+        let sent = vapor_providers::filesystem::hash_hex_of_bytes(b"our edit");
+        let recorded_at = timestamp_ms(fixture.now_ms + 1);
+        fixture
+            .runtime
+            .state_db_mut()
+            .set_upload_record(&file, &[(lost_op_id.clone(), sent.clone())], recorded_at)
+            .expect("the record of the upload");
+        std::fs::write(&file, b"our edit").expect("the edit");
+        std::fs::write(fixture.cloud_root.join("doc.txt"), b"their edit").expect("their write");
+
+        let (_temp, mut runtime, owed, mut now_ms) = start_again(fixture);
+        assert!(owed.told().is_empty(), "nothing is told before a tick");
+        for _ in 0..6 {
+            now_ms += 6_000;
+            runtime
+                .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+                .expect("tick");
+        }
+        assert_eq!(
+            owed.told(),
+            [(
+                unrecorded_write_record("doc.txt", &base, &sent, &lost_op_id),
+                Some(recorded_at)
+            )],
+            "one call for the record, with the content it sent, the base of the index, and its time"
+        );
+    }
+
+    #[test]
+    fn the_next_runtime_of_a_profile_polls_after_the_poll_of_the_last_one_ended() {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        fixture.tick(6_000);
+        let file = fixture.watch_root.join("doc.txt");
+        std::fs::write(&file, b"an edit").expect("seed");
+        fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the upload lands");
+        assert_eq!(stored_follow_ups(&fixture.runtime), ["check doc.txt"]);
+
+        // The runtime ends while its poll is out on its thread: the
+        // provider of that runtime can still do the stored work there,
+        // and the provider of the next one holds that work too.
+        let waker = Arc::new(TickWaker::default());
+        fixture.runtime.enable_transfer_workers(Some(waker.clone()));
+        owed.poll_gate.hold();
+        let mut poll = None;
+        for _ in 0..20 {
+            fixture.tick(6_000);
+            poll = fixture.runtime.take_polls_in_flight().pop();
+            if poll.is_some() {
+                break;
+            }
+        }
+        let poll = poll.expect("a poll is out");
+        let later = fixture.watch_root.join("later.txt");
+        let cloud_root = fixture.cloud_root.clone();
+
+        let (_temp, mut runtime, next, mut now_ms) = start_again(fixture);
+        assert_eq!(next.resumed(), ["check doc.txt"]);
+        runtime.poll_after(vec![poll]);
+        std::fs::write(&later, b"written while the poll is out").expect("seed");
+        FsEventRecording::record_event(
+            runtime.recorder.as_ref().expect("recorder").as_ref(),
+            FsEventRecord {
+                path: later.clone(),
+                kind: FsEventKind::Created,
+                observed_at: timestamp_ms(now_ms),
+            },
+        );
+        for _ in 0..12 {
+            now_ms += 6_000;
+            runtime
+                .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+                .expect("tick");
+        }
+        assert_eq!(
+            next.poll_gate.polls(),
+            0,
+            "no poll while the old one is out"
+        );
+        assert_eq!(
+            std::fs::read(cloud_root.join("later.txt")).expect("the profile syncs meanwhile"),
+            b"written while the poll is out"
+        );
+        // A runtime that ends in that time hands that poll on too.
+        let polls = runtime.take_polls_in_flight();
+        assert_eq!(polls.len(), 1, "the poll that this runtime waits for");
+        runtime.poll_after(polls);
+
+        // The poll ends: its thread wakes the tick when its answer is in.
+        waker.wait_timeout(Duration::ZERO);
+        owed.poll_gate.release();
+        waker.wait_timeout(Duration::from_secs(30));
+        now_ms += 6_000;
+        runtime
+            .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+            .expect("tick");
+        assert_eq!(next.poll_gate.polls(), 1, "the poll of this runtime");
+    }
+
+    #[test]
+    fn a_start_with_no_upload_record_tells_the_provider_of_no_write() {
+        let (fixture, _file, _base) = fixture_with_a_synced_base();
+        let (_temp, mut runtime, owed, mut now_ms) = start_again(fixture);
+        for _ in 0..6 {
+            now_ms += 6_000;
+            runtime
+                .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+                .expect("tick");
+        }
+        assert!(owed.told().is_empty(), "{:?}", owed.told());
     }
 
     #[test]

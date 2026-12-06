@@ -85,6 +85,25 @@ pub(crate) struct PollEnv<'a> {
     pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
 }
 
+/// A poll of a runtime that ended, still out on its thread. The
+/// provider of that runtime does its follow-up work inside a poll, and
+/// the provider of the runtime composed next for the profile holds the
+/// same stored work: that runtime polls only when this poll is over.
+pub(crate) struct EarlierPoll {
+    call: ProviderCall<Result<ChangesPoll, ProviderError>>,
+    ended: bool,
+}
+
+impl EarlierPoll {
+    /// Whether the poll is over. Asks with no wait.
+    pub(crate) fn ended(&mut self) -> bool {
+        if !self.ended && self.call.take().is_some() {
+            self.ended = true;
+        }
+        self.ended
+    }
+}
+
 pub struct RemotePoller {
     cursor_state_key: String,
     cursor: Option<String>,
@@ -225,6 +244,14 @@ impl RemotePoller {
     /// is asked for at once.
     pub fn more_changes_expected(&self) -> bool {
         self.in_flight.is_some() || self.more_pages
+    }
+
+    /// The poll that is out on its thread, for a runtime that ends. Its
+    /// answer is not taken: the feed hands the same changes over again.
+    pub(crate) fn take_poll_in_flight(&mut self) -> Option<EarlierPoll> {
+        self.in_flight
+            .take()
+            .map(|call| EarlierPoll { call, ended: false })
     }
 
     /// Whether the feed vouches for the cloud root at `now_inst`, so
