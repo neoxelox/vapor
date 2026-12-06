@@ -131,6 +131,14 @@ pub struct ProviderCapabilities {
     /// each transfer on its own (a request to a cloud API, which counts
     /// against a rate limit) leaves this off.
     pub small_transfers_share_a_commit: bool,
+    /// The changes feed reports each change that can move the cloud
+    /// root: the root or a folder above it gone, in the trash, renamed,
+    /// or moved, and an object that takes the name and the place of
+    /// one of them ([`RemoteChangesPage::root_changed`]). The engine
+    /// then probes the root when the feed says so, and on a long timer
+    /// for a report that never came, in place of the short cadence of
+    /// the root check.
+    pub changes_feed_reports_the_root: bool,
 }
 
 impl ProviderCapabilities {
@@ -139,6 +147,10 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: true,
         small_transfers_share_a_commit: true,
+        // The watcher sees what is in the root, and not a rename of a
+        // folder above it. A probe of this root is a look at a local
+        // folder and costs no request.
+        changes_feed_reports_the_root: false,
     };
 
     pub const GDRIVE_MVP: Self = Self {
@@ -146,6 +158,7 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: false,
         small_transfers_share_a_commit: false,
+        changes_feed_reports_the_root: true,
     };
 }
 
@@ -434,6 +447,26 @@ pub struct RemoteChangesPage {
     /// only after every change in this page reached the durable queue
     /// (cursor advance on durable intent completion).
     pub next_cursor: String,
+    /// An entry of this page can move the cloud root
+    /// ([`ProviderCapabilities::changes_feed_reports_the_root`]): the
+    /// engine probes the root at once. Always `false` from a provider
+    /// without that capability.
+    pub root_changed: bool,
+    /// The provider holds more changes after `next_cursor` now: the
+    /// engine reads the next page at once and not after its cadence.
+    pub has_more: bool,
+}
+
+/// What [`Provider::delete`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object is gone from its path.
+    Removed,
+    /// The object at the path is not the one the caller saw: another
+    /// object has its name, it holds other content, or a folder that
+    /// was empty holds something. It is at its path, and nothing was
+    /// removed. The caller reads the path again before it decides.
+    NotAsSeen,
 }
 
 /// Outcome of a changes poll.
@@ -604,6 +637,24 @@ pub trait Provider: Send + Sync {
         LeftOutUnder::Nothing
     }
 
+    /// The files of the cloud root that wait for their writer at this
+    /// moment: each changed, and its feed holds it back until it stays
+    /// the same, for longer than
+    /// `constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS`. `vapor status`
+    /// counts them: such a file has no queue row, and one that never
+    /// stays the same never comes down. The engine leaves out the paths
+    /// that it would not sync, such as those its ignore rules hide.
+    ///
+    /// The engine calls this on its tick thread: memory only, no
+    /// request, no read of a file or a folder, and no lock that such a
+    /// read is made under. The list can be as old as the last poll.
+    ///
+    /// The default is for a backend whose feed reports only a version
+    /// that its writer finished.
+    fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        Vec::new()
+    }
+
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
 
@@ -622,10 +673,33 @@ pub trait Provider: Send + Sync {
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError>;
 
-    /// Deletes a remote file. Deleting an absent path reports
+    /// Removes the object at `path`: a file, or a folder that holds
+    /// nothing. Removing an absent path reports
     /// [`ProviderErrorKind::NotFound`]; the engine treats that as
     /// convergence, not failure.
-    fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError>;
+    ///
+    /// `seen` is the object as the caller last read it
+    /// ([`Self::stat`]). The backend removes that object and no other:
+    /// it takes the object out of its name, compares what it took with
+    /// `seen`, and puts back an object that is another one or holds
+    /// other content ([`DeleteOutcome::NotAsSeen`]). A writer can
+    /// replace the object between the caller's read and this call, and
+    /// its version must not go with the deletion. A folder that was
+    /// seen goes only when it holds no entry that a listing shows: the
+    /// caller saw it empty, and an entry that came in since was never
+    /// compared.
+    ///
+    /// With `None` the path goes whatever it holds: a mirror removes
+    /// what its source of truth does not hold. A backend that removes
+    /// no folder with what is in it answers
+    /// [`DeleteOutcome::NotAsSeen`] for such a folder, and the caller
+    /// removes the entries first.
+    fn delete(
+        &self,
+        path: &RemotePath,
+        op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError>;
 
     /// The identities of the folders on the way to the cloud root, the
     /// root itself last, as the last [`Self::root_identity`] or
@@ -716,11 +790,17 @@ pub trait Provider: Send + Sync {
     }
 
     /// Tells the provider about a write of this device whose outcome
-    /// the engine never recorded. The object at `path` holds
-    /// `content_hash` and carries the tag `op_id`, which this device
-    /// gave out for this profile. The sync index still records
-    /// `base_hash` and another tag: the upload landed in a daemon that
-    /// stopped before it stored the outcome.
+    /// the engine never recorded. The object at `path` carries the tag
+    /// `op_id`, which this device gave out for this profile, and the
+    /// upload with that tag sent `content_hash`. The sync index still
+    /// records `base_hash` and another tag: the upload landed in a
+    /// daemon that stopped before it stored the outcome.
+    ///
+    /// `content_hash` is the hash that the engine wrote down for that
+    /// upload before it went out. The object can hold other content by
+    /// now, when a program that keeps the tag wrote it again, and the
+    /// work is owed for the write of this device. With no record of
+    /// the upload, `content_hash` is what the object holds.
     ///
     /// The follow-up of that write was never stored
     /// ([`Self::take_follow_up_changes`]). A backend that owes work
@@ -884,6 +964,7 @@ impl Provider for SuspendedProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            changes_feed_reports_the_root: false,
         }
     }
 
@@ -921,7 +1002,12 @@ impl Provider for SuspendedProvider {
         Self::refuse()
     }
 
-    fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        _path: &RemotePath,
+        _op_id: &str,
+        _seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
         Self::refuse()
     }
 
@@ -965,6 +1051,7 @@ impl Provider for FilesystemStubProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            changes_feed_reports_the_root: false,
         }
     }
 
@@ -1015,8 +1102,13 @@ impl Provider for FilesystemStubProvider {
         )))
     }
 
-    fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
-        Ok(())
+    fn delete(
+        &self,
+        _path: &RemotePath,
+        _op_id: &str,
+        _seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        Ok(DeleteOutcome::Removed)
     }
 
     fn poll_changes(
@@ -1027,6 +1119,8 @@ impl Provider for FilesystemStubProvider {
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes: Vec::new(),
             next_cursor: "0".to_string(),
+            root_changed: false,
+            has_more: false,
         }))
     }
 }
@@ -1075,7 +1169,7 @@ mod tests {
         assert!(provider.ensure_cloud_root("/Vapor").is_err());
         assert!(provider.enumerate(&RemotePath::root()).is_err());
         assert!(provider.stat(&path).is_err());
-        assert!(provider.delete(&path, "op").is_err());
+        assert!(provider.delete(&path, "op", None).is_err());
         assert!(provider.poll_changes(None, 10).is_err());
         assert!(
             provider

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
@@ -218,6 +218,31 @@ impl BoundedEventIntentMaps {
 
     pub fn pending_event_count(&self) -> usize {
         self.event_map.len()
+    }
+
+    /// The files that have changed for longer than `longer_than` at
+    /// `now`, the last time within their quiet window: their writer is
+    /// still at work, and they wait for it. A file whose quiet window
+    /// has passed waits for something else, such as the ignore rules,
+    /// and is not one of them. A removal waits for no writer.
+    pub fn files_written_for_longer_than<'a>(
+        &'a self,
+        now: SystemTime,
+        longer_than: Duration,
+        quiet_window: impl Fn(&PendingEventRecord) -> Duration + 'a,
+    ) -> impl Iterator<Item = &'a Path> + 'a {
+        self.event_map
+            .values()
+            .filter(|record| record.last_event_kind != FsEventKind::Removed)
+            .filter(move |record| {
+                now.duration_since(record.first_observed_at)
+                    .is_ok_and(|waited| waited > longer_than)
+            })
+            .filter(move |record| {
+                now.duration_since(record.last_observed_at)
+                    .map_or(true, |quiet| quiet < quiet_window(record))
+            })
+            .map(|record| record.path.as_path())
     }
 
     pub fn pending_intent_count(&self) -> usize {
@@ -568,11 +593,16 @@ impl BoundedEventIntentMaps {
             .cloned()
             .collect();
 
-        let suppressed_event_count = event_paths.len();
+        // A compacted folder counts each event that it takes in after
+        // this moment, so the paths it takes count with their events.
+        let suppressed_path_count = event_paths.len();
+        let mut suppressed_event_count = 0usize;
         let suppressed_intent_count = intent_paths.len();
 
         for path in event_paths {
-            self.event_map.remove(&path);
+            if let Some(record) = self.event_map.remove(&path) {
+                suppressed_event_count += record.burst_count;
+            }
             self.untrack_path(&path);
         }
 
@@ -635,7 +665,7 @@ impl BoundedEventIntentMaps {
             &[
                 ("subtree", subtree_root.display().to_string()),
                 ("reason", format!("{:?}", reason)),
-                ("tracked_path_count", self.tracked_path_count().to_string()),
+                ("suppressed_path_count", suppressed_path_count.to_string()),
                 (
                     "suppressed_event_count",
                     total_suppressed_event_count.to_string(),
@@ -1693,6 +1723,166 @@ mod tests {
     }
 
     #[test]
+    fn changes_pending_next_to_a_storm_stay_their_own_events() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let busy = code.join("demo");
+        let other = code.join("other-project");
+        let seed = other.join("seed.ts");
+        let save = other.join("save.ts");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 99,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        maps.record_event(fs_event(other.clone(), FsEventKind::Created, 1));
+        maps.record_event(fs_event(seed.clone(), FsEventKind::Created, 1));
+        for index in 0..7 {
+            maps.record_event(fs_event(
+                busy.join(format!("gen{index}.ts")),
+                FsEventKind::Modified,
+                1,
+            ));
+        }
+        assert_eq!(maps.compacted_subtree_count(), 0);
+
+        // The tenth event of `code` is a save next to the burst.
+        maps.record_event(fs_event(save.clone(), FsEventKind::Created, 1));
+
+        assert!(
+            maps.compacted_subtree(&busy).is_some(),
+            "the burst is compacted in its own folder"
+        );
+        assert!(maps.compacted_subtree(&code).is_none());
+        for path in [&other, &seed, &save] {
+            assert!(
+                maps.pending_event(path).is_some(),
+                "{} stays an event of its own",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_quiet_folder_next_to_a_compacted_one_does_not_take_a_new_storm() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let quiet = code.join("b");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 4,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        // Six events on one file of `code/b`, then three new files in
+        // `code/a`: `code` counts four paths, and `code/a` holds three.
+        for _ in 0..6 {
+            maps.record_event(fs_event(quiet.join("f.ts"), FsEventKind::Modified, 1));
+        }
+        for index in 0..3 {
+            maps.record_event(fs_event(
+                code.join("a").join(format!("f{index}.ts")),
+                FsEventKind::Created,
+                1,
+            ));
+        }
+        assert!(maps.compacted_subtree(&code.join("a")).is_some());
+
+        // A new storm, even over two other folders, in the same window.
+        for folder in ["c", "d"] {
+            for _ in 0..5 {
+                maps.record_event(fs_event(
+                    code.join(folder).join("f.ts"),
+                    FsEventKind::Modified,
+                    1,
+                ));
+            }
+        }
+
+        assert!(
+            maps.compacted_subtree(&quiet).is_none(),
+            "the events of `code/b` came before the compaction of `code/a`"
+        );
+        assert!(
+            maps.compacted_subtree(&code).is_some(),
+            "an even storm is compacted in the folder above it"
+        );
+    }
+
+    #[test]
+    fn a_new_storm_next_to_a_compacted_folder_is_compacted_in_its_own_folder() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let code = watch_root.join("code");
+        let earlier = code.join("b").join("f.ts");
+        let busy = code.join("z");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 99,
+                directory_event_count_threshold: 10,
+                ..small_storm_thresholds()
+            },
+        );
+        for (path, events) in [(earlier.clone(), 4), (code.join("a").join("f.ts"), 6)] {
+            for _ in 0..events {
+                maps.record_event(fs_event(path.clone(), FsEventKind::Modified, 1));
+            }
+        }
+        assert!(maps.compacted_subtree(&code.join("a")).is_some());
+
+        // Two more events in `code/b`, and eight in `code/z`: `code`
+        // counts ten again, eight of them in `code/z`.
+        for _ in 0..2 {
+            maps.record_event(fs_event(earlier.clone(), FsEventKind::Modified, 1));
+        }
+        for _ in 0..8 {
+            maps.record_event(fs_event(busy.join("f.ts"), FsEventKind::Modified, 1));
+        }
+
+        assert!(maps.compacted_subtree(&busy).is_some());
+        assert!(maps.compacted_subtree(&code.join("b")).is_none());
+        assert!(maps.pending_event(&earlier).is_some());
+    }
+
+    #[test]
+    fn a_compaction_counts_every_event_of_the_paths_it_takes() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let busy = watch_root.join("code").join("demo");
+        let mut maps = BoundedEventIntentMaps::with_limits_and_storm_thresholds(
+            watch_root,
+            EventIntentLimits::new(100, 100),
+            StormThresholds {
+                directory_unique_paths_threshold: 2,
+                ..small_storm_thresholds()
+            },
+        );
+        for _ in 0..3 {
+            maps.record_event(fs_event(busy.join("a.ts"), FsEventKind::Modified, 1));
+        }
+        maps.record_event(fs_event(busy.join("b.ts"), FsEventKind::Modified, 1));
+
+        let compacted = maps.compacted_subtree(&busy).expect("compacted");
+        assert_eq!(
+            compacted.suppressed_event_count, 4,
+            "two paths, four events"
+        );
+        // One event more, in the compacted folder, is one more.
+        maps.record_event(fs_event(busy.join("a.ts"), FsEventKind::Modified, 1));
+        assert_eq!(
+            maps.deferred_reconcile_summaries(),
+            vec![(busy, 5, timestamp(31))]
+        );
+    }
+
+    #[test]
     fn a_few_events_a_second_do_not_push_the_reconcile_of_a_compacted_folder_back() {
         let watch_root = PathBuf::from("/tmp/vapor-root");
         let busy = watch_root.join("code/demo");
@@ -1786,6 +1976,43 @@ mod tests {
             deferred_reconcile_delay: Duration::from_secs(30),
             absorbed_busy_event_threshold: 1,
         }
+    }
+
+    #[test]
+    fn a_file_counts_as_written_only_while_its_writes_go_on() {
+        let watch_root = PathBuf::from("/tmp/vapor-root");
+        let mut maps =
+            BoundedEventIntentMaps::with_limits(watch_root.clone(), EventIntentLimits::new(10, 10));
+        let window = |_: &PendingEventRecord| Duration::from_secs(2);
+        let longer_than = Duration::from_secs(8);
+        // A write each second from 0 to 10, and one save at 0.
+        let growing = watch_root.join("growing.csv");
+        for second in 0..=10 {
+            maps.record_event(fs_event(growing.clone(), FsEventKind::Modified, second));
+        }
+        maps.record_event(fs_event(
+            watch_root.join("saved.txt"),
+            FsEventKind::Modified,
+            0,
+        ));
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(8), longer_than, window)
+                .count(),
+            0
+        );
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(11), longer_than, window)
+                .count(),
+            1
+        );
+        // The writes stopped at 10. Both files still wait in the map, for
+        // the rules or the next tick, and neither waits for a writer.
+        assert_eq!(
+            maps.files_written_for_longer_than(timestamp(12), longer_than, window)
+                .count(),
+            0
+        );
+        assert_eq!(maps.pending_event_count(), 2);
     }
 
     fn fs_event(path: PathBuf, kind: FsEventKind, seconds: u64) -> FsEventRecord {

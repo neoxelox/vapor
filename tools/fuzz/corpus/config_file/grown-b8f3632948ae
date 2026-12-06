@@ -1,0 +1,11 @@
+{
+  "nit": 523,
+  "provider": "filesystem",
+ "resourceLimits": {
+    "cpuPeruserActivcent": 20,
+    "memonabl﻿ed": true,
+    "retentionDays": 30,
+ "useSystem": false
+  },
+  "userActivity": "`uto"
+}

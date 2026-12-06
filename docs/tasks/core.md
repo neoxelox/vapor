@@ -71,15 +71,6 @@ found and did not build:
       moves in at that moment, read as the echo of the rename and wait
       for the next scan. In `pull-only` a file that the user changed
       around the rename gets no restore until that scan.
-- [ ] E-53 Measure what the Google Drive provider does at a start
-      with the ids of a large index. Before the first tick the runtime
-      reads the id of every synced file and folder and hands the list
-      to the provider, on the thread that starts the profile. The
-      engine's part is measured (2026-11-26, a release build on the
-      contributor Mac, with a soak on the host): 105 000 ids, of
-      100 000 files and 5 000 folders, are read and handed over in
-      45 ms to 50 ms. The provider then builds its maps from the list
-      under its lock; that part was not measured.
 
 ### Left open by the folder rename as one move (2026-11-29)
 
@@ -128,14 +119,6 @@ this device changed). What that change found and did not build:
       for as long as an upload that could be its new name is in work.
       Read from the code; a Tier 1 run with a clock that jumps showed
       it for a folder of 20 files.
-- [ ] E-67 The deletion of a folder whose cloud folder is gone already
-      leaves the index rows under it. The planner forgets the row of
-      the path of the deletion, and a folder has its rows under the
-      path. They stay until a scan removes the rows of names that
-      neither side holds. In that time a file that comes back under
-      such a path with the content of its row reads as a file that
-      the cloud deleted, and goes to the trash of this device. Read
-      from the code; no run showed it.
 - [ ] E-68 A pair of folders whose move was given up is not tried
       again until the daemon starts again. A move is given up when
       the cloud refuses it, when an upload is on its way to the new
@@ -145,20 +128,6 @@ this device changed). What that change found and did not build:
       memory holds 1 024 pairs and starts again when it is full. A
       second rename of the same folder to the same name in one run of
       the daemon goes file by file.
-- [ ] E-87 The removal of a local folder that the cloud deleted acts on
-      an answer of the cloud that can be out of date. The planner asks
-      the cloud whether the folder is gone, and a later tick removes
-      the local folder on that answer: each file in it that is exactly
-      what its index row holds goes to the trash. Content that reaches
-      the folder in the cloud between the answer and the removal (an
-      upload of this device that completes, a file that is moved in)
-      has an index row by then, so it goes to the trash too, while the
-      cloud holds it. The next scan fetches it again. The move of a
-      whole folder waits for such a removal since 2026-11-29; an
-      upload and the move of a single file do not. A second look at
-      the cloud right before the removal would close it. Found by the
-      review of the folder move, 2026-11-29. Read from the code; no
-      run showed it.
 - [ ] E-88 On a volume that folds case, a rename that both sides made
       can pair a copy of the folder. The look for the entry that this
       device renamed takes a folder as gone when it is stored under
@@ -208,6 +177,35 @@ this device changed). What that change found and did not build:
       only the cloud made, and the check folds the names. It needs a
       recipe of its own first. Found by the review of that wait,
       2026-12-05. Read from the code; no run showed it.
+- [ ] E-137 A folder that the user renames on this device while a file
+      in it downloads ends in two parts on both sides. The recipe,
+      with a cloud folder on a disk: a synced folder `docs` holds five
+      small files. A 24 MiB file comes into `docs` in the cloud; in
+      the manual sandbox of the e2e harness its download takes about 7
+      seconds. About 4 seconds after the file came in, the user
+      renames the folder on this device to `papers`. A run shows three
+      things. The large file is under `docs` and the five small files
+      are under `papers`, on both sides. The 24 MiB come down two
+      times. The staged file of the first download stays in `papers`
+      on this device. No file is lost, and no conflict copy is made.
+      The cause: a download keeps its staged file in the folder of its
+      file, so the staged file goes with the renamed folder. At its
+      end the download makes the old folder again, and then it fails,
+      because the staged file is not there. The old name is on this
+      device again, so the move of the folder to the cloud is given
+      up, and the second try of the download lands under the old name.
+      A fix has two parts. Part 1: a download whose staged file is
+      gone fails before it makes a folder. Part 2: the next try of
+      that download waits for the move that the cloud is owed, and
+      after the move the file under the new name gets a download. Part
+      1 alone is a race between the next try and the move, and where
+      the move goes first, the file under the new name has no download
+      until a scan finds it. Part 2 has more than one answer and needs
+      a design. The walk of the local folder removes the staged file
+      after 24 hours. A change of only the capitals does not show this
+      on a volume that folds case, because the old path still names
+      the folder. The result was seen in a run, 2026-12-05; the two
+      parts of the fix are read from the code.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -255,14 +253,6 @@ a task costs a user.
       and outside that range of paths". A table of the folder
       spellings the index holds would, at the cost of a write for each
       new folder. Found by the review of the pull request, 2026-11-23.
-- [ ] E-57 A folder on another volume is named in the daemon log only.
-      `vapor status` and `vapor ignored` do not list it, so a user who
-      asks why a folder does not sync has to read the log. The walk
-      already hands the folders to the runtime
-      (`take_other_volume_dirs`); a field of the profile status next to
-      `ignoredPaths`, and a line in `vapor ignored`, would show them.
-      It changes the IPC payload, so the app follows in the same
-      change.
 - [ ] E-62 Two Google Drive profiles on one local folder with nested
       cloud folders run for a moment before the later one is held.
       The pair is known only when each provider found the ids of the
@@ -328,18 +318,6 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
-- [ ] E-122 A discard on a worker does not look at the local root
-      again. The tick compares the marker of the root with the last
-      reading before it starts work (`local_root_is_adopted`), but a
-      discard that is already on a worker when another disk comes at
-      the path of the root takes an item of that disk: the trash takes
-      the new disk for the volume of the root, and the item goes to a
-      trash on that disk. A device number cannot tell the two disks
-      apart, because the disk that comes can get the number of the one
-      that left. To close it: the worker compares the marker of the
-      root with the reading of the tick right before the move, as the
-      planner does before a cloud deletion (`executor.rs`). Found by
-      the review of the pull request, 2026-12-05.
 - [ ] E-70 A cloud folder path that is another spelling of the adopted
       one reads as another place. The engine compares the path as
       text, because only the provider knows what a path means. On a
@@ -359,12 +337,6 @@ a task costs a user.
       taken at the next start or the next change of the profile, where
       it asks as a folder that the profile did not adopt. Read from
       the code; no run showed it.
-- [ ] E-72 The failures that `vapor status` lists keep the paths of a
-      local folder that the profile left. A change of the local folder
-      drops the sync index and the queue. The rows of intents that
-      failed for good stay for 30 days, as the record of what
-      happened, and they name files that are no longer part of the
-      profile.
 - [ ] E-105 Have the provider take a cloud root without making it.
       `Provider::ensure_cloud_root` makes a folder that is missing, and
       it is the one call that makes the provider work in a root. A
@@ -406,41 +378,9 @@ a task costs a user.
          close it: a try that ends with the folder at the place
          renews the record, and the record counts until the next try
          ends, not for a fixed time.
-- [ ] E-111 A cloud root that is removed with everything in it can
-      change this device before the root counts as missing. The
-      removal reaches the changes feed of the `filesystem` provider
-      one file at a time. The deletion of a file can arrive in a poll
-      before the deletion of the root's own mark. The daemon then
-      applies that deletion on this device, and the file goes to the
-      trash. It sees the root as missing only at a later poll. A
-      missing root is never mirrored as deletions (`AGENTS.md` §1).
-      The trash keeps the file, so nothing is lost, but the device is
-      changed. Seen on 2026-11-30 in CI, on Linux, in scenario S45
-      (`cloud-root-deleted-recreate`), "this device is untouched":
-      https://github.com/neoxelox/vapor/actions/runs/46383184980/job/141726944251.
-      The daemon log of the scenario says, at 1796027934157, "Moved a
-      file Vapor removed on this device to the trash ...
-      reason=cloud-delete" for `kept.txt`, and at 1796027936413 "Cloud
-      root became unavailable". `main` passed S45 in its last five
-      runs, so the race does not show each time. A large folder makes
-      the window longer on every OS: the removal of a large tree
-      takes seconds, and the feed is polled each second. A proposal,
-      not a decision: before the daemon applies a deletion that came
-      from the cloud, it checks that the cloud root still carries its
-      identity, and it holds the profile when it does not.
 
 ### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
 
-- [ ] E-92 The status shows a throttle state with the reason of
-      another state. The daemon holds a state for 5 seconds before it
-      leaves it, and for that time it reports the held state with the
-      reason of the state that it wants next
-      (`ThrottleController::evaluate` in `core/daemon/src/throttle.rs`,
-      which says that the pairing is intended for an operator). `vapor
-      status` and the app show the two as they come: the Dashboard of
-      a Tier VM run read "Throttled" with "idle, plugged in, and cool"
-      under it. A user reads a contradiction. Decide what a held state
-      gives as its reason.
 - [ ] E-93 An upload that waited for room in the cloud folder stayed
       queued after a smaller file took its place. Seen one time, in a
       manual Tier VM guest with the `filesystem` provider, and not
@@ -455,77 +395,6 @@ a task costs a user.
       `vapor reconcile` was tried. Find out whether the wait ends by
       itself and when, and whether a new version of the file should
       end it at once.
-
-### Found with a slow writer into a cloud folder (2026-11-30)
-
-- [ ] E-108 `vapor status` says nothing about a file that waits for
-      its writer, on either side. A file that a program writes in a
-      cloud folder on a disk waits in the changes feed of the
-      `filesystem` provider until its size and its time stay the same;
-      a file on this device whose writes never pause waits in the
-      debounce. Neither has a queue row, so a file that changes more
-      often than its transfer takes never lands, and the status gives
-      no reason. What exists: the log gets one INFO line when a file
-      of the cloud folder has waited 60 seconds for its writer, and one
-      when the feed reports it; a download that a scan asked for and
-      that the provider refused shows in `vapor diagnostics` with its
-      reason. The device side has no line. The status line needs a
-      Provider method that counts the paths that wait (memory only, on
-      the tick thread), the count of the debounce, both in the status
-      of the runtime, an IPC field, and its `--json` shape test.
-
-### Left open by one writer with no conflict copy (2026-11-29)
-
-The engine records each upload of a path before it goes out, and a
-save that follows an upload with no recorded outcome goes over it
-(`docs/architecture/data-flow.md` §Conflict handling). A `push-only`
-mirror sends only what the cloud does not hold. What that change found
-and did not build:
-
-- [ ] E-95 Count a mirror revert when the mirror changes the cloud. A
-      scan in `push-only` counts a revert for each upload that it
-      queues, and `vapor status` reports the count. The upload now
-      sends nothing for a file whose bytes the cloud holds, so a first
-      sync onto a folder with the same files counts each file as a
-      revert. The executor knows when an upload replaced other bytes;
-      the count could come from there. The e2e scenario S130 asserts
-      it and fails: `KNOWN-GAP S130: the mirror sent nothing, and
-      status counts 3 reverts`. Found while the mirror comparison was
-      built, 2026-11-29.
-- [ ] E-119 Delete in the cloud only the object that the probe saw. A
-      deletion reads the cloud object, decides on what it read, and
-      the delete job runs later. A writer that replaces the object in
-      that time loses its version to the deletion, and only the trash
-      of the provider keeps it. This holds for every deletion of the
-      engine. To close it: the request that removes an object answers
-      with the object as it went, and an object that is not what the
-      probe showed comes back, as the check after a Google Drive
-      create does for a twin (`take_out` and `put_back` in
-      `core/providers/src/gdrive/twins.rs`). On a cloud folder on a
-      disk, the same check runs after the move into the trash. Found
-      by the review of the pull request, 2026-12-05.
-
-### Found by the latency suite of the perf gate (2026-11-29)
-
-The perf gate measures what a user waits for since 2026-11-29
-(`docs/performance/acceptance-budgets-and-benchmark-harness.md`). Its
-first runs used a release build of `de1be01`, the `filesystem`
-provider, and `two-way`, on an idle device.
-
-- [ ] E-85 The first save next to a folder where a storm just began
-      waits up to 30 seconds. A new folder `code/` got one file and an
-      empty folder, and 0.3 s later the log said `Compacted pending
-      paths into a subtree reconcile intent` for `code`, with
-      `reason=DirectoryEventCountStorm tracked_path_count=1
-      suppressed_event_count=190`: a storm for one path. A real storm
-      then began in `code/demo` and pushed that scan back to its limit
-      (`DEFERRED_RECONCILE_IDLE_MAX_DELAY_MILLIS`), so a save in
-      `code/other-project` reached the cloud folder after 25.5 s.
-      After that scan the storm was compacted at `code/demo` alone,
-      and a save next to it took 1.4 s. Find what counts 190 events
-      for one path, and keep a compaction that holds one path from
-      growing over its siblings. The perf gate holds the figure as
-      `busy-neighbour-first`.
 
 ## Providers
 
@@ -648,18 +517,6 @@ provider, and `two-way`, on an idle device.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-17 The check of the cloud root costs Google Drive requests all
-      day. Each profile checks its two roots every 15 seconds
-      (`ROOT_CHECK_INTERVAL_SECONDS`), and on Google Drive one check
-      is one request for each folder of the cloud root's path: 5 760
-      requests a day for `/Vapor`, on a device where nothing changes.
-      It was two requests for each folder until 2026-11-30, when a
-      check stopped ensuring a root that its provider holds.
-      The changes feed already reports a root folder that moved, got
-      another name, or went to the trash. A check that follows the
-      feed, with the timer as a fallback at a longer interval, costs
-      nothing while nothing changes. Seen with the test account,
-      2026-11-24.
 - [ ] P-23 The trash of a cloud folder on a disk holds its room until
       the retention ends. A deletion there moves the file into
       `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
@@ -698,23 +555,26 @@ provider, and `two-way`, on an idle device.
       listed after the upload, a check that runs late, the place of a
       late copy, the time of a slow commit (the upload reports its
       check before the commit), the order of the checks of one file
-      across a stop, and a tag that came from a move. The limits of
+      across a stop, and a tag that came from a move. Closed on
+      2026-12-05: the check knows the two versions of an upload and
+      the version under the name by their ids, so the same content in
+      the list two times is two versions; and a lost write that a
+      program which keeps the tag wrote over is checked at the content
+      that the upload sent, from the record of the engine. The limits of
       the Drive API and what a database that is set aside drops are in
       `data-flow.md` (§The check after a Google Drive overwrite) and
       `provider-onboarding.md` (§What the Drive version list says).
       What is still open:
-      - The object was written again before this device started. When
-        another device that runs Vapor wrote it, its tag replaced the
-        tag of this device: nothing marks the lost write, and no check
-        is made. When a program that keeps the tag wrote it (the Drive
-        website), the check takes the newer content for the write of
-        this device, and finds a replaced version only in the 50
-        seconds before that content. In both cases a version that the
-        lost write replaced unseen is only in the version history of
-        the file in Google Drive. The record of the upload, with the
-        hash that it sent, could tell the content of that program from
-        the write of this device and give the check the version to
-        look for.
+      - The object was written again before this device started, by
+        another device that runs Vapor. Its tag replaced the tag of
+        this device: nothing marks the lost write, and no check is
+        made. A version that the lost write replaced unseen is only in
+        the version history of the file in Google Drive. The record of
+        the upload, with the hash that it sent, names the lost write:
+        the engine would have to tell the provider from that record,
+        whatever tag the object carries. The same holds when a program
+        that keeps the tag put the content of the last sync back: the
+        object reads as unchanged, and the engine makes no call.
       - The copy of a replaced version moves its bytes inside the
         changes poll, one step for each poll, outside the transfer
         caps and the bandwidth ceiling. With the record stored, the
@@ -748,19 +608,12 @@ provider, and `two-way`, on an idle device.
         the copy where the file is now, finds none, and makes a
         second one there. No data is lost. Found while the place of a
         late copy was built, 2026-11-29.
-      - The check knows a version by its content, and the same
-        content can be in the list two times. When the user goes back
-        to the content of an upload later, the check takes the last
-        version with that content for the upload, and a write of the
-        moment of the first one is not found. When another program
-        puts the content of the base back in the moment of the
-        upload, the check sees no other version, and the version of
-        this device is not kept. A late check that finds the content
-        of a write of the moment under the name, written again later,
-        takes it for that write. To close it: read `headRevisionId`
-        with the answer of the commit and with the file, and compare
-        versions by their ids. Found by the review of the pull
-        request, 2026-11-29.
+      - A check with no id for the version of its upload goes by
+        content: an upload whose answer did not come, and a write
+        that left no record. When the list holds that content two
+        times, the check takes the last one for the upload, and a
+        write of the moment of the first one is not found. No answer
+        named the version of such a write.
       - After a stop the provider knows the saves of this device
         whose checks are still owed, and no others. With a base that
         carries a time its writer set, an earlier save of this device
@@ -805,6 +658,42 @@ provider, and `two-way`, on an idle device.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
+- [ ] P-52 Bring back a cloud object that a compared deletion took out
+      and did not put back. A deletion takes the object out of its
+      name first (Google Drive moves it to its trash, a cloud folder
+      on a disk to the trash of the cloud root), compares it with what
+      the engine saw, and puts back an object that is another one or
+      holds other content. When the request that puts it back fails,
+      or the daemon stops between the two steps, the version of the
+      other writer stays in that trash. The next try of the deletion
+      finds no object at the path and reads the deletion as done, so
+      nothing brings the version back. Drive keeps it for 30 days, and
+      a user can restore it by hand. It takes another writer and a
+      fault in the same moment. The fix: a follow-up record that
+      outlives the daemon, as the check after a create has
+      (`take_follow_up_changes`, `resume_follow_ups`), written before
+      the object leaves its name and ended when the comparison is
+      done. Found by the review of the pull request for removals on a
+      look of that moment, 2026-12-05.
+- [ ] P-54 A folder that a user deletes on the device takes to the
+      trash of Google Drive what the device never showed. A Google
+      Doc, Sheet, or Slide, a shortcut, and a file with `/` in its
+      name are no entries for the engine: no listing gives them to it,
+      and the device has no file for them. When the user deletes the
+      folder on the device, Vapor removes the folder in the cloud, and
+      they go to the trash of Drive with it. The user never saw them
+      on the device, and Vapor compared none of them (`AGENTS.md` §4).
+      The owner decided what Vapor does: D24 of
+      `docs/specs/2026-11-29-core-cli-round-four.md`. To build: the
+      removal of a cloud folder keeps the folder when a listing shows
+      such a file, and the files that sync go to the trash as they do
+      today. Vapor asks one question about the folder, with two
+      answers: remove these files too, or keep them. Until the user
+      answers, the folder is back on the device, empty. The test that
+      states what the provider does today
+      (`a_folder_goes_with_what_no_listing_shows_the_engine`) changes
+      with it. Found by the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 
 ## Platform layer
 
@@ -1027,6 +916,9 @@ runners. What remains before Linux ships a surface:
       rounds on `main`, on a runner of the class `github-macos-arm64`
       (3 CPUs), after the change to when a deletion in the cloud folder
       is applied, which moves `delete-down` and its neighbours again.
+      That change is in since 2026-12-05: a deletion that the cloud
+      made waits until the cloud removed nothing for three seconds, so
+      the measurement can run.
       Then adopt the run and run the gate once. The procedure is in
       `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 
@@ -1125,6 +1017,12 @@ is not counted as open work (`README.md`).
       runtime directory was copied to another device and gives the
       copy a new device id. Found by the review of the pull request,
       2026-11-29.
+- [ ] P-55 List a Google Drive folder that went to the trash more
+      than one time. The provider lists it one time after the request
+      and moves the late entries out, so an entry that another writer
+      adds after that listing stays in the trash of Drive with the
+      folder. Idea from the review of the pull request for removals on
+      a look of that moment, 2026-12-05.
 - [ ] P-48 Check the new Google Drive objects whose record a kill
       lost and that no check reaches: a folder, and three kinds of
       file.
@@ -1178,3 +1076,34 @@ is not counted as open work (`README.md`).
       its own: a plain comparison with the file would then ask for a
       restart at every poll. Found while the first poll of the
       reloader was fixed, 2026-12-05.
+- [ ] E-138 One rule for what a paused profile shows while a hold is
+      on. A new hold keeps the pause on the screen
+      (`hold_for_missing_root`, `hold_for_replaced_root`,
+      `mark_sign_in_required`), but
+      `restore_run_state_after_root_recovery` puts a root hold, a
+      one-way hold, or a cloud root that is not ready in its place. That
+      function runs when the cloud root is ready again, at the first
+      probe of a start, at the confirm of a one-way mode, when the
+      local root is back, and when a root is reattached. Sync starts in
+      neither case, because each hold stops work and the end of a hold
+      sets the pause again; the rule belongs to the design of the
+      status of the Mac app. Found by the review of a fix to the
+      sign-in reason, 2026-12-05.
+- [ ] PT-9 Match a watcher event only against the ignore rules of the
+      folders above its path. The callback matches each event against
+      every glob set of the tree (sets of 4 096 globs), so a tree with
+      1 000 ignore files costs 119 µs for each event. Measured on
+      2026-12-05 with a release build and the common Node `.gitignore`
+      in each folder:
+
+  | Folders | Rules | Globs | Sets | Build | Match |
+  |---|---|---|---|---|---|
+  | 80 | 4 795 | 18 216 | 5 | 239 ms | 9.5 µs |
+  | 160 | 9 515 | 36 136 | 9 | 475 ms | 18.6 µs |
+  | 1 000 | 59 075 | 224 296 | 55 | 3.13 s | 119 µs |
+
+  One set for the whole tree builds in 252 ms and matches in
+  10.8 µs at 80 folders, and takes 12.75 s to build at 1 000. The
+  idea: keep the sets of each folder apart, and match a path only
+  against the sets of the folders above it, so the cost follows
+  the depth of the path and not the size of the tree.

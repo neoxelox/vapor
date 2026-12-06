@@ -288,11 +288,23 @@ struct SlotStateFingerprint {
     decision_changes: u64,
     sign_in_required: bool,
     reconcile: crate::runtime::ReconcileStatus,
+    /// What the throttle reason says, without its figures: its cause,
+    /// and whether the dwell holds the state. A figure that moves (the
+    /// CPU load from 69% to 71%) waits for the next publish; a reason
+    /// that stops being true does not.
+    throttle_cause: Option<(crate::throttle::ThrottleCause, bool)>,
+    writer_wait: vapor_ipc::WriterWait,
 }
 
-fn slot_state_fingerprint(slot: &ProfileSlot) -> SlotStateFingerprint {
+fn slot_state_fingerprint(slot: &ProfileSlot, now: SystemTime) -> SlotStateFingerprint {
     let app_snapshot = slot.runtime.app().snapshot();
     SlotStateFingerprint {
+        throttle_cause: slot
+            .runtime
+            .app()
+            .throttle_decision()
+            .map(|decision| (decision.cause, decision.held)),
+        writer_wait: slot.runtime.writer_wait(now),
         run_state: slot_effective_run_state(slot),
         throttle_state: app_snapshot.throttle_state,
         suspended: slot.failed.is_some(),
@@ -1573,8 +1585,11 @@ impl MultiProfileRuntime {
         // per-slot state flips, and a slow heartbeat for anything the
         // fingerprint misses all mark it stale.
         if let Some(publisher) = self.status_publisher.as_ref() {
-            let slot_states: Vec<SlotStateFingerprint> =
-                self.slots.iter().map(slot_state_fingerprint).collect();
+            let slot_states: Vec<SlotStateFingerprint> = self
+                .slots
+                .iter()
+                .map(|slot| slot_state_fingerprint(slot, now))
+                .collect();
             let heartbeat_due = self
                 .last_status_publish_inst
                 .map(|last| {
@@ -1901,6 +1916,9 @@ impl MultiProfileRuntime {
             let decisions = slot.runtime.state_db().open_decision_count().unwrap_or(0) as u64;
             let (reverts, deletes) = slot.runtime.mirror_counters();
             let reconcile = slot.runtime.reconcile_status();
+            let writer_wait = slot.runtime.writer_wait(now);
+            let (other_volume_folder_count, other_volume_folders) =
+                slot.runtime.other_volume_folders();
             let reason = match &slot.failed {
                 Some(suspension) => suspension.clone(),
                 None => slot.runtime.app().snapshot().reason.clone(),
@@ -1926,6 +1944,9 @@ impl MultiProfileRuntime {
                 suspended: slot.failed.is_some(),
                 sign_in_required: slot.runtime.sign_in_required(),
                 ignored_paths: slot.runtime.ignored_paths(),
+                other_volume_folder_count,
+                other_volume_folders,
+                waiting_for_writer: writer_wait.clone(),
             });
             daemon_reconcile = daemon_reconcile.more_active(reconcile);
             snapshot.queued += queued;
@@ -1934,6 +1955,8 @@ impl MultiProfileRuntime {
             snapshot.decisions += decisions;
             snapshot.mirror.reverts += reverts;
             snapshot.mirror.deletes += deletes;
+            snapshot.waiting_for_writer.local += writer_wait.local;
+            snapshot.waiting_for_writer.cloud += writer_wait.cloud;
             snapshot.suppressed_echoes += slot.runtime.loop_suppression_count();
             snapshot.dropped_events += slot.runtime.dropped_incoming_event_count();
 
@@ -3755,7 +3778,8 @@ mod tests {
             &self,
             _path: &vapor_providers::RemotePath,
             _op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
             panic!("provider bug: delete exploded")
         }
         fn poll_changes(
@@ -3831,7 +3855,8 @@ mod tests {
             &self,
             path: &vapor_providers::RemotePath,
             _op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
             Err(vapor_providers::ProviderError::not_found(format!(
                 "no object at {path}"
             )))

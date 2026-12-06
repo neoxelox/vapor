@@ -563,6 +563,8 @@ pub const DASHBOARD_STATUS_DETAIL: &str = "id=dashboard.status-detail";
 pub const DASHBOARD_SYNC_DETAIL: &str = "id=dashboard.sync-detail";
 pub const DASHBOARD_SYNC_NOW: &str = "id=dashboard.sync-now";
 pub const DASHBOARD_AUTO_LAUNCH: &str = "id=dashboard.auto-launch";
+pub const DASHBOARD_OTHER_VOLUME: &str = "id=dashboard.other-volume";
+pub const DASHBOARD_STILL_WRITTEN: &str = "id=dashboard.still-written";
 pub const DIAGNOSTICS_VERSION: &str = "id=diagnostics.version";
 pub const NOTICE_RESTART_REQUIRED: &str = "id=notice.restart-required";
 pub const NOTICE_DECISIONS: &str = "id=notice.decisions";

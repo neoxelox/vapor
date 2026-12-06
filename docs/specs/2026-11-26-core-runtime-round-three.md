@@ -88,8 +88,11 @@ document that owns it.
 One task was measured and not changed: at a start the engine reads the
 ids of 100 000 synced files and 5 000 folders and hands them to the
 provider in 45 ms to 50 ms (a release build on the contributor Mac,
-with a soak on the host). What the Google Drive provider does with the
-list is still to measure (`docs/tasks/core.md` E-53).
+with a soak on the host). The Google Drive provider then builds its
+two maps from that list in 30 ms to 33 ms, and holds the lock of each
+map while it fills it (2026-12-05, seven runs of a release build on
+the contributor Mac, with other builds on the host). Neither part
+needs a change.
 
 ## Verification
 

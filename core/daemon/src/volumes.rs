@@ -100,18 +100,43 @@ impl VolumeBoundary {
         self.pretend_outside.clear();
     }
 
+    /// The folders inside the root that a volume is mounted at, spelled
+    /// under the root, by the list of the mounts of the host: no folder
+    /// is read. `None` when the list or the root cannot be read. A
+    /// volume with no mount point of its own is not in it, and neither
+    /// is a mount point at or under a folder of `known`, in any
+    /// spelling that the volume of the root takes for it: the list can
+    /// spell a folder in another case than the walk that found it.
+    pub fn mount_points_inside(&self, known: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        let stored = vapor_shared::paths::canonicalize(&self.root).ok()?;
+        let points = self.mounts.mount_points().ok()?;
+        let names = if crate::name_collision::folds_case_at(&self.root) {
+            NameRule::Folded
+        } else {
+            NameRule::Exact
+        };
+        Some(
+            points
+                .iter()
+                .filter_map(|point| mounts::path_under(point, &stored, names))
+                .map(|below| self.root.join(below))
+                .filter(|point| !known.iter().any(|folder| names.starts_with(point, folder)))
+                .collect(),
+        )
+    }
+
     /// Reads the volume of the root one time, for the checks of one
     /// folder or one intent. A root that cannot be read has no known
     /// volume, and then no path counts as outside: the root identity
     /// check is what answers for a root that is away.
     pub fn look(&self) -> VolumeLook<'_> {
+        // Through a symbolic link: a root that is a link to a folder is
+        // that folder.
+        let root = std::fs::metadata(&self.root).ok();
         VolumeLook {
             boundary: self,
-            // Through a symbolic link: a root that is a link to a
-            // folder is that folder.
-            root_volume: std::fs::metadata(&self.root)
-                .ok()
-                .and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
+            root_read: root.is_some(),
+            root_volume: root.and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
         }
     }
 }
@@ -119,10 +144,28 @@ impl VolumeBoundary {
 /// One reading of the root's volume ([`VolumeBoundary::look`]).
 pub struct VolumeLook<'a> {
     boundary: &'a VolumeBoundary,
+    root_read: bool,
+    /// `None` also on a host that gives no volume of a file.
     root_volume: Option<VolumeId>,
 }
 
+/// The side on which a disk keeps a path out of sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskSide {
+    /// A disk mounted inside the local root.
+    ThisDevice,
+    /// A disk mounted inside the cloud folder, at the place of the
+    /// path there: the provider leaves that place out.
+    Cloud,
+}
+
 impl VolumeLook<'_> {
+    /// Whether the root could be read. A root that cannot be read has
+    /// no known volume, and then no path counts as outside.
+    pub fn read_the_root(&self) -> bool {
+        self.root_read
+    }
+
     /// Whether the entry at `path`, whose metadata is in hand, is on
     /// another volume than the root. Costs no call to the OS.
     pub fn entry_is_outside(&self, path: &Path, metadata: &Metadata) -> bool {
@@ -144,9 +187,19 @@ impl VolumeLook<'_> {
     /// definition, also when the root is a link to a folder on another
     /// volume.
     pub fn path_is_outside(&self, path: &Path) -> bool {
-        self.pretended(path)
-            || self.is_on_another_volume(path)
-            || self.place_in_the_cloud_is_left_out(path)
+        self.side_of_the_disk(path).is_some()
+    }
+
+    /// The side whose disk keeps `path` out of sync, as
+    /// [`Self::path_is_outside`] judges it: this device first.
+    pub fn side_of_the_disk(&self, path: &Path) -> Option<DiskSide> {
+        if self.pretended(path) || self.is_on_another_volume(path) {
+            Some(DiskSide::ThisDevice)
+        } else if self.place_in_the_cloud_is_left_out(path) {
+            Some(DiskSide::Cloud)
+        } else {
+            None
+        }
     }
 
     fn is_on_another_volume(&self, path: &Path) -> bool {
@@ -428,6 +481,24 @@ mod tests {
             // The folder is asked for under a third spelling.
             assert!(look.folder_holds_another_volume(&root.join("SYNC")));
         }
+    }
+
+    #[test]
+    fn a_mount_point_that_a_known_folder_names_in_another_spelling_is_that_folder() {
+        // A walk found the disk at `Disk`, as the folder that holds it
+        // spells it. The list spells the mount point `DISK`.
+        let (_temp, root, _, mounts) = root_with_mounts(&["Sync/Disk", "Sync/Other"]);
+        let sync = root.join("Sync");
+        let boundary = VolumeBoundary::new(&sync).with_mounts(mounts.clone());
+        let folds = crate::name_collision::folds_case_at(&sync);
+        mounts.mount(sync.join("DISK"));
+        mounts.mount(sync.join("Other"));
+        let known = [sync.join("Disk")];
+        let mut expected = vec![sync.join("Other")];
+        if !folds {
+            expected.insert(0, sync.join("DISK"));
+        }
+        assert_eq!(boundary.mount_points_inside(&known), Some(expected));
     }
 
     #[cfg(unix)]

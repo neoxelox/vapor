@@ -102,6 +102,10 @@ pub mod state {
     pub const BLOCKED_AFTER_ATTEMPTS: u32 = 5;
     /// Blocked files `vapor status` names with their reason.
     pub const STATUS_BLOCKED_FILES_MAX: usize = 10;
+    /// Folders on another volume that `vapor status` names for one
+    /// profile; it counts them all. `vapor ignored` finds those of this
+    /// device with its own walk, and takes the others from these names.
+    pub const STATUS_OTHER_VOLUME_FOLDERS_MAX: usize = 10;
     /// A new event for a path makes a retry of that path due at once,
     /// but only when the last try is at least this old: an event that
     /// follows a failed try by seconds is most likely made by the try.
@@ -1309,6 +1313,11 @@ pub mod engine {
     /// How often a running daemon re-checks both sync roots (present,
     /// and carrying the identity the profile adopted).
     pub const ROOT_CHECK_INTERVAL_SECONDS: u64 = 15;
+    /// How often the cloud root is checked while the changes feed of
+    /// its provider reports each change that can move the root and
+    /// polls with no gap. The feed asks for a check when the root
+    /// changes; this one is for a report that never came.
+    pub const CLOUD_ROOT_CHECK_FALLBACK_SECONDS: u64 = 600;
     /// An upload that the cloud had no room for is tried again after
     /// this long. Freeing space takes a person, so a faster retry only
     /// spends requests.
@@ -1459,6 +1468,24 @@ pub mod engine {
     /// How long the removal of a cloud folder waits, at least, while
     /// removals of its entries are still in the queue.
     pub const FOLDER_DELETE_WAIT_SECONDS: u64 = 2;
+    /// A deletion that the cloud made is carried out on this device
+    /// only when the cloud stopped removing: this long passed since the
+    /// deletion was queued and since the changes feed last reported a
+    /// removal. A folder that is removed with all it holds loses its
+    /// entries one by one, and the folder itself last. Until the last
+    /// one is gone, a missing entry does not tell the removal of a sync
+    /// root from the deletion of one file.
+    pub const CLOUD_REMOVAL_SETTLE_SECONDS: u64 = 3;
+    /// The longest time a cloud deletion waits for the cloud to stop
+    /// removing, from the later of two moments: the deletion was
+    /// queued, or the profile started. A cloud folder where files are
+    /// removed all day makes a deletion slower by this much, and never
+    /// stops it.
+    pub const CLOUD_REMOVAL_SETTLE_MAX_SECONDS: u64 = 60;
+    /// The stored reason of a cloud deletion that waits for the cloud
+    /// to stop removing. The wait has its own end, so the row never
+    /// counts as blocked.
+    pub const CLOUD_REMOVAL_WAIT_REASON: &str = "waits for the cloud to stop removing";
     /// How long a download waits when a synced folder that the cloud
     /// replaced with a file still holds files here: their removals are
     /// queued and run in this time.

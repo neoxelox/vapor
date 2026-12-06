@@ -149,12 +149,36 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_renamed_here_is_one_move(ctx)),
         },
         Scenario {
+            id: "S139",
+            name: "drive-cloud-file-replaced-before-its-deletion",
+            proves: "with Google Drive, a file that is deleted on this device, and that another device writes again while the deletion waits for a place to run, stays in the cloud with the content of the other device and comes back to this device: the deletion removes only the object that it compared",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_file_replaced_before_its_deletion(ctx)),
+        },
+        Scenario {
             id: "S146",
             name: "drive-folder-case-rename-during-an-upload",
             proves: "with Google Drive, a synced folder that gets a name in other capitals on this device while a large file in it uploads is one move of the cloud folder: the folder and the files that it held keep their ids, the large file is in the cloud one time under the new name, and nothing is kept twice or removed",
             needs: &[Need::NativeWatcher, Need::Gdrive, Need::CaseInsensitiveFs],
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_case_rename_during_an_upload(ctx)),
+        },
+        Scenario {
+            id: "S148",
+            name: "drive-idle-profile-checks-its-root-through-the-feed",
+            proves: "with Google Drive, an idle profile sends no request about its cloud folder between two polls of the changes feed, and the feed polls each 5 s",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(idle_profile_checks_its_root_through_the_feed(ctx)),
+        },
+        Scenario {
+            id: "S149",
+            name: "drive-cloud-folder-moved-holds-the-profile",
+            proves: "with Google Drive, a cloud folder that gets another name, another place, or goes to the trash holds the profile behind a root-missing question at the report of the changes feed, the device keeps its files, a folder that is put back lifts the hold, and recreate makes a new folder with the files of the device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_folder_moved_holds_the_profile(ctx)),
         },
     ]
 }
@@ -669,6 +693,95 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The stage that `vapor diagnostics` shows for the work on the file
+/// whose path ends with `name`, when the daemon holds such work.
+fn stage_of(cli: &crate::cli::Cli, name: &str) -> Option<String> {
+    let report = cli.json(&["diagnostics", "--json"]).ok()?;
+    report["items"].as_array()?.iter().find_map(|item| {
+        item["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with(name))
+            .then(|| item["stage"].as_str().map(str::to_string))
+            .flatten()
+    })
+}
+
+fn cloud_file_replaced_before_its_deletion(ctx: &mut Ctx) -> Result<(), Failure> {
+    const ONE_SLOW_TRANSFER: &str = r#"{"concurrentTransfers": 1, "bandwidthPercent": 1}"#;
+    const ONE_FAST_TRANSFER: &str = r#"{"concurrentTransfers": 1, "bandwidthPercent": 100}"#;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let local = home.local.join("doc.txt");
+    let synced = document("the version that this device synced");
+    let written = document("the version that the other device wrote");
+    let mark = ctx.mark();
+    write_file(&local, &synced)?;
+    local_change_reaches_the_cloud(ctx, &cloud, &mark, "doc.txt", Some(&synced), "a new file")?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // One transfer at a time, and a slow one. With Google Drive a
+    // deletion runs in the same places as an upload, so the large
+    // upload keeps the one place while the deletion waits for it, with
+    // the answer of the cloud about doc.txt already in hand.
+    cli.config_set("resourceLimits", ONE_SLOW_TRANSFER)?;
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(29).wrapping_add(3))
+        .collect();
+    write_file(&home.local.join("footage.bin"), &payload)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of footage.bin to be on its way",
+        || stage_of(&cli, "footage.bin").as_deref() == Some(constants::intent::STAGE_UPLOADING),
+    )?;
+    let started = Instant::now();
+    fs::remove_file(&local)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the deletion of doc.txt to wait for a place to run, after the cloud was asked",
+        || stage_of(&cli, "doc.txt").as_deref() == Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+    )?;
+    measured(ctx, "a deletion to its wait behind an upload", started);
+
+    cloud.write("doc.txt", &written)?;
+    ensure!(
+        cloud.entry("footage.bin")?.is_none()
+            && stage_of(&cli, "doc.txt").as_deref()
+                == Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+        "the large upload ended before the other device wrote doc.txt: the deletion did not \
+         wait with an old answer, so this run proves nothing. Run the scenario again"
+    );
+
+    let started = Instant::now();
+    cli.config_set("resourceLimits", ONE_FAST_TRANSFER)?;
+    let expected = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    wait_for_the_cloud(LARGE_UPLOAD, "the large file in the cloud", || {
+        Ok(cloud
+            .entry("footage.bin")?
+            .is_some_and(|entry| entry.content_hash.as_deref() == Some(expected.as_str())))
+    })?;
+    measured(ctx, "the rest of a 24 MiB upload", started);
+    // The deletion has its place now. The queue is empty when it is
+    // over, with or without the file.
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        cloud.read("doc.txt")?.as_deref() == Some(&written[..]),
+        "the cloud does not hold the version that the other device wrote: it went with the \
+         deletion of the version that this device compared"
+    );
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the version of the other device on this device",
+        || file_holds(&local, &written),
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a file of this device went to the trash"
+    );
+    Ok(())
+}
+
 fn refused_sign_in_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     let (home, cloud) = drive_profile(ctx)?;
     ctx.drive_sign_in(&home, &SignIn::that_the_cloud_refuses())?;
@@ -1030,6 +1143,185 @@ fn refused_access_token_is_refreshed(ctx: &mut Ctx) -> Result<(), Failure> {
         .sign_in()?
         .with_an_access_token_the_cloud_refuses();
     syncs_after_a_refresh(ctx, &stored, "a new file after Drive refused the token")
+}
+
+/// How long S148 watches an idle profile: eight checks of the root on
+/// the short timer, and less than the long one.
+const IDLE_WINDOW: Duration = Duration::from_secs(120);
+const _: () =
+    assert!(IDLE_WINDOW.as_secs() * 2 < constants::engine::CLOUD_ROOT_CHECK_FALLBACK_SECONDS);
+
+fn idle_profile_checks_its_root_through_the_feed(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, _, _) = signed_in_device(ctx)?;
+    ctx.settle(TO_THE_CLOUD)?;
+    // The check of the root at the start comes before the cursor of the
+    // feed; the feed vouches for the root after the check that follows.
+    std::thread::sleep(Duration::from_secs(
+        constants::engine::ROOT_CHECK_INTERVAL_SECONDS + 5,
+    ));
+    let log = home.daemon_log();
+    let before = requests_to_drive(&log)?.len();
+    std::thread::sleep(IDLE_WINDOW);
+    let requests = requests_to_drive(&log)?.split_off(before);
+    let polls = requests
+        .iter()
+        .filter(|request| request.as_str() == "GET drive/v3/changes")
+        .count();
+    let files: Vec<&String> = requests
+        .iter()
+        .filter(|request| request.ends_with(" drive/v3/files"))
+        .collect();
+    ctx.note(format!(
+        "measured: an idle profile in {}s: {} requests, {polls} polls of the feed, {} for files: {requests:?}",
+        IDLE_WINDOW.as_secs(),
+        requests.len(),
+        files.len()
+    ));
+    ensure!(
+        files.is_empty(),
+        "an idle profile looked up files in Google Drive: {files:?}"
+    );
+    let least = IDLE_WINDOW.as_secs() / constants::engine::REMOTE_POLL_IDLE_SECONDS / 2;
+    ensure!(
+        polls as u64 >= least,
+        "the feed was polled {polls} times in {}s",
+        IDLE_WINDOW.as_secs()
+    );
+    Ok(())
+}
+
+/// How many times the daemon checked its cloud root because the
+/// changes feed reported a change of it, from its log.
+fn root_reports(log: &Path) -> Result<usize, Failure> {
+    Ok(fs::read_to_string(log)?
+        .lines()
+        .filter(|line| line.contains("The changes feed reported a change of the cloud root"))
+        .count())
+}
+
+/// The method and the endpoint of each request that the daemon sent
+/// to Google Drive, in order, from its log.
+fn requests_to_drive(log: &Path) -> Result<Vec<String>, Failure> {
+    Ok(fs::read_to_string(log)?
+        .lines()
+        .filter(|line| line.contains("Sending a request to Google Drive"))
+        .filter_map(|line| {
+            let field = |key: &str| line.split(' ').find_map(|word| word.strip_prefix(key));
+            Some(format!("{} {}", field("method=")?, field("endpoint=")?))
+        })
+        .collect())
+}
+
+fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
+    use crate::scenarios::modes::open_decisions;
+    use crate::scenarios::resilience::wait_open_decision;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("kept.txt"), document("kept"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "kept.txt",
+        Some(&document("kept")),
+        "a new file",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // The other device acts on the folder of the run, which holds the
+    // cloud folder of this profile.
+    let drive = ctx.drive()?;
+    let cloud_root = home.cloud.to_string_lossy().into_owned();
+    let root = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder has no name"))?;
+    let run_folder = drive.cloud_side(
+        &format!("/{}", drive.folder()),
+        &ctx.sandbox.root.join("run-folder-side"),
+    )?;
+    let elsewhere = format!("{root}-elsewhere");
+    drive.cloud_side(
+        &format!("/{}/{elsewhere}", drive.folder()),
+        &ctx.sandbox.root.join("elsewhere-side"),
+    )?;
+    let cli = ctx.cli_for(&home);
+    let log = home.daemon_log();
+    let keeps_its_file = |what: &str| {
+        ensure!(
+            home.local.join("kept.txt").is_file(),
+            "{what}: a file left this device"
+        );
+        Ok::<(), Failure>(())
+    };
+    // The check of the root after a start or a hold has the feed vouch
+    // for the root. From then on the feed alone finds a change of the
+    // root before the long timer.
+    let feed_vouches = || {
+        std::thread::sleep(Duration::from_secs(
+            2 * constants::engine::ROOT_CHECK_INTERVAL_SECONDS,
+        ));
+        root_reports(&log)
+    };
+    let reported = |what: &str, before: usize| {
+        ensure!(
+            root_reports(&log)? > before,
+            "{what}: the hold came from the check on its timer, and not from the changes feed"
+        );
+        Ok::<(), Failure>(())
+    };
+
+    for (what, away) in [
+        ("a rename", format!("{root}-renamed")),
+        ("a move", format!("{elsewhere}/{root}")),
+    ] {
+        let reports = feed_vouches()?;
+        let started = Instant::now();
+        run_folder.rename(&root, &away)?;
+        wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
+        measured(
+            ctx,
+            &format!("{what} of the cloud folder, to the hold"),
+            started,
+        );
+        reported(what, reports)?;
+        keeps_its_file(what)?;
+
+        // The folder is put back: the hold and the question go.
+        run_folder.rename(&away, &root)?;
+        cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+        let open = open_decisions(&cli)?;
+        ensure!(
+            open.is_empty(),
+            "{what}: the question stays once the folder is back: {open:?}"
+        );
+        keeps_its_file(what)?;
+    }
+
+    let reports = feed_vouches()?;
+    let started = Instant::now();
+    run_folder.remove(&root)?;
+    let decision = wait_open_decision(&cli, "root-missing", FROM_THE_CLOUD)?;
+    measured(ctx, "the cloud folder in the trash, to the hold", started);
+    reported("the trash", reports)?;
+    keeps_its_file("the trash")?;
+
+    let id = decision["id"].as_i64().unwrap_or_default().to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "recreate"])?;
+    cli.wait_run_state(constants::run_state::RUNNING, FROM_THE_CLOUD)?;
+    // The other device works in the new folder from now on, and so does
+    // the comparison at the end.
+    cloud.take_the_root(&cloud_root)?;
+    wait_for_the_cloud(FROM_THE_CLOUD, "kept.txt in the new cloud folder", || {
+        Ok(cloud.read("kept.txt")?.as_deref() == Some(document("kept").as_slice()))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    ctx.allow_warning("Cloud root became unavailable");
+    ctx.allow_warning("Sync root is missing");
+    ctx.allow_warning("cloud root");
+    Ok(())
 }
 
 #[cfg(test)]

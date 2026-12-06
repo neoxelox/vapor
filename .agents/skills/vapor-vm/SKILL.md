@@ -38,6 +38,9 @@ Full process doc: `docs/development/vm-verification.md`. Policy:
 - The packaged app starts inside a guest only. Never open
   `dist/Vapor.app` or the installer on the host, and never run a
   command of a scenario outside `tart exec`.
+- A test or a fix that must change a setting of macOS (a default, the
+  region, a permission, the power settings) runs in a guest, never on
+  the host (`AGENTS.md` §10.1).
 - Do not run Homebrew for the tier on your own. Tart is installed by
   hand; when it is missing, say so and give the commands from the
   process doc. Install or remove it only when the owner asks, and

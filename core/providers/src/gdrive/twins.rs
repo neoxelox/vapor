@@ -859,6 +859,19 @@ enum Step {
     Later,
 }
 
+/// What became of the entries that came into a folder after a listing
+/// showed it empty, and that went to the trash with it.
+enum CameIn {
+    /// None came in, or each one is in the folder that stays now.
+    Moved,
+    /// More came in than one pass moves, or a listing is behind a
+    /// move: a later pass goes on.
+    Later,
+    /// One cannot go: the folder that stays holds its name, or one
+    /// listing does not show all that came in.
+    Stays,
+}
+
 /// What the finish of a removal found.
 enum Finish {
     /// Nothing of the create is in the trash by a removal of this
@@ -868,6 +881,9 @@ enum Finish {
     PutBack,
     /// The object is not in the trash: it is here, as Drive has it now.
     Live(Box<GdFile>),
+    /// A folder is in the trash, and what came into it as it went is
+    /// not all in the folder that stays yet: a later poll goes on.
+    Later,
 }
 
 /// What became of an object that a check meant to take out.
@@ -1745,6 +1761,8 @@ impl GoogleDriveProvider {
                             self.finish_a_removal(&record, None)
                         };
                         match finished {
+                            // The record stays: the next poll goes on.
+                            Ok(Finish::Later) => {}
                             Ok(finish) => {
                                 came_back = matches!(finish, Finish::PutBack);
                                 self.twin_state().end(&key);
@@ -1796,9 +1814,11 @@ impl GoogleDriveProvider {
     /// When it is in the trash with the mark of a later twin, this
     /// device put it there: it stays when it went as the create left
     /// it and the object that the mark names still has the name, and
-    /// it comes back out of the trash in every other case. An object
-    /// that left in another way (a person removed it, renamed it, or
-    /// moved it) is left alone.
+    /// it comes back out of the trash in every other case. A folder
+    /// that stays there gives what came into it as it went to the
+    /// folder that the mark names ([`Self::move_what_came_in`]). An
+    /// object that left in another way (a person removed it, renamed
+    /// it, or moved it) is left alone.
     ///
     /// `into` is the folder that the folder of the object is merged
     /// into: the other object can have the name there.
@@ -1882,11 +1902,17 @@ impl GoogleDriveProvider {
             (Some(first), TwinRecord::NewFile(_)) => {
                 first.mime_type != FOLDER_MIME && !is_google_native_non_folder(&first.mime_type)
             }
-            // A folder went only when a listing showed it empty.
-            (Some(first), TwinRecord::NewFolder(_)) => {
-                first.mime_type == FOLDER_MIME && !self.holds_something(&gone.id)?
+            // A folder went only when a listing showed it empty. What
+            // came into it after that listing went to the trash with it.
+            (Some(first), TwinRecord::NewFolder(_)) if first.mime_type == FOLDER_MIME => {
+                let came_in = self.came_into(&gone.id)?;
+                match self.move_what_came_in(&gone.id, &first.id, came_in)? {
+                    CameIn::Moved => true,
+                    CameIn::Later => return Ok(Finish::Later),
+                    CameIn::Stays => false,
+                }
             }
-            (None, _) => false,
+            (Some(_), TwinRecord::NewFolder(_)) | (None, _) => false,
         };
         if !stays {
             self.put_back(&gone.id)?;
@@ -2146,8 +2172,15 @@ impl GoogleDriveProvider {
         if ours_in_the_trash {
             // A pass of an earlier poll or run put the folder in the
             // trash and did not see its end.
-            if into_holds && own_as_made && !self.holds_something(&own_id)? {
-                return self.the_folder_left(key, &place, &own, &path);
+            if into_holds && own_as_made {
+                let came_in = self.came_into(&own_id)?;
+                match self.move_what_came_in(&own_id, &into_id, came_in)? {
+                    CameIn::Moved => return self.the_folder_left(key, &place, &own, &path),
+                    CameIn::Later => return Ok(Step::Later),
+                    // The folder comes back with everything in it, and
+                    // the passes below read it again.
+                    CameIn::Stays => {}
+                }
             }
             self.put_back(&own_id)?;
         }
@@ -2224,6 +2257,7 @@ impl GoogleDriveProvider {
                         return Ok(Step::Later);
                     }
                     match self.finish_a_removal(&child_record, Some(&into_id))? {
+                        Finish::Later => return Ok(Step::Later),
                         // A move whose answer did not come: the child
                         // is in the folder that stays, and its check
                         // runs there.
@@ -2431,23 +2465,6 @@ impl GoogleDriveProvider {
         self.twin_state().end(key);
     }
 
-    /// Whether the folder `folder_id` holds anything that did not go
-    /// to the trash by a request of its own. The listing has no filter
-    /// for the trash, and goes by `explicitlyTrashed`: Drive reads a
-    /// child of a folder in the trash as `trashed`, also one that came
-    /// in after the folder went, and a child that came in must be seen
-    /// all the same.
-    fn holds_something(&self, folder_id: &str) -> Result<bool, ProviderError> {
-        let query = format!("'{}' in parents", escape_query(folder_id));
-        let url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,explicitlyTrashed)&pageSize=1000",
-            oauth::url_encode(&query)
-        );
-        let list: GdFileList = self.api_json("GET", url, None)?;
-        Ok(list.next_page_token.is_some()
-            || list.files.iter().any(|child| !child.explicitly_trashed))
-    }
-
     /// Refuses a write to `path` while the folder at it, or a folder
     /// above it, is merged. The maps of the provider name the folder
     /// that stays from the start of a merge, and what the other folder
@@ -2478,6 +2495,28 @@ impl GoogleDriveProvider {
     /// Moves `child` from the folder `from` into the folder `into`. A
     /// move writes no content and takes no tag off.
     fn move_into(&self, child: &GdFile, from: &str, into: &str) -> Result<(), ProviderError> {
+        self.move_between(child, from, into, serde_json::json!({}))
+    }
+
+    /// Moves `child` out of the folder `from`, which is in the trash,
+    /// into the folder `into`, and takes it out of the trash in the
+    /// same request ([`super::out_of_the_trash`]).
+    fn move_out_of_the_trash_into(
+        &self,
+        child: &GdFile,
+        from: &str,
+        into: &str,
+    ) -> Result<(), ProviderError> {
+        self.move_between(child, from, into, super::out_of_the_trash())
+    }
+
+    fn move_between(
+        &self,
+        child: &GdFile,
+        from: &str,
+        into: &str,
+        body: serde_json::Value,
+    ) -> Result<(), ProviderError> {
         let _: GdFile = self.api_json(
             "PATCH",
             format!(
@@ -2486,7 +2525,7 @@ impl GoogleDriveProvider {
                 oauth::url_encode(into),
                 oauth::url_encode(from)
             ),
-            Some(serde_json::json!({})),
+            Some(body),
         )?;
         // The path of the child is the same text, under the folder
         // that the path names now.
@@ -2511,9 +2550,11 @@ impl GoogleDriveProvider {
 
     /// Puts the folder of a create into the trash of Drive after a
     /// listing showed it empty. The folder that stays is read before
-    /// and after the request, and so is what the own folder holds: a
-    /// child that came in between brings the folder back, and so does
-    /// a folder that left its path.
+    /// and after the request, and so is what the own folder holds. A
+    /// child that came in between moves into the folder that stays,
+    /// and the own folder stays in the trash
+    /// ([`Self::move_what_came_in`]). A folder that stays and left its
+    /// path brings the own folder back.
     fn take_the_empty_folder_out(
         &self,
         key: &str,
@@ -2556,18 +2597,130 @@ impl GoogleDriveProvider {
             && property(&gone, MADE_PROPERTY) == Some(folder.token.as_str())
             && gone.name == place.1
             && gone.parents.first() == Some(&place.0);
-        let empty = as_made && !self.holds_something(own_id)?;
+        let came_in = if as_made {
+            self.came_into(own_id)?
+        } else {
+            None
+        };
         let into_holds = self.path_of_folder(into_id)?.as_deref() == Some(path);
-        if !empty || !into_holds {
+        if !into_holds || !as_made {
+            // The merge is off. The folder comes back with everything
+            // in it, also what the merge put in the trash because the
+            // folder that stays had it: that keeps data.
             self.put_back(own_id)?;
-            if !into_holds || !as_made {
-                self.the_merge_is_off(key, place, Some(path));
-            } else {
-                self.the_later_folder_stays(key, place, own_id, "something came into it")?;
-            }
+            self.the_merge_is_off(key, place, Some(path));
             return Ok(Step::Ended);
         }
-        self.the_folder_left(key, place, &gone, path)
+        match self.move_what_came_in(own_id, into_id, came_in)? {
+            CameIn::Moved => self.the_folder_left(key, place, &gone, path),
+            CameIn::Later => Ok(Step::Later),
+            CameIn::Stays => {
+                self.put_back(own_id)?;
+                self.the_later_folder_stays(
+                    key,
+                    place,
+                    own_id,
+                    "something came into it that cannot go into the folder that Google Drive made first",
+                )?;
+                Ok(Step::Ended)
+            }
+        }
+    }
+
+    /// What the folder `folder_id` holds that did not go to the trash
+    /// by a request of its own, or `None` when one page does not hold
+    /// every entry. For a folder in the trash that a listing showed
+    /// empty, these are the entries that came in after that listing.
+    /// The listing has no filter for the trash, and goes by
+    /// `explicitlyTrashed`: Drive reads a child of a folder in the
+    /// trash as `trashed`, also one that came in after the folder
+    /// went, and a child that came in must be seen all the same.
+    fn came_into(&self, folder_id: &str) -> Result<Option<Vec<GdFile>>, ProviderError> {
+        let query = format!("'{}' in parents", escape_query(folder_id));
+        let url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files({FILE_FIELDS},explicitlyTrashed)&pageSize=1000",
+            oauth::url_encode(&query)
+        );
+        let list: GdFileList = self.api_json("GET", url, None)?;
+        Ok(list.next_page_token.is_none().then(|| {
+            list.files
+                .into_iter()
+                .filter(|child| !child.explicitly_trashed)
+                .collect()
+        }))
+    }
+
+    /// Moves what came into the own folder `own_id` after a listing
+    /// showed it empty, and went to the trash with it, into the folder
+    /// that stays. `came_in` is the first listing of it
+    /// ([`Self::came_into`]). The own folder stays in the trash: Drive
+    /// brings a folder back with every entry in it, also the entries
+    /// that the merge took out by a request of their own because the
+    /// folder that stays has them. The request that moves an entry
+    /// takes it out of the trash too.
+    ///
+    /// An entry moves only to a name that is free in the folder that
+    /// stays, as in every pass of the merge. What came in while the
+    /// entries moved is listed again, so the answer `Moved` is a
+    /// listing that showed nothing.
+    ///
+    /// This work is owed, and what the poll spent before does not stop
+    /// it: while the folder is in the trash, its entries read as
+    /// removed. One pass still moves no more than the requests of one
+    /// poll allow.
+    fn move_what_came_in(
+        &self,
+        own_id: &str,
+        into_id: &str,
+        came_in: Option<Vec<GdFile>>,
+    ) -> Result<CameIn, ProviderError> {
+        let mut budget = Budget(TWIN_REQUESTS_PER_POLL);
+        let mut came_in = came_in;
+        loop {
+            let Some(children) = came_in else {
+                return Ok(CameIn::Stays);
+            };
+            if children.is_empty() {
+                return Ok(CameIn::Moved);
+            }
+            for child in &children {
+                if !budget.spend() {
+                    return Ok(CameIn::Later);
+                }
+                match self.list_name(into_id, &child.name)? {
+                    Some(named) if named.is_empty() => {}
+                    // It moved, and the listing of the own folder is
+                    // behind.
+                    Some(named) if named.iter().any(|object| object.id == child.id) => {
+                        return Ok(CameIn::Later);
+                    }
+                    _ => return Ok(CameIn::Stays),
+                }
+                if !budget.spend() {
+                    return Ok(CameIn::Later);
+                }
+                let child_record = {
+                    let state = self.twin_state();
+                    state
+                        .made
+                        .iter()
+                        .find(|(_, made)| {
+                            made.record.parent_id() == own_id
+                                && made.record.name() == child.name
+                                && made.record.is_the_object(child)
+                        })
+                        .map(|(key, made)| (key.clone(), made.record.clone()))
+                };
+                self.move_out_of_the_trash_into(child, own_id, into_id)?;
+                if let Some((child_key, child_record)) = child_record {
+                    self.the_record_moved(&child_key, &child_record, into_id, &child.id);
+                }
+            }
+            if !budget.spend() {
+                return Ok(CameIn::Later);
+            }
+            came_in = self.came_into(own_id)?;
+        }
     }
 
     /// The end of a merge whose folder went to the trash, empty, with

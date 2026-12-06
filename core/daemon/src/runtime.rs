@@ -235,6 +235,16 @@ struct RootHold {
     missing: bool,
 }
 
+/// What a worker found about the disks of a profile.
+struct DiskLook {
+    /// Each folder of the set, with the side whose disk keeps it out of
+    /// sync now: `None` once its disk left.
+    sides: Vec<(PathBuf, Option<crate::volumes::DiskSide>)>,
+    /// The folders inside the local root that a volume is mounted at;
+    /// `None` when the list of the mounts cannot be read.
+    mounted: Option<Vec<PathBuf>>,
+}
+
 /// What a worker that looks at the local root does it for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LocalRootJob {
@@ -599,6 +609,13 @@ pub struct DaemonRuntime {
     /// The folders on another volume that the log already named, so a
     /// walk that meets one again says nothing.
     other_volume_dirs_reported: std::collections::BTreeSet<PathBuf>,
+    /// The folders on another volume that the walk under way has met
+    /// so far, over all of its slices, each with the side of its disk.
+    other_volume_seen_by_walk: std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>,
+    /// The folders on another volume as the walks and the checks of
+    /// the disks last found them, each with nothing of the set under
+    /// it. `None` until a whole-scope walk has finished.
+    other_volume_folders: Option<std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>>,
     state_db: DurableStateDb,
     recorder: Option<Arc<BoundedFsEventRecorder>>,
     debounce: DebounceLoop,
@@ -641,6 +658,8 @@ pub struct DaemonRuntime {
     /// the throttle reason so status can say what it waits for.
     reconcile_wait_reason: Option<String>,
     startup_reconstruction_barrier: bool,
+    /// The time of the first tick: when this profile started to work.
+    started_at: Option<SystemTime>,
     startup_barrier_expires_inst: Option<Instant>,
     /// The run before this one ended in order: what it held in memory
     /// only is in the durable queue. The scan of this start then finds
@@ -707,6 +726,9 @@ pub struct DaemonRuntime {
     /// it lands: it would read the folder of the answer as one that the
     /// profile never adopted.
     local_answer_taken: Option<(i64, crate::root_identity::LocalRootLook)>,
+    /// A worker that checks the disks of the profile at the pace of the
+    /// root checks.
+    disk_look_call: Option<crate::provider_jobs::ProviderCall<DiskLook>>,
     /// The stamp of the marker file (size and modification time) that a
     /// guard last asked a worker to read. A guard asks again only for a
     /// file that changed since.
@@ -733,6 +755,10 @@ pub struct DaemonRuntime {
     /// `false`, no work is leased and the remote feed is not polled;
     /// ingest keeps capturing intent state durably.
     cloud_root_ready: bool,
+    /// Whether the last tick could poll the changes feed of the
+    /// provider: what the feed holds back is current only while it is
+    /// read.
+    changes_feed_read: bool,
     /// The folder at the local root is not the one the watcher was
     /// started on: the root went away and came back, or the user
     /// reattached another folder. A watch that follows the folder, not
@@ -765,6 +791,15 @@ pub struct DaemonRuntime {
     /// were read in: ready, and held for no question.
     remote_ids_restored: bool,
     last_cloud_root_attempt_inst: Option<Instant>,
+    /// When the probe of the cloud root that is on its way started.
+    cloud_probe_started_inst: Option<Instant>,
+    /// When the last probe that found the cloud root started. The
+    /// changes feed vouches for the root only for what came after it
+    /// (`RemotePoller::covers_the_root`).
+    cloud_root_found: Option<Instant>,
+    /// The changes feed reported a change that can move the cloud root,
+    /// and no probe has found the root since: no new work is leased.
+    cloud_root_in_question: bool,
     /// The provider refused the sign-in. Like an unavailable root it
     /// stops admission and the changes poll while ingest keeps
     /// recording intents; unlike one, nothing about the tree is in
@@ -1119,6 +1154,7 @@ impl DaemonRuntime {
         let paused = self.app.snapshot().run_state == RunState::Paused
             || !self.cloud_root_ready
             || self.root_holds.any().is_some()
+            || self.cloud_root_in_question
             || self.first_local_check_pending
             || self.one_way_hold.is_some()
             || self.sign_in_hold
@@ -1163,7 +1199,11 @@ impl DaemonRuntime {
         // Requires an ensured cloud root; a paused daemon also skips
         // polling (nothing would be leased anyway) but keeps every
         // already-enqueued intent durable.
-        if self.cloud_root_ready && !paused {
+        let feed_open = self.cloud_root_ready && !paused;
+        self.changes_feed_read = feed_open
+            && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
+            && self.app.remote_poll_allowed();
+        if feed_open {
             report.remote_poll = self.remote_poller.poll_if_due(
                 &mut self.app,
                 &mut self.state_db,
@@ -1192,6 +1232,9 @@ impl DaemonRuntime {
             {
                 self.mark_sign_in_required(&message, now);
             }
+            if report.remote_poll.root_changed {
+                self.probe_the_cloud_root_now(now)?;
+            }
             if report.remote_poll.name_collisions > 0
                 && let Some(timeline) = &self.timeline
             {
@@ -1208,6 +1251,16 @@ impl DaemonRuntime {
             self.mirror_delete_count += report.remote_poll.mirror_deletes as u64;
         }
 
+        // A report of the feed put the root in question in this tick,
+        // or its probe held the root, or the feed refused the sign-in:
+        // no new work is leased. In the daemon the probe runs on a
+        // worker, and the root stays in question until it lands.
+        let paused = paused
+            || !self.cloud_root_ready
+            || self.root_holds.any().is_some()
+            || self.cloud_root_in_question
+            || self.sign_in_hold;
+
         // One view of the renames in flight for the whole tick.
         let mut move_hints = crate::executor::MoveHints::default();
         let local_changes_pending = self.scheduler.pending_count() > 0
@@ -1216,6 +1269,15 @@ impl DaemonRuntime {
                 .as_ref()
                 .is_some_and(|recorder| recorder.with_state(|maps| maps.pending_event_count() > 0));
         let remote_changes_pending = self.remote_poller.more_changes_expected();
+        // A provider with no feed has nothing that reports a removal.
+        let cloud_removals_settle_in = self
+            .app
+            .provider()
+            .capabilities()
+            .supports_remote_changes_feed
+            .then(|| self.remote_poller.removals_settle_in(self.clock.now()))
+            .flatten();
+        let started_at = *self.started_at.get_or_insert(now);
         let staged_report = {
             let mut env = ExecutionEnv {
                 local_root: self.sync_scope.local_root.as_deref(),
@@ -1232,6 +1294,8 @@ impl DaemonRuntime {
                 trash: self.trash.as_ref(),
                 local_changes_pending,
                 remote_changes_pending,
+                cloud_removals_settle_in,
+                started_at,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
@@ -1252,6 +1316,8 @@ impl DaemonRuntime {
         report.failed_intents += staged_report.failed;
         report.mirror_deletes += staged_report.mirror_deletes;
         self.mirror_delete_count += staged_report.mirror_deletes as u64;
+        report.mirror_reverts += staged_report.mirror_reverts;
+        self.mirror_revert_count += staged_report.mirror_reverts as u64;
         report.conflicts += staged_report.conflict_paths.len();
         self.conflict_count += staged_report.conflict_paths.len() as u64;
         report.conflict_paths.extend(staged_report.conflict_paths);
@@ -1332,13 +1398,14 @@ impl DaemonRuntime {
                         let unreadable_dirs = walker.take_unreadable_dirs();
                         self.walks_waiting_for_rules
                             .extend(walker.take_dirs_waiting_for_rules());
-                        for folder in walker.take_other_volume_dirs() {
-                            if self.other_volume_dirs_reported.insert(folder.clone()) {
-                                logging::info(
-                                    "Left out a folder on another volume than the sync root; a disk mounted inside the root does not sync",
-                                    &[("folder", folder.display().to_string())],
-                                );
-                            }
+                        for (folder, side) in walker.take_other_volume_dirs() {
+                            report_other_volume_folder(
+                                &mut self.other_volume_dirs_reported,
+                                &self.sync_scope,
+                                &folder,
+                                side,
+                            );
+                            self.other_volume_seen_by_walk.insert(folder, side);
                         }
                         // The root itself: nothing under it can sync,
                         // and status has to say why.
@@ -1437,6 +1504,7 @@ impl DaemonRuntime {
                             self.state_db.complete_leased(reconcile_intent_id)?;
                             self.running_reconcile_intent_id = None;
                             let seen = std::mem::take(&mut self.unsyncable_seen_by_walk);
+                            self.settle_other_volume_folders(&completed_root);
                             if self.sync_scope.local_root.as_ref() == Some(&completed_root) {
                                 self.reconcile_unsyncable_names(&seen, true, now)?;
                                 self.last_whole_scope_scan_at = Some(now);
@@ -1551,6 +1619,8 @@ impl DaemonRuntime {
                     trash: self.trash.as_ref(),
                     local_changes_pending,
                     remote_changes_pending,
+                    cloud_removals_settle_in,
+                    started_at,
                     path_filter: self.path_filter.as_deref(),
                     volumes: self.volumes.as_ref(),
                 };
@@ -2320,6 +2390,8 @@ impl DaemonRuntime {
                 .as_deref()
                 .map(|root| crate::volumes::VolumeBoundary::new(root).with_provider(provider)),
             other_volume_dirs_reported: std::collections::BTreeSet::new(),
+            other_volume_seen_by_walk: std::collections::BTreeMap::new(),
+            other_volume_folders: None,
             sync_scope,
             state_db,
             recorder,
@@ -2343,6 +2415,7 @@ impl DaemonRuntime {
             running_reconcile_intent_id: None,
             reconcile_wait_reason: None,
             startup_reconstruction_barrier: false,
+            started_at: None,
             startup_barrier_expires_inst: None,
             stopped_cleanly,
             tick_interval,
@@ -2371,6 +2444,7 @@ impl DaemonRuntime {
             store_unavailable: None,
             local_root_call: None,
             local_answer_taken: None,
+            disk_look_call: None,
             local_look_asked_for: None,
             first_local_check_pending,
             root_holds: RootHolds::default(),
@@ -2381,6 +2455,7 @@ impl DaemonRuntime {
             profile_id: DEFAULT_PROFILE_ID.to_string(),
             timeline_default_entries: None,
             cloud_root_ready,
+            changes_feed_read: false,
             local_root_changed: false,
             seen_rules_generation: 0,
             seen_rules_landed: 0,
@@ -2390,6 +2465,9 @@ impl DaemonRuntime {
             first_cloud_probe_pending,
             remote_ids_restored: false,
             last_cloud_root_attempt_inst: None,
+            cloud_probe_started_inst: None,
+            cloud_root_found: None,
+            cloud_root_in_question: false,
             sign_in_hold: false,
             reconcile_walker: None,
             whole_scope_rescan_wanted: false,
@@ -2577,6 +2655,54 @@ impl DaemonRuntime {
     /// Cumulative loop-prevention suppressions across both echo caches.
     pub fn loop_suppression_count(&self) -> u64 {
         self.local_echoes.suppressed_count() + self.remote_echoes.suppressed_count()
+    }
+
+    /// The files that wait for their writer at `now`: on this device,
+    /// a file that changed for longer than the longest quiet window
+    /// with no pause as long as its own window; in the cloud, what the
+    /// provider holds back by the same rule, while the feed is read,
+    /// less what this profile would not sync: a name that the ignore
+    /// rules hide, or a place on this device that is on another disk.
+    /// Neither has a queue row. Reads memory only.
+    pub fn writer_wait(&self, now: SystemTime) -> vapor_ipc::WriterWait {
+        let longer_than = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
+        let on_a_disk_of_this_device = |path: &Path| {
+            self.other_volume_folders.as_ref().is_some_and(|folders| {
+                folders.iter().any(|(folder, side)| {
+                    *side == crate::volumes::DiskSide::ThisDevice && path.starts_with(folder)
+                })
+            })
+        };
+        let local = self.recorder.as_ref().map_or(0, |recorder| {
+            recorder.with_state(|maps| {
+                maps.files_written_for_longer_than(now, longer_than, |record| {
+                    self.debounce.windows().window_for(record).1
+                })
+                .filter(|path| !on_a_disk_of_this_device(path))
+                .count()
+            })
+        });
+        let cloud = match self.sync_scope.local_root.as_deref() {
+            Some(local_root) if self.changes_feed_read => self
+                .app
+                .provider()
+                .files_waiting_for_writer()
+                .iter()
+                .map(|remote| remote.to_local(local_root))
+                .filter(|local| {
+                    !self
+                        .path_filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.should_ignore_kind(local, false))
+                })
+                .filter(|local| !on_a_disk_of_this_device(local))
+                .count(),
+            _ => 0,
+        };
+        vapor_ipc::WriterWait {
+            local: local as u64,
+            cloud: cloud as u64,
+        }
     }
 
     /// Events dropped at the bounded ingest boundary since startup.
@@ -2873,27 +2999,33 @@ impl DaemonRuntime {
     }
 
     /// Keeps what the last probe of the cloud root said of the secret
-    /// store. While the profile waits for a sign-in, the run reason
-    /// follows it: a store that cannot be asked says how to make it
-    /// answer, and a store that answers again leaves the ask for a
-    /// sign-in.
+    /// store. A store that cannot be asked says how to make it answer,
+    /// and one that answers again leaves the ask for a sign-in. The
+    /// caller shows the reason once the outcome is applied, so a hold
+    /// that the outcome ends never shows it.
     fn note_store_answer(&mut self, outcome: &CloudRootOutcome) {
-        let unavailable = match outcome {
+        self.store_unavailable = match outcome {
             CloudRootOutcome::StoreUnavailable(message) => Some(message.clone()),
             _ => None,
         };
-        if unavailable != self.store_unavailable {
-            self.store_unavailable = unavailable;
-            if self.sign_in_hold {
-                self.restore_run_state_after_root_recovery("cloud root checked");
-            }
-        }
     }
 
-    /// Holds the profile because the provider refused the sign-in (an
-    /// expired or revoked token, no token at all). Admission and the
-    /// changes poll stop; the root check keeps probing, and the first
-    /// probe that gets through releases the hold.
+    /// Shows the sign-in reason while the profile waits for a sign-in.
+    /// A pause stays a pause, and a reason that is shown already is not
+    /// written again, so each check of the root can call it.
+    fn show_sign_in_reason(&mut self) {
+        let Some(reason) = self.sign_in_reason() else {
+            return;
+        };
+        let shown = self.app.snapshot();
+        if shown.run_state == RunState::Paused
+            || (shown.run_state == RunState::Error && shown.reason == reason)
+        {
+            return;
+        }
+        self.app.set_run_state(RunState::Error, reason);
+    }
+
     /// The cloud had no room for an upload. The first time, the user is
     /// told (a WARNING, the timeline, the run reason); each later
     /// failure only keeps the state alive.
@@ -2954,11 +3086,20 @@ impl DaemonRuntime {
         self.restore_run_state_after_root_recovery("the cloud has room again");
     }
 
+    /// Holds the profile because the provider refused the sign-in (an
+    /// expired or revoked token, no token at all). Admission and the
+    /// changes poll stop; the root check keeps probing, and the first
+    /// probe that gets through releases the hold.
     fn mark_sign_in_required(&mut self, message: &str, now: SystemTime) {
         if self.sign_in_hold {
             return;
         }
         self.sign_in_hold = true;
+        // A refusal is newer than what an earlier check of the root said
+        // of the store: the store answered, or the cloud refused the
+        // tokens in memory. The next check says again if it cannot be
+        // asked.
+        self.store_unavailable = None;
         // The sign-in that comes next can be for another account, where
         // the path names another folder: the probe after it has the
         // provider take the root again. A probe on its way read the
@@ -2966,6 +3107,9 @@ impl DaemonRuntime {
         self.cloud_root_taken = false;
         self.cloud_root_call = None;
         self.cloud_answer_call = None;
+        // The check that ends the hold must not wait for the feed, which
+        // the hold stops.
+        self.cloud_root_found = None;
         logging::warning(
             "The provider refused the sign-in; sync is on hold until the user signs in again",
             &[
@@ -2974,11 +3118,7 @@ impl DaemonRuntime {
                 ("error", message.to_string()),
             ],
         );
-        if self.app.snapshot().run_state != RunState::Paused
-            && let Some(reason) = self.sign_in_reason()
-        {
-            self.app.set_run_state(RunState::Error, reason);
-        }
+        self.show_sign_in_reason();
         if let Some(timeline) = &self.timeline {
             timeline.push(
                 constants::timeline::KIND_SIGN_IN,
@@ -3053,6 +3193,56 @@ impl DaemonRuntime {
     /// sync, as the last whole-scope scan counted them.
     pub fn ignored_paths(&self) -> Option<u64> {
         self.ignored_paths
+    }
+
+    /// Takes what the walk that ended at `walked` found on another
+    /// volume. A whole-scope walk gives the whole set. A walk of one
+    /// folder gives what is at or under that folder now, so a disk
+    /// that left it leaves the set too.
+    fn settle_other_volume_folders(&mut self, walked: &Path) {
+        let seen = std::mem::take(&mut self.other_volume_seen_by_walk);
+        let folders = if self.sync_scope.local_root.as_deref() == Some(walked) {
+            self.other_volume_folders
+                .insert(std::collections::BTreeMap::new())
+        } else if let Some(folders) = self.other_volume_folders.as_mut() {
+            folders.retain(|folder, _| !folder.starts_with(walked));
+            folders
+        } else {
+            return;
+        };
+        folders.extend(seen);
+        // A folder stands for everything under it, so a folder under
+        // another one of the set is not one more.
+        let mut outermost: Option<PathBuf> = None;
+        folders.retain(|folder, _| {
+            if outermost
+                .as_ref()
+                .is_some_and(|outer| folder.starts_with(outer))
+            {
+                return false;
+            }
+            outermost = Some(folder.clone());
+            true
+        });
+    }
+
+    /// How many folders are on another volume than their sync folder,
+    /// as the walks and the checks of the disks last found them, and
+    /// the first of them by path, at most
+    /// `STATUS_OTHER_VOLUME_FOLDERS_MAX`. No count until a whole-scope
+    /// walk has finished.
+    pub fn other_volume_folders(&self) -> (Option<u64>, Vec<String>) {
+        let Some(folders) = &self.other_volume_folders else {
+            return (None, Vec::new());
+        };
+        (
+            Some(folders.len() as u64),
+            folders
+                .iter()
+                .take(constants::state::STATUS_OTHER_VOLUME_FOLDERS_MAX)
+                .map(|(folder, side)| name_other_volume_folder(&self.sync_scope, folder, *side))
+                .collect(),
+        )
     }
 
     /// Cumulative keep-both conflict copies created since daemon start.
@@ -3237,15 +3427,20 @@ impl DaemonRuntime {
             _ => None,
         };
         self.note_store_answer(&outcome);
-        // A probe that read the root got through with the sign-in.
+        // A probe that read the root got through with the sign-in. The
+        // run state is derived again, because a hold of the root that
+        // is on already does not set it. A pause stays: the end of the
+        // pause derives it.
         if matches!(
             outcome,
             CloudRootOutcome::Missing
                 | CloudRootOutcome::Replaced { .. }
                 | CloudRootOutcome::Answered { .. }
                 | CloudRootOutcome::NewPlaceIsFree
-        ) {
-            self.release_sign_in_hold(now);
+        ) && self.release_sign_in_hold(now)
+            && self.app.snapshot().run_state != RunState::Paused
+        {
+            self.restore_run_state_after_root_recovery("signed in again");
         }
         match outcome {
             CloudRootOutcome::Answered { identity } => match answer {
@@ -3400,6 +3595,8 @@ impl DaemonRuntime {
                 self.mark_sign_in_required(&message, now);
             }
         }
+        // At each check: one that ended early shows it at the next.
+        self.show_sign_in_reason();
         Ok(())
     }
 
@@ -3454,6 +3651,7 @@ impl DaemonRuntime {
                 Err(panic) => CloudRootOutcome::Unreachable(panic),
             };
             self.note_what_the_provider_holds(&outcome);
+            self.note_when_the_root_was_found(&outcome);
             return Some(outcome);
         }
         let due = self
@@ -3486,6 +3684,7 @@ impl DaemonRuntime {
             AnswerToCarry::Wait => return None,
         };
         self.last_cloud_root_attempt_inst = Some(now_inst);
+        self.cloud_probe_started_inst = Some(now_inst);
         self.cloud_answer_call = answer.map(|(decision_id, _)| decision_id);
         let answer = answer.map(|(_, answer)| answer);
         let provider = self.app.provider_handle();
@@ -3517,7 +3716,50 @@ impl DaemonRuntime {
             }
         };
         self.note_what_the_provider_holds(&outcome);
+        self.note_when_the_root_was_found(&outcome);
         Some(outcome)
+    }
+
+    /// Notes when a probe that found the cloud root started: the
+    /// changes feed vouches for the root from then on. Any other answer
+    /// leaves the feed nothing to vouch for. A probe that started after
+    /// a report of the feed, and found the root or carried an answer
+    /// out, ends the question that the report put.
+    fn note_when_the_root_was_found(&mut self, outcome: &CloudRootOutcome) {
+        let started = self.cloud_probe_started_inst.take();
+        if started.is_some()
+            && matches!(
+                outcome,
+                CloudRootOutcome::Ready { .. } | CloudRootOutcome::Answered { .. }
+            )
+        {
+            self.cloud_root_in_question = false;
+        }
+        self.cloud_root_found =
+            started.filter(|_| matches!(outcome, CloudRootOutcome::Ready { .. }));
+    }
+
+    /// The changes feed reported a change that can move the cloud root.
+    /// A probe starts now, in place of one on its way that read the
+    /// root before the change. No new work is leased, and the feed
+    /// vouches for the root again, only after a probe found it.
+    fn probe_the_cloud_root_now(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
+        logging::info(
+            "The changes feed reported a change of the cloud root or of a folder above it; checking the root now",
+            &[("cloud_root", self.sync_scope.cloud_root.clone())],
+        );
+        self.cloud_root_in_question = true;
+        // A probe that carries an answer goes on: it reads the root
+        // when it carries the answer out. It started before the change,
+        // so what it finds does not vouch for the root.
+        if self.cloud_answer_call.is_none() {
+            self.cloud_root_call = None;
+        }
+        self.cloud_probe_started_inst = None;
+        self.cloud_root_found = None;
+        self.last_cloud_root_attempt_inst = None;
+        self.last_root_check_inst = None;
+        self.check_roots_if_due(now)
     }
 
     /// Whether the provider works in the adopted root after a probe: only
@@ -4192,7 +4434,11 @@ impl DaemonRuntime {
             .unwrap_or(true);
         // A check that is in flight is harvested when it answers, not
         // at the next cadence: a root in doubt holds work until then.
-        if !due && self.cloud_root_call.is_none() && self.local_root_call.is_none() {
+        if !due
+            && self.cloud_root_call.is_none()
+            && self.local_root_call.is_none()
+            && self.disk_look_call.is_none()
+        {
             return Ok(());
         }
         if due {
@@ -4231,12 +4477,27 @@ impl DaemonRuntime {
                 None => {}
             }
         }
+        self.look_at_disks(due, now);
+        // While the changes feed reports each change that can move the
+        // cloud root, it does the check, and a probe runs on a long
+        // timer for a report that never came. A probe costs a request
+        // for each folder of the path.
+        let cloud_interval = if self.remote_poller.covers_the_root(
+            self.app.provider().capabilities(),
+            self.app.snapshot().throttle_state,
+            now_inst,
+            self.cloud_root_found,
+        ) {
+            Duration::from_secs(constants::engine::CLOUD_ROOT_CHECK_FALLBACK_SECONDS)
+        } else {
+            interval
+        };
         if self.cloud_root_ready
             && self
                 .root_holds
                 .of(crate::root_identity::RootSide::Cloud)
                 .is_none()
-            && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, interval, now)
+            && let Some(outcome) = self.harvest_or_start_cloud_probe(now_inst, cloud_interval, now)
         {
             self.note_store_answer(&outcome);
             match outcome {
@@ -4276,8 +4537,141 @@ impl DaemonRuntime {
                     self.mark_cloud_root_unavailable("the cloud root changed", now);
                 }
             }
+            self.show_sign_in_reason();
         }
         Ok(())
+    }
+
+    /// Checks at the pace of the root checks that each folder of the set
+    /// is still on another disk, and finds a disk mounted inside the
+    /// local root since the last walk. No event says that a disk came
+    /// or left. A worker reads the mounts and the device of each folder.
+    fn look_at_disks(&mut self, due: bool, now: SystemTime) {
+        if due
+            && self.disk_look_call.is_none()
+            && let (Some(volumes), Some(folders)) =
+                (self.volumes.clone(), self.other_volume_folders.clone())
+        {
+            self.disk_look_call = Some(crate::provider_jobs::ProviderCall::start(
+                &self.provider_call_mode,
+                "look-at-disks",
+                move || {
+                    let look = volumes.look();
+                    // With a root that cannot be read, every folder would
+                    // look as if its disk left: the root check answers
+                    // for a root that is away.
+                    if !look.read_the_root() {
+                        return DiskLook {
+                            sides: Vec::new(),
+                            mounted: None,
+                        };
+                    }
+                    let known: Vec<PathBuf> = folders.keys().cloned().collect();
+                    // A mount of a folder of the same device (a bind
+                    // mount) syncs, as the walk judges it.
+                    let mounted = volumes.mount_points_inside(&known).map(|points| {
+                        points
+                            .into_iter()
+                            .filter(|point| {
+                                look.side_of_the_disk(point)
+                                    == Some(crate::volumes::DiskSide::ThisDevice)
+                            })
+                            .collect()
+                    });
+                    let sides = folders
+                        .into_iter()
+                        .map(|(folder, was)| {
+                            // Only an absent folder or one on the volume
+                            // of the root says that the disk left: a
+                            // folder that cannot be read keeps its side.
+                            let side = match std::fs::symlink_metadata(&folder) {
+                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                    Some(was)
+                                }
+                                _ => look.side_of_the_disk(&folder),
+                            };
+                            (folder, side)
+                        })
+                        .collect();
+                    DiskLook { sides, mounted }
+                },
+            ));
+        }
+        let Some(result) = self.disk_look_call.as_mut().and_then(|call| call.take()) else {
+            return;
+        };
+        self.disk_look_call = None;
+        match result {
+            Ok(look) => self.settle_disk_look(look, now),
+            Err(panic) => logging::error(
+                "The check of the disks inside the sync folders failed",
+                &[("error", panic)],
+            ),
+        }
+    }
+
+    /// Applies what the check of the disks found. A folder whose disk
+    /// left leaves the set and is walked, so what the disk hid syncs
+    /// now. A disk mounted inside the local root joins the set. A walk
+    /// that runs sets the set again when it ends.
+    fn settle_disk_look(&mut self, look: DiskLook, now: SystemTime) {
+        // A root that is not the adopted folder says nothing about the
+        // disks of the adopted one.
+        if self.first_local_check_pending
+            || self
+                .root_holds
+                .of(crate::root_identity::RootSide::Local)
+                .is_some()
+        {
+            return;
+        }
+        let Some(folders) = self.other_volume_folders.as_mut() else {
+            return;
+        };
+        for (folder, side) in look.sides {
+            match side {
+                Some(side) => {
+                    if let Some(held) = folders.get_mut(&folder) {
+                        *held = side;
+                    }
+                }
+                None => {
+                    let Some(was) = folders.remove(&folder) else {
+                        continue;
+                    };
+                    self.other_volume_dirs_reported.remove(&folder);
+                    logging::info(
+                        "A disk left a folder inside a sync folder; the folder syncs again",
+                        &[(
+                            "folder",
+                            name_other_volume_folder(&self.sync_scope, &folder, was),
+                        )],
+                    );
+                    self.scheduler
+                        .upsert_intent(folder, PendingIntentKind::ReconcileSubtree, now);
+                }
+            }
+        }
+        // A disk under an ignored folder is the rule's, as in a walk.
+        let ignored = |folder: &Path| {
+            self.path_filter
+                .as_ref()
+                .is_some_and(|filter| filter.should_ignore_kind(folder, true))
+        };
+        for folder in look
+            .mounted
+            .into_iter()
+            .flatten()
+            .filter(|folder| !ignored(folder))
+        {
+            add_other_volume_folder(
+                folders,
+                &mut self.other_volume_dirs_reported,
+                &self.sync_scope,
+                &folder,
+                crate::volumes::DiskSide::ThisDevice,
+            );
+        }
     }
 
     /// Starts a worker that looks at the local root for `job`.
@@ -4990,11 +5384,20 @@ impl DaemonRuntime {
         // A disk that was just mounted inside the root arrives as a
         // folder that appeared. Nothing on it syncs, so it is not
         // walked: the walk of a whole disk would run on this thread.
-        if self
+        if let Some(side) = self
             .volumes
             .as_ref()
-            .is_some_and(|volumes| volumes.look().path_is_outside(directory))
+            .and_then(|volumes| volumes.look().side_of_the_disk(directory))
         {
+            if let Some(folders) = self.other_volume_folders.as_mut() {
+                add_other_volume_folder(
+                    folders,
+                    &mut self.other_volume_dirs_reported,
+                    &self.sync_scope,
+                    directory,
+                    side,
+                );
+            }
             return 0;
         }
         if let Some(filter) = self.path_filter.clone()
@@ -5292,6 +5695,23 @@ impl DaemonRuntime {
             if decision.scope == crate::state_db::DecisionScope::Path
                 && (self.root_holds.any().is_some() || self.first_local_check_pending)
             {
+                continue;
+            }
+            // The roots were checked some seconds ago, and the answer
+            // moves or removes at its path now. With another folder at
+            // the local root it waits as well, and the roots are checked
+            // at once: the hold that follows is what the user reads.
+            if decision.scope == crate::state_db::DecisionScope::Path
+                && let Some(root) = self.sync_scope.local_root.clone()
+                && !crate::root_identity::local_root_is_adopted(&self.state_db, &root)
+            {
+                // A folder that cannot be read is looked at again at
+                // the cadence of the check, not at every tick.
+                let stamp = crate::root_identity::marker_stamp(&root);
+                if self.local_look_asked_for != Some(stamp) {
+                    self.local_look_asked_for = Some(stamp);
+                    self.last_root_check_inst = None;
+                }
                 continue;
             }
             let choice = decision.choice.clone().unwrap_or_default();
@@ -5600,6 +6020,17 @@ impl DaemonRuntime {
                 }
             },
             None => {
+                // The caller looked at the local root in this tick. A
+                // worker starts later: it reads the marker again, right
+                // before it moves, and in a root that is another folder
+                // then it moves nothing.
+                let adopted = match self.sync_scope.local_root.as_deref() {
+                    Some(root) => {
+                        crate::root_identity::AdoptedLocalRoot::recorded(&self.state_db, root)
+                            .map_err(|error| error.to_string())?
+                    }
+                    None => None,
+                };
                 match trash.discard_without_copy(path, constants::trash::REASON_CLOUD_DELETE, now) {
                     Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                         let item = path.to_path_buf();
@@ -5607,8 +6038,18 @@ impl DaemonRuntime {
                             &self.provider_call_mode,
                             "trash-move",
                             move || {
+                                let root_is_there = || {
+                                    adopted.as_ref().is_none_or(
+                                        crate::root_identity::AdoptedLocalRoot::is_there,
+                                    )
+                                };
                                 trash
-                                    .discard(&item, constants::trash::REASON_CLOUD_DELETE, now)
+                                    .discard(
+                                        &item,
+                                        constants::trash::REASON_CLOUD_DELETE,
+                                        now,
+                                        &root_is_there,
+                                    )
                                     .map(|_| ())
                             },
                         );
@@ -5628,6 +6069,13 @@ impl DaemonRuntime {
             Ok(()) => Ok(true),
             // A try before this one moved it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            // The worker found another folder at the local root, and
+            // moved nothing. The answer waits for the root, as it does
+            // when the look of the tick finds that folder.
+            Err(error) if crate::root_identity::is_not_the_adopted_root(&error) => {
+                self.last_root_check_inst = None;
+                Ok(false)
+            }
             Err(error) => Err(format!(
                 "cannot move {} to the trash: {error}",
                 path.display()
@@ -6319,6 +6767,7 @@ impl DaemonRuntime {
             }
             // A new walk starts its own list of the names it meets.
             self.unsyncable_seen_by_walk.clear();
+            self.other_volume_seen_by_walk.clear();
             let mut walker = crate::reconcile_walk::ReconcileWalker::new(
                 &scope_root,
                 &running_root,
@@ -6641,6 +7090,75 @@ fn memory_share_percent(resident: Option<u64>, device: Option<u64>) -> Option<u8
 #[cfg(test)]
 #[path = "runtime_cloud_rename_tests.rs"]
 mod cloud_rename_tests;
+
+/// Adds a folder that a disk keeps out of sync to the set, unless a
+/// folder of the set holds it: a folder stands for everything under it.
+fn add_other_volume_folder(
+    folders: &mut std::collections::BTreeMap<PathBuf, crate::volumes::DiskSide>,
+    reported: &mut std::collections::BTreeSet<PathBuf>,
+    scope: &SyncScope,
+    folder: &Path,
+    side: crate::volumes::DiskSide,
+) {
+    if folders.keys().any(|held| folder.starts_with(held)) {
+        return;
+    }
+    folders.retain(|held, _| !held.starts_with(folder));
+    folders.insert(folder.to_path_buf(), side);
+    report_other_volume_folder(reported, scope, folder, side);
+}
+
+/// Names a folder on another volume in the log, the first time it is
+/// found after its disk came.
+fn report_other_volume_folder(
+    reported: &mut std::collections::BTreeSet<PathBuf>,
+    scope: &SyncScope,
+    folder: &Path,
+    side: crate::volumes::DiskSide,
+) {
+    if !reported.insert(folder.to_path_buf()) {
+        return;
+    }
+    let message = match side {
+        crate::volumes::DiskSide::ThisDevice => {
+            "Left out a folder on another volume than the sync root; a disk mounted inside the root does not sync"
+        }
+        crate::volumes::DiskSide::Cloud => {
+            "Left out a folder of the cloud folder on another volume; a disk mounted inside the cloud folder does not sync"
+        }
+    };
+    logging::info(
+        message,
+        &[("folder", name_other_volume_folder(scope, folder, side))],
+    );
+}
+
+/// The name of a folder on another volume for the user: its path on
+/// this device, or for a disk in the cloud folder its path there. The
+/// walk gives every folder as the path that it has on this device, and
+/// a disk in the cloud folder is not there.
+fn name_other_volume_folder(
+    scope: &SyncScope,
+    folder: &Path,
+    side: crate::volumes::DiskSide,
+) -> String {
+    if side == crate::volumes::DiskSide::Cloud
+        && let Some(relative) = scope
+            .local_root
+            .as_deref()
+            .and_then(|root| folder.strip_prefix(root).ok())
+    {
+        return Path::new(&scope.cloud_root)
+            .join(relative)
+            .display()
+            .to_string();
+    }
+    folder.display().to_string()
+}
+
+#[cfg(test)]
+#[path = "runtime_root_check_tests.rs"]
+mod root_check_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7866,9 +8384,10 @@ mod tests {
             &self,
             path: &vapor_providers::RemotePath,
             op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
             self.gate()?;
-            self.inner.delete(path, op_id)
+            self.inner.delete(path, op_id, seen)
         }
         fn move_object(
             &self,
@@ -8014,8 +8533,9 @@ mod tests {
             &self,
             path: &vapor_providers::RemotePath,
             op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.delete(path, op_id)
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
+            self.inner.delete(path, op_id, seen)
         }
         fn move_object(
             &self,
@@ -8638,6 +9158,162 @@ mod tests {
         );
     }
 
+    /// A check of the root found the store locked while nothing waited
+    /// for a sign-in. A refusal that comes later, from a poll or a
+    /// transfer, asks for the sign-in: the store answered since.
+    #[test]
+    fn a_refusal_after_a_locked_store_asks_for_the_sign_in() {
+        let (mut fixture, _signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        assert!(!fixture.runtime.sign_in_required());
+        fixture
+            .runtime
+            .note_store_answer(&CloudRootOutcome::StoreUnavailable(
+                "the sign-in of profile 'default' cannot be read now: \
+                 the login keychain is locked"
+                    .to_string(),
+            ));
+        fixture.runtime.mark_sign_in_required(
+            "authorization is no longer valid (invalid_grant)",
+            timestamp_ms(fixture.now_ms),
+        );
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("Vapor needs to sign in"), "{reason}");
+    }
+
+    /// A sign-in given while the profile waits for its missing cloud
+    /// root ends the ask for a sign-in: the run reason is the wait for
+    /// the root again.
+    #[test]
+    fn a_sign_in_while_the_cloud_root_is_missing_shows_the_wait_for_the_root() {
+        use crate::root_identity::RootSide;
+        let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Cloud).is_some()
+        }));
+
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.sign_in_required()));
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("Vapor needs to sign in"), "{reason}");
+
+        // The user signs in. The root is still missing.
+        signed_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| !fixture.runtime.sign_in_required()));
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(
+            reason.contains("is missing"),
+            "the wait for the root shows again: {reason}"
+        );
+    }
+
+    /// The same sign-in, given while the user paused: the pause stays,
+    /// and the end of the pause shows the wait for the root.
+    #[test]
+    fn a_sign_in_while_the_cloud_root_is_missing_keeps_a_pause() {
+        use crate::root_identity::RootSide;
+        let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
+        fixture.tick(6_000);
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Cloud).is_some()
+        }));
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| fixture.runtime.sign_in_required()));
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.app().snapshot().run_state == RunState::Paused
+        }));
+
+        // The user signs in. The root is still missing.
+        signed_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(6_000, |fixture| !fixture.runtime.sign_in_required()));
+        let snapshot = fixture.runtime.app().snapshot().clone();
+        assert_eq!(snapshot.run_state, RunState::Paused, "{}", snapshot.reason);
+
+        control.request_resume();
+        fixture.tick(1_000);
+        let reason = fixture.runtime.app().snapshot().reason.clone();
+        assert!(reason.contains("is missing"), "{reason}");
+    }
+
+    /// The check of a root that is ready. A profile that lost its
+    /// sign-in while it ran waits on while its store cannot be asked,
+    /// and the run reason follows the store. A pause stays a pause.
+    #[test]
+    fn a_store_that_cannot_be_asked_while_the_root_is_ready_keeps_the_wait_and_the_pause() {
+        use crate::root_identity::RootSide;
+        const UNREADABLE: &str = "the sign-in of profile 'default' cannot be read now: \
+             the login keychain is locked";
+        let signed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root_calls = Arc::new(RootCalls::default());
+        let (switch, calls) = (signed_out.clone(), root_calls.clone());
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| {
+                Box::new(SwitchedProvider {
+                    inner: provider,
+                    signed_out: switch,
+                    downloads_fail: Arc::default(),
+                    cloud_full: Arc::default(),
+                    offline: Arc::default(),
+                    listings_held: Arc::default(),
+                    root_calls: calls,
+                })
+            },
+        );
+        fixture.tick(6_000);
+        let lock = |message: Option<&str>| {
+            *root_calls.store_away.lock().expect("store") = message.map(str::to_string);
+        };
+        let reason =
+            |fixture: &BidirectionalFixture| fixture.runtime.app().snapshot().reason.clone();
+
+        signed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.sign_in_required()));
+        lock(Some(UNREADABLE));
+        assert!(
+            fixture.tick_until(1_000, |fixture| reason(fixture) == UNREADABLE),
+            "the reason says how to make the store answer: {}",
+            reason(&fixture)
+        );
+        assert!(fixture.runtime.sign_in_required());
+        lock(None);
+        assert!(
+            fixture.tick_until(1_000, |fixture| reason(fixture)
+                .contains("Vapor needs to sign in")),
+            "the ask for a sign-in is back: {}",
+            reason(&fixture)
+        );
+
+        // The local root goes away, and the user pauses. The keychain
+        // locks again.
+        std::fs::remove_dir_all(&fixture.watch_root).expect("remove the local root");
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.root_holds.of(RootSide::Local).is_some()
+        }));
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        assert!(fixture.tick_until(1_000, |fixture| {
+            fixture.runtime.app().snapshot().run_state == RunState::Paused
+        }));
+        lock(Some(UNREADABLE));
+        for _ in 0..40 {
+            fixture.tick(1_000);
+        }
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Paused,
+            "{}",
+            reason(&fixture)
+        );
+    }
+
     #[test]
     fn cloud_deletion_of_a_previously_uploaded_file_propagates_locally() {
         // Field-testing repro: local create A (uploads), cloud create B
@@ -8694,6 +9370,288 @@ mod tests {
         assert!(
             !local_a.exists(),
             "a cloud deletion of a previously-uploaded file must propagate locally"
+        );
+    }
+
+    /// Makes `count` files on this device and syncs them to the cloud.
+    /// Returns their names.
+    fn synced_files(fixture: &mut BidirectionalFixture, count: usize) -> Vec<String> {
+        fixture.tick(6_000);
+        let names: Vec<String> = (0..count).map(|index| format!("f{index:02}.txt")).collect();
+        for name in &names {
+            fixture.write_local(name, name.as_bytes());
+        }
+        fixture.converge(24);
+        for name in &names {
+            assert!(fixture.cloud_root.join(name).is_file(), "{name} is synced");
+        }
+        names
+    }
+
+    /// The cloud removes the file `name`, and its watcher reports it.
+    fn remove_in_the_cloud(fixture: &BidirectionalFixture, name: &str) {
+        let path = fixture.cloud_root.join(name);
+        std::fs::remove_file(&path).expect("removed in the cloud");
+        fixture
+            .feed
+            .emit_removed(path, timestamp_ms(fixture.now_ms));
+    }
+
+    /// Ticks in steps of 250 ms until the feed handed a removal over.
+    fn tick_until_a_removal_is_queued(fixture: &mut BidirectionalFixture) {
+        for _ in 0..40 {
+            if fixture.tick(250).remote_poll.enqueued_intents > 0 {
+                return;
+            }
+        }
+        panic!("the feed never handed the removal over");
+    }
+
+    /// Ticks for `seconds`, in steps of 250 ms.
+    fn tick_for(fixture: &mut BidirectionalFixture, seconds: u64) {
+        for _ in 0..seconds * 4 {
+            fixture.tick(250);
+        }
+    }
+
+    /// The queued deletion of the local file `name`.
+    fn queued_deletion(fixture: &BidirectionalFixture, name: &str) -> Option<DurableIntentRecord> {
+        let path = fixture.watch_root.join(name);
+        fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(1_000)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| {
+                intent.path == path && intent.kind == PendingIntentKind::ApplyRemoteDelete
+            })
+    }
+
+    #[test]
+    fn a_cloud_root_that_goes_file_by_file_removes_nothing_on_this_device() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 1);
+        let kept = fixture.watch_root.join(&names[0]);
+
+        // The removal of a folder with all it holds is not one step.
+        // The file goes first, and for two seconds the folder is still
+        // there with its marker: every look of that time finds a file
+        // that was deleted from a root that is the adopted one.
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        tick_for(&mut fixture, 2);
+        assert!(
+            fixture
+                .cloud_root
+                .join(constants::provider::ROOT_MARKER_FILE_NAME)
+                .is_file(),
+            "the root is still the adopted one"
+        );
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("the rest of the root goes");
+        tick_for(&mut fixture, 40);
+
+        assert!(
+            kept.is_file(),
+            "a root that is removed is never mirrored as deletions on this device"
+        );
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert!(
+            fixture
+                .open_root_question(
+                    crate::root_identity::MISSING_DECISION_KIND,
+                    crate::root_identity::RootSide::Cloud,
+                )
+                .is_some(),
+            "the user is asked about the root"
+        );
+    }
+
+    #[test]
+    fn a_file_that_a_scan_finds_gone_from_a_root_on_its_way_out_stays_on_this_device() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 1);
+        let kept = fixture.watch_root.join(&names[0]);
+
+        // The removal of the root began, and the feed has not reported
+        // it: a scan is the first to see that the file is gone.
+        std::fs::remove_file(fixture.cloud_root.join(&names[0])).expect("removed in the cloud");
+        let (root, now) = (fixture.watch_root.clone(), timestamp_ms(fixture.now_ms));
+        fixture
+            .runtime
+            .state_db_mut()
+            .enqueue_intent(&root, PendingIntentKind::ReconcileSubtree, now)
+            .expect("a scan");
+        tick_for(&mut fixture, 2);
+        assert!(
+            queued_deletion(&fixture, &names[0]).is_some(),
+            "the scan asked for the removal, and the removal waits"
+        );
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("the rest of the root goes");
+        tick_for(&mut fixture, 40);
+
+        assert!(kept.is_file());
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+    }
+
+    #[test]
+    fn a_cloud_deletion_waits_while_the_cloud_removes_and_goes_when_it_stops() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 8);
+        let first = fixture.watch_root.join(&names[0]);
+
+        // The cloud removes a file each two seconds.
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        for name in &names[1..] {
+            tick_for(&mut fixture, 2);
+            assert!(
+                first.is_file(),
+                "the deletion waits while the cloud still removes ({name} goes now)"
+            );
+            remove_in_the_cloud(&fixture, name);
+        }
+        // The wait is a state of the queue with a reason, and no
+        // failure: it uses no try, and the file is not blocked.
+        let waiting = queued_deletion(&fixture, &names[0]).expect("the deletion is queued");
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::CLOUD_REMOVAL_WAIT_REASON)
+        );
+        assert_eq!(waiting.tries(), 0);
+        assert_eq!(
+            fixture.runtime.state_db().blocked_depth().expect("depth"),
+            0
+        );
+
+        // The cloud stops. The root is the adopted one, so every
+        // deletion is the user's.
+        tick_for(&mut fixture, 8);
+        for name in &names {
+            assert!(!fixture.watch_root.join(name).exists(), "{name} is removed");
+        }
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    #[test]
+    fn a_cloud_that_never_stops_removing_delays_a_deletion_and_does_not_stop_it() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 36);
+        let first = fixture.watch_root.join(&names[0]);
+        let bound = constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS;
+
+        // A file leaves the cloud each two seconds, for longer than
+        // the longest wait.
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        let queued_at_ms = fixture.now_ms;
+        let mut removed_at_ms = None;
+        for name in &names[1..] {
+            tick_for(&mut fixture, 2);
+            if removed_at_ms.is_none() && !first.exists() {
+                removed_at_ms = Some(fixture.now_ms);
+            }
+            remove_in_the_cloud(&fixture, name);
+        }
+        let waited_ms =
+            removed_at_ms.expect("the first deletion went while the cloud removed") - queued_at_ms;
+        assert!(
+            (bound * 1_000..=(bound + 4) * 1_000).contains(&waited_ms),
+            "the wait ends at its bound: {waited_ms} ms"
+        );
+        // A file that left the cloud a moment ago still waits.
+        assert!(fixture.watch_root.join(&names[35]).is_file());
+        assert!(fixture.watch_root.join(&names[34]).is_file());
+    }
+
+    #[test]
+    fn a_start_while_the_cloud_removes_applies_no_deletion_before_the_feed_answers() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 4);
+
+        // The removal of the cloud root is on its way: three files
+        // went, two seconds apart, and their deletions wait.
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        for name in &names[1..3] {
+            tick_for(&mut fixture, 2);
+            remove_in_the_cloud(&fixture, name);
+        }
+        tick_for(&mut fixture, 1);
+        assert!(queued_deletion(&fixture, &names[0]).is_some());
+
+        // The daemon stops and starts. The new process knows nothing
+        // of the removals that the old one saw.
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        tick_for(&mut fixture, 1);
+        assert!(
+            fixture.watch_root.join(&names[0]).is_file(),
+            "a deletion of the queue waits for the first answer of the feed and its quiet"
+        );
+        // The rest of the root goes.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("the rest of the root goes");
+        tick_for(&mut fixture, 40);
+
+        for name in &names {
+            assert!(
+                fixture.watch_root.join(name).is_file(),
+                "{name} stays: the root was removed"
+            );
+        }
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+    }
+
+    #[test]
+    fn a_deletion_queued_long_before_a_start_waits_for_the_feed_of_that_start() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 2);
+
+        // The removal of the cloud root is on its way: one file went,
+        // and its deletion waits.
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        assert!(queued_deletion(&fixture, &names[0]).is_some());
+
+        // The daemon is down for longer than a deletion can wait. The
+        // end of the wait counts from the start of the profile: the
+        // new process knows nothing of what the cloud did since.
+        let down = Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS * 2);
+        fixture.clock.advance(down);
+        fixture.now_ms += u64::try_from(down.as_millis()).expect("milliseconds");
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        tick_for(&mut fixture, 2);
+        assert!(
+            fixture.watch_root.join(&names[0]).is_file(),
+            "an old deletion of the queue waits for the first answer of the feed and its quiet"
+        );
+        // The rest of the root goes.
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("the rest of the root goes");
+        tick_for(&mut fixture, 40);
+
+        for name in &names {
+            assert!(
+                fixture.watch_root.join(name).is_file(),
+                "{name} stays: the root was removed"
+            );
+        }
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+    }
+
+    #[test]
+    fn a_deletion_of_the_queue_goes_on_after_a_start_when_the_feed_is_quiet() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 1);
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+        tick_for(&mut fixture, 1);
+
+        let mut fixture = fixture.restarted(|provider| Box::new(provider));
+        tick_for(&mut fixture, 2);
+        assert!(fixture.watch_root.join(&names[0]).is_file());
+        tick_for(&mut fixture, 10);
+        assert!(
+            !fixture.watch_root.join(&names[0]).exists(),
+            "the cloud is quiet and the root is the adopted one: the deletion is the user's"
         );
     }
 
@@ -9826,6 +10784,113 @@ mod tests {
         }));
         fixture.converge(20);
         assert!(notes.join("deep/own.txt").is_file());
+    }
+
+    #[test]
+    fn a_path_answer_acts_on_nothing_in_a_local_root_that_was_swapped_since_the_last_check() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for choice in [OPTION_PREFER_CLOUD, OPTION_KEEP_BOTH] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            fixture.tick(6_000);
+            fixture.converge(12);
+            let notes = fixture.watch_root.join("notes");
+            let asked = fixture
+                .runtime
+                .state_db_mut()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&notes),
+                    "notes is a folder here and a file in the cloud",
+                    &[
+                        crate::state_db::DecisionOption {
+                            key: OPTION_PREFER_CLOUD.to_string(),
+                            label: "Keep the cloud side".to_string(),
+                        },
+                        crate::state_db::DecisionOption {
+                            key: OPTION_KEEP_BOTH.to_string(),
+                            label: "Keep both".to_string(),
+                        },
+                    ],
+                    &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("question");
+            // The roots were checked, and no check is due for a while.
+            // Then another folder takes the place of the local root,
+            // with a folder of its own at the path, and the answer
+            // comes before any check saw it.
+            fixture.root_check_just_ran();
+            std::fs::rename(&fixture.watch_root, fixture._temp.path().join("parked"))
+                .expect("away");
+            std::fs::create_dir_all(notes.join("deep")).expect("another folder");
+            std::fs::write(notes.join("deep/own.txt"), b"own").expect("own file");
+            fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked, choice, timestamp_ms(fixture.now_ms))
+                .expect("answer about the path");
+
+            fixture.tick(250);
+
+            let names: Vec<_> = std::fs::read_dir(&fixture.watch_root)
+                .expect("read")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert_eq!(
+                names,
+                [std::ffi::OsString::from("notes")],
+                "{choice}: the answer moved a folder of another root"
+            );
+            assert!(notes.join("deep/own.txt").is_file(), "{choice}");
+            assert!(
+                fixture.runtime.trash().expect("trash").list().is_empty(),
+                "{choice}"
+            );
+            assert!(
+                fixture
+                    .open_root_question(DECISION_KIND, RootSide::Local)
+                    .is_none(),
+                "{choice}: no hold stopped the answer, the look of this tick did"
+            );
+            assert!(
+                fixture.runtime.decision_retries.is_empty(),
+                "{choice}: an answer that waits for the root is no failed try"
+            );
+            // The roots are checked at once, not at the end of the
+            // interval, and the hold takes the answer from there.
+            for _ in 0..8 {
+                fixture.tick(250);
+                fixture
+                    .runtime
+                    .tick_waker
+                    .wait_timeout(Duration::from_millis(5));
+            }
+            assert!(
+                fixture
+                    .open_root_question(DECISION_KIND, RootSide::Local)
+                    .is_some(),
+                "{choice}: the look that stopped the answer asked for no check"
+            );
+            assert!(
+                fixture
+                    .runtime
+                    .state_db()
+                    .decision(asked)
+                    .expect("read")
+                    .is_some_and(|decision| decision.applied_at.is_none()),
+                "{choice}: the answer did not wait"
+            );
+            assert!(notes.join("deep/own.txt").is_file(), "{choice}");
+        }
     }
 
     #[test]
@@ -11365,8 +12430,10 @@ mod tests {
             std::fs::read(fixture.watch_root.join("shared.txt")).expect("local intact"),
             b"canonical"
         );
+        // One upload replaced the edit of the cloud. The first sync sent
+        // nothing, since the cloud held the same bytes.
         let (reverts, deletes) = fixture.runtime.mirror_counters();
-        assert!(reverts >= 1);
+        assert_eq!(reverts, 1);
         assert!(deletes >= 1);
     }
 
@@ -16440,6 +17507,303 @@ mod tests {
     }
 
     #[test]
+    fn the_folders_on_another_volume_are_those_that_the_last_walks_found() {
+        let mut fixture = BidirectionalFixture::new();
+        let first = fixture.watch_root.join("a").join("disk");
+        let second = fixture.watch_root.join("b").join("disk");
+        for folder in [&first, &second] {
+            std::fs::create_dir_all(folder.join("inner")).expect("folder");
+            std::fs::write(folder.join("inner/file.txt"), b"disk").expect("seed");
+        }
+        let boundary = fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root");
+        boundary.pretend_outside(&first);
+        boundary.pretend_outside(&second);
+        let whole_scope = |fixture: &mut BidirectionalFixture| {
+            fixture
+                .runtime
+                .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+                .expect("queue a whole-scope scan");
+            fixture.converge(24);
+        };
+        whole_scope(&mut fixture);
+        let named = |folders: &[&PathBuf]| -> (Option<u64>, Vec<String>) {
+            (
+                Some(folders.len() as u64),
+                folders
+                    .iter()
+                    .map(|folder| folder.display().to_string())
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            fixture.runtime.other_volume_folders(),
+            named(&[&first, &second]),
+            "each disk once, and nothing under it"
+        );
+
+        // The first disk leaves. A walk of its folder takes it out of
+        // the set and leaves the other one.
+        let boundary = fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root");
+        boundary.pretend_nothing_outside();
+        boundary.pretend_outside(&second);
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intent(
+                &fixture.watch_root.join("a"),
+                PendingIntentKind::ReconcileSubtree,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("queue a walk of one folder");
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders(), named(&[&second]));
+
+        // A walk of a folder on the disk adds nothing under it.
+        fixture
+            .runtime
+            .state_db
+            .enqueue_intent(
+                &second.join("inner"),
+                PendingIntentKind::ReconcileSubtree,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("queue a walk on the disk");
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders(), named(&[&second]));
+
+        // With no disk, a scan of everything counts none.
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_nothing_outside();
+        whole_scope(&mut fixture);
+        assert_eq!(fixture.runtime.other_volume_folders(), named(&[]));
+    }
+
+    #[test]
+    fn a_disk_in_the_cloud_folder_is_named_by_its_path_there() {
+        let cloud_mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let mounts = cloud_mounts.clone();
+        let mut fixture = BidirectionalFixture::new_with_provider(
+            vapor_shared::SyncMode::TwoWay,
+            move |provider| Box::new(provider.with_mounts(mounts, Duration::ZERO)),
+        );
+        let disk = fixture.cloud_root.join("archive");
+        std::fs::create_dir_all(&disk).expect("the mount point");
+        std::fs::write(disk.join("of-the-disk.txt"), b"disk").expect("a file of the disk");
+        cloud_mounts.mount(disk.clone());
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        assert!(
+            !fixture.watch_root.join("archive/of-the-disk.txt").exists(),
+            "a file of the disk does not come down"
+        );
+        assert_eq!(
+            fixture.runtime.other_volume_folders(),
+            (Some(1), vec![disk.display().to_string()]),
+            "the disk is in the cloud folder, and no folder of this device is on it"
+        );
+
+        // The disk leaves and no event says so. The check of the disks
+        // finds it, and the walk of the folder brings down what the
+        // disk hid.
+        cloud_mounts.unmount(&disk);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders(), (Some(0), vec![]));
+        assert!(fixture.watch_root.join("archive/of-the-disk.txt").is_file());
+    }
+
+    /// No event says that a disk came or left. The check of the disks,
+    /// at the pace of the root checks, finds both with no scan asked
+    /// for, and the folder of a disk that left syncs again.
+    #[test]
+    fn a_disk_that_comes_or_leaves_while_the_daemon_runs_is_found_with_no_scan() {
+        let mut fixture = BidirectionalFixture::new();
+        let mounts = Arc::new(vapor_platform::InMemoryMountTable::new([PathBuf::from(
+            "/",
+        )]));
+        let boundary = fixture
+            .runtime
+            .volumes
+            .take()
+            .expect("a boundary for the local root")
+            .with_mounts(mounts.clone());
+        fixture.runtime.volumes = Some(boundary);
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders(), (Some(0), vec![]));
+
+        // A disk is mounted at a folder: only the list of the mounts
+        // says so. Another one arrives as a folder that appeared. The
+        // cloud folder holds a file at the place of the first one.
+        let mounted = fixture.watch_root.join("mounted");
+        let appeared = fixture.watch_root.join("appeared");
+        // A disk under a folder that a rule ignores is the rule's.
+        let under_a_rule = fixture.watch_root.join("node_modules").join("disk");
+        std::fs::create_dir_all(&under_a_rule).expect("an ignored folder");
+        for folder in [&mounted, &appeared, &under_a_rule] {
+            std::fs::create_dir_all(folder).expect("the mount point");
+            fixture
+                .runtime
+                .volumes
+                .as_mut()
+                .expect("a boundary for the local root")
+                .pretend_outside(folder);
+        }
+        // A folder of this device mounted at another place of it (a
+        // bind mount) is on the volume of the root, and syncs.
+        let bound = fixture.watch_root.join("bound");
+        std::fs::create_dir(&bound).expect("the mount point");
+        for folder in [&mounted, &under_a_rule, &bound] {
+            mounts.mount(vapor_shared::paths::canonicalize(folder).expect("canonical"));
+        }
+        std::fs::create_dir_all(fixture.cloud_root.join("mounted")).expect("a cloud folder");
+        std::fs::write(fixture.cloud_root.join("mounted/hidden.txt"), b"cloud")
+            .expect("a cloud file");
+        fixture.feed.emit_created(
+            fixture.cloud_root.join("mounted/hidden.txt"),
+            timestamp_ms(fixture.now_ms),
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .synthesize_subtree_events(&appeared, timestamp_ms(fixture.now_ms)),
+            0
+        );
+        assert_eq!(
+            fixture.runtime.other_volume_folders(),
+            (Some(1), vec![appeared.display().to_string()]),
+            "a disk that arrives as a folder is counted at once"
+        );
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        let mut both = vec![
+            appeared.display().to_string(),
+            mounted.display().to_string(),
+        ];
+        both.sort();
+        assert_eq!(fixture.runtime.other_volume_folders(), (Some(2), both));
+
+        // A root that cannot be read says nothing of its disks: the set
+        // stays while it is away and after it is back.
+        let away = fixture.watch_root.with_file_name("watch-away");
+        std::fs::rename(&fixture.watch_root, &away).expect("the root goes away");
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        // Nor does another folder at the path of the root, with no disk
+        // in it.
+        std::fs::create_dir(&fixture.watch_root).expect("another folder");
+        let pretend = |fixture: &mut BidirectionalFixture, folders: &[&PathBuf]| {
+            let boundary = fixture
+                .runtime
+                .volumes
+                .as_mut()
+                .expect("a boundary for the local root");
+            boundary.pretend_nothing_outside();
+            for folder in folders {
+                boundary.pretend_outside(folder);
+            }
+        };
+        pretend(&mut fixture, &[]);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        assert!(
+            fixture
+                .runtime
+                .root_holds
+                .of(crate::root_identity::RootSide::Local)
+                .is_some()
+        );
+        assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        std::fs::remove_dir(&fixture.watch_root).expect("the other folder goes");
+        std::fs::rename(&away, &fixture.watch_root).expect("the root is back");
+        pretend(&mut fixture, &[&mounted, &appeared, &under_a_rule]);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders().0, Some(2));
+        assert!(
+            !mounted.join("hidden.txt").exists(),
+            "the disk keeps it out"
+        );
+
+        // The disks leave, and no event says so. The check of the disks
+        // finds it and walks their folders, with no scan of everything.
+        let last_scan = fixture.runtime.last_whole_scope_scan_at;
+        mounts.unmount(&vapor_shared::paths::canonicalize(&mounted).expect("canonical"));
+        pretend(&mut fixture, &[]);
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        fixture.converge(24);
+        assert_eq!(fixture.runtime.other_volume_folders(), (Some(0), vec![]));
+        assert!(
+            mounted.join("hidden.txt").is_file(),
+            "the folder of the disk that left was walked"
+        );
+        assert_eq!(fixture.runtime.last_whole_scope_scan_at, last_scan);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_a_disk_that_cannot_be_read_keeps_its_place_in_the_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture
+            .runtime
+            .enqueue_startup_reconstruction_reconcile(timestamp_ms(fixture.now_ms))
+            .expect("queue a whole-scope scan");
+        fixture.converge(24);
+        // The folder that holds the mount point cannot be searched: no
+        // look at the disk says whether it is still there.
+        let locked = fixture.watch_root.join("locked");
+        let disk = locked.join("disk");
+        std::fs::create_dir_all(&disk).expect("the mount point");
+        fixture.runtime.other_volume_folders = Some(std::collections::BTreeMap::from([(
+            disk.clone(),
+            crate::volumes::DiskSide::ThisDevice,
+        )]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::symlink_metadata(&disk).is_ok() {
+            // Running as a user that permissions do not stop.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+            return;
+        }
+        for _ in 0..3 {
+            fixture.tick(6_000);
+        }
+        let named = fixture.runtime.other_volume_folders();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        assert_eq!(named, (Some(1), vec![disk.display().to_string()]));
+    }
+
+    #[test]
     fn a_disk_mounted_inside_the_root_syncs_nothing_and_deletes_nothing_when_it_leaves() {
         let mut fixture = BidirectionalFixture::new();
         let folder = fixture.watch_root.join("disk");
@@ -17169,6 +18533,139 @@ mod tests {
     }
 
     #[test]
+    fn a_file_whose_writes_never_pause_counts_as_waiting_for_its_writer() {
+        let mut fixture = BidirectionalFixture::new();
+        let path = fixture.write_local("growing.csv", b"a");
+        // A file on a disk inside the root syncs in no direction, and
+        // waits for no writer.
+        let disk = fixture.watch_root.join("disk");
+        std::fs::create_dir(&disk).expect("the mount point");
+        fixture
+            .runtime
+            .volumes
+            .as_mut()
+            .expect("a boundary for the local root")
+            .pretend_outside(&disk);
+        fixture.runtime.other_volume_folders = Some(std::collections::BTreeMap::from([(
+            disk.clone(),
+            crate::volumes::DiskSide::ThisDevice,
+        )]));
+        let on_the_disk = disk.join("growing.csv");
+        std::fs::write(&on_the_disk, b"a").expect("a file on the disk");
+        fixture.record_local_event(&on_the_disk, FsEventKind::Created, fixture.now_ms);
+        let waits = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .writer_wait(timestamp_ms(fixture.now_ms))
+                .local
+        };
+        // A write every half second: the file never has its quiet
+        // window. It counts once it has waited longer than the longest
+        // window, and not before: a file that is saved waits a moment
+        // too.
+        let longest = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
+        let mut waited = 0;
+        while waited <= longest {
+            assert_eq!(waits(&fixture), 0, "after {waited} ms");
+            fixture.tick(500);
+            waited += 500;
+            for written in [&path, &on_the_disk] {
+                std::fs::write(written, format!("{waited}")).expect("write on");
+                fixture.record_local_event(written, FsEventKind::Modified, fixture.now_ms);
+            }
+        }
+        assert_eq!(waits(&fixture), 1);
+        assert!(!fixture.cloud_root.join("growing.csv").exists());
+
+        // The writer stops: the file syncs, and nothing waits.
+        fixture.converge(8);
+        assert!(fixture.cloud_root.join("growing.csv").is_file());
+        assert_eq!(waits(&fixture), 0);
+    }
+
+    #[test]
+    fn a_cloud_file_counts_as_waiting_for_its_writer_only_while_it_can_sync() {
+        let mut fixture = BidirectionalFixture::new();
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        fixture.tick(6_000);
+        let cloud_waits = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .writer_wait(timestamp_ms(fixture.now_ms))
+                .cloud
+        };
+        // Two cloud files that a program appends to twice a second. A
+        // default rule hides `*.log`, so that one never syncs.
+        let growing = fixture.cloud_root.join("growing.csv");
+        let hidden = fixture.cloud_root.join("app.log");
+        let write_on = |fixture: &BidirectionalFixture| {
+            for path in [&growing, &hidden] {
+                let mut writer = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .expect("writer");
+                std::io::Write::write_all(&mut writer, b"a line\n").expect("a line");
+                fixture
+                    .feed
+                    .emit_modified(path.clone(), timestamp_ms(fixture.now_ms));
+            }
+            fixture
+                .feed
+                .set_poll_time(timestamp_ms(fixture.now_ms + 500));
+        };
+        let longest = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
+        let mut waited = 0;
+        while waited <= longest + 6_000 {
+            write_on(&fixture);
+            fixture.tick(500);
+            waited += 500;
+        }
+        assert_eq!(cloud_waits(&fixture), 1);
+        assert!(!fixture.watch_root.join("growing.csv").exists());
+
+        // Suspended, the feed is not read either.
+        let critical = ThrottleInputs {
+            thermal_pressure: crate::throttle::ThermalPressure::Critical,
+            ..ThrottleInputs::default()
+        };
+        write_on(&fixture);
+        fixture.clock.advance(Duration::from_millis(500));
+        fixture.now_ms += 500;
+        fixture
+            .runtime
+            .tick_with_inputs(timestamp_ms(fixture.now_ms), critical)
+            .expect("tick");
+        assert_eq!(
+            fixture.runtime.app().snapshot().throttle_state,
+            vapor_shared::ThrottleState::Suspended
+        );
+        assert_eq!(cloud_waits(&fixture), 0);
+        let suspended_for = crate::throttle::ThrottleController::min_dwell_for(
+            vapor_shared::ThrottleState::Suspended,
+        );
+        let mut waited = Duration::ZERO;
+        while waited <= suspended_for {
+            write_on(&fixture);
+            fixture.tick(500);
+            waited += Duration::from_millis(500);
+        }
+        assert_ne!(
+            fixture.runtime.app().snapshot().throttle_state,
+            vapor_shared::ThrottleState::Suspended
+        );
+        assert_eq!(cloud_waits(&fixture), 1);
+
+        // Paused, nothing reads the feed, and nothing says that a file
+        // still waits.
+        control.request_pause();
+        fixture.tick(250);
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Paused);
+        assert_eq!(cloud_waits(&fixture), 0);
+    }
+
+    #[test]
     fn a_whole_scope_scan_counts_what_the_ignore_rules_hide() {
         let mut fixture = BidirectionalFixture::new();
         assert_eq!(
@@ -17420,6 +18917,73 @@ mod tests {
         assert!(fixture.cloud_root.join("third.txt").is_file());
         assert!(marker_reads_here() > 0, "the first look read the marker");
         assert!(!fixture.runtime.first_local_check_pending);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_answer_asks_for_one_look_at_a_local_root_that_cannot_be_read() {
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.converge(12);
+        let root = fixture.watch_root.clone();
+        let asked = fixture
+            .runtime
+            .state_db_mut()
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&root.join("notes")),
+                "notes is a folder here and a file in the cloud",
+                &[
+                    crate::state_db::DecisionOption {
+                        key: OPTION_PREFER_CLOUD.to_string(),
+                        label: "Keep the cloud side".to_string(),
+                    },
+                    crate::state_db::DecisionOption {
+                        key: OPTION_KEEP_BOTH.to_string(),
+                        label: "Keep both".to_string(),
+                    },
+                ],
+                &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("question");
+        fixture.root_check_just_ran();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read_dir(&root).is_ok() {
+            // Running as a user that permissions do not stop.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).ok();
+            return;
+        }
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(asked, OPTION_KEEP_BOTH, timestamp_ms(fixture.now_ms))
+            .expect("answer about the path");
+
+        // A tick that ends with no time of the last check asked for a
+        // look at the next one.
+        let mut looks_asked = 0;
+        for _ in 0..8 {
+            fixture.tick(250);
+            if fixture.runtime.last_root_check_inst.is_none() {
+                looks_asked += 1;
+            }
+        }
+        let waits = fixture
+            .runtime
+            .state_db()
+            .decision(asked)
+            .expect("read")
+            .is_some_and(|decision| decision.applied_at.is_none());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+        assert_eq!(
+            looks_asked, 1,
+            "a folder that cannot be read is looked at once, then at the cadence"
+        );
+        assert!(waits, "the answer did not wait for a root that reads");
     }
 
     #[cfg(unix)]

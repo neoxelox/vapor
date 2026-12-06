@@ -22,7 +22,7 @@
 //! root at another path takes the queue with it. Design:
 //! `docs/architecture/data-flow.md` §Root identity.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use vapor_providers::root_marker;
@@ -132,14 +132,15 @@ pub fn settle_local_path(
     let moved = recorded.as_deref().is_some_and(|recorded| recorded != text);
     state_db.in_one_write(|state_db| {
         if moved {
-            let (rows, intents) = state_db.forget_the_local_folder(now)?;
+            let forgotten = state_db.forget_the_local_folder(now)?;
             crate::logging::info(
-                "The local root is at another path; dropped the sync index and the queue of the path before",
+                "The local root is at another path; dropped the sync index, the queue, and the failures of the path before",
                 &[
                     ("from", recorded.clone().unwrap_or_default()),
                     ("to", text.to_string()),
-                    ("index_rows", rows.to_string()),
-                    ("queued_intents", intents.to_string()),
+                    ("index_rows", forgotten.index_rows.to_string()),
+                    ("queued_intents", forgotten.queued.to_string()),
+                    ("failed_intents", forgotten.failed.to_string()),
                 ],
             );
         } else {
@@ -732,6 +733,83 @@ pub fn local_root_is_adopted(state_db: &DurableStateDb, root: &Path) -> bool {
     }
 }
 
+/// The local root as a worker compares it right before it moves or
+/// removes something in it: the folder, and the identity that the
+/// profile adopted. A job can wait for a worker, and what it does to a
+/// folder can take time. The periodic check has not seen a root that
+/// was swapped meanwhile (a disk that left, and another one mounted at
+/// the same path), and an item of the other root at the same relative
+/// path is not the item that the planner judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdoptedLocalRoot {
+    root: PathBuf,
+    identity: String,
+}
+
+impl AdoptedLocalRoot {
+    /// What the profile recorded for `root`, read from the state
+    /// database: no file is read, so the tick thread can call it.
+    /// `Ok(None)` for a profile that adopted no root, and for a root
+    /// that could hold no marker: there is nothing to compare.
+    pub fn recorded(state_db: &DurableStateDb, root: &Path) -> Result<Option<Self>, StateDbError> {
+        Ok(recorded_identity(state_db, RootSide::Local)?
+            .filter(|identity| !identity.is_empty())
+            .map(|identity| Self {
+                root: root.to_path_buf(),
+                identity,
+            }))
+    }
+
+    /// Whether the folder at the path carries the adopted identity
+    /// now. Reads the marker, so it runs on a worker. A folder with no
+    /// marker, a marker of another identity, and a marker that cannot
+    /// be read all answer no: none of them vouches for the root.
+    pub fn is_there(&self) -> bool {
+        matches!(
+            read_marker_seen(&self.root),
+            Ok(Some(seen)) if seen.root_id == self.identity
+        )
+    }
+
+    /// Why the marker cannot be read, when it cannot. That says
+    /// nothing about which folder is at the path, and the reason names
+    /// what the user can change. `None` for a marker that reads, and
+    /// for a folder with none.
+    pub fn unreadable(&self) -> Option<String> {
+        read_marker_seen(&self.root).err()
+    }
+}
+
+/// Why an intent waits when the folder at the local root is not known
+/// to be the one that the profile adopted. `vapor diagnostics` shows it
+/// with the intent.
+pub const LOCAL_ROOT_NOT_ADOPTED: &str = "the local root is not the folder this profile adopted";
+
+/// What a removal answers when it found another folder at the local
+/// root than the one that the profile adopted, and so moved nothing.
+#[derive(Debug)]
+pub struct NotTheAdoptedRoot;
+
+impl std::fmt::Display for NotTheAdoptedRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LOCAL_ROOT_NOT_ADOPTED)
+    }
+}
+
+impl std::error::Error for NotTheAdoptedRoot {}
+
+/// The error of [`NotTheAdoptedRoot`].
+pub fn not_the_adopted_root() -> std::io::Error {
+    std::io::Error::other(NotTheAdoptedRoot)
+}
+
+/// Whether `error` says that the local root is not the adopted one.
+pub fn is_not_the_adopted_root(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NotTheAdoptedRoot>())
+}
+
 /// Re-adopts the local root after a `reattach` or a `recreate` answer:
 /// the folder that a worker adopted ([`LocalRootTask::Answer`]) becomes
 /// the profile's root, whatever marker it carried.
@@ -1145,6 +1223,90 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_tells_the_adopted_root_from_a_folder_put_at_its_path() {
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Disk");
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt"),
+            RootStatus::Ready
+        );
+        let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("an identity to compare");
+        assert!(adopted.is_there());
+
+        // The disk leaves: nothing is at the path.
+        let away = temp.path().join("away");
+        std::fs::rename(&root, &away).expect("the disk leaves");
+        assert!(!adopted.is_there(), "a missing root vouches for nothing");
+
+        // Another disk at the same path, with no marker, then with the
+        // marker of another root.
+        std::fs::create_dir_all(&root).expect("another disk");
+        assert!(
+            !adopted.is_there(),
+            "a folder with no marker is another root"
+        );
+        root_marker::write_marker(&root, "another-device", at(2)).expect("its marker");
+        assert!(
+            !adopted.is_there(),
+            "a marker of another identity is another root"
+        );
+
+        // The adopted disk is back.
+        std::fs::remove_dir_all(&root).expect("the other disk leaves");
+        std::fs::rename(&away, &root).expect("the disk is back");
+        assert!(adopted.is_there());
+
+        // A root that could hold no marker has nothing to compare.
+        record_identity(&mut state_db, RootSide::Local, "", at(3)).expect("record");
+        assert_eq!(
+            AdoptedLocalRoot::recorded(&state_db, &root).expect("read"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_that_cannot_be_read_is_told_from_a_folder_with_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("Disk");
+        assert_eq!(
+            check_local_root(&mut state_db, &root, "dev", at(1)).expect("adopt"),
+            RootStatus::Ready
+        );
+        let adopted = AdoptedLocalRoot::recorded(&state_db, &root)
+            .expect("read")
+            .expect("an identity to compare");
+        assert_eq!(adopted.unreadable(), None);
+
+        let marker = root_marker::marker_path(&root);
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        if std::fs::read(&marker).is_ok() {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        let reason = adopted.unreadable();
+        let there = adopted.is_there();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).expect("unlock");
+        assert!(!there, "a marker that cannot be read vouches for nothing");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("permission denied")),
+            "the reason names what the user can change: {reason:?}"
+        );
+
+        // A folder with no marker is another root, and it reads well.
+        std::fs::remove_file(&marker).expect("no marker");
+        assert!(!adopted.is_there());
+        assert_eq!(adopted.unreadable(), None);
+    }
+
+    #[test]
     fn a_root_adopted_with_no_marker_stays_ready_and_is_never_read_as_replaced() {
         // What a read-only folder leaves: adopted, with no identity.
         let temp = TempDir::new().expect("temp");
@@ -1305,8 +1467,27 @@ mod tests {
             .expect("intent");
     }
 
+    /// An intent of `file` that failed for good.
+    fn seed_failure(state_db: &mut DurableStateDb, file: &Path) {
+        state_db
+            .enqueue_intent(file, crate::event_intents::PendingIntentKind::Upload, at(1))
+            .expect("intent");
+        let leased = state_db
+            .lease_next_ready(at(1))
+            .expect("lease")
+            .expect("leased");
+        state_db
+            .finalize_leased_failure(
+                leased.id,
+                crate::retry::RetryFailureKind::Permanent,
+                "refused",
+                at(1),
+            )
+            .expect("fail");
+    }
+
     #[test]
-    fn the_adopted_local_folder_at_another_path_drops_the_index_and_the_queue() {
+    fn the_adopted_local_folder_at_another_path_drops_the_index_the_queue_and_the_failures() {
         let temp = TempDir::new().expect("temp");
         let mut state_db = db(&temp);
         let first = vapor_shared::paths::canonicalize(temp.path())
@@ -1318,10 +1499,12 @@ mod tests {
 
         // The first record of a path drops nothing: this is the
         // adoption, and a database of an older build.
+        seed_failure(&mut state_db, &first.join("locked.txt"));
         seed_index_and_queue(&mut state_db, &first.join("a.txt"));
         assert!(!settle_local_path(&mut state_db, &first, at(2)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
         assert_eq!(state_db.queue_depth().expect("depth"), 1);
+        assert_eq!(state_db.failed_depth().expect("failed"), 1);
 
         // The same path again: nothing of the folder goes. An intent
         // for a path outside it goes, as the scan of a folder that the
@@ -1340,12 +1523,14 @@ mod tests {
         assert!(!settle_local_path(&mut state_db, &first, at(3)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
         assert_eq!(state_db.queue_depth().expect("depth"), 2);
+        assert_eq!(state_db.failed_depth().expect("failed"), 1);
         assert!(state_db.queued_kinds_at(&second).expect("queue").is_empty());
 
-        // Another path: every row and every intent names the path
-        // before, and both go in the write that records the new one.
-        // So does a question about one path of that folder. A question
-        // about the profile stays.
+        // Another path: every row, every intent, and every failure
+        // names the path before, and all go in the write that records
+        // the new one: `vapor status` counts no failure of a folder that
+        // the profile left. So does a question about one path of that
+        // folder. A question about the profile stays.
         let question = |state_db: &mut DurableStateDb, scope, path: &Path| {
             state_db
                 .create_decision(
@@ -1372,6 +1557,7 @@ mod tests {
         assert!(settle_local_path(&mut state_db, &second, at(4)).expect("settle"));
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 0);
+        assert_eq!(state_db.failed_depth().expect("failed"), 0);
         // Another spelling of the path is another path for the rows,
         // also where the volume takes both for one folder.
         let respelled = second.with_file_name("SECOND");

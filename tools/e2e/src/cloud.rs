@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use vapor_providers::{
-    DownloadRequest, HashAlgorithm, PlannedHash, Provider, ProviderError, RemoteEntry,
-    RemoteEntryKind, RemotePath, RemotePrecondition, TransferStep, UploadRequest,
+    DeleteOutcome, DownloadRequest, HashAlgorithm, PlannedHash, Provider, ProviderError,
+    RemoteEntry, RemoteEntryKind, RemotePath, RemotePrecondition, TransferStep, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -182,13 +182,43 @@ impl CloudSide {
     /// provider removes: into the trash of the cloud where it has one.
     pub fn remove(&self, path: &str) -> Result<(), Failure> {
         let remote_path = Self::path(path)?;
-        self.patiently(&format!("remove {path} in the cloud"), |answer_lost| {
-            match self.provider.delete(&remote_path, &self.op_id()) {
+        let outcome = self.patiently(&format!("remove {path} in the cloud"), |answer_lost| {
+            match self.provider.delete(&remote_path, &self.op_id(), None) {
                 // The removal that lost its answer had landed.
-                Err(error) if answer_lost && error.kind == ProviderErrorKind::NotFound => Ok(()),
+                Err(error) if answer_lost && error.kind == ProviderErrorKind::NotFound => {
+                    Ok(DeleteOutcome::Removed)
+                }
                 other => other,
             }
-        })
+        })?;
+        match outcome {
+            DeleteOutcome::Removed => Ok(()),
+            DeleteOutcome::NotAsSeen => Err(Failure::new(format!(
+                "could not remove {path} in the cloud: the folder holds something, and this \
+                 provider removes no folder with what it holds"
+            ))),
+        }
+    }
+
+    /// Removes the file or the empty folder at `path` when it is still
+    /// the object `seen`, as the engine removes what it compared.
+    /// `false` when the provider kept it: it is not that object now.
+    pub fn remove_what_was_seen(&self, path: &str, seen: &RemoteEntry) -> Result<bool, Failure> {
+        let remote_path = Self::path(path)?;
+        let outcome = self.patiently(
+            &format!("remove {path} in the cloud as it was seen"),
+            |answer_lost| match self
+                .provider
+                .delete(&remote_path, &self.op_id(), Some(seen))
+            {
+                // The removal that lost its answer had landed.
+                Err(error) if answer_lost && error.kind == ProviderErrorKind::NotFound => {
+                    Ok(DeleteOutcome::Removed)
+                }
+                other => other,
+            },
+        )?;
+        Ok(outcome == DeleteOutcome::Removed)
     }
 
     /// Gives a file or a folder another name or another place, in one
@@ -212,6 +242,15 @@ impl CloudSide {
                 }
             },
         )
+    }
+
+    /// Has the provider take the folder at `cloud_root` as its root
+    /// again, after the folder that it worked in went to the trash and
+    /// another one took its path. Makes the folder when none is there.
+    pub fn take_the_root(&self, cloud_root: &str) -> Result<(), Failure> {
+        self.patiently(&format!("take {cloud_root} in the cloud"), |_| {
+            self.provider.ensure_cloud_root(cloud_root)
+        })
     }
 
     /// What the cloud has at `path`: a file, a folder, or nothing.

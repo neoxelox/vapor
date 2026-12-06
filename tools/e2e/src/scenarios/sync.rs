@@ -4,7 +4,13 @@
 //! see.
 
 use std::fs;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vapor_shared::constants;
 
 use crate::host::Need;
 use crate::scenario::{
@@ -158,6 +164,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: burst_starts_in_seconds,
+        },
+        Scenario {
+            id: "S152",
+            name: "save-next-to-a-storm",
+            proves: "a save in a folder next to one where a tool rewrites 300 files twice a second reaches the cloud in seconds, and does not wait for the scan that the storm put off",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: save_next_to_a_storm,
         },
         Scenario {
             id: "S85",
@@ -909,6 +923,145 @@ fn burst_starts_in_seconds(ctx: &mut Ctx) -> Result<(), Failure> {
             })
         },
     )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+/// A tool that rewrites `FILES` files in one folder twice a second,
+/// each pass with other bytes, until it is dropped.
+struct Storm {
+    passes: Arc<AtomicUsize>,
+    stop: Option<mpsc::Sender<()>>,
+    writer: Option<thread::JoinHandle<()>>,
+}
+
+impl Storm {
+    const FILES: usize = 300;
+    const PASS_GAP: Duration = Duration::from_millis(500);
+
+    fn start(folder: PathBuf) -> Self {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (stop, stopped) = mpsc::channel::<()>();
+        let writer = thread::spawn({
+            let passes = passes.clone();
+            move || {
+                for pass in 0usize.. {
+                    for index in 0..Self::FILES {
+                        // A write that fails makes the storm smaller,
+                        // and the scenario holds for any storm.
+                        let _ = fs::write(
+                            folder.join(format!("gen{index}.ts")),
+                            format!("pass {pass} file {index}\n{}", "#".repeat(pass % 64)),
+                        );
+                    }
+                    passes.fetch_add(1, Ordering::Relaxed);
+                    if !matches!(
+                        stopped.recv_timeout(Self::PASS_GAP),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            passes,
+            stop: Some(stop),
+            writer: Some(writer),
+        }
+    }
+
+    fn passes(&self) -> usize {
+        self.passes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Storm {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn save_next_to_a_storm(ctx: &mut Ctx) -> Result<(), Failure> {
+    // A save on its own reaches the cloud in about 1.5 s: the quiet
+    // window of a code file and one copy. A save that waits for the
+    // scan a storm put off waits until 30 s after the storm began on
+    // an idle device. 10 s is far from both, and the clock is not
+    // scaled with the load of the run. It holds only when the storm
+    // tripped: on a host too slow for that, the save is a plain save
+    // behind the uploads of the storm, with the time of any other.
+    const ARRIVES_WITHIN: Duration = Duration::from_secs(10);
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // A project, and next to it a new folder where a tool starts at
+    // once. The project and the new folder are changes next to the
+    // storm in the same moment as its first pass.
+    let code = home.local.join("code");
+    let busy = code.join("demo");
+    write_file(&code.join("other-project").join("seed.ts"), "seed\n")?;
+    fs::create_dir_all(&busy)?;
+    let storm = Storm::start(busy.clone());
+    ctx.wait_until(CONVERGE_TIMEOUT, "two passes of the storm", || {
+        storm.passes() >= 2
+    })?;
+
+    let save = code.join("other-project").join("save.ts");
+    let cloud_save = home
+        .cloud
+        .join("code")
+        .join("other-project")
+        .join("save.ts");
+    let bytes = "a save next to the storm\n";
+    let tripped = ctx
+        .cli()
+        .status()
+        .is_some_and(|status| status.reconcile.state == constants::reconcile_state::WAITING);
+    write_file(&save, bytes)?;
+    let saved = Instant::now();
+    let mut arrived = None;
+    let mut probe = || {
+        if arrived.is_none() && fs::read(&cloud_save).is_ok_and(|held| held == bytes.as_bytes()) {
+            arrived = Some(saved.elapsed());
+        }
+        arrived.is_some()
+    };
+    if tripped {
+        ctx.wait_until(
+            ARRIVES_WITHIN * 2,
+            "the save in the cloud, or the end of its time",
+            || probe() || saved.elapsed() >= ARRIVES_WITHIN,
+        )?;
+    } else {
+        ctx.wait_until(CONVERGE_TIMEOUT, "the save in the cloud", probe)?;
+    }
+    let passes = storm.passes();
+    drop(storm);
+    let arrived = arrived.ok_or_else(|| {
+        Failure::new(format!(
+            "the save next to the storm was not in the cloud after {ARRIVES_WITHIN:?}"
+        ))
+    })?;
+    ctx.note(if tripped {
+        format!("the save reached the cloud after {arrived:?}, with {passes} passes of the storm")
+    } else {
+        format!(
+            "the storm did not trip on this host; the save reached the cloud after {arrived:?} as a plain save"
+        )
+    });
+
+    let cloud_busy = home.cloud.join("code").join("demo");
+    ctx.wait_until(CONVERGE_TIMEOUT, "the busy folder in the cloud", || {
+        (0..Storm::FILES).all(|index| {
+            let name = format!("gen{index}.ts");
+            fs::read(busy.join(&name))
+                .is_ok_and(|held| fs::read(cloud_busy.join(&name)).is_ok_and(|up| up == held))
+        })
+    })?;
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
