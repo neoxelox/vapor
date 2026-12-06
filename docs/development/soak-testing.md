@@ -135,9 +135,8 @@ order:
    names excluded).
 2. **No loss, no wrong content.** Every path in the model exists on
    both sides with the recorded hash. A path that the model no longer
-   holds has no check of its own: on one side it fails check 1, but a
-   file that comes back on both sides with content the workload wrote
-   passes every check.
+   holds fails check 1 when it is on one side, and check 6 when it
+   comes back on both.
 3. **Contested paths.** For the conflict phase only: both payloads
    survive somewhere (canonical or a replicated `~conflict-` copy) and
    the canonical is one of the two.
@@ -146,6 +145,18 @@ order:
 5. **No invention.** Every file's content on either side was written by
    the workload at some point. A hash the model has never seen is a
    truncated or corrupted payload.
+6. **A removed path stays removed** (`two-way`). A path that left the
+   model (a delete, a subtree removal, the old name of a rename or a
+   move) is on neither side. A deletion propagates on the evidence of
+   the sync index (`AGENTS.md` §4), so a removal may be undone only
+   when that evidence was not certain: the path entered the model in
+   the same phase, so the index may have had no row for it; the phase
+   before did not converge, or ended with a violation on that path; or
+   the other side changed the path in the same phase. Such a path is listed under `came_back` in the
+   phase report, with the reason and the operation that removed it,
+   and is no violation. A crash is no such reason: the index row and
+   the queued intent survive a kill. Once a phase ends clean with the
+   path on neither side, any later return of it is a violation.
 
 Plus, per phase: no `[ERROR]` line in the daemon log (a violation),
 and any warning outside the expected set is listed in the report for
@@ -276,7 +287,7 @@ that matter live in the sandbox:
 | File | Rewritten | Holds |
 |---|---|---|
 | `soak-status.json` | every five seconds | run state (`running`, `frozen`, `finished`, `failed`), phase, counts (cycles, operations, storms that hit and missed), latest and summary health, the last verdict, the daemon pid |
-| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, every storm, the operations by side and kind, the SLO checks, the health of the quiet phases, the daemon's error lines |
+| `soak-report.json` | at the end, or at the freeze | every phase's verdict, every fault, every violation, each removed path that came back by right, every storm, the operations by side and kind, the SLO checks, the health of the quiet phases, the daemon's error lines |
 | `ops.jsonl` | continuously | one line per operation, fault, and note, with the version and hash written |
 | `model.json` | after every phase | the model, for `--verify` |
 | `home/logs/vapord.log` | by the daemon | the daemon log |
