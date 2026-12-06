@@ -155,10 +155,13 @@ Full checklist with acceptance criteria:
   mtime when the backend has one.
 - **Errors.** Map every failure to `ProviderErrorKind` (`Transient`,
   `RateLimited { retry_after }`, `Authentication`, `PreconditionFailed`,
-  `NotFound`, `CloudRootUnavailable`, `StorageFull`, `SourceChanged`,
-  `Permanent`). The retry policy never parses messages. Authentication
-  errors name the command the user must run. `StorageFull` is "the
-  cloud has no room": uploads wait and downloads go on. `SourceChanged`
+  `NotFound`, `CloudRootUnavailable`, `StorageFull`, `DeviceFull`,
+  `SourceChanged`, `Permanent`). The retry policy never parses
+  messages. Authentication errors name the command the user must run.
+  `StorageFull` is "the cloud has no room": uploads wait and downloads
+  go on. `DeviceFull` is "this device has no room for a download": a
+  write of the payload maps through `ProviderError::download_write`,
+  the download waits, and uploads go on. `SourceChanged`
   is "the file changed while it was read, or it is not the file that
   the upload was planned for": the transfer waits with no attempt
   spent until the file stays the same.

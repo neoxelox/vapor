@@ -290,7 +290,6 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   Linux CI (a `systemctl --user` session on the runner).
 - `core.md` PL-3: the interface speed on Linux, the starting figure of
   the bandwidth ceiling.
-- `core.md` C3-11 (Linux part): display-server idle, PSI.
 - `core.md` PL-10: a check of the Secret Service store against a real
   locked keyring.
 - `core.md` PL-11: a mount that the device number does not show (a
@@ -300,6 +299,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   left, in place of a warning at each poll.
 - `core.md` PL-13: the watches of a tree that arrives with a folder
   that may not be read in it.
+- `core.md` PL-15: the idle time of the display server, and the
+  pressure stall information of the kernel.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
 - `core.md` E-74: a disk that leaves a folder of this device may ask

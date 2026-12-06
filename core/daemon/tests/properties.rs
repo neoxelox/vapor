@@ -39,36 +39,28 @@ fn event_path() -> impl Strategy<Value = PathBuf> {
 
 /// Device conditions, each one from none to its worst.
 fn throttle_inputs() -> impl Strategy<Value = vapor_shared::ThrottleInputs> {
-    use vapor_shared::{ResourcePressure, ThermalPressure};
+    use vapor_shared::ThermalPressure;
     let thermal = prop_oneof![
         Just(ThermalPressure::Nominal),
         Just(ThermalPressure::Fair),
         Just(ThermalPressure::Serious),
         Just(ThermalPressure::Critical),
     ];
-    let disk = prop_oneof![
-        Just(ResourcePressure::Nominal),
-        Just(ResourcePressure::Elevated),
-        Just(ResourcePressure::High),
-        Just(ResourcePressure::Severe),
-    ];
     (
         any::<bool>(),
         any::<bool>(),
         thermal,
         0u8..=100,
-        disk,
         0u8..=100,
         any::<bool>(),
     )
         .prop_map(
-            |(on_battery, low_power_mode, thermal_pressure, cpu, disk_pressure, errors, active)| {
+            |(on_battery, low_power_mode, thermal_pressure, cpu, errors, active)| {
                 vapor_shared::ThrottleInputs {
                     on_battery,
                     low_power_mode,
                     thermal_pressure,
                     system_cpu_load_percent: cpu,
-                    disk_pressure,
                     network_error_rate_percent: errors,
                     user_active: active,
                     ..vapor_shared::ThrottleInputs::default()
@@ -385,18 +377,12 @@ proptest! {
         more in throttle_inputs(),
     ) {
         use vapor_daemon::throttle::ThrottleController;
-        use vapor_shared::{ResourcePressure, ThermalPressure, ThrottleState};
+        use vapor_shared::{ThermalPressure, ThrottleState};
         let thermal_rank = |pressure: ThermalPressure| match pressure {
             ThermalPressure::Nominal => 0,
             ThermalPressure::Fair => 1,
             ThermalPressure::Serious => 2,
             ThermalPressure::Critical => 3,
-        };
-        let disk_rank = |pressure: ResourcePressure| match pressure {
-            ResourcePressure::Nominal => 0,
-            ResourcePressure::Elevated => 1,
-            ResourcePressure::High => 2,
-            ResourcePressure::Severe => 3,
         };
         // The second reading: the worse of the two in each condition.
         let worse = vapor_shared::ThrottleInputs {
@@ -412,11 +398,6 @@ proptest! {
             system_cpu_load_percent: calm
                 .system_cpu_load_percent
                 .max(more.system_cpu_load_percent),
-            disk_pressure: if disk_rank(more.disk_pressure) > disk_rank(calm.disk_pressure) {
-                more.disk_pressure
-            } else {
-                calm.disk_pressure
-            },
             network_error_rate_percent: calm
                 .network_error_rate_percent
                 .max(more.network_error_rate_percent),

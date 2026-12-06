@@ -287,7 +287,7 @@ Properties that exist:
   name that was taken, and the copy stays next to its original.
 - **Throttle monotonicity**: of two readings of the device where the
   second is at least as bad in every condition (battery, Low Power
-  Mode, heat, CPU load, disk pressure, network errors, a user at the
+  Mode, heat, CPU load, network errors, a user at the
   device), the second gives a state that is at least as strict, and no
   cap that is wider.
 - **Ignore-rule precedence**: the rules of the configuration, of a

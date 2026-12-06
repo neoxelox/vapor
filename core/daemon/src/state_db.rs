@@ -1026,19 +1026,76 @@ impl DurableStateDb {
     /// many were waiting. The stored error is what marks such a row,
     /// so a row that failed for another reason since keeps its wait.
     pub fn end_wait_for_cloud_room(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
+        self.end_wait_with_prefix(constants::engine::CLOUD_FULL_WAIT_PREFIX, now)
+    }
+
+    /// Ends the wait of every download that found no room on this
+    /// device before it wrote: each one that is due later than `now` is
+    /// due now. A read of the room that holds them calls it. A download
+    /// whose write found no room keeps its wait: that read did not see
+    /// the shortage. Returns how many were waiting.
+    pub fn end_wait_for_device_room(&mut self, now: SystemTime) -> Result<usize, StateDbError> {
+        self.end_wait_with_prefix(constants::engine::DEVICE_FULL_WAIT_PREFIX, now)
+    }
+
+    /// Ends the wait of every download that waits for room on this
+    /// device, the ones whose write found no room too: a request for
+    /// sync, and a daemon that starts. Returns how many were waiting.
+    pub fn end_every_wait_for_device_room(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
+        Ok(self.end_wait_for_device_room(now)?
+            + self.end_wait_with_prefix(constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX, now)?)
+    }
+
+    fn end_wait_with_prefix(
+        &mut self,
+        prefix: &str,
+        now: SystemTime,
+    ) -> Result<usize, StateDbError> {
         let now_ms = system_time_to_millis(now)?;
         Ok(self.connection.execute(
             "UPDATE queue_intents SET available_at_ms = ?
              WHERE state = ? AND available_at_ms > ?
                AND substr(last_error, 1, ?) = ?",
-            params![
-                now_ms,
-                STATE_PENDING,
-                now_ms,
-                constants::engine::CLOUD_FULL_WAIT_PREFIX.len() as i64,
-                constants::engine::CLOUD_FULL_WAIT_PREFIX
-            ],
+            params![now_ms, STATE_PENDING, now_ms, prefix.len() as i64, prefix],
         )?)
+    }
+
+    /// The stored reason of one download that waits in the queue for
+    /// room on this device, when there is one. A download that is
+    /// leased waits no more: the wait ends when the last one is leased.
+    pub fn wait_for_device_room_message(&self) -> Result<Option<String>, StateDbError> {
+        let before_write = constants::engine::DEVICE_FULL_WAIT_PREFIX;
+        let after_write = constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX;
+        let row: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT last_error FROM queue_intents
+                 WHERE state = ?
+                   AND (substr(last_error, 1, ?) = ? OR substr(last_error, 1, ?) = ?)
+                 ORDER BY id LIMIT 1",
+                params![
+                    STATE_PENDING,
+                    before_write.len() as i64,
+                    before_write,
+                    after_write.len() as i64,
+                    after_write
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|text| {
+            match text.strip_prefix(after_write) {
+                // The count of the waits goes in front: `(2) photo.jpg: …`.
+                Some(rest) => rest
+                    .split_once(") ")
+                    .map_or(rest, |(_, reason)| reason)
+                    .to_string(),
+                None => text[before_write.len()..].to_string(),
+            }
+        }))
     }
 
     /// The provider's message of one upload that waits for room in the
@@ -1651,6 +1708,14 @@ impl DurableStateDb {
             // A scan that asks for the path finds the file as it is now:
             // a transfer that waits for its file is worth one more try.
             wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
+            // A download whose write found no room has a wait that no
+            // read of the room ends: a scan or an event of the path does.
+            wake_waits_with_prefix(
+                &transaction,
+                &path_text,
+                *observed_at,
+                constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
+            )?;
             if let Some((existing_id, existing_rank)) = existing_pending {
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;
@@ -3018,37 +3083,71 @@ impl DurableStateDb {
     }
 }
 
+/// The marks of a transfer that waits for room, in the cloud or on
+/// this device. Each of those waits has its own end, and the status
+/// names it on its own.
+const ROOM_WAIT_PREFIXES: [&str; 3] = [
+    constants::engine::CLOUD_FULL_WAIT_PREFIX,
+    constants::engine::DEVICE_FULL_WAIT_PREFIX,
+    constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
+];
+
+/// Whether a stored error marks a wait that is no failure of the file:
+/// room in the cloud or on this device, a file that has to stay the
+/// same, a cloud that is still removing. Such a row is never blocked,
+/// and a requeue that is no try keeps the mark, which the status, the
+/// blocked count, and the end of the wait read.
+pub(crate) fn is_wait_mark(last_error: &str) -> bool {
+    last_error == constants::engine::CLOUD_REMOVAL_WAIT_REASON
+        || ROOM_WAIT_PREFIXES
+            .iter()
+            .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
+            .any(|prefix| last_error.starts_with(prefix))
+}
+
+/// SQL that holds when `last_error` does not start with `prefix`.
+fn without_prefix(prefix: &str) -> String {
+    format!(
+        "substr(last_error, 1, {}) <> '{}'",
+        prefix.len(),
+        prefix.replace('\'', "''")
+    )
+}
+
 /// Rows that are blocked, as SQL: pending, failed at least
-/// `BLOCKED_AFTER_ATTEMPTS` times, with a reason, and not an upload
-/// that waits for room in the cloud (the status says that on its own).
+/// `BLOCKED_AFTER_ATTEMPTS` times, with a reason, and not a row that
+/// waits (`is_wait_mark`).
 fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
     // Nor is a deletion that waits for the cloud to stop removing: the
     // wait ends by itself.
+    let waits: Vec<String> = ROOM_WAIT_PREFIXES
+        .iter()
+        .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
+        .map(|prefix| without_prefix(prefix))
+        .collect();
     format!(
         "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
-         AND substr(last_error, 1, {}) <> '{}'
-         AND substr(last_error, 1, {}) <> '{}'
-         AND last_error <> '{}'",
+         AND {} AND last_error <> '{}'",
         constants::state::BLOCKED_AFTER_ATTEMPTS,
-        constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
-        constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''"),
-        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.len(),
-        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.replace('\'', "''"),
+        waits.join(" AND "),
         constants::engine::CLOUD_REMOVAL_WAIT_REASON.replace('\'', "''")
     )
 }
 
 /// Rows that wait in a retry backoff, as SQL: pending, not due, failed
-/// before, and not an upload that waits for room in the cloud (that
-/// wait has its own end).
+/// before, and not a transfer that waits for room in the cloud or on
+/// this device (each of those waits has its own end).
 fn waiting_retry_predicate() -> String {
+    let waits: Vec<String> = ROOM_WAIT_PREFIXES
+        .iter()
+        .map(|prefix| without_prefix(prefix))
+        .collect();
     format!(
         "state = '{STATE_PENDING}' AND attempt_count + wait_count > 0 AND available_at_ms > ?1
-         AND (last_error IS NULL OR substr(last_error, 1, {}) <> '{}')",
-        constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
-        constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''")
+         AND (last_error IS NULL OR ({}))",
+        waits.join(" AND ")
     )
 }
 
@@ -3088,7 +3187,22 @@ fn wake_waits_for_a_quiet_file(
     path_text: &str,
     observed_at: SystemTime,
 ) -> Result<usize, StateDbError> {
-    let prefix = constants::engine::SOURCE_CHANGED_WAIT_PREFIX;
+    wake_waits_with_prefix(
+        connection,
+        path_text,
+        observed_at,
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX,
+    )
+}
+
+/// The waits of `path_text` whose stored error starts with `prefix` are
+/// due at `observed_at`.
+fn wake_waits_with_prefix(
+    connection: &Connection,
+    path_text: &str,
+    observed_at: SystemTime,
+    prefix: &str,
+) -> Result<usize, StateDbError> {
     Ok(connection.execute(
         "UPDATE queue_intents SET available_at_ms = ?1
          WHERE path_text = ?2 AND state = ?3 AND available_at_ms > ?1
@@ -5131,6 +5245,145 @@ mod tests {
         assert_eq!(replayed.path, path);
         assert_eq!(replayed.kind, PendingIntentKind::Delete);
         assert_eq!(replayed.attempt_count, 0);
+    }
+
+    #[test]
+    fn a_download_that_waits_for_room_on_this_device_is_neither_blocked_nor_a_retry() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/docs/big.bin");
+        database
+            .enqueue_intent(&path, PendingIntentKind::Download, timestamp_ms(0))
+            .expect("enqueue");
+        // The download failed often before, so it counts as blocked.
+        let failed_ms = fail_repeatedly(
+            &mut database,
+            u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS),
+        );
+        assert_eq!(database.blocked_depth().expect("blocked"), 1);
+
+        // Then it found no room before it wrote: a read of the room ends
+        // that wait, and nothing else of the queue does.
+        let now_ms = failed_ms + 3_600_000;
+        let leased = database
+            .lease_next_ready(timestamp_ms(now_ms))
+            .expect("lease")
+            .expect("the retry is due");
+        database
+            .requeue_leased(
+                leased.id,
+                timestamp_ms(now_ms + 900_000),
+                Some(&format!(
+                    "{}docs/big.bin needs 16.0 MiB on this device",
+                    constants::engine::DEVICE_FULL_WAIT_PREFIX
+                )),
+            )
+            .expect("requeue");
+        assert_eq!(database.blocked_depth().expect("blocked"), 0);
+        assert_eq!(
+            database.wait_for_device_room_message().expect("message"),
+            Some("docs/big.bin needs 16.0 MiB on this device".to_string())
+        );
+        assert_eq!(
+            database
+                .wake_all_retries(timestamp_ms(now_ms))
+                .expect("not a retry"),
+            0
+        );
+        assert_eq!(
+            database
+                .end_wait_for_cloud_room(timestamp_ms(now_ms))
+                .expect("another wait"),
+            0
+        );
+        assert_eq!(
+            database
+                .end_wait_for_device_room(timestamp_ms(now_ms))
+                .expect("end the wait"),
+            1
+        );
+
+        // A download that is leased waits no more.
+        let due = database
+            .lease_next_ready(timestamp_ms(now_ms))
+            .expect("lease")
+            .expect("the download is due");
+        assert_eq!(
+            database.wait_for_device_room_message().expect("message"),
+            None
+        );
+
+        // Its write found no room. A read of the room does not end that
+        // wait; a scan that asks for the path does, and so does a
+        // request for sync.
+        database
+            .requeue_leased(
+                due.id,
+                timestamp_ms(now_ms + 15_000),
+                Some(&format!(
+                    "{}(1) docs/big.bin: no room",
+                    constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX
+                )),
+            )
+            .expect("requeue");
+        assert_eq!(database.blocked_depth().expect("blocked"), 0);
+        assert_eq!(
+            database.wait_for_device_room_message().expect("message"),
+            Some("docs/big.bin: no room".to_string()),
+            "the state names the reason, not the count of the waits"
+        );
+        assert_eq!(
+            database
+                .wake_all_retries(timestamp_ms(now_ms))
+                .expect("not a retry"),
+            0
+        );
+        assert_eq!(
+            database
+                .end_wait_for_device_room(timestamp_ms(now_ms))
+                .expect("a read of the room"),
+            0
+        );
+        database
+            .enqueue_intents_coalesced(
+                &[(
+                    path.clone(),
+                    PendingIntentKind::Download,
+                    timestamp_ms(now_ms + 1),
+                )],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("a scan");
+        let due = database
+            .lease_next_ready(timestamp_ms(now_ms + 1))
+            .expect("lease")
+            .expect("the scan made the download due");
+        database
+            .requeue_leased(
+                due.id,
+                timestamp_ms(now_ms + 30_000),
+                Some(&format!(
+                    "{}(2) docs/big.bin: no room",
+                    constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX
+                )),
+            )
+            .expect("requeue");
+        assert_eq!(
+            database
+                .end_every_wait_for_device_room(timestamp_ms(now_ms + 2))
+                .expect("a request for sync"),
+            1
+        );
+        let due = database
+            .lease_next_ready(timestamp_ms(now_ms + 2))
+            .expect("lease")
+            .expect("the download is due");
+        database.complete_leased(due.id).expect("lands");
+        assert_eq!(
+            database.wait_for_device_room_message().expect("message"),
+            None
+        );
     }
 
     #[test]

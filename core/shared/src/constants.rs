@@ -777,6 +777,9 @@ pub mod timeline {
     pub const KIND_SIGN_IN: &str = "sign-in";
     /// The cloud has no room for an upload; uploads wait.
     pub const KIND_CLOUD_FULL: &str = "cloud-full";
+    /// This device has no room for a download; downloads wait. One
+    /// entry when the wait starts and one when it ends.
+    pub const KIND_DEVICE_FULL: &str = "device-full";
 }
 
 /// `vapor init`: the steps of a first run, and the state of each.
@@ -1356,6 +1359,30 @@ pub mod engine {
     /// cloud starts. The queue row is the record of the wait, so a
     /// request for sync finds the waiting uploads after a restart too.
     pub const CLOUD_FULL_WAIT_PREFIX: &str = "waits for room in the cloud: ";
+    /// The room that a download leaves free on the volume of the local
+    /// folder, in bytes: the OS and the other programs write there too.
+    /// A smaller volume keeps `DEVICE_ROOM_RESERVE_PERCENT` of its size
+    /// instead.
+    pub const DEVICE_ROOM_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+    /// The most of a volume, in percent of its size, that the reserve
+    /// takes, so that a small volume still takes downloads.
+    pub const DEVICE_ROOM_RESERVE_PERCENT: u64 = 5;
+    /// A download that this device had no room for is tried again
+    /// after this long when no read of the room ends the wait first.
+    /// While a download waits, the room is read at each check of the
+    /// roots (`ROOT_CHECK_INTERVAL_SECONDS`), and room that is free
+    /// ends the wait at once.
+    pub const DEVICE_FULL_RETRY_SECONDS: u64 = 15 * 60;
+    /// How the stored error of a download that waits for room on this
+    /// device starts. The queue row is the record of the wait, so a
+    /// daemon that starts finds the waiting downloads.
+    pub const DEVICE_FULL_WAIT_PREFIX: &str = "waits for room on this device: ";
+    /// How the stored error of a download whose write found no room
+    /// starts, though the read of the room said there was (a quota, a
+    /// payload of no known size). A read of the room does not end that
+    /// wait. Each wait is twice the one before, and a scan, an event of
+    /// the path, or a request for sync ends it.
+    pub const DEVICE_FULL_WRITE_WAIT_PREFIX: &str = "found no room on this device as it wrote: ";
     /// How the stored error of a transfer starts whose file changed
     /// while it was read. The queue row is the record of the wait: a new
     /// event for its path makes it due at once, with no grace.

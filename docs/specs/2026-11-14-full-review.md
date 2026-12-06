@@ -155,7 +155,7 @@ Each decision below is the owner's (owner, 2026-11-14).
 | # | Decision |
 |---|---|
 | D18 | Vapor learns the link capacity from its own transfers: the highest rate that each direction reached in the last minutes, with a short probe without the limiter when the estimate is old. Before the first measurement, the estimate starts from the interface speed that the OS reports. The measures then correct it. The start from the OS value is the owner's addition. (D14, ENG-09) |
-| D19 | Only critical thermal pressure stops all sync (`Suspended`). High system CPU and high CPU of the daemon give `Throttled`. Severe disk pressure holds downloads only. (D9) |
+| D19 | Only critical thermal pressure stops all sync (`Suspended`). High system CPU and high CPU of the daemon give `Throttled`. Severe disk pressure holds downloads only. (D9) The disk part is replaced by D12 of `2026-11-29-core-cli-round-four.md`. |
 | D20 | The default ignore list stays as it is. `vapor status` shows a count of ignored paths, and a command lists them. The owner chose this over a shorter list, which the agent recommended. (SHR-06) |
 | D21 | `useGitignore` stays `true` by default. (SHR-06) |
 | D22 | A negation under an ignored folder follows git's rule in the watcher and in the walk: a file under an excluded folder cannot be included again. (ENG-23) |

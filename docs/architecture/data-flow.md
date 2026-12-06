@@ -18,9 +18,9 @@
 14. A rename is recognised from the sync index, not from the watcher, which reports it as a delete and a create (a `Rename` intent for the destination on macOS). At the upload gate, a new path whose hash and size match an index row whose local file is gone becomes one `Provider::move_object` of that cloud object, and the index row moves with it. No other work starts at the old name while the move runs. The deletion of the old path that waits in the queue is withdrawn when the move lands, and a deletion under that path stays. One that looks at the cloud while the move runs waits for the move, and is planned again when the move took its row: it finds nothing to remove. A deletion that is under way before the move (its look at the cloud, its wait for a slot, or its request) keeps the move away from that object, because a provider with ids removes the object that it found under the old path, also after a move gave the object another name. The move takes another synced file with the same content then, or the file goes up as an upload. The checks compare the cloud path too, so a name alias, which gives one cloud path two paths on this device, cannot hide a deletion. When another device puts the old folder in the trash just before the move, the moved file or folder stays in its new place, because keeping data wins over a deletion (`AGENTS.md` §4). The row of the new path gets the time of the file only when the file is as it was when its hash paired it with the object. A file that a program saved again before the move ended gets a row with no time, so the next look reads the file and the save goes up. A folder that got another name or place on this device does not go this way, file by file: it is one move of the cloud folder (§A name or a place that this device changed). In the download planner, a new cloud object with the size and remote mtime of an index row whose local file is present and untouched is confirmed by hash (the backend's, or one probe) and applied as a local rename with no transfer, but only when the cloud has no object under the old name any more: a copy that kept its time (`cp -p`, a Finder duplicate) has the same size, time, and content, and it is downloaded as a second file. So that the create half is seen first, the deletion of a synced file waits one settle window while the create may still come, at most `MOVE_SETTLE_MAX_DEFERRALS` times: on its first planning while changes of the same side are not in the queue yet (local events inside their quiet window, or a feed that has more to hand over), and on every planning while a transfer that could be the new name is queued. The two halves of a rename are seen at the same moment, so when neither holds, nothing can turn the deletion into a move, and it proceeds at once. An upload whose bytes the cloud already holds completes without transferring. A change in only the spelling of a name, on a volume that folds case, is a rename too and reaches the other side as a move (§Directory and symlink semantics). On a provider that has an id for each object, a rename made in the cloud is not found this way at all: the provider reports it as one move, and the device renames the same file or folder (§A name or a place that the cloud changed). The move at the upload gate has one more case there. When the cloud has no object at the old name and the index holds an id for it, the object may have another name in the cloud that the feed has not said yet. The upload then waits one settle window, at most `MOVE_SETTLE_MAX_DEFERRALS` times, and the feed is polled at once: an upload at that moment would put the name of this device in the cloud as a second object.
 15. The reconcile walk compares each file pair with the rsync quick check on **both** sides: a pair is converged when the sizes match, the local size and mtime are what the sync index recorded at the last transfer, and the remote size and mtime are what the index recorded from the provider at that transfer. A pair the index has no row for, or that fails either check, is verified once through the upload planner in two-way mode, which knows the last synced hash: identical content converges silently and records the row; a local copy still equal to the last synced hash means the change is remote-only and becomes a download; a remote copy still equal to it means the change is local-only and becomes a guarded overwrite; both moved is a keep-both conflict, unless the cloud holds an upload of this device whose outcome was never recorded (§Conflict handling). A row that holds no local time vouches for nothing either: an upload writes such a row when the file changed while it was sent, so the row holds the hash of the bytes that went up and no time for the file that is here. The pair goes to the planner, which hashes the file one time and records its time, so the next walk passes on the quick check. A row that holds no time for the cloud copy is the same case on the other side: the pair is compared by content one time, so an edit in the cloud that kept the byte count comes down, and the planner of that download records the time of the object. A `push-only` mirror compares that pair by content one time too: it sends its version when the content differs, and records the time either way. The op-id tag on the remote is never taken as proof on its own that the remote is unchanged, because an in-place write keeps the tag on a filesystem; the remote quick check has to agree. The planner of an upload or of a cloud deletion takes a row with no remote mtime the same way: it reads the hash of the object, and the content decides, so a cloud object is never deleted on its tag alone. A planner that finds the content unchanged records the mtime it saw, and so does an upload that sends no bytes. The provider reports the remote mtime with every completed transfer (`TransferOutcome::remote_modified_at`).
 
-On macOS the throttle inputs are read from the host every second: system and daemon CPU load, power source, thermal state, Low Power Mode, resident and physical memory, and keyboard/pointer presence. On Linux they come from `/proc` and `/sys`: CPU load and memory, whether a battery is discharging, the hottest thermal zone against its trip points, and whether a graphical session exists at all (a headless host counts as idle). Where the host gives no keyboard and pointer signal (every Linux host, and a daemon on a Mac with no window-server session), the `userActivity` key says who counts as a user at the device: `always`, `never`, or `auto`, the reading just described. Disk pressure has no source on either OS yet and keeps its neutral default, as does Low Power Mode on Linux. The speed of the network interface is read on macOS only; it is the first estimate of the link capacity (§User resource budgets). Windows is not a shipping surface; its sampler returns static defaults and the daemon logs a warning at startup saying so. The daemon's startup log names the inputs the host feeds it.
+On macOS the throttle inputs are read from the host every second: system and daemon CPU load, power source, thermal state, Low Power Mode, resident and physical memory, and keyboard/pointer presence. On Linux they come from `/proc` and `/sys`: CPU load and memory, whether a battery is discharging, the hottest thermal zone against its trip points, and whether a graphical session exists at all (a headless host counts as idle). Where the host gives no keyboard and pointer signal (every Linux host, and a daemon on a Mac with no window-server session), the `userActivity` key says who counts as a user at the device: `always`, `never`, or `auto`, the reading just described. Low Power Mode has no source on Linux and keeps its neutral default. The free room of a disk is no throttle input: it makes no slower pace, and a download that it cannot hold waits on its own (§Room on this device). The speed of the network interface is read on macOS only; it is the first estimate of the link capacity (§User resource budgets). Windows is not a shipping surface; its sampler returns static defaults and the daemon logs a warning at startup saying so. The daemon's startup log names the inputs the host feeds it.
 
-A throttle state makes sync slower. Only `Suspended` stops it, and only critical thermal pressure gives `Suspended`: a condition that can last (battery power, a user at the device, Low Power Mode) never stops sync. Battery power, fair thermal pressure, and a CPU load outside Vapor at or above 35% give `Light`. Low Power Mode, keyboard or pointer input, serious thermal pressure, and a CPU load outside Vapor at or above 60% give `Throttled`, which runs one planner, one hash worker, one upload, and one download. The daemon's own CPU above `resourceLimits.cpuPercent` first takes workers away (§User resource budgets) and gives `Throttled` only when one worker is left. The CPU load outside Vapor is the system CPU less the daemon's own: the two thresholds say how busy the rest of the device is, and the ceiling says how much of it Vapor may use. Counted in both, the daemon would throttle itself for the load that its ceiling allows. So with other programs at 25% of the CPU and Vapor at its ceiling of 15%, the state is `Idle`, and Vapor stays at 15% by measurement. Severe disk pressure also holds downloads and leaves uploads running. A provider that answers "slow down" narrows uploads, downloads, and planner probes to one each until its delay is over.
+A throttle state makes sync slower. Only `Suspended` stops it, and only critical thermal pressure gives `Suspended`: a condition that can last (battery power, a user at the device, Low Power Mode) never stops sync. Battery power, fair thermal pressure, and a CPU load outside Vapor at or above 35% give `Light`. Low Power Mode, keyboard or pointer input, serious thermal pressure, and a CPU load outside Vapor at or above 60% give `Throttled`, which runs one planner, one hash worker, one upload, and one download. The daemon's own CPU above `resourceLimits.cpuPercent` first takes workers away (§User resource budgets) and gives `Throttled` only when one worker is left. The CPU load outside Vapor is the system CPU less the daemon's own: the two thresholds say how busy the rest of the device is, and the ceiling says how much of it Vapor may use. Counted in both, the daemon would throttle itself for the load that its ceiling allows. So with other programs at 25% of the CPU and Vapor at its ceiling of 15%, the state is `Idle`, and Vapor stays at 15% by measurement. A provider that answers "slow down" narrows uploads, downloads, and planner probes to one each until its delay is over.
 
 ## Queue priority and the reconcile boost
 
@@ -243,6 +243,80 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    What Vapor removes in the cloud goes to a trash too: Google Drive
    moves it to its own, and the filesystem provider moves it to the
    trash of the cloud folder (`.vapor/cloud-trash`, §Sync modes).
+
+## Room on this device
+
+A disk that is almost full has one effect on sync: a download waits
+when the volume of the local folder cannot hold it. Everything else
+goes on at the normal pace.
+
+1. Before a download makes its staging file, its worker reads the
+   room of the volume that will hold the file: the nearest folder of
+   the file that exists, which is on the volume of the local folder
+   (`VolumeSpace`, `platform-abstractions.md`). The tick thread never
+   makes the read.
+2. The download needs the size of its payload plus a reserve: 1 GiB,
+   or 5% of a smaller volume. The payload goes next to the file that it
+   replaces, and that file gives its room back only when the payload
+   lands over it, so it does not lower the need. The reserve keeps
+   room for the OS and the other programs on that volume. A download
+   whose size is not known needs the reserve only.
+3. The downloads of one moment share the room. Each one holds a claim
+   on the bytes that it still has to write, and a new one fits only
+   beside them. The claims of every profile of the daemon count
+   together on each volume, so two profiles on one volume never take
+   the reserve together, and a claim on another volume counts for
+   none of them. The room is read with no lock held, so the bytes that
+   the other downloads write during that one read are the most that a
+   check can miss.
+4. A download that does not fit waits. No try is spent, its work
+   permit goes back, and the next downloads go on. Its queue row
+   records the wait (`waits for room on this device: …`). A wait is no
+   failure, so the row keeps that mark when it goes back to the queue
+   without a start (another transfer of the same path, no free permit).
+5. A write of the payload can find no room though the read said that
+   it fits (`DeviceFull`): another program took the room during the
+   transfer, a quota holds the folder, or the payload had no known
+   size. The staged payload is removed, and the download waits with no
+   try spent (`found no room on this device as it wrote: (<n>) …`).
+   The next read can say the same, so no read ends this wait. It
+   doubles from 15 seconds up to 15 minutes, and a scan or an event of
+   the path, or a request for a sync, makes the download due at once.
+6. A download that the throttle holds keeps its work permit and its
+   room. A transfer handed back at a checkpoint keeps its claim on the
+   bytes that it still has to write, and a payload that waits for the
+   read of the file that it replaces is on the volume already. So a
+   held download never loses its place to one that starts later. A
+   download that waits for room holds no permit, no claim, and no
+   staged payload, so the two waits never apply to one download at the
+   same moment.
+7. The status says it: run state `error`, reason
+   `downloads wait: <path> needs <size> on this device; <free> is
+   free, and <reserve> stays free`. `vapor diagnostics` gives the
+   reason on each waiting item. A waiting download is not a blocked
+   file. The start of the wait logs one WARNING and one `device-full`
+   timeline entry.
+8. While a download that did not fit waits, a worker reads the room of
+   the local folder at each check of the roots, each 15 seconds. A
+   local folder that is gone reads no room: the volume of a folder
+   above it is another one. When the room holds the smallest waiting
+   payload, every download that did not fit is due at once and checks
+   again. A request for a sync (`vapor reconcile`, the app's Sync now)
+   makes every waiting download due. With no read that ends it, a
+   download that did not fit tries again after 15 minutes. The wait
+   ends when the last waiting download starts: one INFO line and one
+   `device-full` entry say so, and the run state is `running` again.
+   A download that starts and still finds no room starts a new wait.
+9. A daemon that starts reads the wait from the queue rows, says it
+   in the status, and lets every waiting download try once.
+
+The room is what a write gets now. Finder can show more, because it
+counts space that macOS frees later: purgeable caches, local
+snapshots, and files that iCloud can remove.
+
+What the trash of Vapor holds on that volume counts as used room until
+its retention ends. A trash that gives up its oldest days when a
+transfer finds no room is open work (`docs/tasks/core.md`).
 
 ## Sync modes (directionality)
 
@@ -1224,6 +1298,7 @@ running.
 | A sync root is missing (a volume unplugged, a folder deleted or moved). A cloud folder path that the user set for the profile and that names no folder is not this: it is made, except in `pull-only` | profile holds; nothing is created or deleted anywhere; a `root-missing` decision is open | the root comes back (the hold lifts on its own), another folder or another mode for the profile, or `recreate` (not for the cloud root of a `pull-only` profile or the local root of a `push-only` one) |
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
+| This device has no room for a download (§Room on this device) | that download waits with no try spent; uploads, deletions, and the downloads that fit go on; the status reason (`downloads wait: …`) and a `device-full` timeline entry say so, and the queue row records the wait, so a daemon that restarts still says it | free room on the volume of the local folder; a read each 15 seconds sees it and the downloads come down, and `vapor reconcile` (the app's Sync now) tries them at once; a download whose write found no room (a quota) tries again on a wait that doubles up to 15 minutes, or at once on `vapor reconcile` |
 | The cloud storage is full | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too |
 | No usable configuration (no `vapor.json`, a file that does not parse, no valid profile) | the daemon stays up, syncs nothing, and creates no folder; the run state is `unconfigured` and the reason says what to fix | `vapor init` (or `vapor profiles add` for the profile alone), or a fix to the file; the first profile composes live |
 | A one-way profile whose warning is not acknowledged | profile holds; a `one-way-mode` decision is open | `enable`, a confirmation on the terminal by `vapor profiles add`, or a change of `syncMode` |

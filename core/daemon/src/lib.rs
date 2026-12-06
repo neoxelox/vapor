@@ -29,6 +29,7 @@ pub mod clock;
 pub mod config_reload;
 pub mod conflict;
 pub mod debounce;
+pub mod device_room;
 pub mod event_intents;
 pub mod executor;
 pub(crate) mod follow_ups;

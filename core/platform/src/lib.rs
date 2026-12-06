@@ -35,6 +35,7 @@ pub mod secrets;
 pub mod service;
 pub mod time;
 pub mod trash;
+pub mod volume_space;
 
 pub use fs_caps::{
     CaseSensitivity, FilesystemCapabilities, InMemoryFilesystemCapabilities,
@@ -65,3 +66,4 @@ pub use service::{
 #[cfg(target_os = "linux")]
 pub use service::{enable_linger, linger_enabled};
 pub use trash::{InMemoryTrashBin, NativeTrashBin, TrashBin};
+pub use volume_space::{InMemoryVolumeSpace, NativeVolumeSpace, VolumeSpace, VolumeSpaceReading};

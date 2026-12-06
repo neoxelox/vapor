@@ -141,7 +141,7 @@ pub fn empty_preview(
 pub fn empty_question(count: usize, size_bytes: u64) -> String {
     format!(
         "Delete {count} item(s) ({}) from the trash for good? They cannot be restored after this.",
-        human_size(size_bytes)
+        vapor_shared::size_text(size_bytes)
     )
 }
 
@@ -190,21 +190,6 @@ fn pick_profile(
     }
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 pub fn render_list(report: &TrashListReport) -> String {
     if report.entries.is_empty() {
         return "The trash is empty.".to_string();
@@ -218,7 +203,7 @@ pub fn render_list(report: &TrashListReport) -> String {
             entry.kind,
             entry.original_path.display(),
             entry.reason,
-            human_size(entry.size_bytes)
+            vapor_shared::size_text(entry.size_bytes)
         ));
     }
     lines.push(format!(
