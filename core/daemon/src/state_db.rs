@@ -2893,6 +2893,21 @@ impl DurableStateDb {
         )?)
     }
 
+    /// Removes the intent of `kind` that waits at `path`, and none under
+    /// it. The move of a file's cloud object withdraws the deletion of
+    /// the old name this way. An intent that is in work stays: a
+    /// deletion that waits for a slot waits for a move of its object.
+    pub fn discard_queued_of_kind_at(
+        &mut self,
+        path: &Path,
+        kind: PendingIntentKind,
+    ) -> Result<usize, StateDbError> {
+        Ok(self.connection.execute(
+            "DELETE FROM queue_intents WHERE kind = ?1 AND state = ?3 AND path_text = ?2",
+            params![intent_kind_label(kind), path_to_text(path)?, STATE_PENDING],
+        )?)
+    }
+
     /// Removes the uploads that wait at `path` or under it, for a
     /// comparison of the folder that is queued in the same write and
     /// does their work. An upload that the user asked for (an answer to
