@@ -92,6 +92,22 @@ Full checklist with acceptance criteria:
   backend holds: the checksum of the store when it reports one, also
   when it is not the hash of what was sent. The backend does not
   compare the two. The engine does.
+- **Deletes.** `delete(path, op_id, seen)` removes a file or a folder
+  that holds nothing, into a trash where the backend has one. `seen`
+  is the object as the engine last read it, and the backend removes
+  that object and no other: a writer can replace it between the read
+  and the call. Use a conditional delete when the backend has one.
+  Otherwise take the object out of its name, compare what was taken,
+  and put back what is another object or holds other content, then
+  answer `DeleteOutcome::NotAsSeen`. A folder that was seen goes only
+  while a listing of that moment shows nothing in it. Know what the
+  way back of a folder does before a backend uses it: Google Drive
+  brings a folder back from its trash with every entry in it, also the
+  ones that a deletion removed before, so the Drive provider moves a
+  late entry out and leaves the folder in the trash. `None` is the
+  removal of a mirror: the path goes whatever it holds, and a backend
+  that removes no folder with what is in it answers `NotAsSeen`. The
+  contract suite has a case for each rule, for every backend.
 - **Follow-ups.** Work that a backend still owes after a write (the
   check for a replaced version on Google Drive) must outlive the
   daemon. `take_follow_up_changes` gives the engine one record of text

@@ -457,6 +457,18 @@ pub struct RemoteChangesPage {
     pub has_more: bool,
 }
 
+/// What [`Provider::delete`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The object is gone from its path.
+    Removed,
+    /// The object at the path is not the one the caller saw: another
+    /// object has its name, it holds other content, or a folder that
+    /// was empty holds something. It is at its path, and nothing was
+    /// removed. The caller reads the path again before it decides.
+    NotAsSeen,
+}
+
 /// Outcome of a changes poll.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangesPoll {
@@ -661,10 +673,33 @@ pub trait Provider: Send + Sync {
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError>;
 
-    /// Deletes a remote file. Deleting an absent path reports
+    /// Removes the object at `path`: a file, or a folder that holds
+    /// nothing. Removing an absent path reports
     /// [`ProviderErrorKind::NotFound`]; the engine treats that as
     /// convergence, not failure.
-    fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError>;
+    ///
+    /// `seen` is the object as the caller last read it
+    /// ([`Self::stat`]). The backend removes that object and no other:
+    /// it takes the object out of its name, compares what it took with
+    /// `seen`, and puts back an object that is another one or holds
+    /// other content ([`DeleteOutcome::NotAsSeen`]). A writer can
+    /// replace the object between the caller's read and this call, and
+    /// its version must not go with the deletion. A folder that was
+    /// seen goes only when it holds no entry that a listing shows: the
+    /// caller saw it empty, and an entry that came in since was never
+    /// compared.
+    ///
+    /// With `None` the path goes whatever it holds: a mirror removes
+    /// what its source of truth does not hold. A backend that removes
+    /// no folder with what is in it answers
+    /// [`DeleteOutcome::NotAsSeen`] for such a folder, and the caller
+    /// removes the entries first.
+    fn delete(
+        &self,
+        path: &RemotePath,
+        op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError>;
 
     /// The identities of the folders on the way to the cloud root, the
     /// root itself last, as the last [`Self::root_identity`] or
@@ -967,7 +1002,12 @@ impl Provider for SuspendedProvider {
         Self::refuse()
     }
 
-    fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        _path: &RemotePath,
+        _op_id: &str,
+        _seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
         Self::refuse()
     }
 
@@ -1062,8 +1102,13 @@ impl Provider for FilesystemStubProvider {
         )))
     }
 
-    fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
-        Ok(())
+    fn delete(
+        &self,
+        _path: &RemotePath,
+        _op_id: &str,
+        _seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        Ok(DeleteOutcome::Removed)
     }
 
     fn poll_changes(
@@ -1124,7 +1169,7 @@ mod tests {
         assert!(provider.ensure_cloud_root("/Vapor").is_err());
         assert!(provider.enumerate(&RemotePath::root()).is_err());
         assert!(provider.stat(&path).is_err());
-        assert!(provider.delete(&path, "op").is_err());
+        assert!(provider.delete(&path, "op", None).is_err());
         assert!(provider.poll_changes(None, 10).is_err());
         assert!(
             provider

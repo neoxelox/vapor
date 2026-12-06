@@ -181,7 +181,68 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: directory_trees,
         },
+        Scenario {
+            id: "S140",
+            name: "file-back-in-a-folder-that-left-both-sides",
+            proves: "a folder that left this device and the cloud leaves no index row under it: a file that comes back in it with the content it had is sent to the cloud, and does not go to the trash as a file that the cloud deleted",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: file_back_in_a_folder_that_left_both_sides,
+        },
     ]
+}
+
+fn file_back_in_a_folder_that_left_both_sides(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let files = ["album/a.txt", "album/b.txt", "album/trip/c.txt"];
+    let mark = ctx.mark();
+    for file in files {
+        write_file(&home.local.join(file), format!("{file}\n"))?;
+    }
+    ctx.converge_from(&mark, files.len() as i64, CONVERGE_TIMEOUT)?;
+    for file in files {
+        ctx.wait_exists(&home.cloud.join(file), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The folder leaves each side in one step, so each side reports
+    // the folder and no file of it. The cloud folder is gone when the
+    // deletion of the folder of this device asks for it.
+    let aside = ctx.sandbox.root.join("aside");
+    fs::create_dir_all(&aside)?;
+    let mark = ctx.mark();
+    fs::rename(home.cloud.join("album"), aside.join("album-of-the-cloud"))?;
+    fs::rename(home.local.join("album"), aside.join("album-of-this-device"))?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let database = ctx.db();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the sync index to hold no row of the folder that left both sides",
+        || database.sync_index_count() == Some(0),
+    )?;
+
+    // The file comes back with the content that the index knew.
+    let back = home.local.join("album/a.txt");
+    let mark = ctx.mark();
+    write_file(&back, "album/a.txt\n")?;
+    ctx.converge_from(&mark, 1, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        back.is_file(),
+        "the file that came back went away from this device as a file that the cloud deleted"
+    );
+    ensure!(
+        read_string(&home.cloud.join("album/a.txt"))? == "album/a.txt\n",
+        "the file that came back is not in the cloud"
+    );
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a file went to the trash of this device: {trash}"
+    );
+    Ok(())
 }
 
 fn rename_and_move(ctx: &mut Ctx) -> Result<(), Failure> {

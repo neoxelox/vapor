@@ -44,10 +44,10 @@ use vapor_platform::SecretStore;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport};
 use crate::{
-    ChangesPoll, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash, Provider,
-    ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind, RemoteChangesPage,
-    RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath, RemotePrecondition, TransferOutcome,
-    TransferSession, TransferStep, UploadRequest, logging,
+    ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
+    Provider, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
+    RemoteChangesPage, RemoteEntry, RemoteEntryKind, RemoteIdentity, RemotePath,
+    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest, logging,
 };
 use oauth::StoredTokens;
 
@@ -63,6 +63,15 @@ const OP_ID_PROPERTY: &str = "vaporOpId";
 /// An upload leaves the property as it is, and its own op-id has
 /// another digest.
 const OP_MOVED_PROPERTY: &str = "vaporMoved";
+
+/// The body of a request that moves an entry out of a folder in the
+/// trash. Google Drive marks the entries of such a folder as in the
+/// trash a moment after the folder went. An entry that it marked stays
+/// in the trash in its new folder, where no listing of live entries
+/// shows it. This body takes the entry out with the move.
+fn out_of_the_trash() -> serde_json::Value {
+    serde_json::json!({ "trashed": false })
+}
 
 /// The value of [`OP_MOVED_PROPERTY`] for a move with the tag `op_id`.
 /// A digest, because Drive takes 124 bytes for the name and the value
@@ -134,6 +143,25 @@ struct Found {
 fn is_google_native_non_folder(mime_type: &str) -> bool {
     mime_type.starts_with(GOOGLE_APPS_MIME_PREFIX) && mime_type != FOLDER_MIME
 }
+
+/// Whether a listing shows the engine the entry `entry` of a folder. A
+/// Google Doc and a name that cannot be a segment of a path are in no
+/// listing.
+fn a_listing_shows(entry: &GdFile) -> bool {
+    is_a_path_segment(&entry.name) && !is_google_native_non_folder(&entry.mime_type)
+}
+
+/// Whether `now` is the object that the caller saw as `seen`: the same
+/// id and kind, and for a file the same bytes. The modification time
+/// is not compared: Drive sets it for changes that leave the bytes as
+/// they are.
+fn is_the_object_seen(now: &RemoteEntry, seen: &RemoteEntry) -> bool {
+    now.kind == seen.kind
+        && (seen.id.is_none() || now.id == seen.id)
+        && (now.kind == RemoteEntryKind::Directory
+            || (now.size_bytes == seen.size_bytes && now.content_hash == seen.content_hash))
+}
+
 /// Payloads at or under this size upload in one multipart request.
 const SIMPLE_UPLOAD_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Resumable chunks must be multiples of 256 KiB per the API contract.
@@ -3007,6 +3035,118 @@ impl GoogleDriveProvider {
         )
     }
 
+    /// Takes the object `id` back out of the trash.
+    fn put_back_from_the_trash(&self, id: &str) -> Result<(), ProviderError> {
+        let restored: Result<GdFile, ProviderError> = self.api_json(
+            "PATCH",
+            format!("{API_BASE}/files/{id}?fields=id,trashed"),
+            Some(serde_json::json!({ "trashed": false })),
+        );
+        match restored {
+            // Gone for good by another hand: nothing is left to put back.
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => Ok(()),
+            restored => restored.map(|_| ()),
+        }
+    }
+
+    /// One page of what the folder query `query` answers, with what a
+    /// deletion of the folder needs of each entry.
+    fn page_of_a_folder(
+        &self,
+        query: &str,
+        page_token: Option<&str>,
+    ) -> Result<GdFileList, ProviderError> {
+        let mut url = format!(
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed)&pageSize=1000",
+            oauth::url_encode(query)
+        );
+        if let Some(token) = page_token {
+            url.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+        }
+        self.api_json("GET", url, None)
+    }
+
+    /// Whether the folder `folder_id` holds an entry that a listing
+    /// shows the engine. An entry in the trash is none. The pages are
+    /// read until one shows such an entry.
+    fn holds_something_that_syncs(&self, folder_id: &str) -> Result<bool, ProviderError> {
+        let query = format!(
+            "'{}' in parents and trashed = false",
+            escape_query(folder_id)
+        );
+        let mut page_token: Option<String> = None;
+        loop {
+            let list = self.page_of_a_folder(&query, page_token.as_deref())?;
+            if list.files.iter().any(a_listing_shows) {
+                return Ok(true);
+            }
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// The entries that the folder `folder_id` took into the trash
+    /// with it. An entry that a deletion removed before has
+    /// `explicitlyTrashed` set: it went by a request of its own. Any
+    /// other entry was in the folder when the folder went. The listing
+    /// has no filter for it, so every page is read.
+    fn went_with_the_folder(&self, folder_id: &str) -> Result<Vec<GdFile>, ProviderError> {
+        let query = format!("'{}' in parents", escape_query(folder_id));
+        let mut went = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let list = self.page_of_a_folder(&query, page_token.as_deref())?;
+            went.extend(
+                list.files
+                    .into_iter()
+                    .filter(|entry| !entry.explicitly_trashed),
+            );
+            match list.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => return Ok(went),
+            }
+        }
+    }
+
+    /// Moves the entries `went`, which the folder `gone_id` took into
+    /// the trash with it, into a folder at `path` that is not in the
+    /// trash, made when the path has none. The request that moves an
+    /// entry takes it out of the trash too ([`out_of_the_trash`]).
+    ///
+    /// The folder that went stays in the trash. Drive brings a folder
+    /// back with every entry in it, also with the ones that went by a
+    /// request of their own before, so its way back would undo the
+    /// deletions of those entries.
+    fn move_out_of_the_folder_in_the_trash(
+        &self,
+        path: &RemotePath,
+        gone_id: &str,
+        went: &[GdFile],
+    ) -> Result<(), ProviderError> {
+        let inside = path
+            .join("entry")
+            .map_err(|error| ProviderError::permanent(format!("{path} takes no entry: {error}")))?;
+        let home = self.ensure_parent_id(&inside)?;
+        for entry in went {
+            // The entry and the folder it goes into are not taken out
+            // while this request runs.
+            let _open = twins::OpenUpload::begin(&self.twins, Some(&entry.id), Some(&home))?;
+            let _: GdFile = self.api_json(
+                "PATCH",
+                format!(
+                    "{API_BASE}/files/{}?fields=id&addParents={}&removeParents={}",
+                    entry.id,
+                    oauth::url_encode(&home),
+                    oauth::url_encode(gone_id)
+                ),
+                Some(out_of_the_trash()),
+            )?;
+        }
+        Ok(())
+    }
+
     fn entry_from_file(path: &RemotePath, file: &GdFile) -> RemoteEntry {
         RemoteEntry {
             path: path.clone(),
@@ -3756,20 +3896,87 @@ impl Provider for GoogleDriveProvider {
         }))
     }
 
-    fn delete(&self, path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
+    fn delete(
+        &self,
+        path: &RemotePath,
+        _op_id: &str,
+        seen: Option<&RemoteEntry>,
+    ) -> Result<DeleteOutcome, ProviderError> {
         self.no_merge_is_under_way_at(path.as_str())?;
         let file = self.resolve_to_write(path)?.ok_or_else(|| {
             ProviderError::not_found(format!("remote file {path} was already gone"))
         })?;
+        if seen.is_some_and(|seen| !is_the_object_seen(&Self::entry_from_file(path, &file), seen)) {
+            // The lookup found another object under the name, or other
+            // content in it. Nothing is taken out.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        if seen.is_some()
+            && file.mime_type == FOLDER_MIME
+            && self.holds_something_that_syncs(&file.id)?
+        {
+            // The caller saw the folder empty, and it holds an entry
+            // now. Nothing is taken out.
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
         // Trash, don't purge: recoverable removal fits the
-        // data-preservation posture.
-        let _: GdFile = self.api_json(
+        // data-preservation posture. The answer is the object as it
+        // went, which is what the caller's look is compared with: a
+        // look before the request can be out of date when the request
+        // lands.
+        let gone: GdFile = self.api_json(
             "PATCH",
-            format!("{API_BASE}/files/{}?fields=id,trashed", file.id),
+            format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", file.id),
             Some(serde_json::json!({ "trashed": true })),
         )?;
         self.evict_path(path.as_str());
-        Ok(())
+        let Some(seen) = seen else {
+            // A mirror: the path goes with whatever it holds.
+            return Ok(DeleteOutcome::Removed);
+        };
+        if gone.mime_type == FOLDER_MIME {
+            // Drive takes a folder with everything in it. An entry
+            // that came in after the listing above went with it. When
+            // this listing fails, the folder stays in the trash on the
+            // listing of a moment before: its way back would bring
+            // back every entry that a deletion removed from it.
+            let went = self.went_with_the_folder(&gone.id)?;
+            if !went.iter().any(a_listing_shows) {
+                return Ok(DeleteOutcome::Removed);
+            }
+            if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
+                // The entries have no other way out of the trash than
+                // with the folder. Keeping them wins over the
+                // deletions that come back with it.
+                logging::warning(
+                    "Took a folder back out of the trash of Google Drive with every entry in it: an entry that no deletion compared could not move out of it",
+                    &[
+                        ("path", path.as_str().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                self.put_back_from_the_trash(&gone.id)?;
+                self.evict_path(path.as_str());
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            logging::info(
+                "Moved entries out of a folder in the trash of Google Drive: they came in after the deletion saw the folder empty",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("entries", went.len().to_string()),
+                ],
+            );
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        if is_the_object_seen(&Self::entry_from_file(path, &gone), seen) {
+            return Ok(DeleteOutcome::Removed);
+        }
+        self.put_back_from_the_trash(&gone.id)?;
+        logging::info(
+            "Took an object back out of the trash of Google Drive: it is not the object that the deletion compared",
+            &[("path", path.as_str().to_string())],
+        );
+        Ok(DeleteOutcome::NotAsSeen)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {

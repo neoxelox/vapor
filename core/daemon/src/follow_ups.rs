@@ -170,8 +170,13 @@ mod tests {
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
             Err(ProviderError::permanent("no downloads"))
         }
-        fn delete(&self, _path: &RemotePath, _op_id: &str) -> Result<(), ProviderError> {
-            Ok(())
+        fn delete(
+            &self,
+            _path: &RemotePath,
+            _op_id: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
             &self,

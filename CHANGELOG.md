@@ -66,6 +66,7 @@ in its pull request and in the documents under `docs/`.
 - After a conflict with a slow download, the version that won is no longer deleted from the cloud.
 - Two devices that send the same new file or folder to Google Drive in the same moment no longer leave it there twice: one stays, and no question opens. Of two objects with one name that are in Drive already, the older one has the name now, not the one with the lower id.
 - A file removed and put back within seconds stays in the cloud, and a file put back with an old date is not deleted again.
+- A file or a folder is now removed, on this device or in the cloud, only when a look at that moment still confirms it. A cloud folder that goes with all its files, a file that another device wrote a moment before, and a disk that takes the place of the sync folder lose nothing.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.

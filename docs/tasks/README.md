@@ -135,14 +135,6 @@ decides the order; this is the order by what a user loses.
   limit), MT-10 (the cause of Tart's internal error). Found while the
   pace of the daemon was measured in a guest: `core.md` E-93 (an
   upload that waited for room stayed queued; seen one time).
-- Found by the CI and the review of the contract of the service
-  installer (2026-11-30): `core.md` E-111 (a cloud root that is
-  removed with everything in it can send a file of this device to the
-  trash before the root counts as missing; it closes before the Mac
-  app).
-- Left by the review of a disk that comes or goes inside a sync folder
-  (2026-12-05): `core.md` E-122 (a discard already on a worker when
-  another disk comes at the path of the root).
 
 ### Before the next wave: findings of the perf gate, 2026-11-29
 
@@ -184,11 +176,9 @@ build, by what a user loses:
   (a second try in one run of the daemon).
 - Files that are removed in the cloud and sent again: `core.md` E-66
   (the deletion of an old name waits 9 seconds for its upload).
-- An index row that stays for a path that is gone: `core.md` E-67.
 - A comparison that a folder id would save: `core.md` E-65.
-- Found by its review, in older code: `core.md` E-87 (a local folder
-  is removed on an answer of the cloud that is out of date), E-88 (a
-  copy of a folder is paired on a volume that folds case).
+- Found by its review, in older code: `core.md` E-88 (a copy of a
+  folder is paired on a volume that folds case).
 - Found by the review of the wait of a change of capitals for the
   work under the name: `core.md` E-135 (with Google Drive, a file
   saved under a folder whose capitals changed in the cloud goes to the
@@ -197,17 +187,6 @@ build, by what a user loses:
 - A folder that is renamed on this device while a file in it
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).
-
-### Before the next wave: left open by one writer with no conflict copy, 2026-11-29
-
-Status: open. A save that follows an upload with no recorded outcome
-goes over it, and a `push-only` mirror sends only what the cloud does
-not hold (`docs/architecture/data-flow.md` §Conflict handling). What
-the change found and did not build:
-
-- A deletion that acts on an old read: `core.md` E-119 (a writer
-  between the probe and the cloud deletion loses its version to the
-  trash of the provider).
 
 ### Wave 9: macOS app UX
 

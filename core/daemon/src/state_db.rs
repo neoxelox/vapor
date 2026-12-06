@@ -2237,6 +2237,57 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// Whether the row of `path`, or a row under it, was written at
+    /// `since` or after it. A row that moved to the path counts from
+    /// its move ([`Self::touch_sync_index_tree`]).
+    pub fn sync_index_written_since(
+        &self,
+        path: &Path,
+        since: SystemTime,
+    ) -> Result<bool, StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM sync_index
+                 WHERE (path_text = ?1 OR (path_text >= ?2 AND path_text < ?3))
+                   AND updated_at_ms >= ?4 LIMIT 1",
+                params![
+                    path_to_text(path)?,
+                    lower,
+                    upper,
+                    system_time_to_millis(since)?
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Gives the row of `path` and every row under it the time `at` as
+    /// the time of its last write. A row that moved here from another
+    /// path keeps what it describes, and it is new at this path: a
+    /// removal that asked the cloud about the path before the move
+    /// must not act on it.
+    pub fn touch_sync_index_tree(
+        &mut self,
+        path: &Path,
+        at: SystemTime,
+    ) -> Result<(), StateDbError> {
+        let (lower, upper) = rows_under_bounds(path)?;
+        self.connection.execute(
+            "UPDATE sync_index SET updated_at_ms = ?4
+             WHERE path_text = ?1 OR (path_text >= ?2 AND path_text < ?3)",
+            params![
+                path_to_text(path)?,
+                lower,
+                upper,
+                system_time_to_millis(at)?
+            ],
+        )?;
+        Ok(())
+    }
+
     /// The row of every synced file under the folder `directory`.
     pub fn sync_index_rows_under(
         &self,
@@ -2866,15 +2917,19 @@ impl DurableStateDb {
 fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
+    // Nor is a deletion that waits for the cloud to stop removing: the
+    // wait ends by itself.
     format!(
         "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
          AND substr(last_error, 1, {}) <> '{}'
-         AND substr(last_error, 1, {}) <> '{}'",
+         AND substr(last_error, 1, {}) <> '{}'
+         AND last_error <> '{}'",
         constants::state::BLOCKED_AFTER_ATTEMPTS,
         constants::engine::CLOUD_FULL_WAIT_PREFIX.len(),
         constants::engine::CLOUD_FULL_WAIT_PREFIX.replace('\'', "''"),
         constants::engine::SOURCE_CHANGED_WAIT_PREFIX.len(),
-        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.replace('\'', "''")
+        constants::engine::SOURCE_CHANGED_WAIT_PREFIX.replace('\'', "''"),
+        constants::engine::CLOUD_REMOVAL_WAIT_REASON.replace('\'', "''")
     )
 }
 
@@ -5201,6 +5256,47 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_that_waits_for_the_cloud_to_stop_removing_is_not_blocked() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut database =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let path = PathBuf::from("/tmp/vapor-root/gone.txt");
+        database
+            .enqueue_intent(&path, PendingIntentKind::ApplyRemoteDelete, timestamp_ms(0))
+            .expect("enqueue");
+        let failed_at = fail_repeatedly(
+            &mut database,
+            u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS),
+        );
+        assert_eq!(database.blocked_depth().expect("blocked"), 1);
+
+        // The next look finds the cloud removing: the wait for that has
+        // its own end, and it is no further try.
+        let due = failed_at + 100 * 3_600_000;
+        let leased = database
+            .lease_next_ready(timestamp_ms(due))
+            .expect("lease")
+            .expect("due");
+        database
+            .requeue_leased(
+                leased.id,
+                timestamp_ms(due + 3_000),
+                Some(constants::engine::CLOUD_REMOVAL_WAIT_REASON),
+            )
+            .expect("hold");
+        assert_eq!(database.blocked_depth().expect("blocked"), 0);
+        let waiting = database
+            .intent_record(leased.id)
+            .expect("read")
+            .expect("row");
+        assert_eq!(waiting.tries(), leased.tries());
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::CLOUD_REMOVAL_WAIT_REASON)
+        );
+    }
+
+    #[test]
     fn a_new_event_for_a_path_makes_its_retry_due_unless_the_try_just_failed() {
         let temp_dir = TempDir::new().expect("temp dir");
         let mut database =
@@ -6117,6 +6213,59 @@ mod tests {
             Some((vec!["op-out".to_string()], timestamp_ms(2)))
         );
         assert!(recorded(&database, &sibling).is_some(), "the other folder");
+    }
+
+    #[test]
+    fn a_row_that_moved_under_a_path_counts_as_written_at_its_move() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let photos = root.join("photos");
+        seed_row(&mut database, &photos.join("a.jpg"), 5);
+        seed_row(&mut database, &root.join("photos2/c.jpg"), 50);
+        seed_row(&mut database, &root.join("inbox/sub/b.jpg"), 5);
+        let written_since = |database: &DurableStateDb, ms| {
+            database
+                .sync_index_written_since(&photos, timestamp_ms(ms))
+                .expect("read")
+        };
+        assert!(written_since(&database, 5), "a write at the time counts");
+        assert!(
+            !written_since(&database, 6),
+            "the other folder is not under it"
+        );
+
+        // A move keeps the time of the row, so the path looks as old
+        // as the file that moved to it.
+        database
+            .rekey_sync_index_under(&root.join("inbox"), &photos.join("inbox"))
+            .expect("move");
+        assert!(!written_since(&database, 6));
+        database
+            .touch_sync_index_tree(&photos.join("inbox"), timestamp_ms(30))
+            .expect("touch");
+        assert!(written_since(&database, 30));
+        assert!(!written_since(&database, 31));
+        let moved = database
+            .sync_index(&photos.join("inbox/sub/b.jpg"))
+            .expect("read")
+            .expect("the row moved");
+        assert_eq!(
+            moved.content_hash, "hash",
+            "the row describes the same file"
+        );
+        // The tree of a file is the file.
+        database
+            .touch_sync_index_tree(&photos.join("a.jpg"), timestamp_ms(40))
+            .expect("touch");
+        assert!(
+            database
+                .sync_index_written_since(&photos.join("a.jpg"), timestamp_ms(40))
+                .expect("read")
+        );
+        assert!(
+            !written_since(&database, 51),
+            "the sibling folder never counts"
+        );
     }
 
     #[test]
