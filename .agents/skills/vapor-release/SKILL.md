@@ -24,14 +24,20 @@ form; the runbook wins on any disagreement.
    stops with "CHANGELOG.md missing section" when it does not.
 4. `./scripts/release.sh` green on the release commit, on its branch,
    before the push: the format check, lint, Tier 1, the e2e suite once
-   per provider, and the Tier VM suite. Tier VM is the last leg and
+   per provider, one soak cell of 30 minutes against Google Drive, and
+   the Tier VM suite. Tier VM is the last leg and
    needs Tart and the guest image on this Mac: check
    `./scripts/vm.sh --list` and `tart list` before the gate starts
    (`vapor-vm`). The Google Drive leg of the e2e suite runs here, with
    the dedicated test account: its sign-in (`VAPOR_E2E_GDRIVE_TOKEN`) and the OAuth
    client, exported or in `.env`. The gate asks Google first, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
-   It never runs in CI and never against a personal account.
+   The soak cell runs after it in the same account (two-way, steady
+   load, seed 7, every fault that Google Drive takes). A violation in
+   it is a finding: triage it with `vapor-soak` before anything else.
+   An account that stays busy stops the cell with no verdict: run the
+   gate again later. Neither leg runs in CI or against a personal
+   account.
    Outside a release an agent uses that account for a Drive check with
    no question (`AGENTS.md` §9.8).
    A red gate stops the release: delete the release branch, fix through

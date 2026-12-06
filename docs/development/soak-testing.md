@@ -443,6 +443,14 @@ workload
 Windows joins
 the matrix when the daemon's native watcher ships there.
 
+The Google Drive cell runs in `./scripts/release.sh`, by hand on the
+release commit and never in CI: two-way mode, steady load, seed 7, 30
+minutes, with the faults `crash`, `crash-mid-transfer`, `freeze`,
+`pause-resume`, `throttle-walk`, and `config-reload`. The gate checks
+the sign-in of the test account before its first leg, and the cell
+stops at its start when there is none
+(`docs/operations/release-process.md`).
+
 A host that cannot run a cell does not fail it. Before provisioning,
 the driver checks the needs the cell cannot do without (the daemon's
 native watcher, Unix signals for the crash and freeze faults, a disk
