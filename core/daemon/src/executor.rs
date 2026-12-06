@@ -1791,7 +1791,7 @@ impl StagedExecutor {
                         )
                     }
                     PendingPlan::Download { plan } => {
-                        continue_plan_download(env, state_db, plan, &probe, now)
+                        continue_plan_download(env, state_db, plan, &probe, intent.approved, now)
                     }
                     PendingPlan::DownloadMoveCheck { plan, candidate } => {
                         continue_download_move_check(env, state_db, plan, candidate, &probe, now)
@@ -5837,11 +5837,15 @@ fn hash_of_any_object() -> ProbeHash {
 /// Continuation of the Download planner probe: record the remote
 /// writer's op-id (best-effort: a failed stat only disables the op-id
 /// correlator for this path).
+/// `approved`: an answer of the user, or the merge after an answer
+/// about a root, asked for the download. It restores a file that this
+/// device removed.
 fn continue_plan_download(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     mut plan: TransferPlan,
     probe: &ProbeResult,
+    approved: bool,
     now: SystemTime,
 ) -> PlanOutcome {
     if probe.found_hidden {
@@ -5910,11 +5914,12 @@ fn continue_plan_download(
     plan.remote_size = remote_entry.map(|entry| entry.size_bytes);
     // An object that an upload of this install wrote, with no record of
     // the outcome: a local file at the path was saved after that upload
-    // read it, so nothing comes down. Its hash says whether the object
-    // still holds what the upload sent.
+    // read it, or was removed since, so nothing comes down. Its hash
+    // says whether the object still holds what the upload sent.
     if let Some(remote) = remote_entry
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
-        && let Some(index) = may_hold_an_unrecorded_upload(state_db, &plan.local_path, remote)
+        && let Some(index) =
+            may_hold_an_unrecorded_upload(state_db, &plan.local_path, remote, !approved)
     {
         match remote.content_hash.as_deref() {
             Some(hash)
@@ -5951,9 +5956,13 @@ fn continue_plan_download(
     // changed (a `touch`, a rewrite with the same bytes). Its content
     // says so, and then there is nothing to download. A local edit
     // that waits for its upload must not become a conflict over it.
+    // With the local file gone, the same content says that the file
+    // was removed here: a change of the feed that came late (an echo
+    // of an earlier upload) must not bring it back.
     if let Some(remote) = remote_entry
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
-        && let Some(index) = last_sync_the_remote_may_still_hold(state_db, &plan.local_path, remote)
+        && let Some(index) =
+            last_sync_the_remote_may_still_hold(state_db, &plan.local_path, remote, !approved)
     {
         return match remote.content_hash.as_deref() {
             Some(hash) if hash == index.content_hash => {
@@ -6013,19 +6022,33 @@ fn continue_plan_download(
 
 /// The index row of a download target whose cloud object may still
 /// hold the content of the last sync: the row has a hash to compare,
-/// the object has the size of that content, and a regular file is at
-/// the target. With no local file the download restores it, as before.
+/// the object has the size of that content, and the target is one that
+/// a download may leave as it is.
 fn last_sync_the_remote_may_still_hold(
     state_db: &DurableStateDb,
     target: &Path,
     remote: &vapor_providers::RemoteEntry,
+    a_removal_counts: bool,
 ) -> Option<crate::state_db::SyncIndexEntry> {
     let index = state_db.sync_index(target).ok().flatten()?;
     (known_hash(&index.content_hash).is_some()
         && index.size_bytes == remote.size_bytes
-        && fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
-        && crate::name_collision::exactly_present(target))
+        && a_download_may_leave(state_db, target, a_removal_counts))
     .then_some(index)
+}
+
+/// A regular file is at the target, or nothing at all when
+/// `a_removal_counts`: the file was removed on this device then, and a
+/// scan of its folder decides what the removal does. A row that an
+/// ignore rule hid says nothing about a removal.
+fn a_download_may_leave(state_db: &DurableStateDb, target: &Path, a_removal_counts: bool) -> bool {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata.is_file() && crate::name_collision::exactly_present(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            a_removal_counts && !state_db.sync_index_was_hidden(target).unwrap_or(true)
+        }
+        Err(_) => false,
+    }
 }
 
 /// Continuation of the unchanged check: the remote hash says whether
@@ -6058,20 +6081,21 @@ fn continue_download_unchanged_check(
 
 /// The index row, or none, of a download target whose cloud object
 /// carries the op-id of a recorded upload of this path that no row
-/// holds, while a regular file is at the target. Whether the object
-/// still holds what that upload sent is for its hash to say.
+/// holds, while the target is one that a download may leave as it is.
+/// Whether the object still holds what that upload sent is for its
+/// hash to say.
 fn may_hold_an_unrecorded_upload(
     state_db: &DurableStateDb,
     target: &Path,
     remote: &vapor_providers::RemoteEntry,
+    a_removal_counts: bool,
 ) -> Option<Option<crate::state_db::SyncIndexEntry>> {
     let op_id = remote.op_id.as_deref()?;
     let record = upload_record(state_db, target)?;
     let index = state_db.sync_index(target).ok()?;
     (record.uploads.iter().any(|(recorded, _)| recorded == op_id)
         && index.as_ref().is_none_or(|index| index.last_op_id != op_id)
-        && fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
-        && crate::name_collision::exactly_present(target))
+        && a_download_may_leave(state_db, target, a_removal_counts))
     .then_some(index)
 }
 
@@ -6127,12 +6151,24 @@ fn continue_download_own_write_check(
 /// not record, and the local file was saved after it: the download
 /// ends with nothing fetched, and the upload of the local file is
 /// queued. The upload gate sends the file over the object, guarded, or
-/// records the pair when the file still holds those bytes.
+/// records the pair when the file still holds those bytes. A local
+/// file that was removed since gets a scan of its folder instead.
 fn send_the_local_save_instead(
     state_db: &mut DurableStateDb,
     local_path: &Path,
     now: SystemTime,
 ) -> PlanOutcome {
+    if fs::symlink_metadata(local_path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return match a_scan_decides_the_removal(state_db, local_path, now) {
+            Ok(()) => PlanOutcome::Noop("the file was removed on this device"),
+            Err(message) => PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message,
+            },
+        };
+    }
     match state_db.enqueue_intents_coalesced(
         &[(local_path.to_path_buf(), PendingIntentKind::Upload, now)],
         crate::safeguards::IntentSource::Fresh,
@@ -6190,7 +6226,14 @@ fn record_unchanged_remote(
     state_db
         .set_sync_index_remote_state(local_path, remote_modified_at, remote_op_id.unwrap_or(""))
         .map_err(|error| format!("cannot record the state of an unchanged cloud copy: {error}"))?;
-    let local_changed = fs::symlink_metadata(local_path).is_ok_and(|metadata| {
+    let local = fs::symlink_metadata(local_path);
+    if local
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return a_scan_decides_the_removal(state_db, local_path, now);
+    }
+    let local_changed = local.is_ok_and(|metadata| {
         metadata.is_file() && !index.matches_local(metadata.len(), metadata.modified().ok())
     });
     if local_changed {
@@ -6207,6 +6250,30 @@ fn record_unchanged_remote(
             ("path", local_path.display().to_string()),
             ("local_edit_queued", local_changed.to_string()),
         ],
+    );
+    Ok(())
+}
+
+/// A download found the file removed on this device and the cloud copy
+/// as this device last synced or sent it: nothing comes down. A scan of
+/// its folder decides what the removal does, as for a file removed
+/// while no daemon watched. The watcher may never have reported it, and
+/// a download is no place to decide a deletion.
+fn a_scan_decides_the_removal(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    now: SystemTime,
+) -> Result<(), String> {
+    let folder = local_path.parent().unwrap_or(local_path).to_path_buf();
+    state_db
+        .enqueue_intents_coalesced(
+            &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .map_err(|error| format!("cannot schedule the scan of a file removed here: {error}"))?;
+    crate::logging::info(
+        "The file was removed on this device and the cloud copy holds what this device last synced or sent; nothing to download, a scan of its folder takes the removal to the cloud",
+        &[("path", local_path.display().to_string())],
     );
     Ok(())
 }
@@ -9087,6 +9154,179 @@ mod tests {
             .expect("download intent enqueued");
         assert_eq!(restored.kind, PendingIntentKind::Download);
         assert_eq!(restored.path, local_file);
+    }
+
+    /// A synced file that this device removed, while the cloud object
+    /// still holds `body`, the content that the last sync saw.
+    fn fixture_with_a_removed_synced_file(body: &[u8]) -> (Fixture, PathBuf) {
+        let mut fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.local_root.join("notes")).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("notes")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("notes/first.txt"), body).expect("seed remote");
+        let local_file = fixture.local_root.join("notes/first.txt");
+        seed_synced_index(&mut fixture, &local_file, body);
+        (fixture, local_file)
+    }
+
+    fn run_alone(fixture: &mut Fixture, intent: DurableIntentRecord) {
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(16);
+        assert_eq!((report.completed, report.failed), (1, 0));
+    }
+
+    #[test]
+    fn a_late_download_of_a_file_removed_here_brings_nothing_and_asks_for_a_scan() {
+        // The row and the cloud object are the last upload of the file.
+        // A change of the feed from before that upload asks for a
+        // download, and the user removed the file in that time. The
+        // deletion that the watcher reported waits in the queue, or a
+        // scan found the removal and there is none yet. The stat of the
+        // provider carries the hash, or the planner reads it.
+        for hashes_in_stat in [false, true] {
+            for a_deletion_waits in [false, true] {
+                let case = format!(
+                    "hashes in the stat: {hashes_in_stat}, a deletion waits: {a_deletion_waits}"
+                );
+                let (mut fixture, noted, local) = fixture_with_the_same_content_on_both_sides(None);
+                noted
+                    .hashes_in_stat
+                    .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+                seed_synced_index(&mut fixture, &local, b"our edit");
+                std::fs::remove_file(&local).expect("the user removes the file");
+                let download = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+                if a_deletion_waits {
+                    fixture
+                        .state_db
+                        .enqueue_intent(&local, PendingIntentKind::Delete, timestamp_ms(0))
+                        .expect("the deletion that the watcher reported");
+                }
+
+                run_alone(&mut fixture, download);
+
+                assert!(
+                    !local.exists(),
+                    "{case}: the download brought the file back"
+                );
+                let row = fixture.state_db.sync_index(&local).expect("index");
+                assert!(
+                    row.is_some_and(|row| row.remote_modified_at.is_some()),
+                    "{case}: the row takes the time of the object"
+                );
+                assert_eq!(
+                    queued_kinds(&fixture),
+                    the_scan_of_the_root_and(&fixture, a_deletion_waits),
+                    "{case}: a scan of the folder decides the removal"
+                );
+            }
+        }
+    }
+
+    /// The kinds and paths of the intents in the queue, in one order.
+    fn queued_kinds(fixture: &Fixture) -> Vec<(PendingIntentKind, PathBuf)> {
+        let mut queued: Vec<_> = fixture
+            .state_db
+            .list_queue_intents(16)
+            .expect("queue")
+            .into_iter()
+            .map(|intent| (intent.kind, intent.path))
+            .collect();
+        queued.sort_by_key(|(kind, path)| (format!("{kind:?}"), path.clone()));
+        queued
+    }
+
+    /// A scan of the local root, and the deletion of `doc.txt` that the
+    /// watcher queued when `with_a_deletion`. No deletion comes from the
+    /// download itself.
+    fn the_scan_of_the_root_and(
+        fixture: &Fixture,
+        with_a_deletion: bool,
+    ) -> Vec<(PendingIntentKind, PathBuf)> {
+        let mut expected = vec![(
+            PendingIntentKind::ReconcileSubtree,
+            fixture.local_root.clone(),
+        )];
+        if with_a_deletion {
+            expected.push((
+                PendingIntentKind::Delete,
+                fixture.local_root.join("doc.txt"),
+            ));
+        }
+        expected.sort_by_key(|(kind, path)| (format!("{kind:?}"), path.clone()));
+        expected
+    }
+
+    #[test]
+    fn a_pull_only_download_brings_back_a_file_removed_here() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"the source of truth");
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"the source of truth"
+        );
+    }
+
+    #[test]
+    fn an_approved_download_brings_back_a_file_removed_here() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"merged");
+        // The merge after an answer about a root queues its downloads
+        // with an approval.
+        fixture
+            .state_db
+            .enqueue_intents_coalesced_with(
+                &[(
+                    local_file.clone(),
+                    PendingIntentKind::Download,
+                    timestamp_ms(0),
+                )],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+                crate::state_db::Approval::Guards,
+            )
+            .expect("enqueue");
+        let download = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the download");
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"merged"
+        );
+    }
+
+    #[test]
+    fn a_download_brings_back_a_file_removed_while_an_ignore_rule_hid_it() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"hidden body");
+        fixture
+            .state_db
+            .mark_sync_index_hidden(&local_file, timestamp_ms(0))
+            .expect("mark");
+        let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"hidden body"
+        );
+    }
+
+    #[test]
+    fn a_download_brings_back_a_file_removed_here_when_the_cloud_copy_changed() {
+        // Another size, and the same size with other bytes.
+        for cloud in [&b"a longer body from another device"[..], b"synced bodY"] {
+            let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"synced body");
+            std::fs::write(fixture.cloud_root.join("notes/first.txt"), cloud)
+                .expect("the other device");
+            let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+            run_alone(&mut fixture, download);
+            assert_eq!(std::fs::read(&local_file).expect("the file is back"), cloud);
+        }
     }
 
     /// Wraps the filesystem provider, and plays another device that
@@ -14859,6 +15099,54 @@ mod tests {
                 "{case}"
             );
             assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_late_download_after_an_unrecorded_upload_of_a_file_removed_here_brings_nothing() {
+        // A save went up, the daemon stopped before it stored the
+        // outcome, and the user removed the file. A change of the feed
+        // for that upload asks for a download. The object holds what the
+        // record says that upload sent: nothing comes down, and a scan
+        // of the folder decides the removal.
+        for hashes_in_stat in [false, true] {
+            for with_a_row in [true, false] {
+                let case =
+                    format!("hashes in the stat: {hashes_in_stat}, an index row: {with_a_row}");
+                let (mut fixture, noted, local) =
+                    fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+                noted
+                    .hashes_in_stat
+                    .store(hashes_in_stat, std::sync::atomic::Ordering::SeqCst);
+                if with_a_row {
+                    seed_synced_index(&mut fixture, &local, b"base");
+                }
+                record_the_upload(
+                    &mut fixture,
+                    &local,
+                    &lost_op_id(),
+                    b"our edit",
+                    timestamp_ms(1),
+                );
+                std::fs::remove_file(&local).expect("the user removes the file");
+
+                run_intent(&mut fixture, &local, PendingIntentKind::Download);
+
+                assert!(
+                    !local.exists(),
+                    "{case}: the download brought the file back"
+                );
+                assert!(
+                    fixture.cloud_root.join("doc.txt").exists(),
+                    "{case}: a download deletes nothing"
+                );
+                assert_eq!(
+                    queued_kinds(&fixture),
+                    the_scan_of_the_root_and(&fixture, false),
+                    "{case}: a scan of the folder decides the removal"
+                );
+                assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+            }
         }
     }
 

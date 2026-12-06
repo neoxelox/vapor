@@ -1335,8 +1335,10 @@ fn disk_mounted_inside_the_cloud_folder(ctx: &mut Ctx) -> Result<(), Failure> {
     // The disk over the folder leaves. Nothing is deleted, the edit
     // goes up, and the new file goes up.
     over_synced_files.detach();
+    // The daemon may send the edit as soon as it sees the disk leave,
+    // so a file that nothing writes shows that the folder is back.
     ensure!(
-        read_string(&cloud_docs.join("kept.txt"))? == "synced before the disk came\n",
+        read_string(&cloud_docs.join("sub/deep.txt"))? == "a file in a folder under it\n",
         "the cloud folder under the mount is not back"
     );
     cli.ok(&["reconcile"])?;

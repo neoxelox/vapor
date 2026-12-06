@@ -6002,6 +6002,20 @@ impl DaemonRuntime {
             .path
             .clone()
             .ok_or_else(|| "decision has no path".to_string())?;
+        // An answer that keeps the cloud side takes the local side away.
+        // The index rows at the path and under it describe what synced
+        // before the clash: left in place, with no file here, they read
+        // as removals made on this device, and the cloud side would go.
+        // They go first, before anything moves. With no row nothing is
+        // deleted on either side, and the walk below brings the cloud
+        // side down.
+        if choice == OPTION_KEEP_BOTH || choice == OPTION_PREFER_CLOUD {
+            self.state_db
+                .remove_sync_index_tree(&path)
+                .map_err(|error| {
+                    format!("cannot forget the rows of {}: {error}", path.display())
+                })?;
+        }
         let summary = match choice {
             OPTION_KEEP_BOTH => {
                 let copy = crate::conflict::conflict_copy_path(
@@ -20973,6 +20987,191 @@ mod tests {
         assert!(fixture.cloud_root.join("third.txt").is_file());
         assert!(marker_reads_here() > 0, "the first look read the marker");
         assert!(!fixture.runtime.first_local_check_pending);
+    }
+
+    #[test]
+    fn a_cloud_file_that_a_path_answer_keeps_comes_down_over_the_row_of_the_last_sync() {
+        // The file synced. Then this device made it a folder, and the
+        // cloud copy was touched: the same bytes with a new time. The
+        // answer keeps the cloud side, and the index row of the file
+        // stays. With no file here, that row must not read as a removal
+        // made on this device.
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for choice in [OPTION_PREFER_CLOUD, OPTION_KEEP_BOTH] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            fixture.tick(6_000);
+            let notes = fixture.write_local("notes", b"synced");
+            fixture.converge(12);
+            let cloud = fixture.cloud_root.join("notes");
+            assert_eq!(std::fs::read(&cloud).expect("synced"), b"synced");
+
+            std::fs::remove_file(&notes).expect("the file goes");
+            std::fs::create_dir_all(&notes).expect("a folder takes its name");
+            std::fs::write(notes.join("inner.txt"), b"inner").expect("a file in it");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud)
+                .expect("open")
+                .set_modified(SystemTime::now() + Duration::from_secs(60))
+                .expect("touch");
+            let asked = fixture
+                .runtime
+                .state_db_mut()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&notes),
+                    "notes is a folder here and a file in the cloud",
+                    &[
+                        crate::state_db::DecisionOption {
+                            key: OPTION_PREFER_CLOUD.to_string(),
+                            label: "Keep the cloud side".to_string(),
+                        },
+                        crate::state_db::DecisionOption {
+                            key: OPTION_KEEP_BOTH.to_string(),
+                            label: "Keep both".to_string(),
+                        },
+                    ],
+                    &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("question");
+            fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked, choice, timestamp_ms(fixture.now_ms))
+                .expect("answer about the path");
+
+            fixture.converge(20);
+
+            assert_eq!(
+                std::fs::read(&cloud).ok().as_deref(),
+                Some(&b"synced"[..]),
+                "{choice}: the cloud side stays in the cloud"
+            );
+            assert_eq!(
+                std::fs::read(&notes).ok().as_deref(),
+                Some(&b"synced"[..]),
+                "{choice}: the cloud side comes down"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cloud_folder_that_a_path_answer_keeps_comes_down_with_its_synced_files() {
+        // The folder synced with a file in it. Then this device made the
+        // name a file. The answer keeps the cloud side: the rows of the
+        // files of the folder must not read as removals made here.
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for choice in [OPTION_PREFER_CLOUD, OPTION_KEEP_BOTH] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            fixture.tick(6_000);
+            let notes = fixture.watch_root.join("notes");
+            std::fs::create_dir_all(&notes).expect("folder");
+            let inner = fixture.write_local("notes/a.txt", b"in the folder");
+            fixture.converge(12);
+            let cloud = fixture.cloud_root.join("notes/a.txt");
+            assert_eq!(std::fs::read(&cloud).expect("synced"), b"in the folder");
+
+            std::fs::remove_dir_all(&notes).expect("the folder goes");
+            std::fs::write(&notes, b"a file now").expect("a file takes its name");
+            let asked = fixture
+                .runtime
+                .state_db_mut()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&notes),
+                    "notes is a file here and a folder in the cloud",
+                    &[
+                        crate::state_db::DecisionOption {
+                            key: OPTION_PREFER_CLOUD.to_string(),
+                            label: "Keep the cloud side".to_string(),
+                        },
+                        crate::state_db::DecisionOption {
+                            key: OPTION_KEEP_BOTH.to_string(),
+                            label: "Keep both".to_string(),
+                        },
+                    ],
+                    &serde_json::json!({ "local": "file", "cloud": "directory" }),
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("question");
+            fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked, choice, timestamp_ms(fixture.now_ms))
+                .expect("answer about the path");
+
+            fixture.converge(20);
+
+            assert_eq!(
+                std::fs::read(&cloud).ok().as_deref(),
+                Some(&b"in the folder"[..]),
+                "{choice}: the file of the cloud side stays in the cloud"
+            );
+            assert_eq!(
+                std::fs::read(&inner).ok().as_deref(),
+                Some(&b"in the folder"[..]),
+                "{choice}: the cloud side comes down"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_download_does_not_bring_back_a_file_removed_here_and_the_removal_reaches_the_cloud() {
+        // The file synced, and the user removed it here. A change of the
+        // feed for the file comes after that, as the echo of an upload
+        // that the cloud reports late does, and asks for a download.
+        // The watcher reported the removal, or it did not and only a
+        // scan can find it.
+        for the_watcher_reports_it in [true, false] {
+            let case = format!("the watcher reports the removal: {the_watcher_reports_it}");
+            let mut fixture = BidirectionalFixture::new();
+            fixture.tick(6_000);
+            let local = fixture.write_local("notes.txt", b"synced");
+            fixture.converge(12);
+            let cloud = fixture.cloud_root.join("notes.txt");
+            assert_eq!(std::fs::read(&cloud).expect("synced"), b"synced");
+
+            if !the_watcher_reports_it {
+                fixture.watched_tree = None;
+            }
+            std::fs::remove_file(&local).expect("the user removes the file");
+            fixture
+                .runtime
+                .state_db_mut()
+                .enqueue_intent(
+                    &local,
+                    PendingIntentKind::Download,
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("the late change of the feed");
+            fixture.converge(20);
+
+            assert!(
+                !local.exists(),
+                "{case}: the late change brought the file back"
+            );
+            assert!(!cloud.exists(), "{case}: the removal reaches the cloud");
+            assert_eq!(
+                fixture.runtime.state_db().failed_depth().expect("failed"),
+                0,
+                "{case}"
+            );
+        }
     }
 
     #[cfg(unix)]

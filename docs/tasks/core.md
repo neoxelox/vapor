@@ -208,6 +208,89 @@ this device changed). What that change found and did not build:
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
 
+### Found by the review of a removal that stays removed (2026-12-06)
+
+A download no longer brings back a file that this device removed: a
+scan of its folder decides what the removal does
+(`docs/architecture/data-flow.md`, step 13 of Local to remote). Its
+review found these states in older code:
+
+- [ ] E-141 Decide what a removal made under `pull-only` does after
+      the profile changes to `two-way`. Under `pull-only`, a synced
+      file that the user removes on this device gets a download that
+      puts it back. When the mode changes to `two-way` before that
+      download runs, the profile is composed again on the same state
+      database, and the index row and the queued download stay. The
+      download of a removed file asks for a scan of its folder, and
+      the walk of `two-way` reads the removal as one made on this
+      device: the cloud copy goes to the trash of the provider.
+      Before the scan, the download brought the file back when it ran
+      before a walk. Read `docs/architecture/sync-modes.md` first: a
+      mode change mid-run converges to the steady state of the new
+      mode. One reading is that the work in the queue follows the
+      mode of now, so a revert planned under `pull-only` does not run
+      under `two-way`, and the removal reaches the cloud. If the
+      documents do not settle it, it is a design question
+      (`vapor-design`) before any code. Found 2026-12-06. Read from
+      the code; no run showed it.
+- [ ] E-142 Make each apply of keep both safe at a failure or a crash
+      between its steps. Three places take the file away from its
+      path before the new file or the change of the database is
+      there. A path that is absent while its index row still matches
+      the cloud copy reads as a removal made on this device: the next
+      walk moves the cloud copy to the trash of the provider, and the
+      bytes of the user stay only under a conflict name.
+      1. `conflict::keep` (the answer to a `conflict` question) moves
+         the file at the path to the trash, then renames the kept
+         version onto the path. A rename that fails, or a process
+         that stops between the two, opens the question again with
+         the path absent.
+      2. `apply_downloaded_payload_keep_both` moves the local file
+         aside, then renames the downloaded file into place. After a
+         crash between the two, the start makes the file that was set
+         aside a conflict copy, and the path stays absent. The cloud
+         copy has other bytes than the row, so a walk downloads it,
+         unless another device put the bytes of the row back in the
+         meantime.
+      3. `resolve_upload_conflict` renames the local file to a
+         conflict name, and removes the index row and the upload
+         record in the database batch of the tick. A crash before that
+         batch commits, or a removal of the row that fails (it only
+         logs a warning), leaves the path absent with its row. The
+         same exception holds: the cloud copy must hold the bytes of
+         the row again.
+      Each place needs an order of steps where the path is never
+      absent while its row stays, or a start that finds the step half
+      done. Found 2026-12-06. Read from the code; no run showed it.
+- [ ] E-143 Keep the approval of an answer when its intent joins a
+      pending one. `enqueue_intents_coalesced_with` (`state_db.rs`)
+      finds a pending row of the same path and kind, raises its
+      priority, and leaves its approval as it was. The `Delete` of a
+      `prefer-local` answer to a `type-mismatch` question carries the
+      approval of the answer, because no index row vouches for the
+      cloud side. When an unapproved `Delete` of the path waits
+      already, the answer joins it and loses the approval. The
+      deletion planner then keeps the cloud side, as for any deletion
+      with no index row, and the answer has no effect. The doc
+      comment of the function states the rule that a row keeps its
+      own approval; the fix changes the rule (an approval is added,
+      never removed) and the comment. Found 2026-12-06. Read from the
+      code; no run showed it.
+- [ ] E-144 Make a deletion with no index row wait for the quiet
+      window too. `plan_delete` (`executor.rs`) holds a deletion while
+      events of this device are still in their quiet window, or while
+      an upload of the same size waits, so that an atomic save or a
+      rename lands first. That wait runs only when the path has an
+      index row. A deletion with no row does something only for a
+      file whose upload outcome was never recorded: the record of the
+      upload is the evidence. For such a file, an atomic save (the
+      program removes the file, then writes the new one) or a rename
+      sends the cloud object to the trash of the provider before the
+      new file lands. Nothing is lost: the new file goes up as a new
+      object. A rename loses the move of the cloud object, and the
+      trash holds a version that the user did not remove. Found
+      2026-12-06. Read from the code; no run showed it.
+
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
 The release installer of `0.2.0-alpha.3` (`d18a288`), installed in a
