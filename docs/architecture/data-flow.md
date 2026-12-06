@@ -1482,8 +1482,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   and the profile asks `root-replaced`. A folder that the user answers
   for is taken with the identity of its adoption. When another folder
   stands at the same path on a disk, a path names it too: a transfer
-  already in flight can write one file there, and a deletion removes
-  only a file that is what the engine compared, into the trash.
+  that runs before the check can write its file there, and a deletion
+  removes only a file that is what the engine compared, into the
+  trash. Work from a handle of the held folder would close this; it
+  is an idea in `docs/tasks/core.md`.
   A change of the cloud path composes the profile again, with a new
   provider. On Google Drive a check of a root that the provider holds
   costs one request for each folder of the path, and the take costs

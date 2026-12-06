@@ -979,6 +979,21 @@ is not counted as open work (`README.md`).
       went the same way. It needs a mark that Drive left on a folder,
       which no run of the Drive check saw. Idea from the review of the
       look for a removal, 2026-12-06.
+- [ ] P-60 Work in a cloud folder on a disk from a handle of the
+      folder that the provider holds, not from its path. When another
+      folder takes the place of the adopted root at the same path (the
+      root goes away and a new folder gets its name), the feed of the
+      cloud folder asks for a root check, the take of that check finds
+      another identity and keeps the root, and the profile holds. A
+      transfer that a worker runs before then writes by the path, so
+      its file can land in the other folder. A deletion is safe: it
+      removes a file only when the
+      file is what the engine compared, and it moves the file to the
+      trash of the cloud folder. The idea: the provider opens the root
+      one time and reaches every object from that handle (`openat` and
+      the calls like it), so a path that leads to another folder writes
+      nothing there. Found by the review of the pull request that takes
+      a cloud root by its identity, 2026-12-06.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.
