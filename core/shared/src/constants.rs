@@ -396,10 +396,19 @@ pub mod provider {
     /// The most folders and folder entries that one poll of the
     /// filesystem provider's changes feed reads to keep the prints of
     /// folders, by which it reports a renamed folder as one move. A
-    /// folder past the bound loses its print until a listing reads it.
+    /// folder past the bound loses the evidence of its entries until a
+    /// listing reads it.
     pub const CHANGES_FEED_FOLDER_READS_PER_POLL: usize = 32;
     pub const CHANGES_FEED_NAMES_READ_PER_POLL: usize = 4_096;
-    /// The most folder prints that the changes feed keeps, about 22
+    /// The most names that the changes feed reads in one look at a
+    /// folder that appeared, to tell whether it is a removed folder
+    /// under another name. A look counts in the folders of a poll and
+    /// not in its names: with no look the folder is walked, which reads
+    /// the same names and more. A read of a folder took 1 300 to 2 300
+    /// names each millisecond (release build, warm cache, a Mac with
+    /// Apple silicon), so one look takes about 50 ms at most.
+    pub const CHANGES_FEED_NAMES_READ_PER_LOOK: usize = 65_536;
+    /// The most folder prints that the changes feed keeps, about 33
     /// bytes each. A folder past it gets no print.
     pub const CHANGES_FEED_FOLDER_PRINTS_MAX: usize = 200_000;
     /// Per-socket read/write timeout for the native HTTP transport. A

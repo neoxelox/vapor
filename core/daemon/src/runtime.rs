@@ -9816,6 +9816,94 @@ mod tests {
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_edited_here_after_its_removal_in_a_renamed_cloud_folder_stays_and_goes_up() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        let files = constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES + 1;
+        for index in 0..files {
+            std::fs::write(album.join(format!("p{index:02}.jpg")), b"photo").expect("cloud file");
+        }
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        let last = format!("p{:02}.jpg", files - 1);
+        assert!(fixture.watch_root.join("album").join(&last).is_file());
+        let folder_node = std::fs::metadata(fixture.watch_root.join("album"))
+            .expect("folder")
+            .ino();
+
+        // Another device removes the last file and gives the folder
+        // another name in the same moment.
+        std::fs::remove_file(album.join(&last)).expect("cloud removal");
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        let at = timestamp_ms(fixture.now_ms);
+        fixture.feed.emit_removed(album.join(&last), at);
+        for half in [album, pictures.clone()] {
+            fixture
+                .feed
+                .emit(half, vapor_platform::fs_watch::WatchEventKind::Renamed, at);
+        }
+        // The move reaches this device, and the removal still waits in
+        // the feed: the user edits the file here.
+        let moved = fixture.watch_root.join("pictures");
+        for _ in 0..8 {
+            fixture
+                .feed
+                .set_poll_time(timestamp_ms(fixture.now_ms + 250));
+            fixture.tick(250);
+            if moved.exists() {
+                break;
+            }
+        }
+        assert!(moved.join(&last).is_file(), "the move came first");
+        std::fs::write(moved.join(&last), b"photo, edited here").expect("local edit");
+        // No upload can read the file until the removal is decided, so
+        // the edit is on this device only. With an upload first, the
+        // removal finds the file in the cloud again.
+        let set_mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(moved.join(&last), std::fs::Permissions::from_mode(mode))
+        };
+        set_mode(0o000).expect("lock");
+        for _ in 0..40 {
+            fixture
+                .feed
+                .set_poll_time(timestamp_ms(fixture.now_ms + 250));
+            fixture.tick(250);
+        }
+        set_mode(0o644).expect("the edited file is still on this device");
+        run(&mut fixture, 30);
+
+        let node = std::fs::metadata(&moved).expect("moved folder").ino();
+        assert_eq!(node, folder_node, "one rename of the folder");
+        let edited = b"photo, edited here";
+        assert_eq!(
+            std::fs::read(moved.join(&last)).expect("the edit stays"),
+            edited
+        );
+        assert_eq!(
+            std::fs::read(pictures.join(&last)).expect("the edit goes up"),
+            edited
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
     /// Makes `count` files on this device and syncs them to the cloud.
     /// Returns their names.
     fn synced_files(fixture: &mut BidirectionalFixture, count: usize) -> Vec<String> {

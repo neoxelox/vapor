@@ -250,9 +250,23 @@ D22 is built as the coordinator approved it on 2026-12-05.
   The coordinator set the bounds at the review of the first build: one
   poll reads 32 folders and 4 096 names at most for the digests, and
   the feed keeps 200 000 digests at most. After a move the feed reads
-  the folders of the moved tree under their new paths. A moved tree
-  that the bound does not cover drops every digest, so no folder keeps
-  the digest of a path that it left.
+  the folders of the moved tree under their new paths.
+  At the review of the second build the coordinator chose a chain in
+  place of a drop of every digest when a moved tree is larger than the
+  bound. Each digest also keeps the inode of the folder that held it,
+  and a removed folder pairs only when each folder above it, up to the
+  cloud root, still has a digest with that inode. A folder that moved,
+  left, or was replaced breaks the chain of every digest under it, so
+  a digest that is true of its folder and no longer of its path pairs
+  nothing. A folder that a poll cannot read keeps its place in the
+  chain. A look at a folder that appeared reads 65 536 names at most,
+  apart from the names of the poll. The map holds 33 bytes for each
+  folder, measured on 100 000 folders. The review of the chain found
+  that another folder at the path of a digest (under another spelling,
+  or with entries that cannot be read) must take the place of that
+  digest, and that the moves of one poll go in an order in which a
+  folder leaves a path before another takes it; folders that took each
+  other's places go file by file.
 - D17: one table by side and mode gives the options of a `root-missing`
   question. The cloud row of `pull-only` has none, and a `recreate`
   that still reaches the daemon is refused and opens the question

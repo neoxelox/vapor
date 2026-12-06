@@ -70,7 +70,8 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    renames the folder on this device in one step. The feed keeps one
    digest of these for each folder that a listing or the feed read,
    in memory only, so a folder renamed while no daemon ran, or one
-   that it has no digest for, is worked file by file. A poll reads a
+   that it has no digest for, is worked file by file. A folder pairs
+   only while each folder above it is still the folder that held it. A poll reads a
    bounded number of folders and names for the digests, and the feed
    keeps a bounded number of them (`core/providers/README.md`). A path that
    cannot be read while it waits is reported as it is, and the engine
