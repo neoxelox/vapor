@@ -872,7 +872,16 @@ impl FilesystemProvider {
                 entries.push(entry);
             }
         }
-        self.feed.note_listed_folder(directory, resolved, &first);
+        // The feed knows a folder by the spelling that the folder
+        // stores, as its events name it.
+        if !edge.folds_names()
+            || !matches!(
+                vapor_shared::paths::stored_spelling(resolved),
+                vapor_shared::paths::StoredSpelling::Other(_)
+            )
+        {
+            self.feed.note_listed_folder(directory, resolved, &first);
+        }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         unsyncable.sort_by(|a, b| a.name.cmp(&b.name));
         left_out.sort();

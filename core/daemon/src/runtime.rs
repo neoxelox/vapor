@@ -9754,6 +9754,68 @@ mod tests {
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_removed_in_the_cloud_just_before_its_folder_got_another_name_goes_from_this_device() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = BidirectionalFixture::new().watching_the_local_tree();
+        // A feed with a native watcher reads the clock at each poll.
+        let run = |fixture: &mut BidirectionalFixture, seconds: u64| {
+            for _ in 0..seconds {
+                fixture
+                    .feed
+                    .set_poll_time(timestamp_ms(fixture.now_ms + 1_000));
+                fixture.tick(1_000);
+            }
+        };
+        run(&mut fixture, 6);
+        // One file more than the entries that tell a folder apart, so
+        // the last one by name is not among them.
+        let album = fixture.cloud_root.join("album");
+        std::fs::create_dir(&album).expect("cloud folder");
+        let files = constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES + 1;
+        for index in 0..files {
+            std::fs::write(album.join(format!("p{index:02}.jpg")), b"photo").expect("cloud file");
+        }
+        fixture
+            .feed
+            .emit_created(album.clone(), timestamp_ms(fixture.now_ms));
+        run(&mut fixture, 30);
+        let last = format!("p{:02}.jpg", files - 1);
+        assert!(fixture.watch_root.join("album").join(&last).is_file());
+        let folder_node = std::fs::metadata(fixture.watch_root.join("album"))
+            .expect("folder")
+            .ino();
+
+        // Another device removes the last file and gives the folder
+        // another name in the same moment.
+        std::fs::remove_file(album.join(&last)).expect("cloud removal");
+        let pictures = fixture.cloud_root.join("pictures");
+        std::fs::rename(&album, &pictures).expect("cloud rename");
+        let at = timestamp_ms(fixture.now_ms);
+        fixture.feed.emit_removed(album.join(&last), at);
+        for half in [album, pictures.clone()] {
+            fixture
+                .feed
+                .emit(half, vapor_platform::fs_watch::WatchEventKind::Renamed, at);
+        }
+        run(&mut fixture, 30);
+
+        let moved = fixture.watch_root.join("pictures");
+        let node = std::fs::metadata(&moved).expect("moved folder").ino();
+        assert_eq!(node, folder_node, "one rename of the folder");
+        assert!(moved.join("p00.jpg").is_file());
+        assert!(
+            !moved.join(&last).exists(),
+            "the removal reached this device"
+        );
+        assert!(
+            !pictures.join(&last).exists(),
+            "no upload of what the cloud removed"
+        );
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
     /// Makes `count` files on this device and syncs them to the cloud.
     /// Returns their names.
     fn synced_files(fixture: &mut BidirectionalFixture, count: usize) -> Vec<String> {

@@ -24,7 +24,7 @@
 //! program never stops writing costs that stat and nothing else.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -105,8 +105,9 @@ pub(crate) struct ChangesFeed {
     /// reads the files: a poll holds this one only to put the list in.
     waiting_for_writer: Mutex<Vec<RemotePath>>,
     /// What the feed knows of each folder, to report a folder that got
-    /// another name as one move. A lock of its own, so that a listing
-    /// does not wait for a poll. A poll takes it after the ring.
+    /// another name as one move. A listing takes this lock only. A poll
+    /// takes it after the ring and holds it while it reads folders, so
+    /// a listing waits for that part of a poll.
     folders: Mutex<FolderPrints>,
 }
 
@@ -123,9 +124,16 @@ struct FolderPrints {
 }
 
 impl FolderPrints {
+    /// Keeps the print of the folder at `path`. A full map takes the
+    /// print of a path that it holds, and no new path.
     fn note(&mut self, path: &str, node: NodeId, first: &FirstEntries) {
-        self.by_path
-            .insert(path_key(path), folder_print(path, node, first));
+        let key = path_key(path);
+        if self.by_path.len() >= constants::provider::CHANGES_FEED_FOLDER_PRINTS_MAX
+            && !self.by_path.contains_key(&key)
+        {
+            return;
+        }
+        self.by_path.insert(key, folder_print(path, node, first));
     }
 
     fn forget(&mut self, path: &str) {
@@ -214,36 +222,89 @@ impl FirstEntries {
     }
 }
 
-/// The node and the first entries of the folder at `folder`, read now
+/// The reads of one batch for the prints of folders: what the poll may
+/// still read, and the folders that it read. The bound holds whatever
+/// happens in the cloud folder.
+struct BatchReads {
+    folders_left: usize,
+    names_left: usize,
+    /// The path keys of the folders whose print this batch took.
+    read: HashSet<u64>,
+}
+
+impl BatchReads {
+    fn of_a_poll() -> Self {
+        Self {
+            folders_left: constants::provider::CHANGES_FEED_FOLDER_READS_PER_POLL,
+            names_left: constants::provider::CHANGES_FEED_NAMES_READ_PER_POLL,
+            read: HashSet::new(),
+        }
+    }
+}
+
+/// What a read of a folder for its print found.
+enum FolderRead {
+    /// The node and the first entries of the folder, and the name of
+    /// each entry with whether it is a folder.
+    Read {
+        node: NodeId,
+        first: FirstEntries,
+        children: Vec<(String, bool)>,
+    },
+    /// No folder of the cloud folder is there, or it cannot be read.
+    NoFolder,
+    /// The reads left to the poll do not cover the folder.
+    OverBudget,
+}
+
+/// Reads the node and the first entries of the folder at `folder` now,
 /// with the rules of a listing. Only the first entries by name are
-/// read beyond their name. `None` when it is no folder of the cloud
-/// folder, or cannot be read.
+/// read beyond their name.
 fn read_folder(
     edge: &VolumeEdge,
     folder: &Path,
     remote: &RemotePath,
-) -> Option<(NodeId, FirstEntries)> {
-    let metadata = fs::symlink_metadata(folder).ok()?;
+    reads: &mut BatchReads,
+) -> FolderRead {
+    let Ok(metadata) = fs::symlink_metadata(folder) else {
+        return FolderRead::NoFolder;
+    };
     if !metadata.is_dir() || edge.entry_is_beyond(folder, &metadata) {
-        return None;
+        return FolderRead::NoFolder;
     }
-    let node = node_of_metadata(&metadata)?;
+    let Some(node) = node_of_metadata(&metadata) else {
+        return FolderRead::NoFolder;
+    };
+    if reads.folders_left == 0 {
+        return FolderRead::OverBudget;
+    }
+    reads.folders_left -= 1;
+    let Ok(reader) = fs::read_dir(folder) else {
+        return FolderRead::NoFolder;
+    };
     let limit = constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES;
     // A few more names than the print takes: a name can turn out to be
     // no entry when it is read.
     let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(folder).ok()?.flatten() {
+    let mut children = Vec::new();
+    for entry in reader.flatten() {
+        if reads.names_left == 0 {
+            return FolderRead::OverBudget;
+        }
+        reads.names_left -= 1;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
+        let kind = entry.file_type().ok();
         if is_internal_file_name(name)
-            || constants::filtering::is_os_folder_file(name)
             || remote.join(name).is_err()
-            || entry
-                .file_type()
-                .is_ok_and(|kind| !kind.is_dir() && !kind.is_file())
+            || kind.is_some_and(|kind| !kind.is_dir() && !kind.is_file())
         {
+            continue;
+        }
+        children.push((name.to_string(), kind.is_some_and(|kind| kind.is_dir())));
+        if constants::filtering::is_os_folder_file(name) {
             continue;
         }
         let Err(at) = names.binary_search_by(|held| held.as_str().cmp(name)) else {
@@ -271,7 +332,11 @@ fn read_folder(
         }
         first.offer(&name, &metadata);
     }
-    Some((node, first))
+    FolderRead::Read {
+        node,
+        first,
+        children,
+    }
 }
 
 struct FeedRing {
@@ -315,7 +380,8 @@ struct SettlingPath {
     first_changed_at: SystemTime,
     last_changed_at: SystemTime,
     /// The time the removal carries: when the watcher saw it, or the
-    /// poll that found the file gone.
+    /// poll that found the file gone. With none, the poll that reports
+    /// it.
     removed_at: Option<SystemTime>,
     /// The path changed before the last poll with no cursor. The scan
     /// that follows such a poll compares the path, so it is reported
@@ -520,8 +586,6 @@ impl FeedRing {
             .collect()
     }
 
-    /// A poll with no cursor: the engine scans everything after it, so
-    /// what waits now is a change from before.
     /// The folder at `from` got the path `to`. Its removal is the move
     /// now, and each path that waits under it waits under the new path:
     /// a file written just before the rename is reported where it is.
@@ -547,14 +611,27 @@ impl FeedRing {
                 self.refusals.insert(path.as_str().to_string());
             }
             waiting.remote_path = path.clone();
-            // An event of the batch under the new path came first and
-            // says more of it: the next look reads the path either way.
-            self.settling
-                .entry(path.as_str().to_string())
-                .or_insert(waiting);
+            // The engine renames the entries of the folder at the move,
+            // and takes a removal under the new path that is older than
+            // the move as a change from before it. The removal carries
+            // the time of the poll that reports it.
+            waiting.removed_at = None;
+            match self.settling.entry(path.as_str().to_string()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(waiting);
+                }
+                // An event of the batch under the new path came first
+                // and says more of it: the next look reads the path
+                // either way. A change after the baseline stays one.
+                std::collections::btree_map::Entry::Occupied(mut held) => {
+                    held.get_mut().before_baseline &= waiting.before_baseline;
+                }
+            }
         }
     }
 
+    /// A poll with no cursor: the engine scans everything after it, so
+    /// what waits now is a change from before.
     fn mark_baseline(&mut self) {
         for waiting in self.settling.values_mut() {
             waiting.before_baseline = true;
@@ -714,6 +791,7 @@ impl FeedRing {
                 }
                 None if waiting.is_quiet(now) => {
                     if waiting.before_baseline {
+                        folders.forget(key);
                         done.push(key.clone());
                         continue;
                     }
@@ -928,6 +1006,13 @@ impl ChangesFeed {
             // job; the feed starts reporting from "now".
             ring.lost_events = false;
             ring.mark_baseline();
+            // The scan that follows lists every folder again, and its
+            // prints are the ones to trust.
+            self.folders
+                .lock()
+                .expect("changes feed folder mutex poisoned")
+                .by_path
+                .clear();
             return Ok(ChangesPoll::Page(RemoteChangesPage {
                 changes: Vec::new(),
                 next_cursor: ring.head_cursor().to_string(),
@@ -1018,6 +1103,15 @@ struct Batch<'a> {
     found_gone_at: SystemTime,
 }
 
+/// A folder that appeared and the removed folder that it is.
+struct FolderPair {
+    from: RemotePath,
+    to: RemotePath,
+    node: NodeId,
+    first: FirstEntries,
+    children: Vec<(String, bool)>,
+}
+
 impl Batch<'_> {
     /// Puts the changes of the batch into the ring, or into the files
     /// that wait to stay the same. A folder that appeared is taken after
@@ -1026,6 +1120,7 @@ impl Batch<'_> {
     fn take(&self, ring: &mut FeedRing, folders: &mut FolderPrints, events: Vec<WatchEvent>) {
         let root = self.root;
         let mut appeared = Vec::new();
+        let mut appeared_paths = HashSet::new();
         // The folders that hold a path of the batch: an entry of each
         // changed, so its print may have changed.
         let mut touched = BTreeSet::new();
@@ -1059,79 +1154,121 @@ impl Batch<'_> {
                 touched.insert(folder.to_path_buf());
             }
             if directory_appeared(root, &event) {
-                appeared.push(event);
+                // One look at a folder, whatever the events of it.
+                if appeared_paths.insert(event.path.clone()) {
+                    appeared.push(event);
+                }
                 continue;
             }
             if let Some(change) =
                 normalize_watch_event(root, self.tags, self.edge, event, self.found_gone_at)
             {
+                if change.kind == RemoteChangeKind::CreatedOrModified {
+                    // A file is at the path now: a print there is the
+                    // print of a folder that left.
+                    folders.forget(change.path.as_str());
+                }
                 ring.take(change, self.now);
             }
         }
+        if ring.lost_events {
+            // A change that the watcher dropped can be in any folder.
+            folders.by_path.clear();
+        }
+        let mut reads = BatchReads::of_a_poll();
         if !appeared.is_empty() {
-            // The removals that wait and that can be a folder that got
-            // another name.
-            let mut removed_folders: Vec<String> = ring
-                .settling
-                .iter()
-                .filter(|(key, waiting)| {
-                    waiting.seen.is_none() && !waiting.before_baseline && folders.holds(key)
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for event in appeared {
-                self.take_appeared_folder(ring, folders, &mut removed_folders, event);
-            }
+            self.take_appeared_folders(ring, folders, &mut reads, appeared);
         }
         for folder in touched {
-            self.read_print_again(folders, &folder);
+            self.read_print_again(folders, &mut reads, &folder);
         }
     }
 
-    /// A directory that appeared (created, renamed in). When it is a
-    /// folder of `removed_folders` under another path, it is one move.
-    /// Else it may already hold files the watcher never reported: on
-    /// inotify anything that lands before the new watch is attached, on
-    /// every backend the contents of a moved tree. They are reported as
-    /// the changes the watcher would have delivered one by one. A tree
-    /// larger than the ring rolls the cursor over, which the engine
+    /// The directories that appeared (created, renamed in). One that is
+    /// a folder of a removal that waits, under another path, is one
+    /// move. Else it may already hold files the watcher never reported:
+    /// on inotify anything that lands before the new watch is attached,
+    /// on every backend the contents of a moved tree. They are reported
+    /// as the changes the watcher would have delivered one by one. A
+    /// tree larger than the ring rolls the cursor over, which the engine
     /// answers with a reconcile.
-    fn take_appeared_folder(
+    fn take_appeared_folders(
         &self,
         ring: &mut FeedRing,
         folders: &mut FolderPrints,
-        removed_folders: &mut Vec<String>,
-        event: WatchEvent,
+        reads: &mut BatchReads,
+        appeared: Vec<WatchEvent>,
     ) {
         let (root, now) = (self.root, self.now);
-        // The paths of the files take the spelling that the folder
-        // stores, as the path of an event does, so a download that
-        // asks for one finds it.
-        let stored = match vapor_shared::paths::stored_spelling(&event.path) {
-            vapor_shared::paths::StoredSpelling::Other(stored) if stored.starts_with(root) => {
-                stored
-            }
-            _ => event.path.clone(),
-        };
-        if let Some(to) = RemotePath::from_local(root, &stored)
-            && let Some((from, node, first)) =
-                self.folder_it_was(ring, folders, removed_folders, &stored, &to)
-        {
-            removed_folders.retain(|key| key != from.as_str());
-            ring.carry_waiting_paths(&from, &to);
-            folders.forget(from.as_str());
-            folders.note(to.as_str(), node, &first);
+        // The removals that wait and that can be a folder that got
+        // another name.
+        let mut removed_folders: Vec<String> = ring
+            .settling
+            .iter()
+            .filter(|(key, waiting)| {
+                waiting.seen.is_none() && !waiting.before_baseline && folders.holds(key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Each folder is looked at before a moved tree is read, so the
+        // reads of the poll go to these looks first.
+        let mut looked = Vec::with_capacity(appeared.len());
+        for event in appeared {
+            // The paths of the files take the spelling that the folder
+            // stores, as the path of an event does, so a download that
+            // asks for one finds it.
+            let stored = match vapor_shared::paths::stored_spelling(&event.path) {
+                vapor_shared::paths::StoredSpelling::Other(stored) if stored.starts_with(root) => {
+                    stored
+                }
+                _ => event.path.clone(),
+            };
+            let pair = RemotePath::from_local(root, &stored).and_then(|to| {
+                let pair =
+                    self.folder_it_was(ring, folders, &removed_folders, reads, &stored, to)?;
+                removed_folders.retain(|key| key != pair.from.as_str());
+                Some(pair)
+            });
+            looked.push((event, stored, pair));
+        }
+        let mut moved = Vec::new();
+        for (event, stored, pair) in looked {
+            let Some(pair) = pair else {
+                let mut reported = 0usize;
+                self.report_directory_files(
+                    folders,
+                    reads,
+                    &stored,
+                    event.observed_at,
+                    &mut |change| {
+                        reported += 1;
+                        ring.take(change, now);
+                    },
+                );
+                logging::debug(
+                    "Changes-feed directory appeared; reported its files",
+                    &[
+                        ("path", event.path.display().to_string()),
+                        ("files", reported.to_string()),
+                    ],
+                );
+                continue;
+            };
+            ring.carry_waiting_paths(&pair.from, &pair.to);
+            folders.forget(pair.from.as_str());
+            folders.note(pair.to.as_str(), pair.node, &pair.first);
+            reads.read.insert(path_key(pair.to.as_str()));
             logging::info(
                 "A folder of the cloud folder got another name; it is reported as one move",
                 &[
-                    ("from", from.as_str().to_string()),
-                    ("to", to.as_str().to_string()),
+                    ("from", pair.from.as_str().to_string()),
+                    ("to", pair.to.as_str().to_string()),
                 ],
             );
             ring.push(RemoteChange {
-                path: to,
+                path: pair.to.clone(),
                 kind: RemoteChangeKind::Moved {
-                    from,
+                    from: pair.from.clone(),
                     entry_kind: crate::RemoteEntryKind::Directory,
                 },
                 observed_at: event.observed_at,
@@ -1141,70 +1278,134 @@ impl Batch<'_> {
                 modified_at: None,
                 id: None,
             });
-            return;
+            moved.push(pair);
         }
-        let mut reported = 0usize;
-        report_directory_files(
-            root,
-            self.tags,
-            self.edge,
-            folders,
-            &stored,
-            event.observed_at,
-            &mut |change| {
-                reported += 1;
-                ring.take(change, now);
-            },
-        );
-        logging::debug(
-            "Changes-feed directory appeared; reported its files",
-            &[
-                ("path", event.path.display().to_string()),
-                ("files", reported.to_string()),
-            ],
-        );
+        for pair in moved {
+            if !self.read_moved_tree(folders, reads, pair) {
+                // A folder of the tree that was not read keeps the print
+                // of its old path, and a folder under the new path may
+                // have the print of a folder that left from there. No
+                // print can be trusted now: the listings give them back.
+                logging::info(
+                    "A moved folder of the cloud folder holds more folders than one poll reads; the next rename of a folder goes file by file until a listing reads it",
+                    &[],
+                );
+                folders.by_path.clear();
+                return;
+            }
+        }
     }
 
-    /// The path of the removed folder that the folder at `folder`, the
-    /// path `to`, is: the one removal that still waits whose print is
-    /// the print of this folder at that path. With none, or with more
-    /// than one, the folder is a new one.
+    /// The removed folder that the folder at `folder`, the path `to`,
+    /// is: the one removal that still waits whose print is the print of
+    /// this folder at that path. With none, or with more than one, or
+    /// with no read left to the poll, the folder is a new one.
     fn folder_it_was(
         &self,
         ring: &FeedRing,
         folders: &FolderPrints,
         removed_folders: &[String],
+        reads: &mut BatchReads,
         folder: &Path,
-        to: &RemotePath,
-    ) -> Option<(RemotePath, NodeId, FirstEntries)> {
-        if removed_folders.is_empty() {
+        to: RemotePath,
+    ) -> Option<FolderPair> {
+        // A folder back at its own path is no move: it is walked.
+        if removed_folders.iter().all(|key| key == to.as_str()) {
             return None;
         }
-        let (node, first) = read_folder(self.edge, folder, to)?;
-        let mut matches = removed_folders.iter().filter_map(|key| {
-            let waiting = ring.settling.get(key)?;
-            (waiting.seen.is_none() && folders.was_at(key, node, &first))
-                .then(|| waiting.remote_path.clone())
-        });
+        let FolderRead::Read {
+            node,
+            first,
+            children,
+        } = read_folder(self.edge, folder, &to, reads)
+        else {
+            return None;
+        };
+        let mut matches = removed_folders
+            .iter()
+            .filter(|key| key.as_str() != to.as_str())
+            .filter_map(|key| {
+                let waiting = ring.settling.get(key)?;
+                (waiting.seen.is_none() && folders.was_at(key, node, &first))
+                    .then(|| waiting.remote_path.clone())
+            });
         let from = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        Some((from, node, first))
+        Some(FolderPair {
+            from,
+            to,
+            node,
+            first,
+            children,
+        })
     }
 
-    /// Reads the print of `folder` again where the feed keeps one. A
-    /// folder that is gone keeps its print: it can be the first half
-    /// of a rename whose second half a later batch brings.
-    fn read_print_again(&self, folders: &mut FolderPrints, folder: &Path) {
+    /// Reads the folders of the tree that moved, in breadth order: each
+    /// gets its print under its new path and loses the one of its old
+    /// path, and a file loses a print that its path held. False when the
+    /// reads left to the poll do not cover the tree.
+    fn read_moved_tree(
+        &self,
+        folders: &mut FolderPrints,
+        reads: &mut BatchReads,
+        pair: FolderPair,
+    ) -> bool {
+        let mut queue = VecDeque::new();
+        let mut next = Some((pair.from, pair.to, pair.children));
+        loop {
+            if let Some((from, to, children)) = next.take() {
+                for (name, is_folder) in children {
+                    let (Ok(old), Ok(new)) = (from.join(&name), to.join(&name)) else {
+                        continue;
+                    };
+                    if is_folder {
+                        queue.push_back((old, new));
+                    } else {
+                        folders.forget(new.as_str());
+                    }
+                }
+            }
+            let Some((old, new)) = queue.pop_front() else {
+                return true;
+            };
+            folders.forget(old.as_str());
+            match read_folder(self.edge, &new.to_local(self.root), &new, reads) {
+                FolderRead::Read {
+                    node,
+                    first,
+                    children,
+                } => {
+                    folders.note(new.as_str(), node, &first);
+                    reads.read.insert(path_key(new.as_str()));
+                    next = Some((old, new, children));
+                }
+                FolderRead::NoFolder => folders.forget(new.as_str()),
+                FolderRead::OverBudget => return false,
+            }
+        }
+    }
+
+    /// Reads the print of `folder` again where the feed keeps one and
+    /// this batch did not read it. A folder that is gone keeps its
+    /// print: it can be the first half of a rename whose second half a
+    /// later batch brings. A folder that the reads left to the poll do
+    /// not cover loses its print, which a listing gives back.
+    fn read_print_again(&self, folders: &mut FolderPrints, reads: &mut BatchReads, folder: &Path) {
         let Some(remote) = RemotePath::from_local(self.root, folder) else {
             return;
         };
-        if remote.is_root() || !folders.holds(remote.as_str()) {
+        if remote.is_root()
+            || !folders.holds(remote.as_str())
+            || reads.read.contains(&path_key(remote.as_str()))
+        {
             return;
         }
-        if let Some((node, first)) = read_folder(self.edge, folder, &remote) {
-            folders.note(remote.as_str(), node, &first);
+        match read_folder(self.edge, folder, &remote, reads) {
+            FolderRead::Read { node, first, .. } => folders.note(remote.as_str(), node, &first),
+            FolderRead::NoFolder => {}
+            FolderRead::OverBudget => folders.forget(remote.as_str()),
         }
     }
 }
@@ -1228,75 +1429,80 @@ fn directory_appeared(root: &Path, event: &WatchEvent) -> bool {
         && fs::symlink_metadata(&event.path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-/// Walks `directory` and hands one `CreatedOrModified` change per
-/// regular file to `sink`, skipping symlinks, internal names, and a
-/// folder that a disk is mounted at. The print of each folder it reads
-/// goes to `folders`.
-fn report_directory_files(
-    root: &Path,
-    tags: &OpIdTagStore,
-    edge: &VolumeEdge,
-    folders: &mut FolderPrints,
-    directory: &Path,
-    observed_at: SystemTime,
-    sink: &mut dyn FnMut(RemoteChange),
-) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    let remote = RemotePath::from_local(root, directory);
-    let mut first = FirstEntries::default();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
+impl Batch<'_> {
+    /// Walks `directory` and hands one `CreatedOrModified` change per
+    /// regular file to `sink`, skipping symlinks, internal names, and a
+    /// folder that a disk is mounted at. The print of each folder it
+    /// reads goes to `folders`, and a file drops a print that its path
+    /// held.
+    fn report_directory_files(
+        &self,
+        folders: &mut FolderPrints,
+        reads: &mut BatchReads,
+        directory: &Path,
+        observed_at: SystemTime,
+        sink: &mut dyn FnMut(RemoteChange),
+    ) {
+        let (root, edge) = (self.root, self.edge);
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
         };
-        if metadata.file_type().is_symlink() {
-            continue;
+        let remote = RemotePath::from_local(root, directory);
+        let mut first = FirstEntries::default();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if is_internal_file_name(name) {
+                continue;
+            }
+            if edge.entry_is_beyond(&path, &metadata) {
+                continue;
+            }
+            if remote
+                .as_ref()
+                .is_some_and(|remote| remote.join(name).is_ok())
+            {
+                first.offer(name, &metadata);
+            }
+            if metadata.is_dir() {
+                self.report_directory_files(folders, reads, &path, observed_at, sink);
+                continue;
+            }
+            if !metadata.is_file() {
+                // A pipe, a socket, a device: not an object.
+                continue;
+            }
+            let Some(remote_path) = RemotePath::from_local(root, &path) else {
+                continue;
+            };
+            folders.forget(remote_path.as_str());
+            sink(RemoteChange {
+                path: remote_path,
+                kind: RemoteChangeKind::CreatedOrModified,
+                observed_at,
+                op_id: self.tags.read_op_id(&path),
+                content_hash: None,
+                size_bytes: Some(metadata.len()),
+                modified_at: metadata.modified().ok(),
+                id: None,
+            });
         }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if is_internal_file_name(name) {
-            continue;
-        }
-        if edge.entry_is_beyond(&path, &metadata) {
-            continue;
-        }
-        if remote
-            .as_ref()
-            .is_some_and(|remote| remote.join(name).is_ok())
+        if let Some(remote) = remote.filter(|remote| !remote.is_root())
+            && let Some(node) = fs::symlink_metadata(directory)
+                .ok()
+                .and_then(|metadata| node_of_metadata(&metadata))
         {
-            first.offer(name, &metadata);
+            folders.note(remote.as_str(), node, &first);
+            reads.read.insert(path_key(remote.as_str()));
         }
-        if metadata.is_dir() {
-            report_directory_files(root, tags, edge, folders, &path, observed_at, sink);
-            continue;
-        }
-        if !metadata.is_file() {
-            // A pipe, a socket, a device: not an object.
-            continue;
-        }
-        let Some(remote_path) = RemotePath::from_local(root, &path) else {
-            continue;
-        };
-        sink(RemoteChange {
-            path: remote_path,
-            kind: RemoteChangeKind::CreatedOrModified,
-            observed_at,
-            op_id: tags.read_op_id(&path),
-            content_hash: None,
-            size_bytes: Some(metadata.len()),
-            modified_at: metadata.modified().ok(),
-            id: None,
-        });
-    }
-    if let Some(remote) = remote.filter(|remote| !remote.is_root())
-        && let Some(node) = fs::symlink_metadata(directory)
-            .ok()
-            .and_then(|metadata| node_of_metadata(&metadata))
-    {
-        folders.note(remote.as_str(), node, &first);
     }
 }
 
@@ -2650,6 +2856,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn moved(from: &str) -> RemoteChangeKind {
         RemoteChangeKind::Moved {
             from: RemotePath::new(from).expect("path"),
@@ -2673,6 +2880,8 @@ mod tests {
         }
     }
 
+    // A move needs the node of a folder, which Windows does not read yet.
+    #[cfg(unix)]
     #[test]
     fn a_folder_that_gets_another_name_is_one_move_in_either_order_of_its_halves() {
         for new_first in [false, true] {
@@ -2682,10 +2891,10 @@ mod tests {
             std::fs::write(root.join("Photos/beach.jpg"), b"sand").expect("file");
             std::fs::write(root.join("Photos/2026/snow.jpg"), b"cold").expect("file");
             std::fs::write(root.join("Photos/.DS_Store"), b"view").expect("file");
-            listed(&feed, root, "Photos");
             handle.set_poll_time(ts(0));
             let cursor =
                 expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+            listed(&feed, root, "Photos");
             std::fs::rename(root.join("Photos"), root.join("Pictures")).expect("rename");
             // The OS writes its file of the view into the folder: no
             // entry of the print.
@@ -2717,9 +2926,9 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join("Old")).expect("folder");
         std::fs::write(root.join("Old/report.txt"), b"report").expect("file");
-        listed(&feed, root, "Old");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Old");
         std::fs::rename(root.join("Old"), root.join("New")).expect("rename");
         std::fs::remove_file(root.join("New/report.txt")).expect("remove");
         std::fs::write(root.join("New/invoice.txt"), b"invoice").expect("file");
@@ -2739,9 +2948,9 @@ mod tests {
         std::fs::create_dir(root.join("Docs")).expect("folder");
         std::fs::write(root.join("Docs/a.txt"), b"first").expect("file");
         std::fs::write(root.join("Docs/b.txt"), b"second").expect("file");
-        listed(&feed, root, "Docs");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
         std::fs::write(root.join("Docs/a.txt"), b"first, edited").expect("edit");
         std::fs::rename(root.join("Docs"), root.join("Notes")).expect("rename");
         handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(100));
@@ -2753,6 +2962,8 @@ mod tests {
         file_by_file_with(&changes, &["Docs", "Notes/a.txt", "Notes/b.txt"]);
     }
 
+    // A move needs the node of a folder, which Windows does not read yet.
+    #[cfg(unix)]
     #[test]
     fn a_write_that_waits_under_a_renamed_folder_is_reported_under_its_new_path() {
         let (dir, feed, handle, tags) = feed_fixture();
@@ -2762,9 +2973,9 @@ mod tests {
         for index in 0..files {
             std::fs::write(root.join(format!("Docs/f{index:02}.txt")), b"synced").expect("file");
         }
-        listed(&feed, root, "Docs");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
         // The last file by name, beyond the entries of the print.
         let last = format!("f{:02}.txt", files - 1);
         std::fs::write(root.join("Docs").join(&last), b"edited").expect("edit");
@@ -2788,15 +2999,17 @@ mod tests {
         );
     }
 
+    // A move needs the node of a folder, which Windows does not read yet.
+    #[cfg(unix)]
     #[test]
     fn a_folder_renamed_after_a_reported_change_of_an_entry_is_one_move() {
         let (dir, feed, handle, tags) = feed_fixture();
         let root = dir.path();
         std::fs::create_dir(root.join("Docs")).expect("folder");
         std::fs::write(root.join("Docs/a.txt"), b"first").expect("file");
-        listed(&feed, root, "Docs");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
         std::fs::write(root.join("Docs/a.txt"), b"first, edited").expect("edit");
         handle.emit_modified(root.join("Docs/a.txt"), ts(0));
         let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
@@ -2816,9 +3029,9 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join("Album")).expect("folder");
         std::fs::write(root.join("Album/cover.jpg"), b"cover").expect("file");
-        listed(&feed, root, "Album");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Album");
         // The same entries in a new folder: a copy, with the time of
         // the file kept, and the original removed.
         std::fs::create_dir(root.join("Album copy")).expect("folder");
@@ -2852,9 +3065,9 @@ mod tests {
         std::fs::create_dir(root.join("Old")).expect("folder");
         std::fs::write(root.join("Old/a.txt"), b"first").expect("file");
         std::fs::write(root.join("Old/b.txt"), b"second").expect("file");
-        listed(&feed, root, "Old");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Old");
         std::fs::rename(root.join("Old"), root.join("New")).expect("rename");
         handle.emit(root.join("Old"), WatchEventKind::Renamed, ts(0));
         let (waits, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
@@ -2876,9 +3089,9 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join("Old")).expect("folder");
         std::fs::write(root.join("Old/a.txt"), b"first").expect("file");
-        listed(&feed, root, "Old");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Old");
         std::fs::rename(root.join("Old"), root.join("New")).expect("rename");
         handle.emit(root.join("New"), WatchEventKind::Renamed, ts(0));
         let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
@@ -2888,15 +3101,17 @@ mod tests {
         file_by_file_with(&[first, second, third].concat(), &["Old", "New/a.txt"]);
     }
 
+    // A move needs the node of a folder, which Windows does not read yet.
+    #[cfg(unix)]
     #[test]
     fn a_removal_that_still_waits_pairs_with_the_folder_of_the_next_poll() {
         let (dir, feed, handle, tags) = feed_fixture();
         let root = dir.path();
         std::fs::create_dir(root.join("Old")).expect("folder");
         std::fs::write(root.join("Old/a.txt"), b"first").expect("file");
-        listed(&feed, root, "Old");
         handle.set_poll_time(ts(0));
         let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Old");
         std::fs::rename(root.join("Old"), root.join("New")).expect("rename");
         handle.emit(root.join("Old"), WatchEventKind::Renamed, ts(0));
         let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
@@ -2915,7 +3130,6 @@ mod tests {
         std::fs::create_dir_all(root.join("disk")).expect("mount point");
         std::fs::create_dir(root.join("Album")).expect("folder");
         std::fs::write(root.join("Album/cover.jpg"), b"cover").expect("file");
-        listed(&feed, root, "Album");
         let edge = VolumeEdge::with_mounts_at(root, &[root.join("disk")]);
         handle.set_poll_time(ts(0));
         let cursor = expect_page(
@@ -2923,6 +3137,7 @@ mod tests {
                 .expect("baseline"),
         )
         .next_cursor;
+        listed(&feed, root, "Album");
         std::fs::rename(root.join("Album"), root.join("disk/Album")).expect("move");
         handle.emit(root.join("Album"), WatchEventKind::Renamed, ts(100));
         handle.emit(root.join("disk/Album"), WatchEventKind::Renamed, ts(100));
@@ -2933,6 +3148,303 @@ mod tests {
             [first, second].concat(),
             vec![("Album".to_string(), RemoteChangeKind::Removed, None)]
         );
+    }
+
+    /// How many prints of folders the feed keeps, and whether it keeps
+    /// one for `path`.
+    #[cfg(unix)]
+    fn prints(feed: &ChangesFeed) -> usize {
+        feed.folders.lock().expect("prints").by_path.len()
+    }
+
+    #[cfg(unix)]
+    fn holds_print(feed: &ChangesFeed, path: &str) -> bool {
+        feed.folders.lock().expect("prints").holds(path)
+    }
+
+    /// Lists `Photos` and `Photos/2026` after a baseline, renames
+    /// `Photos` to `Pictures`, and checks the one move. Returns the
+    /// cursor after it.
+    #[cfg(unix)]
+    fn photos_renamed_to_pictures(
+        feed: &ChangesFeed,
+        handle: &ManualFeedHandle,
+        root: &Path,
+        tags: &OpIdTagStore,
+    ) -> String {
+        std::fs::create_dir_all(root.join("Photos/2026")).expect("folders");
+        std::fs::write(root.join("Photos/2026/snow.jpg"), b"cold").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, tags, None, 100).expect("baseline")).next_cursor;
+        listed(feed, root, "Photos");
+        listed(feed, root, "Photos/2026");
+        std::fs::rename(root.join("Photos"), root.join("Pictures")).expect("rename");
+        handle.emit(root.join("Photos"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Pictures"), WatchEventKind::Renamed, ts(100));
+        let (changes, cursor) = poll_at(feed, handle, root, tags, &cursor, ts(100));
+        assert_eq!(
+            changes,
+            vec![("Pictures".to_string(), moved("Photos"), None)]
+        );
+        cursor
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_inside_a_renamed_folder_pairs_under_its_new_path() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let cursor = photos_renamed_to_pictures(&feed, &handle, root, &tags);
+        std::fs::rename(root.join("Pictures/2026"), root.join("Pictures/2027")).expect("rename");
+        handle.emit(
+            root.join("Pictures/2026"),
+            WatchEventKind::Renamed,
+            ts(5_000),
+        );
+        handle.emit(
+            root.join("Pictures/2027"),
+            WatchEventKind::Renamed,
+            ts(5_000),
+        );
+
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+        assert_eq!(
+            changes,
+            vec![("Pictures/2027".to_string(), moved("Pictures/2026"), None)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_event_at_the_old_path_of_a_folder_of_a_moved_tree_pairs_nothing_there() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let cursor = photos_renamed_to_pictures(&feed, &handle, root, &tags);
+        std::fs::rename(root.join("Pictures/2026"), root.join("Archive")).expect("move");
+        // The watcher sends an event of the path that the folder had
+        // before the first move, a moment late.
+        handle.emit_removed(root.join("Photos/2026"), ts(5_000));
+        handle.emit(
+            root.join("Pictures/2026"),
+            WatchEventKind::Renamed,
+            ts(5_000),
+        );
+        handle.emit(root.join("Archive"), WatchEventKind::Renamed, ts(5_000));
+
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+        assert_eq!(
+            first,
+            vec![("Archive".to_string(), moved("Pictures/2026"), None)]
+        );
+        let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+        assert_eq!(
+            second,
+            vec![("Photos/2026".to_string(), RemoteChangeKind::Removed, None)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_tree_with_more_folders_than_a_poll_reads_leaves_no_print() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let inside = constants::provider::CHANGES_FEED_FOLDER_READS_PER_POLL + 1;
+        for index in 0..inside {
+            std::fs::create_dir_all(root.join(format!("Big/f{index:02}"))).expect("folder");
+        }
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Big");
+        for index in 0..inside {
+            listed(&feed, root, &format!("Big/f{index:02}"));
+        }
+        std::fs::rename(root.join("Big"), root.join("Huge")).expect("rename");
+        handle.emit(root.join("Big"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Huge"), WatchEventKind::Renamed, ts(100));
+
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert_eq!(changes, vec![("Huge".to_string(), moved("Big"), None)]);
+        // The old paths of the folders that were not read keep no print.
+        assert_eq!(prints(&feed), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_that_touches_more_folders_than_a_poll_reads_keeps_the_prints_it_read() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        let limit = constants::provider::CHANGES_FEED_FOLDER_READS_PER_POLL;
+        let names: Vec<String> = (0..limit + 8).map(|index| format!("f{index:02}")).collect();
+        for name in &names {
+            std::fs::create_dir(root.join(name)).expect("folder");
+            std::fs::write(root.join(name).join("a.txt"), b"a").expect("file");
+        }
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        for name in &names {
+            listed(&feed, root, name);
+        }
+        for name in &names {
+            std::fs::write(root.join(name).join("b.txt"), b"b").expect("file");
+            handle.emit_created(root.join(name).join("b.txt"), ts(100));
+        }
+
+        poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert_eq!(prints(&feed), limit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_more_names_than_a_poll_reads_loses_its_print() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Scans")).expect("folder");
+        for index in 0..constants::provider::CHANGES_FEED_NAMES_READ_PER_POLL {
+            std::fs::write(root.join(format!("Scans/s{index:04}.txt")), b"").expect("file");
+        }
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Scans");
+        std::fs::write(root.join("Scans/more.txt"), b"more").expect("file");
+        handle.emit_created(root.join("Scans/more.txt"), ts(100));
+
+        poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert!(!holds_print(&feed, "Scans"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_carried_into_a_renamed_folder_is_no_older_than_the_move() {
+        // The engine renames the entries of the folder at the move, and
+        // drops a removal under the new path that is older than that.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        std::fs::write(root.join("Docs/a.txt"), b"first").expect("file");
+        std::fs::write(root.join("Docs/b.txt"), b"second").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
+        std::fs::remove_file(root.join("Docs/b.txt")).expect("remove");
+        handle.emit_removed(root.join("Docs/b.txt"), ts(0));
+        let (waits, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        assert!(waits.is_empty(), "{waits:?}");
+        std::fs::rename(root.join("Docs"), root.join("Notes")).expect("rename");
+        handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Notes"), WatchEventKind::Renamed, ts(100));
+        let (pair, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert_eq!(pair, vec![("Notes".to_string(), moved("Docs"), None)]);
+
+        handle.set_poll_time(ts(5_000));
+        let page = expect_page(feed.poll(root, &tags, Some(&cursor), 100).expect("poll"));
+        let [removal] = page.changes.as_slice() else {
+            panic!("one removal: {:?}", page.changes);
+        };
+        assert_eq!(removal.path.as_str(), "Notes/b.txt");
+        assert_eq!(removal.kind, RemoteChangeKind::Removed);
+        assert!(removal.observed_at >= ts(100), "{:?}", removal.observed_at);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_more_than_one_event_that_got_another_name_is_one_move() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Album")).expect("folder");
+        std::fs::write(root.join("Album/cover.jpg"), b"cover").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Album");
+        std::fs::rename(root.join("Album"), root.join("Covers")).expect("rename");
+        handle.emit(root.join("Album"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Covers"), WatchEventKind::Renamed, ts(100));
+        handle.emit_created(root.join("Covers"), ts(100));
+
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert_eq!(first, vec![("Covers".to_string(), moved("Album"), None)]);
+        let (later, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+        assert!(later.is_empty(), "{later:?}");
+    }
+
+    #[test]
+    fn a_folder_back_at_its_own_path_is_walked_and_no_move() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let away = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        std::fs::write(root.join("Docs/a.txt"), b"first").expect("file");
+        std::fs::create_dir(root.join("Other")).expect("folder");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
+        listed(&feed, root, "Other");
+        std::fs::rename(root.join("Docs"), away.path().join("Docs")).expect("away");
+        handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(0));
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        // Another folder goes in the same moment, so the removal of the
+        // folder that comes back is not the only one that waits.
+        std::fs::remove_dir(root.join("Other")).expect("remove");
+        handle.emit_removed(root.join("Other"), ts(200));
+        std::fs::rename(away.path().join("Docs"), root.join("Docs")).expect("back");
+        handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(200));
+        let (second, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(200));
+        let (third, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+
+        let changes = [first, second, third].concat();
+        file_by_file_with(&changes, &["Docs/a.txt", "Other"]);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_at_the_path_of_a_folder_drops_the_print_of_the_folder() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
+        std::fs::remove_dir(root.join("Docs")).expect("remove");
+        std::fs::write(root.join("Docs"), b"a file now").expect("file");
+        handle.emit_created(root.join("Docs"), ts(100));
+
+        poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert!(!holds_print(&feed, "Docs"));
+    }
+
+    #[test]
+    fn a_folder_listed_before_a_poll_with_no_cursor_pairs_nothing() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        std::fs::write(root.join("Docs/a.txt"), b"first").expect("file");
+        listed(&feed, root, "Docs");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::rename(root.join("Docs"), root.join("Notes")).expect("rename");
+        handle.emit(root.join("Docs"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Notes"), WatchEventKind::Renamed, ts(100));
+
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+        file_by_file_with(&[first, second].concat(), &["Docs", "Notes/a.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_forgets_every_print() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Docs")).expect("folder");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Docs");
+        handle.emit(root, WatchEventKind::Other, ts(100));
+        handle.set_poll_time(ts(100));
+
+        let poll = feed.poll(root, &tags, Some(&cursor), 100).expect("poll");
+        assert!(matches!(poll, ChangesPoll::CursorExpired));
+        assert_eq!(prints(&feed), 0);
     }
 
     #[test]

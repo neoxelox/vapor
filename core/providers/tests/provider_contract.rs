@@ -764,6 +764,11 @@ fn contract_changes_feed_reports_new_writes_or_is_unadvertised() {
 /// the move needs no id on the entries.
 #[test]
 fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths() {
+    // The filesystem provider knows a folder by its node, which Windows
+    // does not read yet.
+    if !cfg!(unix) {
+        return;
+    }
     for under_test in providers_under_test() {
         let Some((feed, cloud)) = under_test.manual_feed.as_ref() else {
             continue;
@@ -780,15 +785,16 @@ fn contract_a_listed_folder_that_gets_another_name_is_one_move_with_both_paths()
             RemotePrecondition::Absent,
         )
         .unwrap_or_else(|error| panic!("{name}: upload failed: {error}"));
-        provider
-            .enumerate(&path("album"))
-            .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
         let start = SystemTime::now();
         feed.set_poll_time(start);
         let cursor = match provider.poll_changes(None, 100) {
             Ok(ChangesPoll::Page(page)) => page.next_cursor,
             other => panic!("{name}: baseline poll: {other:?}"),
         };
+        // The engine lists after the baseline poll.
+        provider
+            .enumerate(&path("album"))
+            .unwrap_or_else(|error| panic!("{name}: listing failed: {error}"));
 
         std::fs::rename(cloud.join("album"), cloud.join("pictures")).expect("rename");
         let renamed_at = start + Duration::from_millis(100);

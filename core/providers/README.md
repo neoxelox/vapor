@@ -56,9 +56,27 @@ changes feed still reports a folder that gets another name or place
 as one move, with both paths, when it can tell that the folder is the
 same one: the new folder has the device and the inode of a folder
 whose removal still waits in the feed (a few seconds at most), and
-the same first 16 entries, each with its size and modification time.
-The feed keeps one digest of these for each folder that a listing or
-the feed read: two 64-bit numbers, about 22 bytes for each folder.
+the same first 16 entries by name. A file among them counts with its
+size and modification time, a folder with its inode, and the files
+that an OS writes into a folder by itself do not count. The feed
+keeps one digest of these for each folder that a listing or the feed
+read: two 64-bit numbers, about 22 bytes for each folder, and 200 000
+digests at most. After a move it reads the folders of the moved tree
+under their new paths. A poll with no cursor drops every digest,
+because the scan that follows it lists every folder again.
+
+One poll reads 32 folders and 4 096 names at most for the digests:
+first the folders that appeared, then the folders of a moved tree,
+then the folders whose entries changed. What the bound leaves out is
+safe:
+
+- a folder that appeared is walked file by file. A folder with more
+  than 4 096 entries always is;
+- a folder whose entries changed loses its digest;
+- a moved tree that the bound does not cover drops every digest,
+  because a folder of the tree that was not read keeps the digest of
+  its old path. Each folder gets its digest back at its next listing.
+
 Where it cannot tell, the device moves the files one by one with no
 transfer, and a folder that still holds a file of this device alone
 (an ignored file) stays under the old name. That happens for:
@@ -69,8 +87,8 @@ transfer, and a folder that still holds a file of this device alone
   memory only;
 - a folder moved to another disk, which has another device number;
 - Windows, where the provider reads no inode yet;
-- a folder inside a renamed folder, until a listing or the feed reads
-  it under its new path, at the next scan of everything at the latest.
+- a folder that has no digest, until a listing or the feed reads it,
+  at the next scan of everything at the latest.
 
 Open work for these is in `docs/tasks/core.md`.
 

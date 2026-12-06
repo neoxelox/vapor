@@ -62,7 +62,7 @@ pub fn scenarios() -> Vec<Scenario> {
             id: "S155",
             name: "cloud-folder-rename-keeps-what-only-this-device-holds",
             proves: "a synced folder that gets another name in a cloud folder on a disk while Vapor runs, and that holds a file an ignore rule keeps on this device only: one folder stays on this device, under the new name, with that file in it, and no folder is left under the old name",
-            needs: &[Need::NativeWatcher, Need::Filesystem],
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: cloud_folder_rename_keeps_what_only_this_device_holds,
         },

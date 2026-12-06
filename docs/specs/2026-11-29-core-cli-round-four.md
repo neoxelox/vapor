@@ -247,6 +247,12 @@ D22 is built as the coordinator approved it on 2026-12-05.
   holds two 64-bit numbers for each folder, 22 bytes measured on
   100 000 folders. Windows reads no inode yet (`core.md` PL-14), and a
   rename made while the daemon is stopped stays file by file (P-56).
+  The coordinator set the bounds at the review of the first build: one
+  poll reads 32 folders and 4 096 names at most for the digests, and
+  the feed keeps 200 000 digests at most. After a move the feed reads
+  the folders of the moved tree under their new paths. A moved tree
+  that the bound does not cover drops every digest, so no folder keeps
+  the digest of a path that it left.
 - D17: one table by side and mode gives the options of a `root-missing`
   question. The cloud row of `pull-only` has none, and a `recreate`
   that still reaches the daemon is refused and opens the question

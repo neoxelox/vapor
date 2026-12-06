@@ -393,6 +393,15 @@ pub mod provider {
     /// feed. A cursor older than the ring floor reports `CursorExpired`,
     /// which forces a reconcile instead of silently missing changes.
     pub const CHANGES_FEED_RING_MAX_EVENTS: usize = 8_192;
+    /// The most folders and folder entries that one poll of the
+    /// filesystem provider's changes feed reads to keep the prints of
+    /// folders, by which it reports a renamed folder as one move. A
+    /// folder past the bound loses its print until a listing reads it.
+    pub const CHANGES_FEED_FOLDER_READS_PER_POLL: usize = 32;
+    pub const CHANGES_FEED_NAMES_READ_PER_POLL: usize = 4_096;
+    /// The most folder prints that the changes feed keeps, about 22
+    /// bytes each. A folder past it gets no print.
+    pub const CHANGES_FEED_FOLDER_PRINTS_MAX: usize = 200_000;
     /// Per-socket read/write timeout for the native HTTP transport. A
     /// black-holed connection (Wi-Fi switch, dropped NAT flow) must not
     /// hold a provider worker for ever: a stalled read surfaces as a
