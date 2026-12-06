@@ -265,6 +265,18 @@ tests is the tree that merges, and the tag step checks it.
      takes it from the environment at run time. Each sandbox gets a
      secret store of its own in the memory of the harness
      (`docs/development/e2e-verification.md`, "Google Drive mode").
+     Then one soak cell runs against a folder of the same test
+     account: two-way mode, steady load, seed 7, 30 minutes, the
+     throttle inputs on a walk (`--throttle walk`), and the faults
+     `crash`, `crash-mid-transfer`, `freeze`, `pause-resume`,
+     `throttle-walk`, and `config-reload`. The other faults and loads
+     need a volume or more requests than the shared account takes. A
+     violation fails the gate and keeps the sandbox and the folder for
+     triage (the `vapor-soak` skill). An account that stays busy fails
+     it too: run the gate again later. With no sign-in the cell stops
+     at its start, but the sign-in check at the start of the gate has
+     stopped it before (`docs/development/soak-testing.md`, "Google
+     Drive mode").
      The last leg is Tier VM (`./scripts/vm.sh`): it builds the
      installer and tests it in a macOS virtual machine. It needs Tart
      and the guest image on the maintainer's Mac
@@ -414,7 +426,7 @@ are in, since a prerelease signs when the material is present.
 - [ ] Changelog entry exists for target version.
 - [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
 - [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
-- [ ] `./scripts/release.sh` passed on that commit (`format`, `lint`, `test`, e2e for every provider, Tier VM).
+- [ ] `./scripts/release.sh` passed on that commit (`format`, `lint`, `test`, e2e for every provider, the Google Drive soak cell, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
 - [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
 - [ ] The release pull request merged with its nine checks green.

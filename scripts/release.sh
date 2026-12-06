@@ -3,11 +3,12 @@
 # maintainer's machine on the release commit that ./scripts/version.sh
 # made, before its branch is pushed, so the tree that it tests is the
 # tree that merges. Format, lint, the Tier 1 suite, the e2e suite once
-# per provider the harness knows, and the Tier VM suite, which installs
-# the release's installer in a macOS guest. The Google Drive leg needs
-# the dedicated test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and
-# the OAuth client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET),
-# exported or in .env. It never runs in CI and never against a personal
+# per provider the harness knows, one soak cell of 30 minutes against
+# Google Drive, and the Tier VM suite, which installs the release's
+# installer in a macOS guest. The Google Drive legs need the dedicated
+# test account: its sign-in (VAPOR_E2E_GDRIVE_TOKEN) and the OAuth
+# client (VAPOR_GDRIVE_CLIENT_ID, VAPOR_GDRIVE_CLIENT_SECRET), exported
+# or in .env. They never run in CI and never against a personal
 # account. The Tier VM leg needs Tart and the guest image
 # (./scripts/vm.sh --setup).
 # A missing leg fails the gate: a release is not good to go until every
@@ -48,8 +49,17 @@ for provider in $providers; do
   "$ROOT_DIR/scripts/e2e.sh" --provider "$provider"
 done
 
+# The same cell each release, so a change in what it costs or finds is
+# the change of the release: two-way, steady load, every fault that
+# Google Drive takes, the throttle inputs on a walk (the throttle-walk
+# fault moves them), seed 7. A violation or a busy account fails it.
+step "soak --provider gdrive (30 minutes)"
+"$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
+  --mode two-way --load steady --throttle walk \
+  --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload
+
 step "vm (Tier VM)"
 "$ROOT_DIR/scripts/vm.sh"
 
 echo
-echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), and Tier VM"
+echo "[release] every gate passed for providers: $(echo $providers | tr '\n' ' '), the Google Drive soak cell, and Tier VM"

@@ -127,6 +127,7 @@ in its pull request and in the documents under `docs/`.
 - `scripts/version.sh` refuses a version that does not sort above the current one. The release gate checks the format and changes no file. The assets of a published release are not replaced.
 - Tier E2E (`./scripts/e2e.sh`) drives the real binaries in sandboxes on every pull request. Tier S (`./scripts/soak.sh`) is hours of seeded file churn with a no-loss check, as a release gate.
 - The soak fails a run when a file that both sides had synced comes back after its removal, and it lists in the report each file that comes back for a reason that keeps data.
+- The soak test runs against a folder of Google Drive too, and the release gate runs it for 30 minutes.
 - The release pipeline packages each platform under its own protected environment. Actions are pinned and allowlisted, and `main` is protected by a ruleset.
 - The pre-commit hook runs lint and Tier 1.
 - A test that waits for work on another thread fails only after 60 seconds, so a slow runner no longer fails it.

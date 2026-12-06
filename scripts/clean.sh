@@ -81,8 +81,20 @@ for mount in "$ROOT_DIR"/.vapor/e2e/*/*-mnt; do
   fi
 done
 
+# A soak run on Google Drive that froze keeps its folder in the test
+# account, with a record under `.vapor/drive-runs/`. The records stay:
+# the first Google Drive run after their sandboxes are gone moves those
+# folders to the trash. Without a record a folder stays in the account.
+kept_records="$ROOT_DIR/.vapor/drive-runs"
 for path in "${paths[@]}"; do
-  if [[ -e "$path" ]]; then
+  if [[ "$path" == "$ROOT_DIR/.vapor" && -n "$(ls -A "$kept_records" 2>/dev/null)" ]]; then
+    for entry in "$path"/* "$path"/.[!.]*; do
+      [[ -e "$entry" && "$entry" != "$kept_records" ]] || continue
+      echo "[clean] removing $entry"
+      rm -rf "$entry"
+    done
+    echo "[clean] kept $kept_records: the next Google Drive run moves their folders to the trash"
+  elif [[ -e "$path" ]]; then
     echo "[clean] removing $path"
     rm -rf "$path"
   else

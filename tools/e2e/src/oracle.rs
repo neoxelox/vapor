@@ -272,7 +272,7 @@ pub struct ListedFile {
 impl TreeOracle {
     /// Whether a path of a listing never syncs: the file, or a folder
     /// above it, matches an ignore rule or is an internal name.
-    fn listed_path_is_ignored(&self, relative: &str) -> bool {
+    pub fn listed_path_is_ignored(&self, relative: &str) -> bool {
         let mut end = 0;
         for segment in relative.split('/') {
             end += segment.len();

@@ -9,7 +9,7 @@ use vapor_e2e::daemon::DaemonKind;
 use vapor_e2e::diskimage::ImageFs;
 use vapor_e2e::runner;
 use vapor_soak::driver::{Config, Driver, ThrottleMode};
-use vapor_soak::faults::FaultPlan;
+use vapor_soak::faults::{FaultKind, FaultPlan};
 use vapor_soak::model::SyncMode;
 use vapor_soak::perf;
 use vapor_soak::perf::budgets::{BudgetFile, Run};
@@ -42,6 +42,14 @@ enum ThrottleArg {
     Static,
     /// The driver walks the daemon through every throttle state.
     Walk,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProviderArg {
+    /// The cloud root is a folder on this disk.
+    Filesystem,
+    /// The cloud root is a folder of the Google Drive test account.
+    Gdrive,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -118,6 +126,23 @@ enum Cmd {
         /// Longest a phase may take to converge, e.g. `20m`.
         #[arg(long, default_value = "20m")]
         converge_deadline: String,
+        /// Where the cloud root is. `gdrive` uses the dedicated test
+        /// account; `./scripts/soak.sh` gives the run its sign-in.
+        #[arg(long, value_enum, default_value_t = ProviderArg::Filesystem)]
+        provider: ProviderArg,
+        /// What the name of the run folder in the test account starts
+        /// with (`--provider gdrive`).
+        #[arg(long, default_value = vapor_soak::drive::DEFAULT_PREFIX)]
+        drive_prefix: String,
+    },
+    /// The secret store of a sandbox calls this
+    /// (`VAPOR_SECRETS_COMMAND`). It carries one request to the store,
+    /// which lives in the driver process. Not for a person.
+    #[command(hide = true)]
+    Secrets {
+        socket: PathBuf,
+        verb: String,
+        name: Option<String>,
     },
     /// Measure what a user waits for, and check each figure against
     /// the budgets of this class of host.
@@ -207,6 +232,54 @@ enum Cmd {
     Status { status_file: PathBuf },
 }
 
+/// What a run against Google Drive cannot do, each with its reason.
+/// `all` faults means every fault that Google Drive takes.
+fn refuse_on_drive(
+    load: &LoadShape,
+    faults: &mut FaultPlan,
+    all_faults: bool,
+    cloud_image: bool,
+) -> Result<(), Vec<String>> {
+    use vapor_soak::drive::{refused_fault, refused_load};
+    let mut reasons = Vec::new();
+    if let Some(reason) = refused_load(&load.name) {
+        reasons.push(format!(
+            "load {} is refused on Google Drive: {reason}",
+            load.name
+        ));
+    }
+    if cloud_image {
+        reasons.push(
+            "--cloud-image-mb puts the cloud root on a disk; on Google Drive it has none"
+                .to_string(),
+        );
+    }
+    if all_faults {
+        for kind in FaultKind::ALL {
+            if let Some(reason) = refused_fault(*kind) {
+                println!(
+                    "[soak] all faults on Google Drive leave out {}: {reason}",
+                    kind.label()
+                );
+            }
+        }
+        faults.kinds.retain(|kind| refused_fault(*kind).is_none());
+    }
+    for kind in &faults.kinds {
+        if let Some(reason) = refused_fault(*kind) {
+            reasons.push(format!(
+                "fault {} is refused on Google Drive: {reason}",
+                kind.label()
+            ));
+        }
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons)
+    }
+}
+
 fn parse_duration(text: &str) -> Result<Duration, String> {
     let text = text.trim();
     let (number, unit) = text.split_at(
@@ -227,6 +300,22 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    // Needs no repository: the product runs it from anywhere.
+    if let Cmd::Secrets { socket, verb, name } = &args.command {
+        return match vapor_e2e::secret_agent::carry_request(
+            socket,
+            verb,
+            name.as_deref(),
+            &mut std::io::stdin(),
+            &mut std::io::stdout(),
+        ) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("[soak] {error}");
+                ExitCode::from(vapor_e2e::secret_agent::EXIT_FAILED)
+            }
+        };
+    }
     vapor_soak::reaper::install();
     let repo_root = match args
         .repo_root
@@ -258,6 +347,8 @@ fn main() -> ExitCode {
             keep,
             continue_on_violation,
             converge_deadline,
+            provider,
+            drive_prefix,
         } => {
             let duration = match parse_duration(&duration) {
                 Ok(d) => d,
@@ -280,11 +371,26 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            let faults = match FaultPlan::parse(&faults) {
+            let all_faults = faults.trim() == "all";
+            let mut faults = match FaultPlan::parse(&faults) {
                 Ok(plan) => plan,
                 Err(error) => {
                     eprintln!("[soak] {error}");
                     return ExitCode::from(2);
+                }
+            };
+            let drive_prefix = match provider {
+                ProviderArg::Filesystem => None,
+                ProviderArg::Gdrive => {
+                    if let Err(reasons) =
+                        refuse_on_drive(&load, &mut faults, all_faults, cloud_image_mb.is_some())
+                    {
+                        for reason in reasons {
+                            eprintln!("[soak] {reason}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                    Some(drive_prefix)
                 }
             };
             let cfg = Config {
@@ -316,6 +422,7 @@ fn main() -> ExitCode {
                 local_image_mb,
                 local_image_fs: local_image_fs.into(),
                 converge_deadline,
+                drive_prefix,
             };
             let blockers = Driver::host_blockers(&cfg);
             if !blockers.is_empty() {
@@ -560,6 +667,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Cmd::Secrets { .. } => unreachable!("answered before the repository is found"),
         Cmd::Status { status_file } => {
             match std::fs::read_to_string(&status_file)
                 .ok()
@@ -596,5 +704,42 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(load: &str, faults: &str, cloud_image: bool) -> Result<Vec<FaultKind>, usize> {
+        let load = LoadShape::named(load).unwrap();
+        let mut plan = FaultPlan::parse(faults).unwrap();
+        refuse_on_drive(&load, &mut plan, faults == "all", cloud_image)
+            .map(|()| plan.kinds)
+            .map_err(|reasons| reasons.len())
+    }
+
+    #[test]
+    fn google_drive_takes_only_the_faults_and_loads_that_it_can_hold() {
+        let kept = refused("steady", "all", false).unwrap();
+        assert_eq!(
+            kept.iter().map(|kind| kind.label()).collect::<Vec<_>>(),
+            FaultKind::ALL
+                .iter()
+                .filter(|kind| vapor_soak::drive::refused_fault(**kind).is_none())
+                .map(|kind| kind.label())
+                .collect::<Vec<_>>(),
+            "all leaves out the refused faults and keeps the rest"
+        );
+        assert!(!kept.contains(&FaultKind::DiskFull));
+        assert!(kept.contains(&FaultKind::Crash));
+        assert_eq!(refused("steady", "crash,freeze", false).unwrap().len(), 2);
+        assert_eq!(
+            refused("steady", "crash,disk-full,cloud-root-vanish", false),
+            Err(2),
+            "a refused fault that the command names stops the run"
+        );
+        assert_eq!(refused("bulk", "none", false), Err(1));
+        assert_eq!(refused("large", "none", true), Err(2));
     }
 }

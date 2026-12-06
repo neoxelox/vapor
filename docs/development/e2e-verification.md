@@ -378,6 +378,11 @@ still has that id. `./scripts/clean.sh` removes the run directory with
 that record, so run a Drive run before it after a hard stop, or remove
 the folder in the account by hand.
 
+A Google Drive soak that keeps its sandbox keeps its folder too, with a
+record under `.vapor/drive-runs/` that `./scripts/clean.sh` keeps. The
+next Drive run, of the e2e suite or of the soak, moves that folder to
+the trash once its sandbox is gone (`docs/development/soak-testing.md`).
+
 ### The other device
 
 A scenario of the `filesystem` provider writes into the cloud folder

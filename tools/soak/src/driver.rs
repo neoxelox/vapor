@@ -22,19 +22,20 @@ use vapor_e2e::scenario::{SHUTDOWN_GRACE, STARTUP_TIMEOUT};
 use vapor_e2e::wait;
 
 use crate::Failure;
+use crate::drive::{DriveCloud, Outcome};
 use crate::faults::{FaultKind, FaultPlan};
 use crate::health::HealthMonitor;
 use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::reaper::Reaped;
 use crate::report::{
-    FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, StormRecord, StormSummary,
-    unix_now, write_json,
+    DriveRecord, FaultRecord, PhaseRecord, PhaseRequests, Report, RunState, SloChecks, Status,
+    StormRecord, StormSummary, unix_now, write_text,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
 use crate::workload::{
-    LoadShape, Op, Side, SizeClass, Storm, apply, content_for, plan_storm, sha256_hex, size_for,
-    storm_write,
+    LoadShape, NotApplied, Op, Side, SizeClass, Storm, apply, content_for, plan_storm, sha256_hex,
+    size_for, storm_write,
 };
 
 /// Daemon warnings a soak expects to see; anything else is listed in
@@ -63,6 +64,11 @@ const EXPECTED_WARNINGS: &[&str] = &[
 const RSS_BUDGET_BYTES: u64 = 350 * 1024 * 1024;
 /// CPU average budget under active load (SLO-2).
 const CPU_BUDGET_PERCENT: f64 = 5.0;
+/// How long the driver waits after an operation that Google Drive
+/// refused as busy at every try, and how many such waits a run takes.
+/// One more stops the run: the account is too busy for a verdict.
+const BUSY_PAUSE: Duration = Duration::from_secs(60);
+const BUSY_PAUSES: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThrottleMode {
@@ -94,6 +100,9 @@ pub struct Config {
     pub local_image_fs: ImageFs,
     /// Longest a phase may take to converge.
     pub converge_deadline: Duration,
+    /// The cloud root is a folder of the Google Drive test account,
+    /// in a run folder whose name starts with this prefix.
+    pub drive_prefix: Option<String>,
 }
 
 /// What one side may touch in a phase. Inside a phase a path has one
@@ -208,6 +217,12 @@ pub struct Driver {
     /// profile"). That is the product working as documented, not a
     /// daemon to give up on.
     cloud_full_hold_until: Option<Instant>,
+    /// The cloud side in Google Drive, when the run has one.
+    drive: Option<DriveCloud>,
+    /// The secret store of the sandbox, which holds the sign-in of
+    /// the test account for the daemon. Alive while the run is.
+    secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
+    busy_pauses: u32,
 }
 
 /// How the daemon's run reason starts while uploads wait for room in
@@ -227,6 +242,9 @@ impl Driver {
         let _ = fs::create_dir_all(&root);
         let host = Host::detect(&root, false, Provider::Filesystem);
         let mut needs = vec![Need::NativeWatcher];
+        if cfg.drive_prefix.is_some() {
+            needs.push(Need::SecretStore);
+        }
         if [
             FaultKind::Crash,
             FaultKind::CrashMidTransfer,
@@ -265,13 +283,32 @@ impl Driver {
         runner::refuse_built_in_oauth_client(&paths.cli_bin, &root)?;
         let _host = Host::detect(&root, false, Provider::Filesystem);
         let mut home = sandbox.home("primary")?;
-        // A soak syncs a folder on a disk and needs no secret. The
-        // daemon gets a store that holds none, and so reaches no
-        // keychain and no secret program of the person.
-        home.extra_env.insert(
-            vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
-            vapor_e2e::secret_agent::NO_STORE.to_string(),
-        );
+        let drive = match &cfg.drive_prefix {
+            Some(prefix) => Some(DriveCloud::start(&cfg.repo_root, &root, &run_id, prefix)?),
+            None => None,
+        };
+        // A soak on a disk needs no secret: the daemon gets a store that
+        // holds none. A soak on Google Drive gives it a store in the
+        // memory of this process, for the sign-in of the test account.
+        // Neither reaches a keychain or a secret program of the person.
+        let secrets = match &drive {
+            Some(drive) => {
+                let secrets = vapor_e2e::secret_agent::SandboxSecrets::start()?;
+                home.extra_env.insert(
+                    vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+                    secrets.command()?,
+                );
+                home.cloud = PathBuf::from(&drive.cloud_root);
+                Some(secrets)
+            }
+            None => {
+                home.extra_env.insert(
+                    vapor_shared::constants::env::VAPOR_SECRETS_COMMAND.to_string(),
+                    vapor_e2e::secret_agent::NO_STORE.to_string(),
+                );
+                None
+            }
+        };
 
         let image = match cfg.cloud_image_mb {
             Some(size_mb) => {
@@ -305,9 +342,18 @@ impl Driver {
             }
         };
         let cli = Cli::new(&paths.cli_bin, &home);
+        if drive.is_some() {
+            cli.config_set(
+                vapor_shared::constants::config::KEY_PROVIDER,
+                vapor_shared::constants::provider::GDRIVE,
+            )?;
+        }
         cli.config_set("localRoot", &home.local.to_string_lossy())?;
         cli.config_set("cloudRoot", &home.cloud.to_string_lossy())?;
         cli.config_set("syncMode", cfg.mode.label())?;
+        if let (Some(drive), Some(secrets)) = (&drive, &secrets) {
+            sign_in(&cli, &home, secrets, &drive.sign_in_document()?)?;
+        }
         let db = StateDb::at(&home.state_db());
         let now = Instant::now();
         let status_path = root.join("soak-status.json");
@@ -360,6 +406,9 @@ impl Driver {
             cloud_parked: None,
             cloud_locked_mode: None,
             cloud_full_hold_until: None,
+            drive,
+            secrets,
+            busy_pauses: 0,
         };
         driver.start_daemon()?;
         driver.state = RunState::Running;
@@ -528,10 +577,51 @@ impl Driver {
             }
             self.last_health_sample = Instant::now();
         }
+        let path = self.status_path.clone();
         let status = self.status();
-        write_json(&self.status_path, &status)?;
+        if self.write_scrubbed(&path, &status)? {
+            let status = self.status();
+            self.write_scrubbed(&path, &status)?;
+        }
         self.last_status_write = Instant::now();
         Ok(())
+    }
+
+    /// Writes `value` as JSON to `path`. In Google Drive mode every
+    /// secret of the test account goes out of the text first, and each
+    /// one that was in it is a `secret-leak` violation, so the file never
+    /// holds one. `true` when that added a violation: the caller writes
+    /// the file again, with it.
+    fn write_scrubbed<T: serde::Serialize>(
+        &mut self,
+        path: &Path,
+        value: &T,
+    ) -> Result<bool, Failure> {
+        let text = serde_json::to_string_pretty(value)?;
+        let text = self.scrubbed(text, &path.display().to_string());
+        let added = self.violations.len();
+        write_text(path, &text)?;
+        Ok(self.violations.len() > added)
+    }
+
+    /// `text` with every secret of the test account replaced by a note.
+    /// Each one that was in it is a `secret-leak` violation at `place`.
+    fn scrubbed(&mut self, text: String, place: &str) -> String {
+        let Some(drive) = &self.drive else {
+            return text;
+        };
+        let (clean, kinds) = drive.scrub(&text);
+        for what in kinds {
+            let violation = Violation {
+                kind: "secret-leak".to_string(),
+                path: place.to_string(),
+                detail: format!("would have held {what}; the driver left it out"),
+            };
+            if !self.violations.contains(&violation) {
+                self.violations.push(violation);
+            }
+        }
+        clean
     }
 
     fn status(&mut self) -> Status {
@@ -553,6 +643,11 @@ impl Driver {
             throttle: match self.cfg.throttle {
                 ThrottleMode::Static => "static".to_string(),
                 ThrottleMode::Walk => "walk".to_string(),
+            },
+            provider: if self.drive.is_some() {
+                vapor_shared::constants::provider::GDRIVE.to_string()
+            } else {
+                vapor_shared::constants::provider::FILESYSTEM.to_string()
             },
             sandbox: self.sandbox.root.display().to_string(),
             daemon: match self.cfg.daemon_kind {
@@ -581,7 +676,23 @@ impl Driver {
     }
 
     fn write_report(&mut self) -> Result<(), Failure> {
+        let path = self.report_path.clone();
+        let report = self.report()?;
+        if self.write_scrubbed(&path, &report)? {
+            let report = self.report()?;
+            self.write_scrubbed(&path, &report)?;
+        }
+        self.model.save(&self.model_path)?;
+        Ok(())
+    }
+
+    fn report(&mut self) -> Result<Report, Failure> {
         let health = self.health.summary();
+        let daemon_requests = self
+            .drive
+            .as_ref()
+            .map(|_| crate::drive::daemon_requests(&self.home.daemon_log()))
+            .transpose()?;
         let crash_phases_clean = self
             .phases
             .iter()
@@ -607,14 +718,26 @@ impl Driver {
             daemon_errors: self.daemon_errors.clone(),
             op_counts: self.op_counts.clone(),
             storms: self.storms.clone(),
+            drive: self.drive.as_ref().zip(daemon_requests).map(
+                |(drive, (daemon_requests, daemon_requests_complete))| {
+                    let minutes = (self.started.elapsed().as_secs_f64() / 60.0).max(1.0 / 60.0);
+                    DriveRecord {
+                        folder: drive.folder().to_string(),
+                        driver_requests: drive.requests(),
+                        driver_requests_per_minute: drive.requests() as f64 / minutes,
+                        daemon_requests,
+                        daemon_requests_per_minute: daemon_requests as f64 / minutes,
+                        daemon_requests_complete,
+                        busy_pauses: self.busy_pauses,
+                    }
+                },
+            ),
         };
-        write_json(&self.report_path, &report)?;
-        self.model.save(&self.model_path)?;
-        Ok(())
+        Ok(report)
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.message = text.into();
+        self.message = self.scrubbed(text.into(), "the output of the driver");
         println!(
             "[soak] {:>7.1}s  {}",
             self.started.elapsed().as_secs_f64(),
@@ -658,12 +781,46 @@ impl Driver {
             Err(error) => {
                 if self.state != RunState::Frozen {
                     self.state = RunState::Failed;
-                    self.message = format!("driver failed: {error}");
+                    self.message = self.scrubbed(
+                        format!("driver failed: {error}"),
+                        "the output of the driver",
+                    );
+                    // The search below reads files that a daemon no
+                    // longer writes.
+                    let _ = self.stop_daemon();
                 }
             }
         }
-        let preserve =
+        self.remove_leaks(&[&self.sandbox.root.clone()]);
+        // A secret that the report or the status file would hold is a
+        // violation too, so both are written before the run is judged.
+        self.write_report()?;
+        self.write_status(true)?;
+        let mut preserve =
             self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
+        if let Some(drive) = &self.drive {
+            match drive.finish(preserve) {
+                Ok(()) => {}
+                Err(error) => println!("[soak] {}", drive.scrub(&error.message).0),
+            }
+            match crate::drive::daemon_requests(&self.home.daemon_log()) {
+                Ok((daemon, complete)) => println!(
+                    "[soak] Google Drive: the driver sent {} requests, the daemon {}{daemon}",
+                    drive.requests(),
+                    if complete { "" } else { "at least " }
+                ),
+                Err(error) => {
+                    println!("[soak] could not count the requests of the daemon: {error}")
+                }
+            }
+            // The end of the run sent requests of its own: its log lines
+            // get the last search.
+            if self.remove_leaks(&[]) {
+                self.write_report()?;
+                self.write_status(true)?;
+                preserve = true;
+            }
+        }
         if preserve {
             // A preserved sandbox keeps its trees: the volumes stay
             // mounted (`./scripts/clean.sh` detaches them).
@@ -674,8 +831,6 @@ impl Driver {
                 std::mem::forget(image);
             }
         }
-        self.write_report()?;
-        self.write_status(true)?;
         println!("[soak] {}", self.message);
         println!("[soak] report: {}", self.report_path.display());
         let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
@@ -788,6 +943,7 @@ impl Driver {
 
         let ops = self.ops_for(kind);
         let ops_done_before = self.ops_done;
+        let requests_before = self.requests_so_far()?;
         match kind {
             PhaseKind::Seed => {
                 let seeding = self.cfg.load.seeding();
@@ -887,10 +1043,13 @@ impl Driver {
             }],
         };
         let mut came_back = Vec::new();
-        match self
-            .model
-            .check_and_list(&self.home.local, &self.home.cloud)
-        {
+        let checked = match self.drive.as_mut() {
+            Some(drive) => drive.check(&self.model, &self.home.local),
+            None => self
+                .model
+                .check_and_list(&self.home.local, &self.home.cloud),
+        };
+        match checked {
             Ok((found, listed)) => {
                 violations.extend(found);
                 came_back = listed;
@@ -939,12 +1098,26 @@ impl Driver {
             self.model.settle_removals(&local_tree);
         }
 
+        let seconds = started.elapsed().as_secs_f64();
+        let drive_requests = match (requests_before, self.requests_so_far()?) {
+            (Some((driver_before, daemon_before)), Some((driver, daemon))) => {
+                let driver = driver.saturating_sub(driver_before);
+                let daemon = daemon.saturating_sub(daemon_before);
+                Some(PhaseRequests {
+                    driver,
+                    daemon,
+                    per_minute: (driver + daemon) as f64 / (seconds / 60.0).max(1.0 / 60.0),
+                })
+            }
+            _ => None,
+        };
         let record = PhaseRecord {
             index,
             name: kind.name().to_string(),
             ops: (self.ops_done - ops_done_before) as usize,
-            seconds: started.elapsed().as_secs_f64(),
+            seconds,
             converge_seconds,
+            drive_requests,
             violations: violations.clone(),
             came_back,
             faults: faults_this_phase,
@@ -1058,61 +1231,31 @@ impl Driver {
             }
             _ => 0,
         };
-        let root = self.side_root(side);
-        fs::create_dir_all(&root)?;
-        // What a subtree removal can remove, in case it stops part of
-        // the way: only the files that were there before it.
-        let under_tree: Vec<String> = match &op {
-            Op::DeleteTree { dir } => {
-                let prefix = format!("{dir}/");
-                self.model
-                    .files
-                    .keys()
-                    .filter(|path| path.starts_with(&prefix))
-                    .filter(|path| join_relative(&root, path).exists())
-                    .cloned()
-                    .collect()
+        let on_drive = match self.drive.as_mut() {
+            Some(drive) if side == Side::Cloud => {
+                Some(drive.apply(&op, self.cfg.seed, version, size)?)
             }
-            _ => Vec::new(),
+            _ => None,
         };
-        match apply(&root, &op, self.cfg.seed, version, size) {
-            Ok(_) => {}
-            Err(error) => {
-                // The trees move underneath the generator (a delete the
-                // daemon applied, a rename in flight); an op that no
-                // longer applies is skipped, not a failure of the run.
-                self.note(format!(
-                    "skipped {} on {}: {}",
-                    op.kind(),
-                    side.label(),
-                    error.failure
-                ));
-                self.log_event(serde_json::json!({
-                    "side": side.label(), "op": op, "version": version,
-                    "skipped": error.failure.message,
-                }));
-                // An operation that failed changed nothing, and the
-                // model must not say it did: a move the full disk
-                // refused leaves its file where it was, and a delete
-                // that found no file must not make the model forget a
-                // file the daemon lost. Two operations can fail after a
-                // part of their work. A restore that failed after its
-                // removal (a full disk) leaves a plain deletion. A
-                // subtree removal that stopped part of the way removed
-                // the files that were there before and are not now.
-                let went_away: Vec<String> = match &op {
-                    Op::Restore { path, .. } if error.removed_its_file => vec![path.clone()],
-                    Op::DeleteTree { .. } => under_tree
-                        .into_iter()
-                        .filter(|path| !join_relative(&root, path).exists())
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                self.model.record_failed(side, &went_away);
-                return Ok(());
-            }
-        }
-        let written = self.facts_after(&root, &op, version)?;
+        let written = match on_drive {
+            Some(outcome) => match outcome {
+                Outcome::Applied(bytes) => {
+                    bytes.map(|bytes| Expected::of(version, &bytes, false, side))
+                }
+                Outcome::NotApplied(error) => {
+                    self.record_skipped(side, &op, version, error, Vec::new());
+                    return Ok(());
+                }
+                Outcome::Busy(error) => {
+                    self.record_skipped(side, &op, version, error, Vec::new());
+                    return self.wait_out_a_busy_cloud();
+                }
+            },
+            None => match self.apply_on_disk(side, &op, version, size)? {
+                Some(written) => written,
+                None => return Ok(()),
+            },
+        };
         self.log_event(serde_json::json!({
             "side": side.label(), "op": op, "version": version,
             "sha256": written.as_ref().map(|w| w.sha256.clone()),
@@ -1129,6 +1272,157 @@ impl Driver {
             std::thread::sleep(Duration::from_millis(self.cfg.load.op_interval_ms));
         }
         Ok(())
+    }
+
+    /// Applies `op` to the tree of `side` on this disk. `None` when it
+    /// did not apply; else the facts of the file it wrote, if it wrote
+    /// one.
+    fn apply_on_disk(
+        &mut self,
+        side: Side,
+        op: &Op,
+        version: u64,
+        size: u64,
+    ) -> Result<Option<Option<Expected>>, Failure> {
+        let root = self.side_root(side);
+        fs::create_dir_all(&root)?;
+        // What a subtree removal can remove, in case it stops part of
+        // the way: only the files that were there before it.
+        let under_tree: Vec<String> = match op {
+            Op::DeleteTree { dir } => {
+                let prefix = format!("{dir}/");
+                self.model
+                    .files
+                    .keys()
+                    .filter(|path| path.starts_with(&prefix))
+                    .filter(|path| join_relative(&root, path).exists())
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        match apply(&root, op, self.cfg.seed, version, size) {
+            Ok(_) => Ok(Some(self.facts_after(&root, op, version)?)),
+            Err(error) => {
+                // A subtree removal that stopped part of the way removed
+                // the files that were there before and are not now.
+                let went_away: Vec<String> = match op {
+                    Op::DeleteTree { .. } => under_tree
+                        .into_iter()
+                        .filter(|path| !join_relative(&root, path).exists())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.record_skipped(side, op, version, error, went_away);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Records an operation that did not apply. The trees move
+    /// underneath the generator (a delete the daemon applied, a rename
+    /// in flight); an op that no longer applies is skipped, not a
+    /// failure of the run.
+    ///
+    /// An operation that failed changed nothing, and the model must not
+    /// say it did: a move the full disk refused leaves its file where
+    /// it was, and a delete that found no file must not make the model
+    /// forget a file the daemon lost. Two operations can fail after a
+    /// part of their work. A restore that failed after its removal (a
+    /// full disk) leaves a plain deletion, and `went_away` names the
+    /// files that a subtree removal removed before it stopped.
+    fn record_skipped(
+        &mut self,
+        side: Side,
+        op: &Op,
+        version: u64,
+        error: NotApplied,
+        mut went_away: Vec<String>,
+    ) {
+        self.note(format!(
+            "skipped {} on {}: {}",
+            op.kind(),
+            side.label(),
+            error.failure
+        ));
+        self.log_event(serde_json::json!({
+            "side": side.label(), "op": op, "version": version,
+            "skipped": error.failure.message,
+        }));
+        if let Op::Restore { path, .. } = op
+            && error.removed_its_file
+        {
+            went_away.push(path.clone());
+        }
+        self.model.record_failed(side, &went_away);
+    }
+
+    /// Waits [`BUSY_PAUSE`] after an operation that Google Drive
+    /// refused as busy at every try, and stops the run after
+    /// [`BUSY_PAUSES`] such waits. A stop is no violation: the account
+    /// was too busy for a verdict.
+    fn wait_out_a_busy_cloud(&mut self) -> Result<(), Failure> {
+        if self.busy_pauses >= BUSY_PAUSES {
+            return Err(Failure::new(format!(
+                "Google Drive refused operations as busy after {BUSY_PAUSES} pauses of {}s: the \
+                 test account is too busy for a verdict (no violation)",
+                BUSY_PAUSE.as_secs()
+            )));
+        }
+        self.busy_pauses += 1;
+        self.note(format!(
+            "Google Drive refused an operation as busy at every try; pause {} of {BUSY_PAUSES}, {}s",
+            self.busy_pauses,
+            BUSY_PAUSE.as_secs()
+        ));
+        let until = Instant::now() + BUSY_PAUSE;
+        while Instant::now() < until {
+            self.write_status(false)?;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(())
+    }
+
+    /// On Google Drive, the requests of the driver and of the daemon so
+    /// far.
+    fn requests_so_far(&self) -> Result<Option<(u64, u64)>, Failure> {
+        let Some(drive) = &self.drive else {
+            return Ok(None);
+        };
+        let (daemon, _) = crate::drive::daemon_requests(&self.home.daemon_log())?;
+        Ok(Some((drive.requests(), daemon)))
+    }
+
+    /// Removes every file under `roots` that holds a secret of the
+    /// test account, and makes each one a violation. `true` when one
+    /// did.
+    fn remove_leaks(&mut self, roots: &[&Path]) -> bool {
+        let Some(drive) = &self.drive else {
+            return false;
+        };
+        // The daemon refreshed its access token on its own; the search
+        // looks for the one that its store holds now too.
+        if let Some(document) = self
+            .secrets
+            .as_ref()
+            .and_then(|store| store.the_one_value())
+            && let Err(error) = drive.watch_sign_in(&document)
+        {
+            println!("[soak] the store of the sandbox holds no sign-in to search for: {error}");
+        }
+        let mut roots = roots.to_vec();
+        let harness = vapor_shared::runtime_paths::vapor_directory();
+        roots.push(&harness);
+        let leaks = drive.leaks(&roots);
+        for leak in &leaks {
+            let _ = fs::remove_file(&leak.path);
+            self.violations.push(Violation {
+                kind: "secret-leak".to_string(),
+                path: leak.path.display().to_string(),
+                detail: format!("held {}; the file was removed", leak.what),
+            });
+        }
+        !leaks.is_empty()
     }
 
     fn count_op(&mut self, side: Side, kind: &str) {
@@ -1156,7 +1450,9 @@ impl Driver {
         scope: Scope<'_>,
         faults: &mut Vec<String>,
     ) -> Result<(), Failure> {
-        if side == Side::Cloud && self.cloud_unavailable() {
+        // A storm in Google Drive is more than a thousand uploads of the
+        // other device, more than the shared test account takes.
+        if side == Side::Cloud && (self.cloud_unavailable() || self.drive.is_some()) {
             return Ok(());
         }
         let owned = self.owned_in(scope);
@@ -1317,15 +1613,9 @@ impl Driver {
             let size = creates.then(|| storm.sizes[index]);
             match storm_write(&root, path, self.cfg.seed, version, size) {
                 Ok(bytes) => {
-                    let written = Expected {
-                        version,
-                        size: bytes.len() as u64,
-                        sha256: sha256_hex(&bytes),
-                        // A write through a new file takes the default
-                        // mode, as `facts_after` reads it for an edit.
-                        executable: false,
-                        writer: side,
-                    };
+                    // A write through a new file takes the default mode,
+                    // as `facts_after` reads it for an edit.
+                    let written = Expected::of(version, &bytes, false, side);
                     self.log_event(serde_json::json!({
                         "side": side.label(), "op": op, "version": version,
                         "sha256": written.sha256, "size": written.size,
@@ -1391,17 +1681,17 @@ impl Driver {
             full.push(segment);
         }
         let bytes = fs::read(&full)?;
-        let executable = executable_bit(&full);
-        Ok(Some(Expected {
+        let writer = if root == self.home.local {
+            Side::Local
+        } else {
+            Side::Cloud
+        };
+        Ok(Some(Expected::of(
             version,
-            size: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
-            executable,
-            writer: match root == self.home.local {
-                true => Side::Local,
-                false => Side::Cloud,
-            },
-        }))
+            &bytes,
+            executable_bit(&full),
+            writer,
+        )))
     }
 
     /// Edits the same paths on both sides at once; both payloads must
@@ -1431,22 +1721,36 @@ impl Driver {
             if self.cloud_unavailable() {
                 return Ok(());
             }
-            let expected = |version: u64, bytes: &[u8], writer: Side| Expected {
-                version,
-                size: bytes.len() as u64,
-                sha256: sha256_hex(bytes),
-                executable: false,
-                writer,
+            let expected = |version: u64, bytes: &[u8], writer: Side| {
+                Expected::of(version, bytes, false, writer)
             };
             // The cloud side is the one a fault can fill up, so it goes
             // first: a pair whose cloud write fails is skipped whole,
             // with no local write the model would have to explain. A
             // local write that fails after the cloud one landed leaves
             // an ordinary cloud-side overwrite, recorded as such.
-            if let Err(error) = crate::workload::write_atomically(&cloud_full, &cloud_bytes) {
+            let cloud_write = match self.drive.as_mut() {
+                Some(drive) => {
+                    let op = Op::Overwrite {
+                        path: path.clone(),
+                        size: SizeClass::Small,
+                    };
+                    match drive.apply(&op, self.cfg.seed, cloud_version, size + 7)? {
+                        Outcome::Applied(_) => Ok(()),
+                        Outcome::NotApplied(error) => Err((error.failure, false)),
+                        Outcome::Busy(error) => Err((error.failure, true)),
+                    }
+                }
+                None => crate::workload::write_atomically(&cloud_full, &cloud_bytes)
+                    .map_err(|error| (error, false)),
+            };
+            if let Err((error, busy)) = cloud_write {
                 self.note(format!(
                     "skipped conflict on {path}: cloud write failed: {error}"
                 ));
+                if busy {
+                    self.wait_out_a_busy_cloud()?;
+                }
                 continue;
             }
             if let Err(error) = crate::workload::write_atomically(&local_full, &local_bytes) {
@@ -1923,6 +2227,42 @@ impl Driver {
     }
 }
 
+/// Signs the profile of `home` in to the test account: the sign-in
+/// goes to `vapor auth login --token -` on its standard input, and the
+/// product keeps it in `secrets`, the store of the sandbox, and in no
+/// other place.
+fn sign_in(
+    cli: &Cli,
+    home: &Home,
+    secrets: &vapor_e2e::secret_agent::SandboxSecrets,
+    document: &str,
+) -> Result<(), Failure> {
+    vapor_e2e::secret_agent::ensure_in_use(cli)?;
+    let mut command = std::process::Command::new(&cli.bin);
+    command.args(["auth", "login", "--token", "-"]);
+    home.apply_env(&mut command);
+    let finished = vapor_e2e::process::run_bounded(
+        command,
+        Some(format!("{document}\n").as_bytes()),
+        vapor_e2e::scenario::SIGN_IN_LIMIT,
+        "vapor auth login --token -",
+    )?;
+    let said = format!("{}{}", finished.stdout, finished.stderr);
+    if !finished.status.success() {
+        return Err(Failure::new(format!(
+            "vapor auth login --token - exited {}: {}",
+            finished.status,
+            said.trim()
+        )));
+    }
+    if secrets.names().len() != 1 {
+        return Err(Failure::new(
+            "vapor auth login did not put the sign-in into the store of the sandbox",
+        ));
+    }
+    Ok(())
+}
+
 /// Every other file to each side, so both sides write in the same
 /// folders.
 fn split_by_file(owned: Vec<String>) -> (Vec<String>, Vec<String>) {
@@ -1988,7 +2328,12 @@ pub fn verify(sandbox: &Path) -> Result<Vec<Violation>, Failure> {
     let model = Model::load(&sandbox.join("model.json"))?;
     let status_text = fs::read_to_string(sandbox.join("soak-status.json"))?;
     let status: Status = serde_json::from_str(&status_text)?;
-    let _ = status;
+    if status.provider == vapor_shared::constants::provider::GDRIVE {
+        return Err(Failure::new(
+            "the cloud side of this run is a folder of the Google Drive test account, which a \
+             check of a sandbox cannot read: its report holds the verdict of the last phase",
+        ));
+    }
     let local = if sandbox.join("local-volume-mnt").join("local").exists() {
         sandbox.join("local-volume-mnt").join("local")
     } else {

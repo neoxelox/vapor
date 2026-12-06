@@ -30,8 +30,8 @@ use crate::{Failure, ensure};
 /// How often a call of the cloud side is tried when the cloud says
 /// that it is busy, and how long it waits between two tries. A real
 /// device tries again too; a scenario must not fail on one slow answer.
-const BUSY_TRIES: u32 = 4;
-const BUSY_PAUSE: Duration = Duration::from_secs(3);
+pub(crate) const BUSY_TRIES: u32 = 4;
+pub(crate) const BUSY_PAUSE: Duration = Duration::from_secs(3);
 
 /// One file of the cloud folder, as a listing reports it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,12 +60,25 @@ pub struct CloudListing {
     pub unsyncable: Vec<String>,
 }
 
+/// The calls that a cloud side gave up because the cloud said that it
+/// was busy at every try.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GiveUps {
+    pub busy: u64,
+    /// Those of them where a try may have landed with its answer lost
+    /// (a time-out, a failure of the server). A change that such a call
+    /// made, or did not make, is not known.
+    pub maybe_landed: u64,
+}
+
 pub struct CloudSide {
     provider: Box<dyn Provider>,
     /// A folder of the sandbox for the bytes on their way up or down.
     scratch: PathBuf,
     device_id: String,
     next_op: AtomicU64,
+    gave_up_busy: AtomicU64,
+    gave_up_maybe_landed: AtomicU64,
 }
 
 impl CloudSide {
@@ -77,6 +90,16 @@ impl CloudSide {
             scratch: scratch.to_path_buf(),
             device_id: device_id.to_string(),
             next_op: AtomicU64::new(1),
+            gave_up_busy: AtomicU64::new(0),
+            gave_up_maybe_landed: AtomicU64::new(0),
+        }
+    }
+
+    /// The calls given up so far because the cloud was busy.
+    pub fn give_ups(&self) -> GiveUps {
+        GiveUps {
+            busy: self.gave_up_busy.load(Ordering::Relaxed),
+            maybe_landed: self.gave_up_maybe_landed.load(Ordering::Relaxed),
         }
     }
 
@@ -402,7 +425,20 @@ impl CloudSide {
                     answer_lost |= error.kind == ProviderErrorKind::Transient;
                     std::thread::sleep(BUSY_PAUSE);
                 }
-                Err(error) => return Err(Failure::new(format!("could not {what}: {error}"))),
+                Err(error) => {
+                    if matches!(
+                        error.kind,
+                        ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+                    ) {
+                        self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // A try whose answer was lost may have landed, whatever
+                    // the last try answered.
+                    if answer_lost || error.kind == ProviderErrorKind::Transient {
+                        self.gave_up_maybe_landed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(Failure::new(format!("could not {what}: {error}")));
+                }
             }
         }
     }
@@ -423,6 +459,32 @@ mod tests {
             "other-device",
             &temp.path().join("scratch"),
         )
+    }
+
+    #[test]
+    fn a_change_whose_answer_was_lost_may_have_landed_whatever_the_last_try_says() {
+        let temp = TempDir::new().expect("temp");
+        let cloud = cloud_side(&temp);
+        let refused: Result<(), Failure> =
+            cloud.patiently("write a.txt", |_| Err(ProviderError::permanent("refused")));
+        assert!(refused.is_err());
+        assert_eq!(cloud.give_ups(), GiveUps::default());
+
+        let mut answers = vec![
+            ProviderError::permanent("the name is taken now"),
+            ProviderError::transient("the answer timed out"),
+        ];
+        let lost: Result<(), Failure> =
+            cloud.patiently("write a.txt", |_| Err(answers.pop().unwrap()));
+        assert!(lost.is_err());
+        assert_eq!(
+            cloud.give_ups(),
+            GiveUps {
+                busy: 0,
+                maybe_landed: 1
+            },
+            "the first try may have written the file before its answer was lost"
+        );
     }
 
     #[test]

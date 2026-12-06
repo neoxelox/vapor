@@ -31,7 +31,7 @@ use vapor_providers::{Provider, ProviderError, RemoteEntry, RemotePath};
 use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
-use crate::cloud::CloudSide;
+use crate::cloud::{BUSY_PAUSE, BUSY_TRIES, CloudSide, GiveUps};
 use crate::secrets::SecretGuard;
 
 /// The variable that holds the sign-in of the test account: the JSON
@@ -54,9 +54,20 @@ const HARNESS_PROFILE: &str = "e2e-harness";
 /// What a run writes down about its folder, in its run directory, for
 /// the next run to read if this one is stopped hard.
 const RECORD_FILE: &str = "drive-run.json";
+/// The folder under the repo-local `.vapor/` with the records of the
+/// folders that outlive their run (a soak that froze keeps its folder
+/// as long as its sandbox). `./scripts/clean.sh` keeps it, so the first
+/// Drive run after a sandbox is gone moves its folder to the trash.
+const KEPT_RECORDS: &str = "drive-runs";
 
 /// Where the harness sends its own requests to Google Drive.
 const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+
+/// How long before its end the harness gets a new access token for a
+/// request of its own: more than a run of such requests lasts.
+const OWN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
+
+const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 
 const ACCESS_TOKEN: &str = "accessToken";
 const REFRESH_TOKEN: &str = "refreshToken";
@@ -306,6 +317,54 @@ struct RunRecord {
     folder: String,
     #[serde(rename = "folderId")]
     folder_id: String,
+    /// The sandbox that keeps the folder: the folder stays while the
+    /// sandbox is there. With none, the folder goes when its run stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox: Option<PathBuf>,
+}
+
+/// The folder of the kept records of a checkout.
+fn kept_records(repo_root: &Path) -> PathBuf {
+    repo_root.join(".vapor").join(KEPT_RECORDS)
+}
+
+/// Whether the folder of the record at `record_path` belongs to a run
+/// that ended, so that it may go to the trash: the record names its
+/// folder as a run names it, the harness that wrote it is not alive,
+/// and a kept run's sandbox is gone.
+fn run_has_ended(record_path: &Path, record: &RunRecord, alive: impl Fn(u32) -> bool) -> bool {
+    let named_as_a_run_names_it = match &record.sandbox {
+        None => record.folder.starts_with(RUN_FOLDER_PREFIX),
+        // A kept run names its record after its run id, and its folder
+        // ends with that id.
+        Some(_) => record_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|run_id| record.folder.ends_with(run_id) && !record.folder.contains('/')),
+    };
+    named_as_a_run_names_it
+        && !alive(record.pid)
+        && !record
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.exists())
+}
+
+/// Where a run works and writes down its folder.
+struct Place {
+    folder: String,
+    record: PathBuf,
+    sandbox: Option<PathBuf>,
+    device_id: String,
+}
+
+/// What Google Drive says about one object.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectState {
+    /// In the trash, by a request of its own or with a folder above it.
+    pub trashed: bool,
+    /// The folders that hold it, by id.
+    pub parents: Vec<String>,
 }
 
 /// The Drive side of one run.
@@ -320,11 +379,55 @@ pub struct DriveRun {
     device_id: String,
     /// The requests that the harness itself sent to Google.
     requests: Arc<AtomicU64>,
+    /// The calls of its own that the harness gave up while Google was
+    /// busy, and those of them that may have landed.
+    gave_up_busy: AtomicU64,
+    gave_up_maybe_landed: AtomicU64,
     pub guard: Arc<SecretGuard>,
     /// The provider that made the run folder, until the folder is in
     /// the trash.
     root: Mutex<Option<GoogleDriveProvider>>,
     record: PathBuf,
+}
+
+/// One live object of a folder, as the Drive API lists it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriveChild {
+    pub id: String,
+    pub name: String,
+    pub folder: bool,
+    /// None for a document of Google, which has no bytes of its own.
+    pub md5: Option<String>,
+    pub size: u64,
+}
+
+/// The objects of one page of a `files.list` answer.
+fn drive_children(page: &serde_json::Value) -> Result<Vec<DriveChild>, Failure> {
+    let files = page["files"]
+        .as_array()
+        .ok_or_else(|| Failure::new("a listing of Google Drive has no files"))?;
+    files
+        .iter()
+        .map(|file| {
+            let text = |key: &str| file[key].as_str().map(str::to_string);
+            Ok(DriveChild {
+                id: text("id")
+                    .ok_or_else(|| Failure::new("Google Drive listed an object with no id"))?,
+                name: text("name").unwrap_or_default(),
+                folder: file["mimeType"] == FOLDER_MIME_TYPE,
+                md5: text("md5Checksum").filter(|md5| !md5.is_empty()),
+                size: text("size").and_then(|size| size.parse().ok()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Whether a Google Drive answer says that Google is busy: a request to
+/// send again later.
+fn drive_is_busy(status: u16, body: &[u8]) -> bool {
+    status == 429
+        || status >= 500
+        || status == 403 && String::from_utf8_lossy(body).contains("ateLimitExceeded")
 }
 
 impl fmt::Debug for DriveRun {
@@ -386,6 +489,37 @@ impl DriveRun {
         Self::start_with(repo_root, run_root, run_id, None)
     }
 
+    /// [`Self::start`] for a run whose folder may outlive it: a soak
+    /// that freezes keeps its folder in the account for as long as its
+    /// sandbox is there. The folder is `/<prefix><run id>`. Its record
+    /// goes under `.vapor/drive-runs/`, which `./scripts/clean.sh`
+    /// keeps, and the first Google Drive run after the sandbox is gone
+    /// moves the folder to the trash.
+    pub fn start_kept(
+        repo_root: &Path,
+        sandbox: &Path,
+        run_id: &str,
+        prefix: &str,
+    ) -> Result<Arc<Self>, Failure> {
+        crate::ensure!(
+            !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "a folder prefix has letters, digits, `-`, and `_` only: {prefix:?}"
+        );
+        Self::open(
+            repo_root,
+            Place {
+                folder: format!("{prefix}{run_id}"),
+                record: kept_records(repo_root).join(format!("{run_id}.json")),
+                sandbox: Some(sandbox.to_path_buf()),
+                device_id: format!("soak-{run_id}"),
+            },
+            None,
+        )
+    }
+
     /// [`Self::start`] with a sign-in in hand, when the caller has one
     /// that is newer than what the environment holds.
     fn start_with(
@@ -394,6 +528,19 @@ impl DriveRun {
         run_id: &str,
         sign_in: Option<SignIn>,
     ) -> Result<Arc<Self>, Failure> {
+        Self::open(
+            repo_root,
+            Place {
+                folder: format!("{RUN_FOLDER_PREFIX}{run_id}"),
+                record: run_root.join(RECORD_FILE),
+                sandbox: None,
+                device_id: format!("e2e-{run_id}"),
+            },
+            sign_in,
+        )
+    }
+
+    fn open(repo_root: &Path, place: Place, sign_in: Option<SignIn>) -> Result<Arc<Self>, Failure> {
         let e2e_root = crate::runner::e2e_root(repo_root);
         if let Some(reason) = why_a_drive_run_cannot_start(
             std::env::var("CI").ok().as_deref(),
@@ -426,20 +573,22 @@ impl DriveRun {
             guard.watch("the secret of the OAuth client", secret);
         }
         let run = Self {
-            folder: format!("{RUN_FOLDER_PREFIX}{run_id}"),
+            folder: place.folder,
             client,
             store: Arc::new(InMemorySecretStore::new()),
-            device_id: format!("e2e-{run_id}"),
+            device_id: place.device_id,
             requests: Arc::default(),
+            gave_up_busy: AtomicU64::new(0),
+            gave_up_maybe_landed: AtomicU64::new(0),
             guard,
             root: Mutex::new(None),
-            record: run_root.join(RECORD_FILE),
+            record: place.record,
         };
         run.store
             .set(&run.config().token_secret_name(), &sign_in.document())
             .map_err(|error| Failure::new(format!("cannot hold the sign-in in memory: {error}")))?;
 
-        run.remove_what_stopped_runs_left(&e2e_root, run_root);
+        run.remove_what_stopped_runs_left(repo_root);
 
         let root = run.provider();
         let path = format!("/{}", run.folder);
@@ -464,13 +613,16 @@ impl DriveRun {
         let folder_id = folder_id
             .map_err(|error| sign_in_refused(&error))?
             .ok_or_else(|| Failure::new("Google Drive gave the run folder no id"))?;
-        fs::create_dir_all(run_root)?;
+        if let Some(parent) = run.record.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(
             &run.record,
             serde_json::to_string(&RunRecord {
                 pid: std::process::id(),
                 folder: run.folder.clone(),
                 folder_id,
+                sandbox: place.sandbox,
             })?,
         )?;
         println!("[e2e] Google Drive folder of this run: /{}", run.folder);
@@ -534,6 +686,14 @@ impl DriveRun {
         Ok(sign_in)
     }
 
+    /// Adds the tokens of `document`, a sign-in that a sandbox holds
+    /// (a daemon refreshes its access token on its own), to what the
+    /// leak search looks for.
+    pub fn watch_sign_in(&self, document: &str) -> Result<(), Failure> {
+        SignIn::parse(document)?.watch(&self.guard);
+        Ok(())
+    }
+
     /// One request of the harness itself to the Drive API, for what no
     /// call of a provider does: a folder that goes to the trash with
     /// what it holds, and an entry that another client puts into a
@@ -551,43 +711,282 @@ impl DriveRun {
             "{method} {}",
             path_and_query.split('?').next().unwrap_or_default()
         );
-        let sign_in = self.sign_in()?;
-        let mut headers = vec![(
-            "Authorization".to_string(),
-            format!("Bearer {}", sign_in.access_token),
-        )];
-        let body = match body {
-            Some(body) => {
-                headers.push(("Content-Type".to_string(), "application/json".to_string()));
-                serde_json::to_vec(&body)?
+        let (status, body) = self.send_to_drive(method, path_and_query, body)?;
+        if !(200..300).contains(&status) {
+            return Err(Failure::new(format!(
+                "Google Drive answered {status} ({what})"
+            )));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| Failure::new(format!("Google Drive answered no JSON ({what})")))
+    }
+
+    /// [`Self::send_to_drive`] for a request that may go twice, sent
+    /// again while Google is busy, as a device does. The status and the
+    /// body of the last answer.
+    fn send_to_drive_patiently(
+        &self,
+        method: &'static str,
+        path_and_query: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(u16, Vec<u8>), Failure> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.send_to_drive(method, path_and_query, body.clone()) {
+                Ok((status, answer)) if !drive_is_busy(status, &answer) => {
+                    return Ok((status, answer));
+                }
+                Ok(_) | Err(_) if tries < BUSY_TRIES => std::thread::sleep(BUSY_PAUSE),
+                other => {
+                    self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
+                    return other;
+                }
             }
-            None => Vec::new(),
-        };
+        }
+    }
+
+    /// The access token for a request of the harness itself. A token
+    /// near its end, or one that Google refused (`refused`), is
+    /// replaced by a refresh, as a provider does, and the new one goes
+    /// into the memory that every provider of the run reads.
+    fn access_token(&self, refused: bool) -> Result<String, Failure> {
+        let sign_in = self.sign_in()?;
+        let now = epoch_millis();
+        if !refused && sign_in.expires_at_ms > now + OWN_REFRESH_MARGIN_MS {
+            return Ok(sign_in.access_token);
+        }
         let transport = CountedTransport {
             inner: NativeHttpTransport::default(),
             requests: self.requests.clone(),
         };
-        let response = transport
-            .execute(HttpRequest {
-                method,
-                url: format!("{DRIVE_API}{path_and_query}"),
-                headers,
-                body: Arc::new(body),
-            })
-            .map_err(|error| {
-                Failure::new(format!(
-                    "Google Drive did not answer ({what}): {}",
-                    error.message
-                ))
-            })?;
-        if !(200..300).contains(&response.status) {
+        let tokens = oauth::refresh_tokens(
+            &transport,
+            &self.client.client_id,
+            self.client.client_secret.as_deref(),
+            &sign_in.refresh_token,
+            now,
+        )
+        .map_err(|error| sign_in_refused(&error))?;
+        let refresh_token = tokens
+            .refresh_token
+            .unwrap_or_else(|| sign_in.refresh_token.clone());
+        self.store
+            .set(
+                &self.config().token_secret_name(),
+                &SignIn::render(&tokens.access_token, &refresh_token, tokens.expires_at_ms),
+            )
+            .map_err(|error| Failure::new(format!("cannot hold the sign-in in memory: {error}")))?;
+        Ok(self.sign_in()?.access_token)
+    }
+
+    /// One request to the Drive API: the status and the body of the
+    /// answer. A failure names the method and the path, and never the
+    /// request, which carries the access token.
+    fn send_to_drive(
+        &self,
+        method: &'static str,
+        path_and_query: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(u16, Vec<u8>), Failure> {
+        let what = format!(
+            "{method} {}",
+            path_and_query.split('?').next().unwrap_or_default()
+        );
+        let body = Arc::new(match body {
+            Some(body) => serde_json::to_vec(&body)?,
+            None => Vec::new(),
+        });
+        let transport = CountedTransport {
+            inner: NativeHttpTransport::default(),
+            requests: self.requests.clone(),
+        };
+        let mut refused = false;
+        loop {
+            let mut headers = vec![(
+                "Authorization".to_string(),
+                format!("Bearer {}", self.access_token(refused)?),
+            )];
+            if !body.is_empty() {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            }
+            let response = transport
+                .execute(HttpRequest {
+                    method,
+                    url: format!("{DRIVE_API}{path_and_query}"),
+                    headers,
+                    body: body.clone(),
+                })
+                .map_err(|error| {
+                    Failure::new(format!(
+                        "Google Drive did not answer ({what}): {}",
+                        error.message
+                    ))
+                })?;
+            // A token that Google refused gets one refresh, as a
+            // provider gives it.
+            if response.status == 401 && !refused {
+                refused = true;
+                continue;
+            }
+            return Ok((response.status, response.body));
+        }
+    }
+
+    /// Every live object that the folder `folder_id` holds, as the API
+    /// lists it: with no rule of the provider, so two objects with one
+    /// name both show, and so does a document of Google that no device
+    /// can hold.
+    pub fn children(&self, folder_id: &str) -> Result<Vec<DriveChild>, Failure> {
+        let query = oauth::url_encode(&format!(
+            "'{}' in parents and trashed = false",
+            folder_id.replace('\\', "\\\\").replace('\'', "\\'")
+        ));
+        let mut children = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut path = format!(
+                "/files?q={query}&fields=nextPageToken,files(id,name,mimeType,md5Checksum,size)\
+                 &pageSize=1000"
+            );
+            if let Some(token) = &page_token {
+                path.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+            }
+            let (status, body) = self.send_to_drive_patiently("GET", &path, None)?;
+            crate::ensure!(
+                (200..300).contains(&status),
+                "Google Drive answered {status} to a listing of a folder"
+            );
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|_| Failure::new("Google Drive answered no JSON to a listing"))?;
+            children.extend(drive_children(&value)?);
+            match value["nextPageToken"].as_str() {
+                Some(token) => page_token = Some(token.to_string()),
+                None => return Ok(children),
+            }
+        }
+    }
+
+    /// Whether the object `id` is in the trash, and the folders that
+    /// hold it; `None` when Google Drive has no object of that id, not
+    /// even in its trash: it is gone for good.
+    pub fn object_state(&self, id: &str) -> Result<Option<ObjectState>, Failure> {
+        let (status, body) = self.send_to_drive_patiently(
+            "GET",
+            &format!("/files/{}?fields=trashed,parents", oauth::url_encode(id)),
+            None,
+        )?;
+        if status == 404 {
+            return Ok(None);
+        }
+        crate::ensure!(
+            (200..300).contains(&status),
+            "Google Drive answered {status} to a look at an object"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| Failure::new("Google Drive answered no JSON to a look at an object"))?;
+        Ok(Some(ObjectState {
+            trashed: value["trashed"] == true,
+            parents: value["parents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|parent| parent.as_str().map(str::to_string))
+                .collect(),
+        }))
+    }
+
+    /// Takes the object `id` out of the trash, as a person does in the
+    /// Drive page: the same object, back in its folder.
+    pub fn untrash(&self, id: &str) -> Result<(), Failure> {
+        let (status, _) = self.send_to_drive_patiently(
+            "PATCH",
+            &format!("/files/{}?fields=id", oauth::url_encode(id)),
+            Some(serde_json::json!({ "trashed": false })),
+        )?;
+        crate::ensure!(
+            (200..300).contains(&status),
+            "Google Drive answered {status} to a request to take an object out of the trash"
+        );
+        Ok(())
+    }
+
+    /// The id of the folder at `path` (a path from the top of the
+    /// account), or `None` when no folder is there.
+    pub fn folder_id(&self, path: &str) -> Result<Option<String>, Failure> {
+        match self.provider().root_identity(path) {
+            Ok(id) => Ok(id),
+            Err(error) if error.kind == ProviderErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Failure::new(format!("cannot look at {path}: {error}"))),
+        }
+    }
+
+    /// Makes the folder at `path` (a path from the top of the account)
+    /// and every folder above it that is missing.
+    /// Tries again while Google is busy, as a device does; a try again
+    /// finds a folder that an earlier try made.
+    pub fn make_folder(&self, path: &str) -> Result<(), Failure> {
+        let mut tries = 0;
+        let mut answer_lost = false;
+        loop {
+            tries += 1;
+            let error = match self.provider().ensure_cloud_root(path) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let busy = matches!(
+                error.kind,
+                ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+            );
+            answer_lost |= error.kind == ProviderErrorKind::Transient;
+            if busy && tries < BUSY_TRIES {
+                std::thread::sleep(BUSY_PAUSE);
+                continue;
+            }
+            if busy {
+                self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
+            }
+            if answer_lost {
+                self.gave_up_maybe_landed.fetch_add(1, Ordering::Relaxed);
+            }
             return Err(Failure::new(format!(
-                "Google Drive answered {} ({what})",
-                response.status
+                "cannot make the folder {path}: {error}"
             )));
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|_| Failure::new(format!("Google Drive answered no JSON ({what})")))
+    }
+
+    /// The calls of the harness itself that it gave up while Google was
+    /// busy: [`Self::make_folder`], and the requests that it sends with
+    /// no provider.
+    pub fn give_ups(&self) -> GiveUps {
+        GiveUps {
+            busy: self.gave_up_busy.load(Ordering::Relaxed),
+            maybe_landed: self.gave_up_maybe_landed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The requests that the harness itself sent to Google so far.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Leaves the run folder in the account, with its record, for a
+    /// person to look at: the first Google Drive run after its sandbox
+    /// is gone moves it to the trash. Only for a run started with
+    /// [`Self::start_kept`].
+    pub fn keep(&self) {
+        let kept = self
+            .root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if kept.is_some() {
+            println!(
+                "[e2e] kept /{} in the test account; the first Google Drive run after its \
+                 sandbox is gone moves it to the trash",
+                self.folder
+            );
+        }
     }
 
     /// Moves the run folder to the trash of the account. Safe to call
@@ -628,14 +1027,24 @@ impl DriveRun {
     }
 
     /// Moves to the trash the folder of every run of this checkout
-    /// that ended with no cleanup (a kill, a crash of the host). Only
-    /// a folder that such a run wrote down, and only when the folder
-    /// of that name still has the id it wrote down.
-    fn remove_what_stopped_runs_left(&self, e2e_root: &Path, own_run_root: &Path) {
-        for entry in fs::read_dir(e2e_root).into_iter().flatten().flatten() {
-            let run_root = entry.path();
-            let record_path = run_root.join(RECORD_FILE);
-            if run_root == own_run_root || !record_path.is_file() {
+    /// that ended with no cleanup (a kill, a crash of the host), and of
+    /// every kept run whose sandbox is gone. Only a folder that such a
+    /// run wrote down, and only when the folder of that name still has
+    /// the id it wrote down.
+    fn remove_what_stopped_runs_left(&self, repo_root: &Path) {
+        let e2e_root = crate::runner::e2e_root(repo_root);
+        let ended_runs = fs::read_dir(&e2e_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join(RECORD_FILE));
+        let kept_runs = fs::read_dir(kept_records(repo_root))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path());
+        for record_path in ended_runs.chain(kept_runs) {
+            if record_path == self.record || !record_path.is_file() {
                 continue;
             }
             let Some(record) = fs::read_to_string(&record_path)
@@ -644,7 +1053,7 @@ impl DriveRun {
             else {
                 continue;
             };
-            if !record.folder.starts_with(RUN_FOLDER_PREFIX) || harness_is_alive(record.pid) {
+            if !run_has_ended(&record_path, &record, harness_is_alive) {
                 continue;
             }
             let provider = self.provider();
@@ -677,11 +1086,19 @@ impl DriveRun {
             };
             match outcome {
                 Ok(said) => {
-                    println!("[e2e] /{} of a run that was stopped: {said}", record.folder);
+                    println!(
+                        "[e2e] /{} of a run that {}: {said}",
+                        record.folder,
+                        if record.sandbox.is_some() {
+                            "kept it until its sandbox went"
+                        } else {
+                            "was stopped"
+                        }
+                    );
                     let _ = fs::remove_file(&record_path);
                 }
                 Err(error) => println!(
-                    "[e2e] /{} of a run that was stopped is still there: {error}",
+                    "[e2e] /{} of an earlier run is still there: {error}",
                     record.folder
                 ),
             }
@@ -1439,8 +1856,8 @@ fn write_dotenv_line(path: &Path, key: &str, value: &str) -> Result<(), Failure>
     Ok(())
 }
 
-/// Whether the harness process `pid` still runs. A number that the OS
-/// gave to another program is no harness.
+/// Whether the harness process `pid` (an e2e run or a soak) still
+/// runs. A number that the OS gave to another program is no harness.
 fn harness_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -1448,7 +1865,10 @@ fn harness_is_alive(pid: u32) -> bool {
             .args(["-p", &pid.to_string(), "-o", "comm="])
             .output()
         {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).contains("vapor-e2e"),
+            Ok(output) => {
+                let name = String::from_utf8_lossy(&output.stdout);
+                name.contains("vapor-e2e") || name.contains("vapor-soak")
+            }
             // A host where `ps` does not run cannot tell, and then
             // nothing is removed.
             Err(_) => true,
@@ -1465,6 +1885,58 @@ fn harness_is_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_folder_of_a_run_that_ended_goes_to_the_trash() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dead = |_| false;
+        let e2e = |folder: &str| RunRecord {
+            pid: 7,
+            folder: folder.to_string(),
+            folder_id: "id".to_string(),
+            sandbox: None,
+        };
+        let e2e_record = Path::new("/checkout/.vapor/e2e/run-1/drive-run.json");
+        assert!(run_has_ended(
+            e2e_record,
+            &e2e(&format!("{RUN_FOLDER_PREFIX}run-1")),
+            dead
+        ));
+        assert!(
+            !run_has_ended(e2e_record, &e2e("Photos"), dead),
+            "a folder that no run names stays"
+        );
+        assert!(
+            !run_has_ended(
+                e2e_record,
+                &e2e(&format!("{RUN_FOLDER_PREFIX}run-1")),
+                |_| true
+            ),
+            "the folder of a harness that is alive stays"
+        );
+
+        let sandbox = temp.path().join("soak-1");
+        let kept = |folder: &str| RunRecord {
+            sandbox: Some(sandbox.clone()),
+            ..e2e(folder)
+        };
+        let kept_record = Path::new("/checkout/.vapor/drive-runs/soak-1.json");
+        fs::create_dir(&sandbox).unwrap();
+        assert!(
+            !run_has_ended(kept_record, &kept("VaporSoak-soak-1"), dead),
+            "a kept folder stays while its sandbox is there"
+        );
+        fs::remove_dir(&sandbox).unwrap();
+        assert!(run_has_ended(kept_record, &kept("VaporSoak-soak-1"), dead));
+        assert!(
+            !run_has_ended(kept_record, &kept("VaporSoak-soak-2"), dead),
+            "a record names the folder of its own run only"
+        );
+        assert!(
+            !run_has_ended(kept_record, &kept("Work/soak-1"), dead),
+            "a kept folder is at the top of the account"
+        );
+    }
 
     #[test]
     fn a_dotenv_line_is_read_as_the_scripts_read_it() {

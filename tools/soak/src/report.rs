@@ -44,6 +44,20 @@ pub struct PhaseRecord {
     pub faults: Vec<String>,
     /// Daemon warnings the driver did not expect, unique, capped.
     pub unexpected_warnings: Vec<String>,
+    /// On Google Drive, the requests that the phase sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_requests: Option<PhaseRequests>,
+}
+
+/// The requests of one phase on Google Drive.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PhaseRequests {
+    /// The driver's: the other device and the oracle of the phase.
+    pub driver: u64,
+    /// The daemon's, from its debug log.
+    pub daemon: u64,
+    /// Both together, in a minute of the phase.
+    pub per_minute: f64,
 }
 
 /// One storm: a folder of files rewritten pass after pass, so that the
@@ -115,6 +129,10 @@ pub struct Status {
     pub load: String,
     pub faults: Vec<String>,
     pub throttle: String,
+    /// `filesystem`, or `gdrive` for a cloud folder in the test account
+    /// of Google Drive.
+    #[serde(default)]
+    pub provider: String,
     pub sandbox: String,
     pub daemon: String,
     pub daemon_pid: Option<u32>,
@@ -174,6 +192,30 @@ pub struct Report {
     /// Every storm of the run; the summary is in the status.
     #[serde(default)]
     pub storms: Vec<StormRecord>,
+    /// What a run against Google Drive cost the test account.
+    #[serde(default)]
+    pub drive: Option<DriveRecord>,
+}
+
+/// The requests of a run against Google Drive.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DriveRecord {
+    /// The run folder in the test account.
+    pub folder: String,
+    /// The requests that the driver sent: the other device, the
+    /// listings of the oracle, and its looks at the trash.
+    pub driver_requests: u64,
+    pub driver_requests_per_minute: f64,
+    /// The requests that the daemon sent to the Drive API, counted in
+    /// its debug log; refreshes of the access token are not in it.
+    pub daemon_requests: u64,
+    pub daemon_requests_per_minute: f64,
+    /// False when rotation of the daemon log may have dropped lines:
+    /// then the count is a lower bound.
+    pub daemon_requests_complete: bool,
+    /// The pauses of 60 s after an operation that Google refused as
+    /// busy at every try.
+    pub busy_pauses: u32,
 }
 
 pub fn unix_now() -> u64 {
@@ -184,11 +226,17 @@ pub fn unix_now() -> u64 {
 }
 
 pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Failure> {
+    write_text(path, &serde_json::to_string_pretty(value)?)
+}
+
+/// Writes `text` to `path` in one step: a reader sees the old file or
+/// the new one.
+pub fn write_text(path: &Path, text: &str) -> Result<(), Failure> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_string_pretty(value)?)?;
+    std::fs::write(&temp, text)?;
     std::fs::rename(&temp, path)?;
     Ok(())
 }
