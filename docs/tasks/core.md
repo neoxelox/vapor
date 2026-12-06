@@ -1066,6 +1066,17 @@ is not counted as open work (`README.md`).
       of a create for a path with a row too, and the provider reads
       the later folder of a path as well. Found by the review of the
       pull request, 2026-12-05.
+- [ ] P-58 Look for a removal through a folder of the path that
+      Google Drive left marked when a live folder of the same name
+      stands next to it. An upload of a new file under a marked folder
+      `S` makes a new live folder `S`. A later look for a file that
+      the marked `S` holds walks the new `S`, finds no entry of its
+      name there, and answers `Absent`. That file is then in the trash
+      of Drive under the marked `S`, and its copy on this device is in
+      the trash of Vapor. Before the look for a removal, that file
+      went the same way. It needs a mark that Drive left on a folder,
+      which no run of the Drive check saw. Idea from the review of the
+      look for a removal, 2026-12-06.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

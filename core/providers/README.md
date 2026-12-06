@@ -39,6 +39,42 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   it lists the folder before the request, and moves an entry that came
   in after that listing into a new folder of the same name, out of the
   trash with the same request.
+- A removal on one side never follows from an object that the cloud
+  only hides. Before the engine removes a file on this device because
+  its cloud object is gone, it asks `look_for_removal`. Google Drive
+  marks what a trashed folder holds as trashed some seconds later, and
+  the mark can stay on a file that a move took out of that folder. The
+  look walks the path from the root through each entry that no request
+  put in the trash (`explicitlyTrashed` false) and answers `Hidden`.
+  Where the profile writes the cloud, `restore_hidden` then takes the
+  file out of the trash. It leaves a marked folder there: Drive brings
+  a folder back with what a person put in the trash in it. The removal
+  waits and looks again. A backend that hides nothing answers as
+  `stat` does. One case is open (`docs/tasks/core.md`): a new
+  file under a marked folder `S` makes a new live folder `S`, and a
+  later look for a file next to it walks the new folder and answers
+  `Absent`. That file is then in the trash of Drive under the marked
+  `S`, and its copy on this device is in the trash of Vapor.
+- A note can spare a look its query for the trash. It says that each
+  entry of a name in a folder went to the trash by a request of its
+  own. A look writes one when the trash holds no other entry of the
+  name, and it stands for 60 seconds. The feed writes one when it
+  reports that a person put the object of a path in the trash, and one
+  look uses it. Any change of the name in that folder ends a note, and
+  every note ends when the feed starts at a new cursor, when Drive
+  refuses a cursor, when the cloud root changes, and at 20 000 notes.
+  Each look asks for the live entry first, so a note never hides a
+  file that is there. A note of the feed gives a wrong `Absent` only
+  when all of this comes before the one look that uses it:
+  1. Two live files have the name `x` in the folder `F`.
+  2. `F`, or a folder above it, goes to the trash and comes out by a
+     move, and Drive leaves its mark on the `x` that the path does not
+     stand for. A check saw such a mark in 1 of 14 runs.
+  3. A person puts the `x` of the path in the trash.
+
+  The look then answers `Absent`, and the other `x` stays in the trash
+  of Drive. The file that goes on this device holds the content that
+  the person removed.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.
@@ -147,10 +183,11 @@ Every provider maps its failures onto the shared taxonomy in
 ## Testing
 
 - Unit tests per module, including error mapping and the OAuth flow.
-- `tests/provider_contract.rs` runs one contract suite against three
+- `tests/provider_contract.rs` runs one contract suite against four
   fixtures: the filesystem provider, the same provider on a filesystem
   without xattr support (the side-file mode of FAT and network mounts),
-  and an in-memory object-store mock (no op-id tags, no changes feed).
+  an in-memory object-store mock (no op-id tags, no changes feed), and
+  an in-memory mock with object ids in the shape of Google Drive.
   A provider must implement what it advertises and error loudly on what
   it does not.
 - Google Drive is tested offline through the injectable `HttpTransport`

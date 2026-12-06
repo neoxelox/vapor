@@ -339,11 +339,16 @@ that was removed before stays removed. The merge of two folders of one
 name rests on that (`data-flow.md` §Conflict handling). Then a file
 and a folder move out of a folder that went to the trash, with the
 request of the provider's move and after Drive marked them: both are
-live in their new folder, and the old folder stays in the trash. The
-step prints whether Drive took the file in the moved folder out of the
-trash within 60 seconds. Last, a folder that is not in the trash gets another
-name with the same request, and a file that it holds in the trash stays
-there for ten seconds. It starts no daemon and costs about 260 requests.
+live in their new folder, and the old folder stays in the trash. Drive
+takes the file in the moved folder out of the trash a moment later,
+and sometimes never. Right after the move, the step makes the look that
+the engine makes before a removal, which brings that file back, and the
+file must be live within 60 seconds. The step prints whether the look
+found the file still in the trash. Last, a folder that is not in the
+trash gets another name with the same request, and a file that it holds
+in the trash stays there for ten seconds. The look of a removal then
+leaves that file in the trash, since a request put it there. It starts
+no daemon and costs about 270 requests.
 `./scripts/release.sh` runs it first, so a sign-in that is missing or
 over stops the gate at its start.
 

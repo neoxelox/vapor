@@ -3083,6 +3083,30 @@ fn a_lookup_during_a_merge_finds_a_child_that_has_not_moved_yet() {
 }
 
 #[test]
+fn a_look_for_a_removal_in_a_folder_that_the_merge_has_not_moved_waits_for_the_merge() {
+    // `inner` is in the own folder only. A look for a file in it reads
+    // a folder that the merge empties, and the trash of that folder is
+    // not where the path says.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let (provider, _stored) = a_merge_that_stops_halfway(&transport);
+    transport.push_response(200, two_folders("token-x"));
+    transport.push_response(200, nothing_listed());
+    transport.push_response(
+        200,
+        listed(&[folder("xi", "inner", "fx", "token-i", &LATER)]),
+    );
+    transport.push_response(200, nothing_listed());
+    let waits = provider
+        .look_for_removal(&RemotePath::new("docs/inner/x.txt").expect("path"))
+        .expect_err("no answer before the merge is done");
+    assert_eq!(
+        waits.kind,
+        ProviderErrorKind::Transient,
+        "a removal on this device waits for the merge"
+    );
+}
+
+#[test]
 fn after_a_start_a_listing_shows_what_the_later_folder_holds_before_its_check() {
     // The daemon stopped before the check of a new folder, and the scan
     // at the start comes before the check. The path names the folder

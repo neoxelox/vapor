@@ -163,9 +163,28 @@ pub(crate) enum ProbeHash {
     },
 }
 
+/// What the stat of a probe does with an object that the cloud hides
+/// with no removal behind it
+/// ([`vapor_providers::RemovalLook::Hidden`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HiddenObject {
+    /// A plain stat: such an object reads as no object.
+    Unasked,
+    /// The stat reports the object, and the cloud keeps hiding it: the
+    /// profile does not write the cloud.
+    Report,
+    /// The provider brings the object back, and the stat reports it:
+    /// the profile writes the cloud.
+    Restore,
+}
+
 pub(crate) struct ProbeRequest {
     pub remote_path: RemotePath,
     pub want_stat: bool,
+    /// For a caller that acts on "no object": a removal on this device,
+    /// or an upload that would make a new object where the sync index
+    /// has one. Such a caller must not take a hidden object for gone.
+    pub hidden: HiddenObject,
     pub hash: ProbeHash,
     /// When the stat reports a directory, enumerate its whole subtree
     /// (files and directories, depth first) so a directory delete can be
@@ -193,6 +212,9 @@ pub(crate) type CloudRootIdentity = Result<Option<String>, ProviderError>;
 pub(crate) struct ProbeResult {
     /// `None` when the probe did not request a stat.
     pub stat: Option<Result<Option<RemoteEntry>, ProviderError>>,
+    /// The stat found an object that the cloud hid with no removal
+    /// behind it. With [`HiddenObject::Restore`] it is back.
+    pub found_hidden: bool,
     /// `Some` only when a hash fetch was attempted.
     pub content_hash: Option<Result<String, ProviderError>>,
     /// The stat of `stat_also`, when the request named one.
@@ -900,9 +922,34 @@ fn run_probe(
     request: ProbeRequest,
     may_hash: &dyn Fn() -> bool,
 ) -> ProbeResult {
-    let stat = request
-        .want_stat
-        .then(|| context.provider.stat(&request.remote_path));
+    let mut found_hidden = false;
+    let stat = request.want_stat.then(|| {
+        if request.hidden == HiddenObject::Unasked {
+            return context.provider.stat(&request.remote_path);
+        }
+        match context.provider.look_for_removal(&request.remote_path)? {
+            vapor_providers::RemovalLook::Present(entry) => Ok(Some(entry)),
+            vapor_providers::RemovalLook::Absent => Ok(None),
+            vapor_providers::RemovalLook::Hidden(entry) => {
+                found_hidden = true;
+                if request.hidden == HiddenObject::Report {
+                    crate::logging::debug(
+                        "The cloud hides an object that no one removed; this profile does not \
+                         write the cloud, so the object stays hidden and counts as there",
+                        &[("remote_path", request.remote_path.as_str().to_string())],
+                    );
+                    return Ok(Some(entry));
+                }
+                let entry = context.provider.restore_hidden(&request.remote_path)?;
+                crate::logging::info(
+                    "Brought back a cloud object that no one removed: the cloud hid it, and \
+                     every folder above it is there",
+                    &[("remote_path", request.remote_path.as_str().to_string())],
+                );
+                Ok(Some(entry))
+            }
+        }
+    });
     let stat_done = std::time::Instant::now();
     let fetch_hash = match &request.hash {
         ProbeHash::Never => false,
@@ -947,10 +994,14 @@ fn run_probe(
         Some(check) if file_is_gone => check.run(may_hash),
         _ => crate::local_hash::LocalHashes::default(),
     };
+    // A file at the path is asked about too: a mirror removes a folder
+    // of this device that a file of the cloud took the name of.
+    let found_a_file = matches!(&stat, Some(Ok(Some(entry)))
+        if entry.kind == vapor_providers::RemoteEntryKind::File);
     // After the stat: a root swapped between the two calls is caught,
     // which the other order would miss.
     let cloud_root_identity = match &request.cloud_root_identity_of {
-        Some(cloud_root) if stat.is_none() || file_is_gone => Some(
+        Some(cloud_root) if stat.is_none() || file_is_gone || found_a_file => Some(
             context
                 .root_identity
                 .read_after(context.provider.as_ref(), cloud_root, stat_done),
@@ -959,6 +1010,7 @@ fn run_probe(
     };
     ProbeResult {
         stat,
+        found_hidden,
         content_hash,
         also_stat,
         subtree,
@@ -1849,6 +1901,7 @@ mod tests {
             ProviderJobKind::Probe(ProbeRequest {
                 remote_path: RemotePath::root().join("b.txt").expect("path"),
                 want_stat: true,
+                hidden: HiddenObject::Unasked,
                 hash: ProbeHash::Never,
                 want_subtree_listing: false,
                 stat_also: None,

@@ -42,8 +42,8 @@ use crate::clock::{Clock, SystemClock};
 use crate::event_intents::PendingIntentKind;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
 use crate::provider_jobs::{
-    JobContext, LocalWorkError, ProbeHash, ProbeRequest, ProbeResult, ProviderJobKind,
-    ProviderJobOutcome, TransferDirection, TransferPhase,
+    HiddenObject, JobContext, LocalWorkError, ProbeHash, ProbeRequest, ProbeResult,
+    ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
 };
 use crate::retry::RetryFailureKind;
 use crate::self_write_cache::SelfWriteCache;
@@ -3186,6 +3186,7 @@ impl StagedExecutor {
                 // The stat carries the remote mtime the index records
                 // when the content turns out to be identical.
                 want_stat: true,
+                hidden: HiddenObject::Unasked,
                 hash: crate::provider_jobs::ProbeHash::Always,
                 want_subtree_listing: false,
                 stat_also: None,
@@ -4501,6 +4502,13 @@ fn plan_intent(
                 request: Box::new(ProbeRequest {
                     remote_path: plan.remote_path.clone(),
                     want_stat: true,
+                    // A mirror removes the file here when the cloud has
+                    // no object to send.
+                    hidden: if env.sync_mode == vapor_shared::SyncMode::PullOnly {
+                        HiddenObject::Report
+                    } else {
+                        HiddenObject::Unasked
+                    },
                     hash: ProbeHash::Never,
                     want_subtree_listing: false,
                     stat_also: None,
@@ -4572,6 +4580,7 @@ fn plan_intent(
                     request: Box::new(ProbeRequest {
                         remote_path,
                         want_stat: true,
+                        hidden: HiddenObject::Restore,
                         hash: ProbeHash::Never,
                         want_subtree_listing: false,
                         stat_also: None,
@@ -4589,13 +4598,15 @@ fn plan_intent(
             // the word of the folder it adopted. A folder goes with
             // everything in it, and the removal was queued on an older
             // answer: the cloud is asked whether it holds the folder
-            // now. A file needs no such look. When the cloud holds it
-            // again, its download is in the queue behind this removal.
-            let is_folder = fs::symlink_metadata(&intent.path).is_ok_and(|entry| entry.is_dir());
+            // now. When the cloud holds a file again, its download is in
+            // the queue behind this removal. The look also finds an
+            // object that the cloud hides with no removal behind it,
+            // which no one removed.
             PlanOutcome::Probe {
                 request: Box::new(ProbeRequest {
                     remote_path,
-                    want_stat: is_folder,
+                    want_stat: true,
+                    hidden: HiddenObject::Report,
                     hash: ProbeHash::Never,
                     want_subtree_listing: false,
                     stat_also: None,
@@ -4690,6 +4701,7 @@ fn plan_delete(
         request: Box::new(ProbeRequest {
             remote_path: plan.remote_path.clone(),
             want_stat: true,
+            hidden: HiddenObject::Unasked,
             hash,
             // A deleted local directory arrives as one Delete intent;
             // the remote subtree tells the continuation what to expand.
@@ -5190,6 +5202,13 @@ fn plan_upload(
     let request = Box::new(ProbeRequest {
         remote_path: plan.remote_path.clone(),
         want_stat: true,
+        // With a row, "no object" removes an untouched file on this
+        // device, or makes a second object for an edited one.
+        hidden: if index.is_some() {
+            HiddenObject::Restore
+        } else {
+            HiddenObject::Unasked
+        },
         hash,
         want_subtree_listing: false,
         stat_also: None,
@@ -5513,6 +5532,11 @@ fn continue_plan_download(
     probe: &ProbeResult,
     now: SystemTime,
 ) -> PlanOutcome {
+    if probe.found_hidden {
+        // No one removed the object, and the mirror does not write the
+        // cloud to bring it back. The file here stays as it is.
+        return PlanOutcome::Noop("the cloud hides the object, and no one removed it");
+    }
     let remote_entry = probe
         .stat
         .as_ref()
@@ -5598,6 +5622,7 @@ fn continue_plan_download(
                     request: Box::new(ProbeRequest {
                         remote_path: plan.remote_path.clone(),
                         want_stat: true,
+                        hidden: HiddenObject::Unasked,
                         hash: ProbeHash::Always,
                         want_subtree_listing: false,
                         stat_also: None,
@@ -5627,6 +5652,7 @@ fn continue_plan_download(
                 request: Box::new(ProbeRequest {
                     remote_path: plan.remote_path.clone(),
                     want_stat: true,
+                    hidden: HiddenObject::Unasked,
                     hash: ProbeHash::Always,
                     want_subtree_listing: false,
                     stat_also: None,
@@ -5656,6 +5682,7 @@ fn continue_plan_download(
             request: Box::new(ProbeRequest {
                 remote_path: plan.remote_path.clone(),
                 want_stat: true,
+                hidden: HiddenObject::Unasked,
                 hash: if remote.content_hash.is_some() {
                     ProbeHash::Never
                 } else {
@@ -6228,8 +6255,8 @@ pub(crate) fn ask_about_folder_that_lost(
 
 /// Continuation of the one-way ApplyRemoteDelete probe: the mirror
 /// removes the local entry, whatever it holds, once the cloud root is
-/// known to be the folder the profile adopted. A folder that the cloud
-/// holds again is compared and not removed.
+/// known to be the folder the profile adopted. A folder or a file that
+/// the cloud holds again is compared and not removed.
 fn continue_mirror_remote_delete(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
@@ -6239,6 +6266,12 @@ fn continue_mirror_remote_delete(
     now: SystemTime,
 ) -> PlanOutcome {
     match probe.stat.as_ref() {
+        // No one removed the object: the cloud hides it, and the mirror
+        // does not write the cloud to bring it back. A walk of a hidden
+        // folder would read it as empty, so nothing is compared.
+        Some(Ok(Some(_))) if probe.found_hidden => {
+            return PlanOutcome::Noop("the cloud hides the object, and no one removed it");
+        }
         // The cloud holds the folder again. What is in it there is not
         // removed here: a walk compares the two folders, and removes
         // what only this device holds.
@@ -6258,6 +6291,24 @@ fn continue_mirror_remote_delete(
             }
             return PlanOutcome::Noop("the cloud holds the folder again; it is compared instead");
         }
+        // The cloud holds a file at the path again, or it took a mark
+        // off one with no change in the feed. Its download compares it
+        // with the file here. A folder here goes, below: a file has no
+        // place in it.
+        Some(Ok(Some(_)))
+            if !fs::symlink_metadata(&intent.path).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            if let Err(error) = state_db.enqueue_intents_coalesced(
+                &[(intent.path.clone(), PendingIntentKind::Download, now)],
+                crate::safeguards::IntentSource::Fresh,
+            ) {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot queue the download of a file that is back: {error}"),
+                };
+            }
+            return PlanOutcome::Noop("the cloud holds the file; its download compares it instead");
+        }
         // An error is no answer, as for a two-way removal.
         Some(Err(error)) => {
             return PlanOutcome::Fail {
@@ -6268,8 +6319,8 @@ fn continue_mirror_remote_delete(
                 ),
             };
         }
-        // No folder, a file that took the name of the folder, or the
-        // removal of a file, which asks nothing.
+        // No object, or a file where this device holds a folder: its
+        // download is in the queue behind this removal.
         Some(Ok(_)) | None => {}
     }
     if let Some(outcome) = removal_must_not_go_on(env, state_db, intent, probe, asked_at, now) {
@@ -8772,6 +8823,270 @@ mod tests {
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
             self.inner.poll_changes(cursor, max)
         }
+    }
+
+    /// Wraps the filesystem provider, and hides the paths in `hidden`
+    /// the way a cloud hides an object that no one removed: no stat
+    /// and no listing shows it, and the look for a removal finds it.
+    struct HidingProvider {
+        inner: FilesystemProvider,
+        hidden: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+        restores: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl HidingProvider {
+        fn hides(&self, path: &RemotePath) -> bool {
+            self.hidden.lock().expect("hidden").contains(path.as_str())
+        }
+    }
+
+    impl vapor_providers::Provider for HidingProvider {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.ensure_cloud_root(dir)
+        }
+        fn enumerate(
+            &self,
+            directory: &RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            let mut entries = self.inner.enumerate(directory)?;
+            entries.retain(|entry| !self.hides(&entry.path));
+            Ok(entries)
+        }
+        fn stat(
+            &self,
+            path: &RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, vapor_providers::ProviderError> {
+            if self.hides(path) {
+                return Ok(None);
+            }
+            self.inner.stat(path)
+        }
+        fn look_for_removal(
+            &self,
+            path: &RemotePath,
+        ) -> Result<vapor_providers::RemovalLook, vapor_providers::ProviderError> {
+            let entry = self.inner.stat(path)?;
+            Ok(match entry {
+                Some(entry) if self.hides(path) => vapor_providers::RemovalLook::Hidden(entry),
+                Some(entry) => vapor_providers::RemovalLook::Present(entry),
+                None => vapor_providers::RemovalLook::Absent,
+            })
+        }
+        fn restore_hidden(
+            &self,
+            path: &RemotePath,
+        ) -> Result<vapor_providers::RemoteEntry, vapor_providers::ProviderError> {
+            self.restores
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.hidden.lock().expect("hidden").remove(path.as_str());
+            self.inner
+                .stat(path)?
+                .ok_or_else(|| vapor_providers::ProviderError::not_found("nothing to bring back"))
+        }
+        fn content_hash(
+            &self,
+            path: &RemotePath,
+        ) -> Result<String, vapor_providers::ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: UploadRequest,
+        ) -> Result<Box<dyn TransferSession>, vapor_providers::ProviderError> {
+            self.inner.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: DownloadRequest,
+        ) -> Result<Box<dyn TransferSession>, vapor_providers::ProviderError> {
+            if self.hides(&request.remote_path) {
+                return Err(vapor_providers::ProviderError::not_found("no such object"));
+            }
+            self.inner.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
+            self.inner.delete(path, op_id, seen)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    /// A fixture whose cloud hides `shared.txt`, which holds `synced`
+    /// as the sync index recorded it. It gives the count of restores.
+    fn fixture_with_a_hidden_cloud_file(
+        sync_mode: vapor_shared::SyncMode,
+    ) -> (Fixture, Arc<std::sync::atomic::AtomicUsize>) {
+        let restores = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&restores);
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(HidingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                hidden: Arc::new(std::sync::Mutex::new(
+                    std::iter::once("shared.txt".to_string()).collect(),
+                )),
+                restores: counted,
+            })
+        });
+        fixture.sync_mode = sync_mode;
+        std::fs::write(fixture.cloud_root.join("shared.txt"), b"synced").expect("cloud file");
+        let local_file = fixture.local_root.join("shared.txt");
+        seed_synced_index(&mut fixture, &local_file, b"synced");
+        (fixture, restores)
+    }
+
+    fn run_one(fixture: &mut Fixture, file: &str, kind: PendingIntentKind) -> StagedExecutorReport {
+        let path = fixture.local_root.join(file);
+        let intent = fixture.enqueue_and_lease(&path, kind);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_to_quiescence(8)
+    }
+
+    #[test]
+    fn a_two_way_removal_brings_back_a_cloud_file_that_no_one_removed_and_keeps_the_local_one() {
+        let (mut fixture, restores) =
+            fixture_with_a_hidden_cloud_file(vapor_shared::SyncMode::TwoWay);
+        let local_file = fixture.local_root.join("shared.txt");
+        std::fs::write(&local_file, b"synced").expect("local file");
+
+        let report = run_one(
+            &mut fixture,
+            "shared.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local_file).expect("kept"), b"synced");
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_pull_only_removal_keeps_a_file_that_the_cloud_hides_and_writes_nothing() {
+        let (mut fixture, restores) =
+            fixture_with_a_hidden_cloud_file(vapor_shared::SyncMode::PullOnly);
+        let local_file = fixture.local_root.join("shared.txt");
+        std::fs::write(&local_file, b"synced").expect("local file");
+
+        let report = run_one(
+            &mut fixture,
+            "shared.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(std::fs::read(&local_file).expect("kept"), b"synced");
+        assert_eq!(
+            restores.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a mirror of the cloud never writes the cloud"
+        );
+    }
+
+    #[test]
+    fn a_pull_only_revert_keeps_a_file_that_the_cloud_hides_and_writes_nothing() {
+        let (mut fixture, restores) =
+            fixture_with_a_hidden_cloud_file(vapor_shared::SyncMode::PullOnly);
+        let local_file = fixture.local_root.join("shared.txt");
+        std::fs::write(&local_file, b"edited here").expect("local edit");
+
+        let report = run_one(&mut fixture, "shared.txt", PendingIntentKind::Download);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(report.mirror_deletes, 0);
+        assert_eq!(
+            std::fs::read(&local_file).expect("kept"),
+            b"edited here",
+            "the cloud has nothing to send, and no one removed its object"
+        );
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_pull_only_removal_keeps_a_file_that_the_cloud_holds_and_queues_its_download() {
+        // The feed said that the file went, and the cloud holds it when
+        // the removal runs: a mark that Drive took off sends no change.
+        let mut fixture = Fixture::new();
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        std::fs::write(fixture.cloud_root.join("shared.txt"), b"synced").expect("cloud file");
+        let local_file = fixture.local_root.join("shared.txt");
+        std::fs::write(&local_file, b"synced").expect("local file");
+        seed_synced_index(&mut fixture, &local_file, b"synced");
+
+        let report = run_one(
+            &mut fixture,
+            "shared.txt",
+            PendingIntentKind::ApplyRemoteDelete,
+        );
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(report.mirror_deletes, 0);
+        assert_eq!(std::fs::read(&local_file).expect("kept"), b"synced");
+        assert_eq!(
+            fixture
+                .state_db
+                .queued_kinds_at(&local_file)
+                .expect("queue"),
+            vec![PendingIntentKind::Download],
+            "the download compares the file with the cloud"
+        );
+    }
+
+    #[test]
+    fn a_two_way_edit_goes_to_the_cloud_object_that_was_hidden_and_makes_no_second_one() {
+        let (mut fixture, restores) =
+            fixture_with_a_hidden_cloud_file(vapor_shared::SyncMode::TwoWay);
+        let local_file = fixture.local_root.join("shared.txt");
+        std::fs::write(&local_file, b"edited here").expect("local edit");
+
+        let report = run_one(&mut fixture, "shared.txt", PendingIntentKind::Upload);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("shared.txt")).expect("cloud file"),
+            b"edited here"
+        );
+        let names: Vec<_> = std::fs::read_dir(&fixture.local_root)
+            .expect("local root")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec!["shared.txt"], "no conflict copy");
+    }
+
+    #[test]
+    fn a_push_only_upload_goes_to_the_cloud_object_that_was_hidden() {
+        let (mut fixture, restores) =
+            fixture_with_a_hidden_cloud_file(vapor_shared::SyncMode::PushOnly);
+        std::fs::write(fixture.local_root.join("shared.txt"), b"the source").expect("local");
+
+        let report = run_one(&mut fixture, "shared.txt", PendingIntentKind::Upload);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("shared.txt")).expect("cloud file"),
+            b"the source"
+        );
     }
 
     /// A fixture where another device writes the cloud file of the

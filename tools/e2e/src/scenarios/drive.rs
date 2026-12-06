@@ -779,6 +779,24 @@ fn cloud_file_replaced_before_its_deletion(ctx: &mut Ctx) -> Result<(), Failure>
         trash_entries(ctx, &home)? == 0,
         "a file of this device went to the trash"
     );
+    // Both orders keep the data. When the feed reports the write of the
+    // other device first, the deletion ends with no word. When the
+    // deletion reaches Drive first, Drive gives back the object that it
+    // did not compare, and the next plan of the deletion keeps the
+    // cloud file with a warning: the deletion of the user did not win.
+    // Only that order allows the warning, and only for this file.
+    let held = format!("path={} ", local.display());
+    let reached_drive_first = fs::read_to_string(home.daemon_log())
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.contains("Held a cloud deletion") && line.contains(&held));
+    if reached_drive_first {
+        ctx.note("the deletion reached Google Drive before the feed reported the other write");
+        ctx.allow_warning(&format!(
+            "Remote changed since last sync; preserving it over a local deletion. path={}",
+            local.display()
+        ));
+    }
     Ok(())
 }
 
