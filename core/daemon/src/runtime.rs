@@ -3240,11 +3240,15 @@ impl DaemonRuntime {
     }
 
     /// Ends the cloud-full state when no upload waits for room in the
-    /// cloud any more: each one went up, or went. An upload that is on
-    /// its next try still waits, so a cloud that stays full says so one
-    /// time, not at each try.
+    /// cloud any more: each one went up, or went, and no transfer that
+    /// the provider owes waits for it. An upload that is on its next
+    /// try still waits, so a cloud that stays full says so one time,
+    /// not at each try.
     fn clear_cloud_full_if_over(&mut self, now: SystemTime) -> Result<(), StateDbError> {
-        if self.cloud_full.is_none() || self.state_db.uploads_wait_for_cloud_room()? {
+        if self.cloud_full.is_none()
+            || self.staged_executor.owed_transfer_waits_for_cloud_room()
+            || self.state_db.uploads_wait_for_cloud_room()?
+        {
             return Ok(());
         }
         self.cloud_full = None;
@@ -8722,6 +8726,7 @@ mod tests {
                         offline: Arc::default(),
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -8746,9 +8751,39 @@ mod tests {
                         offline: Arc::default(),
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
                     })
                 });
             (fixture, handle)
+        }
+
+        /// A fixture whose provider owes one copy after a write, which
+        /// finds the cloud full while the returned switch is set. The
+        /// count of the copies owed comes back too.
+        fn new_owing_a_copy_with_cloud_full_switch() -> (
+            Self,
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = flag.clone();
+            let owed = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let owed_handle = owed.clone();
+            let fixture =
+                Self::new_with_provider(vapor_shared::SyncMode::TwoWay, move |provider| {
+                    Box::new(SwitchedProvider {
+                        inner: provider,
+                        signed_out: Arc::default(),
+                        downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
+                        cloud_full: flag,
+                        offline: Arc::default(),
+                        listings_held: Arc::default(),
+                        root_calls: Arc::default(),
+                        owed_copies: owed,
+                    })
+                });
+            (fixture, handle, owed_handle)
         }
 
         /// A fixture whose downloads find no room on this device at
@@ -8767,6 +8802,7 @@ mod tests {
                         offline: Arc::default(),
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -8802,6 +8838,7 @@ mod tests {
                         offline: Arc::default(),
                         listings_held: hold,
                         root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -8826,6 +8863,7 @@ mod tests {
                     offline: Arc::default(),
                     listings_held: hold,
                     root_calls: calls,
+                    owed_copies: Arc::default(),
                 })
             });
             if sync_mode != vapor_shared::SyncMode::TwoWay {
@@ -8890,6 +8928,7 @@ mod tests {
                         offline: Arc::default(),
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -9198,6 +9237,45 @@ mod tests {
         listings_held: Arc<ListingHold>,
         /// The calls about the cloud root, as a test sees and holds them.
         root_calls: Arc<RootCalls>,
+        /// The copies that the provider owes after a write. Each finds
+        /// the cloud full while `cloud_full` is set, and is owed again.
+        owed_copies: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A copy that [`SwitchedProvider`] owes, as the copy of a replaced
+    /// version is on Google Drive.
+    struct OwedCopy {
+        owed: Arc<std::sync::atomic::AtomicUsize>,
+        cloud_full: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl vapor_providers::TransferSession for OwedCopy {
+        fn step(
+            &mut self,
+            _max_bytes: u64,
+        ) -> Result<vapor_providers::TransferStep, vapor_providers::ProviderError> {
+            if self.cloud_full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(vapor_providers::ProviderError::storage_full(
+                    "the cloud storage is full; free space, then uploads resume",
+                ));
+            }
+            self.owed.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vapor_providers::TransferStep::Completed(
+                vapor_providers::TransferOutcome {
+                    bytes_total: 1,
+                    content_hash: String::new(),
+                    remote_modified_at: None,
+                    remote_id: None,
+                },
+            ))
+        }
+        fn step_bytes(&self) -> u64 {
+            1
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn abort(&mut self) {}
     }
 
     /// What a test sees of the calls about the cloud root, and the hold
@@ -9317,6 +9395,17 @@ mod tests {
     impl Provider for SwitchedProvider {
         fn name(&self) -> &'static str {
             self.inner.name()
+        }
+        fn take_owed_transfer(
+            self: Arc<Self>,
+        ) -> Option<Box<dyn vapor_providers::TransferSession>> {
+            if self.owed_copies.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return None;
+            }
+            Some(Box::new(OwedCopy {
+                owed: self.owed_copies.clone(),
+                cloud_full: self.cloud_full.clone(),
+            }))
         }
         fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
             self.inner.capabilities()
@@ -10365,6 +10454,7 @@ mod tests {
                     offline: offline_switch,
                     listings_held: Arc::default(),
                     root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
                 })
             },
         );
@@ -10456,6 +10546,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: calls,
+                owed_copies: Arc::default(),
             })
         });
         assert!(
@@ -10510,6 +10601,7 @@ mod tests {
                     offline: Arc::default(),
                     listings_held: Arc::default(),
                     root_calls: calls,
+                    owed_copies: Arc::default(),
                 })
             },
         );
@@ -10666,6 +10758,7 @@ mod tests {
                     offline: Arc::default(),
                     listings_held: Arc::default(),
                     root_calls: calls,
+                    owed_copies: Arc::default(),
                 })
             },
         );
@@ -11671,6 +11764,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: Arc::default(),
+                owed_copies: Arc::default(),
             })
         });
         for _ in 0..10 {
@@ -11913,6 +12007,7 @@ mod tests {
                     offline: switch,
                     listings_held: Arc::default(),
                     root_calls: Arc::default(),
+                    owed_copies: Arc::default(),
                 })
             },
         );
@@ -12983,6 +13078,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: removal,
+                owed_copies: Arc::default(),
             })
         });
         assert!(RootCalls::count(&calls.takes) > 0);
@@ -13061,6 +13157,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: handle,
+                owed_copies: Arc::default(),
             })
         });
         assert_eq!(
@@ -16488,6 +16585,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: Arc::default(),
+                owed_copies: Arc::default(),
             }),
             clock.clone(),
         );
@@ -20462,6 +20560,51 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_the_provider_owes_keeps_the_wait_for_room_in_the_cloud_until_it_lands() {
+        let (mut fixture, cloud_full, owed) =
+            BidirectionalFixture::new_owing_a_copy_with_cloud_full_switch();
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.converge(4);
+        // The copy has no queue row, and the state still says that the
+        // cloud is full.
+        assert!(fixture.runtime.cloud_full.is_some());
+        let snapshot = fixture.runtime.app().snapshot();
+        assert!(snapshot.reason.contains("uploads wait"), "{snapshot:?}");
+        let said = |text: &str| {
+            timeline
+                .snapshot(None)
+                .iter()
+                .filter(|entry| {
+                    entry.kind == constants::timeline::KIND_CLOUD_FULL
+                        && entry.message.contains(text)
+                })
+                .count()
+        };
+        assert_eq!(said("has no room"), 1);
+        assert_eq!(said("room again"), 0);
+
+        // The next try after the wait finds room, and the state ends.
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_none()));
+        assert_eq!(said("has no room"), 1);
+        assert_eq!(said("room again"), 1);
+        assert_eq!(
+            fixture.runtime.app().snapshot().run_state,
+            RunState::Running
+        );
+
+        // A copy that the provider stops owing while the cloud is still
+        // full ends the wait at the next ask.
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        owed.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_some()));
+        owed.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(30_000, |fixture| fixture.runtime.cloud_full.is_none()));
+    }
+
+    #[test]
     fn a_request_for_sync_now_tries_the_uploads_that_wait_for_room_at_once() {
         let (mut fixture, cloud_full) = BidirectionalFixture::new_with_cloud_full_switch();
         let control = Arc::new(crate::runtime_control::RuntimeControl::new());
@@ -22821,6 +22964,7 @@ mod tests {
                 offline: Arc::default(),
                 listings_held: Arc::default(),
                 root_calls: handle,
+                owed_copies: Arc::default(),
             })
         });
         // The first probe of the cloud root is on its way, and slow.

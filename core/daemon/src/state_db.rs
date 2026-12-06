@@ -1085,9 +1085,6 @@ impl DurableStateDb {
         }))
     }
 
-    /// The provider's message of one upload that waits for room in the
-    /// cloud, when there is one: a daemon that starts reads from the
-    /// queue that the cloud was full.
     /// Whether an upload waits for room in the cloud: a row with the
     /// mark of that wait that is queued, or that is leased for its next
     /// try.
@@ -1106,6 +1103,9 @@ impl DurableStateDb {
             .is_some())
     }
 
+    /// The provider's message of one upload that waits for room in the
+    /// cloud, when there is one: a daemon that starts reads from the
+    /// queue that the cloud was full.
     pub fn wait_for_cloud_room_message(&self) -> Result<Option<String>, StateDbError> {
         let prefix = constants::engine::CLOUD_FULL_WAIT_PREFIX;
         let row: Option<String> = self

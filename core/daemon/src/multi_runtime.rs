@@ -298,6 +298,9 @@ pub struct MultiProfileRuntime {
     /// enabled or not: the trash of a profile that does not run can be
     /// on the volume of its folder.
     local_roots: Vec<PathBuf>,
+    /// The ids of every profile that the configuration names, enabled
+    /// or not: on a volume, the purge reaches the trash of these alone.
+    profile_ids: Vec<String>,
     /// The `userActivity` setting that the idle sources of this host
     /// read; a live change of the key sets it.
     user_activity: Arc<vapor_platform::SharedUserActivity>,
@@ -528,6 +531,8 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         let local_roots = local_roots_of(&profiles);
+        let profile_ids = profile_ids_of(&profiles);
+        composer.device_room.know_profiles(profile_ids.clone());
         for profile in profiles.into_iter().filter(|profile| profile.enabled) {
             profile_order.push(profile.id.clone());
             slots.push(compose_slot(&mut composer, profile, now));
@@ -572,6 +577,7 @@ impl MultiProfileRuntime {
             profile_order,
             disabled_profiles,
             local_roots,
+            profile_ids,
             user_activity: Arc::default(),
         })
     }
@@ -962,6 +968,10 @@ impl MultiProfileRuntime {
             .map(|profile| profile.id.clone())
             .collect();
         self.local_roots = local_roots_of(&set.profiles);
+        self.profile_ids = profile_ids_of(&set.profiles);
+        self.composer
+            .device_room
+            .know_profiles(self.profile_ids.clone());
         let wanted: Vec<ResolvedProfile> = set
             .profiles
             .into_iter()
@@ -1749,6 +1759,7 @@ impl MultiProfileRuntime {
             crate::trash::purge_other_profiles_job(
                 self.composer.trash_directory(),
                 self.local_roots.clone(),
+                self.profile_ids.clone(),
                 running,
                 settings.retention,
                 now,
@@ -2422,6 +2433,10 @@ struct SlotComposer {
     /// The polls of ended runtimes that are still out, by profile: the
     /// runtime composed next for the profile polls after them.
     earlier_polls: BTreeMap<String, Vec<crate::remote_sync::EarlierPoll>>,
+}
+
+fn profile_ids_of(profiles: &[ResolvedProfile]) -> Vec<String> {
+    profiles.iter().map(|profile| profile.id.clone()).collect()
 }
 
 /// The local folders of `profiles`, each one time.

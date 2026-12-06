@@ -914,17 +914,44 @@ fn volume_trash_folder(path: &Path, home: &Path) -> Option<PathBuf> {
     )
 }
 
-/// The folders that hold a trash folder for each profile: `home`, the
-/// trash folder of the runtime directory, and the one on the volume of
-/// each of `local_roots` that is on another volume.
-fn trash_folders(home: &Path, local_roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut folders = vec![home.to_path_buf()];
+/// The trash folder of each profile: every one in `home`, the trash
+/// folder of the runtime directory, and the one of each of `profiles`
+/// in the trash folder on the volume of each of `local_roots` that is
+/// on another volume. The trash folder of a volume can hold the folders
+/// of another install, so a name that is not one of `profiles` is left
+/// alone there. A link is no folder of a profile, and is not followed.
+fn profile_trash_folders(
+    home: &Path,
+    local_roots: &[PathBuf],
+    profiles: &[String],
+) -> Vec<PathBuf> {
+    let mut on_volumes: Vec<PathBuf> = Vec::new();
     for root in local_roots {
         if let Some(folder) = volume_trash_folder(root, home)
-            && !folders.contains(&folder)
+            && !on_volumes.contains(&folder)
         {
-            folders.push(folder);
+            on_volumes.push(folder);
         }
+    }
+    profile_folders_in(home, &on_volumes, profiles)
+}
+
+fn profile_folders_in(home: &Path, on_volumes: &[PathBuf], profiles: &[String]) -> Vec<PathBuf> {
+    let is_a_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let mut folders: Vec<PathBuf> = fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_a_folder(path))
+        .collect();
+    for on_volume in on_volumes {
+        folders.extend(
+            profiles
+                .iter()
+                .map(|id| on_volume.join(id))
+                .filter(|path| is_a_folder(path)),
+        );
     }
     folders
 }
@@ -932,20 +959,22 @@ fn trash_folders(home: &Path, local_roots: &[PathBuf]) -> Vec<PathBuf> {
 /// A purge of the trash of every profile that is not in `running`, as
 /// a job that owns what it needs: in the trash folder of the runtime
 /// directory (`trash_root`), and in the one on the volume of each of
-/// `local_roots`. A profile that is disabled, or that left
-/// `vapor.json`, has no runtime to purge its trash; without this its
-/// discarded files would stay for ever. The retention is the same one,
-/// counted from each discard.
+/// `local_roots` for each of `profiles`, the profiles of `vapor.json`.
+/// A profile that is disabled, or that left `vapor.json`, has no
+/// runtime to purge its trash; without this its discarded files would
+/// stay for ever. The retention is the same one, counted from each
+/// discard.
 pub fn purge_other_profiles_job(
     trash_root: PathBuf,
     local_roots: Vec<PathBuf>,
+    profiles: Vec<String>,
     running: Vec<String>,
     retention: Duration,
     now: SystemTime,
 ) -> impl FnOnce() -> usize + Send + 'static {
     move || {
         purge_profiles_that_do_not_run(
-            &trash_folders(&trash_root, &local_roots),
+            &profile_trash_folders(&trash_root, &local_roots, &profiles),
             &running,
             retention,
             now,
@@ -953,6 +982,8 @@ pub fn purge_other_profiles_job(
     }
 }
 
+/// Purges each of the trash folders `folders` of a profile that is not
+/// in `running`.
 fn purge_profiles_that_do_not_run(
     folders: &[PathBuf],
     running: &[String],
@@ -961,16 +992,13 @@ fn purge_profiles_that_do_not_run(
 ) -> usize {
     folders
         .iter()
-        .filter_map(|folder| fs::read_dir(folder).ok())
-        .flat_map(|profiles| profiles.flatten())
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
-            entry
+        .filter(|folder| {
+            folder
                 .file_name()
-                .to_str()
+                .and_then(|name| name.to_str())
                 .is_some_and(|name| !running.iter().any(|id| id == name))
         })
-        .map(|entry| purge_location(&entry.path(), retention, now))
+        .map(|folder| purge_location(folder, retention, now))
         .sum()
 }
 
@@ -986,18 +1014,38 @@ pub struct TrashDay {
 
 /// The days of Vapor's trash on `volume`, oldest first: every entry of
 /// every profile in `home`, the trash folder of the runtime directory,
-/// and in the trash folder on the volume of `path`. A folder or an
-/// entry on another volume counts for nothing. An entry counts on the
-/// day of its discard, and with no readable metadata on the day that
-/// its folder last changed.
-pub fn days_on_volume(home: &Path, path: &Path, volume: &fs_ops::VolumeId) -> Vec<TrashDay> {
+/// and of each of `profiles` in the trash folder on the volume of
+/// `path` ([`profile_trash_folders`]). An entry on another volume
+/// counts for nothing. An entry counts on the day of its discard, and
+/// with no item or no readable metadata on the day that its folder last
+/// changed. Such an entry counts only once its folder has not changed
+/// for `ENTRY_WITHOUT_PAYLOAD_SECONDS` at `now`: before that, it can be
+/// a discard that runs, which makes the folder, writes the metadata,
+/// and then moves the item in.
+pub fn days_on_volume(
+    home: &Path,
+    path: &Path,
+    volume: &fs_ops::VolumeId,
+    profiles: &[String],
+    now: SystemTime,
+) -> Vec<TrashDay> {
+    days_in(
+        &profile_trash_folders(home, &[path.to_path_buf()], profiles),
+        volume,
+        now,
+    )
+}
+
+fn days_in(folders: &[PathBuf], volume: &fs_ops::VolumeId, now: SystemTime) -> Vec<TrashDay> {
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let running = |since: SystemTime| {
+        now.duration_since(since).unwrap_or_default()
+            <= Duration::from_secs(constants::trash::ENTRY_WITHOUT_PAYLOAD_SECONDS)
+    };
     let mut days: std::collections::BTreeMap<u64, TrashDay> = std::collections::BTreeMap::new();
-    let entries = trash_folders(home, &[path.to_path_buf()])
-        .into_iter()
+    let entries = folders
+        .iter()
         .filter_map(|folder| fs::read_dir(folder).ok())
-        .flat_map(|profiles| profiles.flatten())
-        .filter_map(|profile| fs::read_dir(profile.path()).ok())
         .flat_map(|entries| entries.flatten());
     for entry_dir in entries.map(|entry| entry.path()) {
         if !entry_dir.file_name().is_some_and(is_an_entry_id) {
@@ -1006,17 +1054,22 @@ pub fn days_on_volume(home: &Path, path: &Path, volume: &fs_ops::VolumeId) -> Ve
         let Ok(metadata) = fs::symlink_metadata(&entry_dir) else {
             continue;
         };
-        if !metadata.is_dir() || fs_ops::volume_of_metadata(&metadata).as_ref() != Some(volume) {
+        if !metadata.is_dir() {
             continue;
         }
+        let on_volume = fs_ops::volume_of_metadata(&metadata)
+            .or_else(|| fs_ops::volume_of(&entry_dir).ok())
+            .is_some_and(|of_entry| of_entry == *volume);
+        if !on_volume {
+            continue;
+        }
+        let changed = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let (discarded_at_ms, bytes) = match read_entry(&entry_dir) {
             Some(entry) if has_payload(&entry_dir, &entry) => {
                 (entry.discarded_at_ms, entry.size_bytes)
             }
-            _ => (
-                metadata.modified().map(millis).unwrap_or(0),
-                tree_size(&entry_dir),
-            ),
+            _ if running(changed) => continue,
+            _ => (millis(changed), tree_size(&entry_dir)),
         };
         let day = discarded_at_ms / DAY_MS;
         let slot = days.entry(day).or_insert_with(|| TrashDay {
@@ -1048,14 +1101,16 @@ pub fn days_that_give(days: &[TrashDay], need: u64) -> Option<&[TrashDay]> {
 }
 
 /// Removes every entry of `days`. Returns the bytes of the entries that
-/// went.
+/// went. An entry whose item left after the walk (a restore took it)
+/// counts the size of its folder, not the size of the item.
 pub fn remove_days(days: &[TrashDay]) -> u64 {
     days.iter()
         .flat_map(|day| day.entries.iter())
         .filter_map(|entry_dir| {
-            let bytes = read_entry(entry_dir)
-                .map(|entry| entry.size_bytes)
-                .unwrap_or_else(|| tree_size(entry_dir));
+            let bytes = match read_entry(entry_dir) {
+                Some(entry) if has_payload(entry_dir, &entry) => entry.size_bytes,
+                _ => tree_size(entry_dir),
+            };
             remove_entry_dir(entry_dir).ok().map(|()| bytes)
         })
         .fold(0, u64::saturating_add)
@@ -1620,7 +1675,7 @@ mod tests {
         discard("a", "newest.txt", 7, 11 * DAY + 10);
 
         let volume = fs_ops::volume_of(&root).expect("volume");
-        let days = days_on_volume(&home, &root, &volume);
+        let days = days_on_volume(&home, &root, &volume, &[], at(12 * DAY));
         assert_eq!(
             days.iter()
                 .map(|day| (day.day, day.bytes, day.entries.len()))
@@ -1629,7 +1684,7 @@ mod tests {
         );
 
         assert_eq!(remove_days(&days[..1]), 3);
-        let left = days_on_volume(&home, &root, &volume);
+        let left = days_on_volume(&home, &root, &volume, &[], at(12 * DAY));
         assert_eq!(left.iter().map(|day| day.day).collect::<Vec<_>>(), vec![11]);
         let listed = |profile: &str| {
             LocalTrash::open(profile, home.join(profile))
@@ -1666,8 +1721,16 @@ mod tests {
         discard(&on_volume, "off", "volume.txt");
         discard(&on_volume, "running", "kept.txt");
 
+        // A folder on the volume whose name is no profile of this
+        // install can be the trash of another install.
+        discard(&on_volume, "stranger", "theirs.txt");
+
         let purged = purge_profiles_that_do_not_run(
-            &[home.clone(), on_volume.clone()],
+            &profile_folders_in(
+                &home,
+                std::slice::from_ref(&on_volume),
+                &["off".to_string(), "running".to_string()],
+            ),
             &["running".to_string()],
             retention,
             at(100 + 3_601),
@@ -1675,6 +1738,86 @@ mod tests {
         assert_eq!(purged, 2, "both folders of the profile that does not run");
         assert_eq!(
             LocalTrash::open("running", on_volume.join("running"))
+                .list()
+                .len(),
+            1
+        );
+        assert_eq!(
+            LocalTrash::open("stranger", on_volume.join("stranger"))
+                .list()
+                .len(),
+            1,
+            "the trash of another install keeps its files"
+        );
+    }
+
+    #[test]
+    fn a_take_counts_no_running_discard_no_link_and_no_folder_of_another_install() {
+        let temp = TempDir::new().expect("temp");
+        let home = temp.path().join("trash");
+        let on_volume = temp.path().join("volume/.vapor/trash");
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).expect("root");
+        let now = SystemTime::now();
+        let long_ago = now - Duration::from_secs(10 * 24 * 60 * 60);
+        let discard = |folder: &Path, profile: &str, name: &str, at: SystemTime| {
+            let file = root.join(name);
+            fs::write(&file, vec![1u8; 10]).expect("seed");
+            let trash = LocalTrash::new(
+                profile,
+                folder.join(profile),
+                TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            );
+            let Disposition::Managed(id) = trash
+                .discard(&file, "cloud-delete", at, &|| true)
+                .expect("discard")
+            else {
+                panic!("the managed trash holds it");
+            };
+            folder.join(profile).join(id)
+        };
+        discard(&home, "mine", "old.txt", long_ago);
+        discard(&on_volume, "mine", "on-volume.txt", long_ago);
+        discard(&on_volume, "stranger", "theirs.txt", long_ago);
+        // A discard that runs: the folder and the metadata are there,
+        // and the item is not yet.
+        let running = discard(&home, "mine", "moving.txt", now);
+        fs::remove_file(running.join("moving.txt")).expect("the item is not moved in yet");
+        // One step before: the folder alone.
+        fs::create_dir(home.join("mine").join("9999999999999-0001")).expect("a new entry");
+        #[cfg(unix)]
+        {
+            // A link where a folder of a profile would be, to a folder
+            // that holds an old folder named like an entry.
+            let photos = temp.path().join("photos");
+            fs::create_dir_all(photos.join("2019-0704")).expect("photos");
+            fs::File::open(photos.join("2019-0704"))
+                .and_then(|folder| folder.set_modified(long_ago))
+                .expect("an old folder");
+            std::os::unix::fs::symlink(&photos, home.join("linked")).expect("link");
+        }
+
+        let volume = fs_ops::volume_of(&root).expect("volume");
+        let folders = profile_folders_in(
+            &home,
+            std::slice::from_ref(&on_volume),
+            &["mine".to_string()],
+        );
+        let days = days_in(&folders, &volume, now);
+        let counted: Vec<&PathBuf> = days.iter().flat_map(|day| day.entries.iter()).collect();
+        assert_eq!(counted.len(), 2, "{counted:?}");
+        assert!(
+            counted
+                .iter()
+                .all(|entry| !entry.starts_with(on_volume.join("stranger")))
+        );
+        assert_eq!(remove_days(&days), 20);
+        assert!(running.is_dir(), "the discard that runs keeps its entry");
+        #[cfg(unix)]
+        assert!(temp.path().join("photos/2019-0704").is_dir());
+        assert_eq!(
+            LocalTrash::open("stranger", on_volume.join("stranger"))
                 .list()
                 .len(),
             1
@@ -1710,6 +1853,7 @@ mod tests {
 
         let purge = purge_other_profiles_job(
             trash_root.clone(),
+            Vec::new(),
             Vec::new(),
             vec!["running".to_string()],
             retention,

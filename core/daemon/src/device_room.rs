@@ -21,13 +21,15 @@
 //! volume first: the oldest days go, the fewest that make it fit, and
 //! none when all of them together do not. One download at a time does
 //! that, so two never remove days for one shortfall. A take after which
-//! the download still does not fit stops the takes on that volume for
-//! a while: a local snapshot can keep the blocks of the removed files.
+//! the volume did not get the room back stops the takes on that volume
+//! for a while: a local snapshot can keep the blocks of the removed
+//! files. A count of the trash on a volume holds for a while too, so
+//! the downloads that wait do not read every entry at each look.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use vapor_platform::fs_ops::{self, VolumeId};
 use vapor_platform::{VolumeSpace, VolumeSpaceReading};
@@ -47,11 +49,18 @@ pub struct DeviceRoom {
     /// The trash folder of the runtime directory, which holds a trash
     /// for each profile. `None` takes no room from the trash.
     trash: Option<PathBuf>,
+    /// The profiles of `vapor.json`: the trash folder of a volume holds
+    /// a folder of each of them, and can hold the ones of another
+    /// install.
+    profiles: Mutex<Vec<String>>,
     giving: Mutex<()>,
     /// What the trash gave, until the runtime of its profile tells it.
     gifts: Mutex<Vec<TrashGift>>,
     /// The volumes whose trash gave days and no room, and when.
     no_room_from_trash: Mutex<Vec<(VolumeId, SystemTime)>>,
+    /// The bytes of the trash on each volume at its last count, and
+    /// when.
+    trash_counts: Mutex<Vec<(VolumeId, Instant, u64)>>,
 }
 
 /// The room that the trash gave to a download of one profile.
@@ -60,9 +69,9 @@ pub struct TrashGift {
     pub profile_id: String,
     pub days: usize,
     pub bytes: u64,
-    /// Whether the download fitted after the take. When it did not,
-    /// the trash of that volume gives no room for
-    /// `TRASH_ROOM_PAUSE_SECONDS`.
+    /// Whether the volume got back at least half of the bytes that
+    /// went. When it did not, the trash of that volume gives no room
+    /// for `TRASH_ROOM_PAUSE_SECONDS`.
     pub room_came: bool,
 }
 
@@ -146,10 +155,20 @@ impl DeviceRoom {
             space,
             claims: Mutex::new(Claims::default()),
             trash,
+            profiles: Mutex::new(Vec::new()),
             giving: Mutex::new(()),
             gifts: Mutex::new(Vec::new()),
             no_room_from_trash: Mutex::new(Vec::new()),
+            trash_counts: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Sets the profiles of `vapor.json`, enabled or not.
+    pub fn know_profiles(&self, profiles: Vec<String>) {
+        *self
+            .profiles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = profiles;
     }
 
     /// [`Self::claim`] for a download of `profile_id`. A payload that
@@ -182,16 +201,31 @@ impl DeviceRoom {
             return Err(short);
         };
         let now = SystemTime::now();
-        if self.trash_gave_no_room_on(&volume, now) {
+        if self.trash_gave_no_room_on(&volume, now)
+            || self
+                .counted_trash_on(&volume)
+                .is_some_and(|bytes| bytes < short.need())
+        {
             return Err(short);
         }
-        let days = crate::trash::days_on_volume(home, &folder, &volume);
+        let days = self.count_trash(home, &folder, &volume, now);
         let Some(giving) = crate::trash::days_that_give(&days, short.need()) else {
             return Err(short);
         };
+        let before = self.space.reading(&folder);
         let bytes = crate::trash::remove_days(giving);
-        let claim = self.claim(payload, size);
-        if claim.is_err() {
+        let after = self.space.reading(&folder);
+        self.forget_the_count_of(&volume);
+        // Another download, or another program, can take the room that
+        // came before the claim below: that is no reason to pause. A
+        // volume that did not get the room back is.
+        let room_came = match (before, after) {
+            (Ok(before), Ok(after)) => {
+                after.available_bytes.saturating_sub(before.available_bytes) >= bytes / 2
+            }
+            _ => true,
+        };
+        if !room_came {
             self.no_room_from_trash
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -204,9 +238,55 @@ impl DeviceRoom {
                 profile_id: profile_id.to_string(),
                 days: giving.len(),
                 bytes,
-                room_came: claim.is_ok(),
+                room_came,
             });
-        claim
+        self.claim(payload, size)
+    }
+
+    /// The days of the trash on `volume`, read now, and their count
+    /// kept for `TRASH_ROOM_RECOUNT_SECONDS`.
+    fn count_trash(
+        &self,
+        home: &Path,
+        folder: &Path,
+        volume: &VolumeId,
+        now: SystemTime,
+    ) -> Vec<crate::trash::TrashDay> {
+        let profiles = self
+            .profiles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let days = crate::trash::days_on_volume(home, folder, volume, &profiles, now);
+        let bytes = days
+            .iter()
+            .map(|day| day.bytes)
+            .fold(0, u64::saturating_add);
+        let mut counts = self.counts();
+        counts.retain(|(on, _, _)| on != volume);
+        counts.push((volume.clone(), Instant::now(), bytes));
+        days
+    }
+
+    /// The bytes of the trash on `volume` at a count that still holds.
+    fn counted_trash_on(&self, volume: &VolumeId) -> Option<u64> {
+        let holds = Duration::from_secs(constants::engine::TRASH_ROOM_RECOUNT_SECONDS);
+        let mut counts = self.counts();
+        counts.retain(|(_, at, _)| at.elapsed() < holds);
+        counts
+            .iter()
+            .find(|(on, _, _)| on == volume)
+            .map(|(_, _, bytes)| *bytes)
+    }
+
+    fn forget_the_count_of(&self, volume: &VolumeId) {
+        self.counts().retain(|(on, _, _)| on != volume);
+    }
+
+    fn counts(&self) -> MutexGuard<'_, Vec<(VolumeId, Instant, u64)>> {
+        self.trash_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Whether a take from the trash of `volume` freed no room in the
@@ -307,8 +387,15 @@ impl DeviceRoom {
             reserve,
         }
         .need();
-        let days = crate::trash::days_on_volume(home, folder, &volume);
-        Ok(crate::trash::days_that_give(&days, need).is_some())
+        let bytes = match self.counted_trash_on(&volume) {
+            Some(bytes) => bytes,
+            None => self
+                .count_trash(home, folder, &volume, SystemTime::now())
+                .iter()
+                .map(|day| day.bytes)
+                .fold(0, u64::saturating_add),
+        };
+        Ok(bytes >= need)
     }
 
     fn lock(&self) -> MutexGuard<'_, Claims> {
@@ -675,6 +762,142 @@ mod tests {
             *since -= Duration::from_secs(constants::engine::TRASH_ROOM_PAUSE_SECONDS);
         }
         assert!(room.holds(&local, 20_000).expect("a reading"));
+    }
+
+    /// A volume as [`TreeVolume`] reads it, where another writer takes
+    /// up to `steal` bytes of the room that the files under the tree
+    /// give back: a download that started on another worker.
+    struct TakenVolume {
+        tree: TreeVolume,
+        used_at_start: u64,
+        steal: u64,
+    }
+
+    impl VolumeSpace for TakenVolume {
+        fn reading(&self, path: &Path) -> std::io::Result<VolumeSpaceReading> {
+            let reading = self.tree.reading(path)?;
+            let used = reading.capacity_bytes - reading.available_bytes;
+            let given_back = self.used_at_start.saturating_sub(used);
+            Ok(VolumeSpaceReading {
+                available_bytes: reading.available_bytes - given_back.min(self.steal),
+                capacity_bytes: reading.capacity_bytes,
+            })
+        }
+    }
+
+    #[test]
+    fn a_take_whose_room_another_download_took_starts_no_pause() {
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        for (name, day) in [("a.bin", 3), ("b.bin", 4), ("c.bin", 5)] {
+            let file = local.join(name);
+            std::fs::write(&file, vec![1u8; 20_000]).expect("seed");
+            trash
+                .discard(
+                    &file,
+                    "cloud-delete",
+                    std::time::UNIX_EPOCH + Duration::from_secs(day * DAY),
+                    &|| true,
+                )
+                .expect("discard");
+        }
+        // About 39 000 bytes are free of 100 000, and 5 000 stay free.
+        // Of what the trash gives back, another download takes 8 000.
+        let tree = TreeVolume {
+            tree: temp.path().to_path_buf(),
+            capacity: 100_000,
+        };
+        let start = tree.reading(temp.path()).expect("a reading");
+        let room = DeviceRoom::with_trash(
+            Arc::new(TakenVolume {
+                tree,
+                used_at_start: start.capacity_bytes - start.available_bytes,
+                steal: 8_000,
+            }),
+            Some(home.clone()),
+        );
+        let payload = local.join(".vapor-tmp-dl-p-op1");
+
+        // The oldest day gives its room, and the other download takes
+        // part of it before the claim: no fit, and no pause.
+        room.claim_with_the_trash("p", &payload, Some(50_000))
+            .expect_err("the other download took the room");
+        assert_eq!(trash.list().len(), 2);
+        let gifts = room.take_gifts_of("p");
+        assert_eq!(gifts.len(), 1);
+        assert!(gifts[0].room_came, "{gifts:?}");
+
+        // So the next try takes the next day, and fits.
+        assert!(
+            room.claim_with_the_trash("p", &payload, Some(50_000))
+                .expect("fits with the next day gone")
+                .is_some()
+        );
+        assert_eq!(trash.list().len(), 1);
+        assert!(room.take_gifts_of("p").iter().all(|gift| gift.room_came));
+    }
+
+    #[test]
+    fn a_count_of_the_trash_holds_for_a_while() {
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        // 10 000 bytes stay free of 100 000, and 5 000 of them are the
+        // reserve.
+        let space = Arc::new(InMemoryVolumeSpace::new(VolumeSpaceReading {
+            available_bytes: 10_000,
+            capacity_bytes: 100_000,
+        }));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let discard = |name: &str, day: u64| {
+            let file = local.join(name);
+            std::fs::write(&file, vec![1u8; 30_000]).expect("seed");
+            trash
+                .discard(
+                    &file,
+                    "cloud-delete",
+                    std::time::UNIX_EPOCH + Duration::from_secs(day * DAY),
+                    &|| true,
+                )
+                .expect("discard");
+        };
+        discard("a.bin", 3);
+        assert!(room.holds(&local, 20_000).expect("a reading"));
+
+        // A second day in the trash is not counted before the count's
+        // time is over: a download that needs both takes nothing.
+        discard("b.bin", 4);
+        assert!(!room.holds(&local, 50_000).expect("a reading"));
+        let payload = local.join(".vapor-tmp-dl-p-op1");
+        room.claim_with_the_trash("p", &payload, Some(50_000))
+            .expect_err("more than the count");
+        assert_eq!(trash.list().len(), 2);
+
+        for (_, at, _) in room.trash_counts.lock().expect("not poisoned").iter_mut() {
+            *at = at
+                .checked_sub(Duration::from_secs(
+                    constants::engine::TRASH_ROOM_RECOUNT_SECONDS,
+                ))
+                .expect("an earlier instant");
+        }
+        assert!(room.holds(&local, 50_000).expect("a reading"));
     }
 
     #[test]

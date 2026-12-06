@@ -419,6 +419,9 @@ pub struct StagedExecutor {
     /// runtime holds its tick ([`Self::hold_until_saved`]). `None`
     /// while nothing is held: the rename runs at once.
     held_conflict_renames: Option<Vec<ConflictRename>>,
+    /// The last owed transfer found the cloud full, and the provider
+    /// still owes one that has not ended.
+    owed_transfer_waits_for_cloud_room: bool,
 }
 
 /// The job id of the owed transfer. The ids of intents are row ids of
@@ -865,6 +868,7 @@ impl StagedExecutor {
             owed_transfer_failures: 0,
             owed_transfer_waits_until: None,
             held_conflict_renames: None,
+            owed_transfer_waits_for_cloud_room: false,
         }
     }
 
@@ -1142,6 +1146,8 @@ impl StagedExecutor {
                     return;
                 }
                 let Some(session) = app.provider_arc().take_owed_transfer() else {
+                    // Nothing is owed any more, so nothing waits for room.
+                    self.owed_transfer_waits_for_cloud_room = false;
                     return;
                 };
                 // With no slot free, the dropped session goes back to
@@ -1227,9 +1233,16 @@ impl StagedExecutor {
         if ended {
             self.owed_transfer_failures = 0;
             self.owed_transfer_waits_until = None;
+            self.owed_transfer_waits_for_cloud_room = false;
         }
         app.release_work(permit);
         ended
+    }
+
+    /// Whether a transfer that the provider owes waits for room in the
+    /// cloud: it has no queue row that says so.
+    pub fn owed_transfer_waits_for_cloud_room(&self) -> bool {
+        self.owed_transfer_waits_for_cloud_room
     }
 
     /// Counts a failed owed transfer and returns how long the next one
@@ -1241,6 +1254,8 @@ impl StagedExecutor {
         now: SystemTime,
     ) -> Duration {
         self.owed_transfer_failures = self.owed_transfer_failures.saturating_add(1);
+        self.owed_transfer_waits_for_cloud_room =
+            matches!(kind, vapor_shared::ProviderErrorKind::StorageFull);
         let wait = match kind {
             vapor_shared::ProviderErrorKind::StorageFull => {
                 Duration::from_secs(constants::engine::CLOUD_FULL_RETRY_SECONDS)

@@ -432,6 +432,17 @@ a task costs a user.
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
+- [ ] E-146 Give the trash folder of a volume a scope for each
+      install. The trash of a local folder on another volume is
+      `<volume>/.vapor/trash/<profile id>`, so two installs (two users
+      of the device, a dev checkout and the real install) with the
+      same profile id share one folder: `vapor trash list`, restore,
+      the purge, and the take of the oldest days for a download that
+      finds no room mix their entries. Until then the purge and the
+      take act only in the folders of the profile ids that the
+      `vapor.json` of this install holds, so a profile that left
+      `vapor.json` keeps its trash on another volume past the
+      retention. Found by the review of the pull request, 2026-12-06.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

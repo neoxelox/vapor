@@ -1397,6 +1397,11 @@ pub mod engine {
     /// the removed files. Takes that repeat would empty the trash and
     /// land nothing.
     pub const TRASH_ROOM_PAUSE_SECONDS: u64 = 24 * 60 * 60;
+    /// How long a count of Vapor's trash on a volume holds for the
+    /// downloads that wait for room there. A count reads every entry
+    /// of the trash, and the wait looks at the room every few seconds;
+    /// a download that needs more than the count walks no trash.
+    pub const TRASH_ROOM_RECOUNT_SECONDS: u64 = 5 * 60;
     /// A download that this device had no room for is tried again
     /// after this long when no read of the room ends the wait first.
     /// While a download waits, the room is read at each check of the

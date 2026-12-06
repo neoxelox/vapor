@@ -3,8 +3,8 @@
 //! disks are images that the harness makes, attaches, and detaches.
 
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vapor_shared::constants;
 
@@ -63,6 +63,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
             expect: Expect::Pass,
             run: download_takes_room_from_the_trash,
+        },
+        Scenario {
+            id: "S174",
+            name: "purge-reaches-the-trash-on-a-disk",
+            proves: "a disabled profile whose local folder is on a disk loses the entries of its trash on that disk that are past the retention, at the next start of the daemon, and the folder of a profile that vapor.json does not hold keeps its entry there",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: purge_reaches_the_trash_on_a_disk,
         },
     ]
 }
@@ -431,6 +439,90 @@ fn download_takes_room_from_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         ctx.db().failed_intents().unwrap_or(0) == 0,
         "no room on this device must not fail a download"
+    );
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is on a disk, so its trash is on that disk.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    let daemon = ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    let old_cloud = home.cloud.join("docs/old.txt");
+    let old = home.local.join("docs/old.txt");
+    write_file(&old_cloud, "removed in the cloud\n")?;
+    ctx.wait_same_content(&old_cloud, &old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(&old_cloud)?;
+    ctx.wait_absent(&old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let on_disk = image
+        .mount_point
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+        .join(constants::runtime::TRASH_DIRECTORY_NAME);
+    let mine: Vec<PathBuf> = fs::read_dir(on_disk.join(constants::profile::DEFAULT_PROFILE_ID))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    ensure!(
+        mine.len() == 1,
+        "expected one entry in the trash on the disk, got {mine:?}"
+    );
+    let entry = mine[0].clone();
+    // The folder of a profile of another install on the same disk.
+    let stranger = on_disk
+        .join("stranger")
+        .join(entry.file_name().unwrap_or_default());
+    fs::create_dir_all(&stranger)?;
+    for file in fs::read_dir(&entry)?.flatten() {
+        fs::copy(file.path(), stranger.join(file.file_name()))?;
+    }
+
+    // Both entries are past the retention, and the profile does not
+    // run, so no runtime of its own purges its trash.
+    ctx.stop_daemon(daemon)?;
+    let month_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
+    let month_ago_ms = month_ago
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Failure::new(error.to_string()))?
+        .as_millis() as u64;
+    for folder in [&entry, &stranger] {
+        let meta = folder.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME);
+        let mut fields: serde_json::Value = serde_json::from_slice(&fs::read(&meta)?)?;
+        fields["discardedAtMs"] = month_ago_ms.into();
+        fs::write(&meta, serde_json::to_vec(&fields)?)?;
+    }
+    let cli = ctx.cli();
+    cli.ok(&[
+        "profiles",
+        "disable",
+        constants::profile::DEFAULT_PROFILE_ID,
+    ])?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+
+    ctx.wait_absent(&entry, CONVERGE_TIMEOUT)?;
+    ensure!(
+        stranger
+            .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
+            .is_file(),
+        "the trash of a profile that vapor.json does not hold lost its entry"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.lines().any(|line| {
+            line.contains("Purged expired trash entries of profiles that do not run")
+                && line.contains("purged=1")
+        }),
+        "the daemon log must say that the purge removed one entry"
     );
     ctx.keep_alive(Box::new(image));
     Ok(())

@@ -235,10 +235,12 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    restored file lands in the sync root and syncs like any write. The
    daemon purges entries older than `trash.retentionDays` (7 by
    default) at startup and every half hour, on a worker, for every
-   profile directory on disk, in the runtime directory and on the
-   volume of each local folder that the configuration names: the trash
-   of a profile that does not run (disabled, removed, suspended) ages
-   out too. A download that finds its volume full takes the oldest
+   profile directory on disk in the runtime directory, and on the
+   volume of each local folder that the configuration names, for each
+   profile that it names: the trash of a profile that does not run
+   (disabled, removed, suspended) ages out too. On a volume, the folder
+   of a profile id that the configuration does not name can belong to
+   another install, and stays as it is (`docs/tasks/core.md`). A download that finds its volume full takes the oldest
    days of the trash on that volume first (§Room on this device). An entry is written
    `meta.json` first, so a crash between the two steps leaves an entry
    with no payload, which the listing hides and the purge removes after
@@ -319,19 +321,26 @@ counts space that macOS frees later: purgeable caches, local
 snapshots, and files that iCloud can remove.
 
 A download that does not fit takes room from Vapor's trash on its
-volume first: the trash of every profile, in the trash folder of the
-runtime directory and in the one on the volume of the local folder.
+volume first: the trash of every profile in the trash folder of the
+runtime directory, and the trash of each profile that the
+configuration names in the one on the volume of the local folder.
 Whole days go, by the UTC day of each discard, oldest first, and only
 the fewest that make the download fit with its reserve. When all of
 them together do not make it fit, nothing goes and the download waits.
-One download at a time takes from the trash, on its worker, so two
-never remove days for one shortfall. One INFO line and one
-`trash-room` timeline entry say how many days and bytes went. The read
-of the room while a download waits counts what the trash can give.
-When the download still does not fit after a take, as when a local
-snapshot of APFS keeps the blocks of the removed files, the trash of
-that volume gives no room for 24 hours (`TRASH_ROOM_PAUSE_SECONDS`),
-and an INFO line says so. The trash of the OS (`trash.useSystem`) is never touched. The trash of
+An entry with no item counts only when its folder has not changed for
+an hour, so a discard that runs keeps its entry, and a link in the
+trash is not followed. One download at a time takes from the trash, on
+its worker, so two never remove days for one shortfall. One INFO line
+and one `trash-room` timeline entry say how many days and bytes went.
+The read of the room while a download waits counts what the trash can
+give, and that count holds for 5 minutes
+(`TRASH_ROOM_RECOUNT_SECONDS`); a take forgets it. When the volume
+gets back less than half of the bytes that a take removed, as when a
+local snapshot of APFS keeps the blocks of the removed files, the
+trash of that volume gives no room for 24 hours
+(`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
+room came back, and that another download used first, starts no such
+pause. The trash of the OS (`trash.useSystem`) is never touched. The trash of
 a cloud folder on a disk giving room to an upload is open work
 (`docs/tasks/core.md`).
 
@@ -1373,7 +1382,7 @@ running.
 | A sync root is replaced (a different folder at the same path, an emptied one) | profile holds; nothing is synced into the stranger; a `root-replaced` decision is open | the original root comes back (the hold lifts on its own), or `reattach` (merge, no deletions) |
 | The cloud is unreachable | profile waits and retries with backoff; intents keep accumulating durably | connectivity |
 | This device has no room for a download (§Room on this device) | that download waits with no try spent; uploads, deletions, and the downloads that fit go on; the status reason (`downloads wait: …`) and a `device-full` timeline entry say so, and the queue row records the wait, so a daemon that restarts still says it | free room on the volume of the local folder; a read each 15 seconds sees it and the downloads come down, and `vapor reconcile` (the app's Sync now) tries them at once; a download whose write found no room (a quota) tries again on a wait that doubles up to 15 minutes, or at once on `vapor reconcile` |
-| The cloud storage is full | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it, and the state ends when no upload waits for room any more | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too; a file that changes while its upload waits, as a smaller version, is tried at once |
+| The cloud storage is full | uploads wait and are tried again each 15 minutes without spending an attempt; downloads and deletions continue; the status reason and a `cloud-full` timeline entry say so. The queue row of each upload records the wait, so a daemon that restarts still says it, and the state ends when no upload and no transfer that the provider still owes waits for room any more | free space in the cloud; the next try sends the uploads, and `vapor reconcile` (the app's Sync now) tries them at once, after a restart too; a file that changes while its upload waits, as a smaller version, is tried at once |
 | No usable configuration (no `vapor.json`, a file that does not parse, no valid profile) | the daemon stays up, syncs nothing, and creates no folder; the run state is `unconfigured` and the reason says what to fix | `vapor init` (or `vapor profiles add` for the profile alone), or a fix to the file; the first profile composes live |
 | A one-way profile whose warning is not acknowledged | profile holds; a `one-way-mode` decision is open | `enable`, a confirmation on the terminal by `vapor profiles add`, or a change of `syncMode` |
 | A profile that cannot be composed | that profile is suspended and listed with its reason; a provider that is unknown and two folders that overlap are found before the local folder is made, so such a profile leaves no folder behind; the others keep syncing | the configuration is fixed (the daemon reads it again), or a restart |
