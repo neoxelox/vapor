@@ -1359,10 +1359,15 @@ impl ReconcileWalker {
                     }
                     if vapor_providers::filesystem::is_internal_file_name(&name) {
                         if let Some(original) = crate::conflict::set_aside_original_name(&name) {
-                            self.set_aside_found.push(SetAsideFile {
-                                aside: entry.path(),
-                                original_name: original.map(str::to_owned),
-                            });
+                            // Vapor sets aside files only. Any other
+                            // entry under such a name never goes back,
+                            // so it holds no name from the comparison.
+                            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                                self.set_aside_found.push(SetAsideFile {
+                                    aside: entry.path(),
+                                    original_name: original.map(str::to_owned),
+                                });
+                            }
                             continue;
                         }
                         // Reap orphaned download-staging temps from unclean
@@ -2835,6 +2840,40 @@ mod tests {
             queued.contains(&(original.clone(), PendingIntentKind::Download)),
             "the mirror brings the cloud version to the name: {queued:?}"
         );
+    }
+
+    /// Only a file waits aside. A folder or a link under a set-aside
+    /// name holds no name, so a deletion made by the user goes on.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_under_a_set_aside_name_that_is_no_file_holds_no_deletion_back() {
+        for mode in [SyncMode::TwoWay, SyncMode::PushOnly] {
+            for kind in ["folder", "link"] {
+                let mut fixture = Fixture::new();
+                let original = seed_synced_on_both_sides(&mut fixture, "plan.md", b"synced");
+                let aside = crate::conflict::aside_path(&original, "keep-1-1");
+                if kind == "folder" {
+                    std::fs::create_dir(&aside).expect("a folder");
+                } else {
+                    std::os::unix::fs::symlink(&original, &aside).expect("a link");
+                }
+                std::fs::remove_file(&original).expect("the user deletes the file");
+
+                fixture.run_walk(mode);
+
+                assert!(
+                    fixture
+                        .queued_kinds()
+                        .contains(&(original.clone(), PendingIntentKind::Delete)),
+                    "{mode:?}, {kind}: {:?}",
+                    fixture.queued_kinds()
+                );
+                assert!(
+                    std::fs::symlink_metadata(&aside).is_ok(),
+                    "{mode:?}, {kind}: the entry stays"
+                );
+            }
+        }
     }
 
     #[test]

@@ -454,6 +454,20 @@ fn set_aside(
         destination,
         &format!("keep-{}-{millis}", std::process::id()),
     );
+    // A scan leaves the empty name alone only while a set-aside name
+    // carries it, and puts the file back only to that name.
+    let carries_the_name = aside
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(set_aside_original_name)
+        .is_some_and(|original| original.is_some());
+    if !carries_the_name {
+        return Err(KeepError::Io(format!(
+            "cannot set {} aside: its name is too long for a temporary name that holds it, \
+             and this volume cannot exchange two files",
+            destination.display()
+        )));
+    }
     match rename(destination, &aside) {
         Ok(()) => Ok(Some(aside)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -848,6 +862,44 @@ mod tests {
         assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
         assert_eq!(fs::read(&original).expect("read"), b"report.md");
         assert_eq!(names_in(&folder), vec!["report.md", THEIRS, MINE]);
+    }
+
+    #[test]
+    fn a_name_too_long_to_wait_aside_stops_the_answer_on_a_volume_with_no_exchange() {
+        let temp = TempDir::new().expect("temp");
+        let folder = temp.path().join("docs");
+        fs::create_dir_all(&folder).expect("folder");
+        let stem = "a".repeat(217);
+        let original = folder.join(format!("{stem}.md"));
+        let theirs = folder.join(format!("{stem}~conflict-other-mac-1750000000456.md"));
+        fs::write(&original, b"mine").expect("seed");
+        fs::write(&theirs, b"theirs").expect("seed");
+        let conflict = Conflict::find(&original)
+            .expect("listable")
+            .expect("a conflict");
+        let kept = theirs
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("name");
+
+        let refused = keep_with(
+            &conflict,
+            kept,
+            no_exchange,
+            |from: &Path, _: &Path| -> io::Result<()> {
+                panic!("nothing moves, {} included", from.display())
+            },
+            |_, _| panic!("nothing is discarded"),
+        );
+
+        assert!(matches!(refused, Err(KeepError::Io(_))), "{refused:?}");
+        assert_eq!(fs::read(&original).expect("read"), b"mine");
+        assert_eq!(fs::read(&theirs).expect("read"), b"theirs");
+
+        let bin = temp.path().join("bin");
+        keep_with(&conflict, kept, exchange, no_clobber, trash_into(&bin))
+            .expect("an exchange needs no temporary name");
+        assert_eq!(fs::read(&original).expect("read"), b"theirs");
     }
 
     #[test]
