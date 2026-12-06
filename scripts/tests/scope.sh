@@ -358,10 +358,12 @@ merge_into() {
 # checkout, with no pass known.
 record_in() {
   set -e
-  local repo="$1" workflow="${2:-test}" out
+  local repo="$1" workflow="${2:-test}" out record
   out="$(run_in "$repo" "$workflow" linux GITHUB_EVENT_NAME=pull_request)"
   [[ "$(output_of mode "$out")" == full ]] || fail "no pass known: want mode=full, got $out"
-  output_of record "$out"
+  record="$(output_of record "$out")"
+  [[ -n "$record" ]] || fail "no pass known: want a record, got $out"
+  printf '%s\n' "$record"
 }
 
 # The start of each code case, in a repository of its own: `change`
@@ -389,10 +391,11 @@ code_repo() {
   merge_into "$repo" "$base_one"
   first="$(record_in "$repo")"
   if [[ "$check" == check ]]; then
-    local out
+    local out build
     [[ "$first" =~ ^vapor-test-passed-linux-[0-9a-f]{40,64}$ ]] || fail "a pull request with code: want a record, got [$first]"
-    [[ "$(record_in "$repo" build)" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
-    [[ "$(record_in "$repo" build)" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
+    build="$(record_in "$repo" build)"
+    [[ "$build" == vapor-build-passed-linux-* ]] || fail "build names a record of its own"
+    [[ "$build" != "${first/test/build}" ]] || fail "the records of test and build hash the same workflow file"
     out="$(run_in "$repo" lint linux GITHUB_EVENT_NAME=pull_request)"
     [[ -z "$(output_of record "$out")" ]] || fail "lint names a record: $out"
   fi
@@ -425,19 +428,21 @@ case_code_that_stays_the_same() {
 # `main` changes a file of the code: another code, though the change of
 # the branch merges cleanly.
 case_code_that_main_changes() {
+  local got
   code_repo code-main
   git_in "$repo" checkout --quiet main
   sed 's/^one$/one, on main/' "$repo/core/main.rs" >"$repo/core/main.rs.new"
   mv "$repo/core/main.rs.new" "$repo/core/main.rs"
   git_in "$repo" commit --quiet -am "main changes a file of the code"
   merge_into "$repo" "$(git_in "$repo" rev-parse main)"
-  [[ "$(record_in "$repo")" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
+  got="$(record_in "$repo")"
+  [[ "$got" != "$first" ]] || fail "main changed a file of the code, and the code is the same"
 }
 
 # The workflow file of a job changes on `main`: the code of that job
 # changes, and the code of the other one does not.
 case_code_of_a_workflow_file() {
-  local build_before
+  local build_before got
   code_repo code-workflow
   merge_into "$repo" "$base_two"
   build_before="$(record_in "$repo" build)"
@@ -446,29 +451,34 @@ case_code_of_a_workflow_file() {
   echo "  # one more step" >>"$repo/.github/workflows/test.yml"
   git_in "$repo" commit --quiet -am "main changes the test job"
   merge_into "$repo" "$(git_in "$repo" rev-parse main-with-new-test-job)"
-  [[ "$(record_in "$repo")" != "$first" ]] || fail "a new test job on main kept the code of test"
+  got="$(record_in "$repo")"
+  [[ "$got" != "$first" ]] || fail "a new test job on main kept the code of test"
   [[ "$(record_in "$repo" build)" == "$build_before" ]] || fail "a new test job on main changed the code of build"
 }
 
 # One more line of code on the branch, or one more space: another code.
 case_code_with_one_more_line_or_space() {
+  local got
   code_repo code-line
   git_in "$repo" checkout --quiet change
   echo "six" >>"$repo/core/main.rs"
   git_in "$repo" commit --quiet -am "one more line"
   merge_into "$repo" "$base_two"
-  [[ "$(record_in "$repo")" != "$first" ]] || fail "one more line of code kept the code"
+  got="$(record_in "$repo")"
+  [[ "$got" != "$first" ]] || fail "one more line of code kept the code"
   git_in "$repo" checkout --quiet change
   git_in "$repo" reset --quiet --hard HEAD~1
   sed 's/^two$/two /' "$repo/core/main.rs" >"$repo/core/main.rs.new"
   mv "$repo/core/main.rs.new" "$repo/core/main.rs"
   git_in "$repo" commit --quiet -am "one more space"
   merge_into "$repo" "$base_two"
-  [[ "$(record_in "$repo")" != "$first" ]] || fail "one more space kept the code"
+  got="$(record_in "$repo")"
+  [[ "$got" != "$first" ]] || fail "one more space kept the code"
 }
 
 # A change of the mode of a file is a change of the code.
 case_code_with_another_mode() {
+  local got
   code_repo code-mode
   git_in "$repo" checkout --quiet change
   # The bit goes on the file and in the index: a system with no file
@@ -477,7 +487,8 @@ case_code_with_another_mode() {
   git_in "$repo" update-index --chmod=+x core/main.rs
   git_in "$repo" commit --quiet -m "the file runs"
   merge_into "$repo" "$base_two"
-  [[ "$(record_in "$repo")" != "$first" ]] || fail "a new mode kept the code"
+  got="$(record_in "$repo")"
+  [[ "$got" != "$first" ]] || fail "a new mode kept the code"
 }
 
 # A file that goes and a file that moves: another code each. The base
@@ -512,7 +523,7 @@ link_to() {
 
 # A link that points elsewhere: another code.
 case_code_with_a_link_that_points_elsewhere() {
-  local to_main
+  local to_main to_lib
   code_repo code-link
   git_in "$repo" checkout --quiet change
   link_to main.rs
@@ -521,7 +532,8 @@ case_code_with_a_link_that_points_elsewhere() {
   git_in "$repo" checkout --quiet change
   link_to lib.rs
   merge_into "$repo" "$base_two"
-  [[ "$(record_in "$repo")" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
+  to_lib="$(record_in "$repo")"
+  [[ "$to_lib" != "$to_main" ]] || fail "a link that points elsewhere kept the code"
 }
 
 # A pull request of documents only has no code, and no record.
