@@ -609,8 +609,25 @@ enum ActiveStage {
     DownloadHeld {
         permit: crate::workgate::WorkPermit,
         plan: TransferPlan,
+        held: HeldDownload,
+    },
+}
+
+/// What a download waits with, and for what.
+enum HeldDownload {
+    /// A transfer that the throttle or the bandwidth stopped between
+    /// steps: it goes on when downloads are allowed and its wait ends.
+    Transfer {
         session: Box<dyn TransferSession>,
         resume_at: Option<Instant>,
+    },
+    /// A finished transfer whose payload is staged. Only the content of
+    /// the local file that it displaces can say how it lands, and the
+    /// throttle allows no hashing: it lands once a worker may read that
+    /// file.
+    Landing {
+        outcome: vapor_providers::TransferOutcome,
+        check: Box<crate::local_hash::DisplacedFileCheck>,
     },
 }
 
@@ -1274,8 +1291,38 @@ impl StagedExecutor {
             ActiveStage::DownloadHeld {
                 permit,
                 plan,
-                session,
-                resume_at,
+                held: HeldDownload::Landing { outcome, check },
+            } => {
+                if !app.workgate_snapshot().caps.allow_hashing {
+                    return Ok(Some(ActiveExecution {
+                        intent,
+                        stage: ActiveStage::DownloadHeld {
+                            permit,
+                            plan,
+                            held: HeldDownload::Landing { outcome, check },
+                        },
+                        stage_started_inst,
+                    }));
+                }
+                self.jobs.dispatch(
+                    intent.id,
+                    job_context(app, env, &self.clock, &self.root_identity),
+                    ProviderJobKind::DisplacedRead {
+                        outcome,
+                        check: *check,
+                    },
+                );
+                Ok(Some(ActiveExecution {
+                    intent,
+                    stage: ActiveStage::DownloadRunning { permit, plan },
+                    stage_started_inst,
+                }))
+            }
+
+            ActiveStage::DownloadHeld {
+                permit,
+                plan,
+                held: HeldDownload::Transfer { session, resume_at },
             } => {
                 if !app.workgate_snapshot().caps.allow_downloads
                     || resume_at.is_some_and(|at| now_inst < at)
@@ -1285,8 +1332,7 @@ impl StagedExecutor {
                         stage: ActiveStage::DownloadHeld {
                             permit,
                             plan,
-                            session,
-                            resume_at,
+                            held: HeldDownload::Transfer { session, resume_at },
                         },
                         stage_started_inst,
                     }));
@@ -2515,8 +2561,22 @@ impl StagedExecutor {
                     stage: ActiveStage::DownloadHeld {
                         permit,
                         plan,
-                        session,
-                        resume_at: resume_after.map(|wait| now_inst + wait),
+                        held: HeldDownload::Transfer {
+                            session,
+                            resume_at: resume_after.map(|wait| now_inst + wait),
+                        },
+                    },
+                    stage_started_inst,
+                })),
+                ProviderJobOutcome::LandingHeld { outcome, check } => Ok(Some(ActiveExecution {
+                    intent,
+                    stage: ActiveStage::DownloadHeld {
+                        permit,
+                        plan,
+                        held: HeldDownload::Landing {
+                            outcome,
+                            check: Box::new(check),
+                        },
                     },
                     stage_started_inst,
                 })),
@@ -3747,12 +3807,13 @@ impl StagedExecutor {
         max_in_flight_items(workgate).saturating_sub(self.active.len())
     }
 
-    /// Drops every in-flight execution, releasing its shared-workgate
-    /// permit and aborting any transfer session (held here or running
-    /// on a provider-job worker). The leased durable rows stay leased
-    /// and are recovered by the stale-lease sweep; this only reclaims
-    /// the in-memory permits so a suspended/aborted profile does not
-    /// leak daemon-wide concurrency slots to healthy profiles.
+    /// Drops every in-flight execution: it releases the shared-workgate
+    /// permit, aborts any transfer session (held here or running on a
+    /// provider-job worker), and removes the payload that a download
+    /// staged. The leased durable rows stay leased and are recovered by
+    /// the stale-lease sweep. A suspended or aborted profile thus leaks
+    /// no daemon-wide concurrency slot to healthy profiles, and leaves
+    /// no copy of a file in the user's folder.
     pub fn abort_all(&mut self, app: &mut DaemonApp) {
         // Invalidate in-flight jobs: workers abort their sessions at the
         // next step boundary and the stale outcomes are dropped by the
@@ -3773,8 +3834,7 @@ impl StagedExecutor {
                 | ActiveStage::UploadPreflight { permit, .. }
                 | ActiveStage::UploadRunning { permit, .. }
                 | ActiveStage::MoveRunning { permit, .. }
-                | ActiveStage::RespellRunning { permit, .. }
-                | ActiveStage::DownloadRunning { permit, .. } => {
+                | ActiveStage::RespellRunning { permit, .. } => {
                     app.release_work(permit);
                 }
                 ActiveStage::UploadHeld {
@@ -3784,10 +3844,25 @@ impl StagedExecutor {
                 }
                 | ActiveStage::DownloadHeld {
                     permit,
-                    mut session,
+                    held: HeldDownload::Transfer { mut session, .. },
                     ..
                 } => {
                     session.abort();
+                    app.release_work(permit);
+                }
+                // A download that moved its last byte, or whose landing
+                // waits for its read, has no session that would remove the
+                // staged payload, a full copy of the file in the user's
+                // folder: it goes here. A session that still runs writes
+                // through the file it holds open, and aborts at its next
+                // step.
+                ActiveStage::DownloadRunning { permit, plan }
+                | ActiveStage::DownloadHeld {
+                    permit,
+                    plan,
+                    held: HeldDownload::Landing { .. },
+                } => {
+                    discard_staged_payload(&plan);
                     app.release_work(permit);
                 }
                 // Waiting stages hold a plan but no permit.
@@ -8267,6 +8342,7 @@ mod tests {
                     .expect("advance");
                 total.completed += report.completed;
                 total.failed += report.failed;
+                total.mirror_reverts += report.mirror_reverts;
                 total.conflict_paths.extend(report.conflict_paths);
                 done(self)
             });
@@ -12108,7 +12184,8 @@ mod tests {
             index: None,
             algorithm: vapor_providers::HashAlgorithm::Sha256,
         }
-        .run(10)
+        .run(10, &|| true)
+        .expect("hashing is allowed")
         .expect("the worker read the file");
         // Before the apply, the user saves other bytes of that size.
         std::fs::write(&local, b"user edit!").expect("edit");
@@ -14378,7 +14455,7 @@ mod tests {
             index: Some(index.clone()),
             algorithm: fixture.app.provider().content_hash_algorithm(),
         };
-        let read = check.run(9);
+        let read = check.run(9, &|| true).expect("hashing is allowed");
         assert!(read.is_some(), "the worker reads a touched file");
         assert!(!mirror_replaces_other_bytes(
             Some(&index),
@@ -14401,6 +14478,199 @@ mod tests {
             &index.content_hash,
             read.as_ref()
         ));
+    }
+
+    /// The payloads that wait, staged, in the local root.
+    fn staged_payloads(fixture: &Fixture) -> Vec<Vec<u8>> {
+        std::fs::read_dir(&fixture.local_root)
+            .expect("read local root")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(constants::provider::TEMP_FILE_PREFIX)
+            })
+            .map(|entry| std::fs::read(entry.path()).expect("staged"))
+            .collect()
+    }
+
+    /// A fixture in `mode` whose download of `doc.txt`, over a local
+    /// file that was only touched since the last sync, moved its last
+    /// byte: its worker waits on the hold before it asks to read the
+    /// local file. Returns the fixture, the hold, the report of the
+    /// advances, and the time of the touch.
+    fn a_download_at_its_last_byte(
+        mode: vapor_shared::SyncMode,
+    ) -> (Fixture, HeldWork, StagedExecutorReport, SystemTime) {
+        let held = Arc::new(Held::default());
+        held.state.lock().expect("held").hold = true;
+        let at_the_end = held.clone();
+        let held = HeldWork(held);
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(MeddlingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                at: MeddleAt::DownloadEnded,
+                meddle: Arc::new(move || at_the_end.wait_while_held()),
+                identity_refusal: Arc::default(),
+            })
+        });
+        fixture.sync_mode = mode;
+        fixture.executor.enable_worker_threads(None);
+        let local = fixture.local_root.join("doc.txt");
+        let object = fixture.cloud_root.join("doc.txt");
+        std::fs::write(&local, b"the last sync").expect("local");
+        std::fs::write(&object, b"the last sync").expect("object");
+        let synced_at = std::fs::metadata(&local)
+            .and_then(|metadata| metadata.modified())
+            .expect("time");
+        fixture
+            .state_db
+            .set_sync_index(
+                &local,
+                &hash_hex_of_bytes(b"the last sync"),
+                b"the last sync".len() as u64,
+                Some(synced_at),
+                None,
+                "op-mine",
+                timestamp_ms(0),
+            )
+            .expect("seed index");
+        // This device touches the file, and the cloud changes it.
+        let touched_at = synced_at + Duration::from_secs(60);
+        touch(&local, touched_at);
+        std::fs::write(&object, b"their change").expect("their change");
+
+        let intent = fixture.enqueue_and_lease(&local, PendingIntentKind::Download);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+        (fixture, held, report, touched_at)
+    }
+
+    /// [`a_download_at_its_last_byte`], with the throttle suspended
+    /// before the worker asks whether it may read the local file. Only
+    /// the content of that file can say how the payload lands, and no
+    /// worker may read it. Returns the fixture, the report of each
+    /// advance, and the time of the touch.
+    fn a_download_held_at_its_landing(
+        mode: vapor_shared::SyncMode,
+    ) -> (Fixture, Vec<StagedExecutorReport>, SystemTime) {
+        let (mut fixture, held, report, touched_at) = a_download_at_its_last_byte(mode);
+        let mut reports = vec![report];
+        fixture.app.apply_throttle_inputs(ThrottleInputs {
+            thermal_pressure: crate::throttle::ThermalPressure::Critical,
+            ..ThrottleInputs::default()
+        });
+        assert_eq!(
+            fixture.app.snapshot().throttle_state,
+            vapor_shared::ThrottleState::Suspended
+        );
+        // An advance gives the workers the gates of that state.
+        reports.push(fixture.run_on_worker_threads_until(|_| true));
+        held.release();
+        reports.push(
+            fixture.run_on_worker_threads_until(|fixture| fixture.executor.jobs.in_flight() == 0),
+        );
+        for _ in 0..3 {
+            reports.push(fixture.run_on_worker_threads_until(|_| true));
+        }
+        (fixture, reports, touched_at)
+    }
+
+    #[test]
+    fn a_download_lands_only_once_a_worker_may_read_the_file_that_it_replaces() {
+        for mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+        ] {
+            let case = format!("{mode:?}");
+            let (mut fixture, while_held, touched_at) = a_download_held_at_its_landing(mode);
+            let local = fixture.local_root.join("doc.txt");
+
+            // Nothing landed, and nothing was decided without the bytes.
+            for report in &while_held {
+                assert_eq!(
+                    (report.completed, report.failed, report.mirror_reverts),
+                    (0, 0, 0),
+                    "{case}"
+                );
+                assert!(report.conflict_paths.is_empty(), "{case}");
+            }
+            assert_eq!(fixture.executor.snapshot().active_total, 1, "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("local"),
+                b"the last sync",
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::metadata(&local)
+                    .and_then(|metadata| metadata.modified())
+                    .expect("time"),
+                touched_at,
+                "{case}"
+            );
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+            assert_eq!(
+                staged_payloads(&fixture),
+                vec![b"their change".to_vec()],
+                "{case}"
+            );
+
+            // Hashing is allowed again: the payload lands once, over a
+            // file that was only touched.
+            fixture.clock.advance(Duration::from_secs(2));
+            fixture.app.apply_throttle_inputs(ThrottleInputs::default());
+            let landed = fixture.run_on_worker_threads();
+            assert_eq!((landed.completed, landed.failed), (1, 0), "{case}");
+            assert!(landed.conflict_paths.is_empty(), "{case}");
+            assert_eq!(landed.mirror_reverts, 0, "{case}");
+            assert_eq!(
+                std::fs::read(&local).expect("local"),
+                b"their change",
+                "{case}"
+            );
+            assert!(fixture.conflict_copies_of("doc").is_empty(), "{case}");
+            assert!(staged_payloads(&fixture).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_the_executor_drops_after_its_last_byte_leaves_no_staged_payload() {
+        let (mut fixture, held, _, _) = a_download_at_its_last_byte(vapor_shared::SyncMode::TwoWay);
+        assert_eq!(staged_payloads(&fixture), vec![b"their change".to_vec()]);
+
+        // The worker owns no session any more, and its answer is dropped
+        // as one of an older generation.
+        fixture.executor.abort_all(&mut fixture.app);
+        held.release();
+        fixture.run_on_worker_threads_until(|fixture| fixture.executor.jobs.in_flight() == 0);
+
+        assert!(staged_payloads(&fixture).is_empty());
+        assert_eq!(fixture.executor.snapshot().active_total, 0);
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("doc.txt")).expect("local"),
+            b"the last sync"
+        );
+    }
+
+    #[test]
+    fn a_held_landing_that_the_executor_drops_leaves_no_staged_payload() {
+        let (mut fixture, _, _) = a_download_held_at_its_landing(vapor_shared::SyncMode::TwoWay);
+        assert_eq!(staged_payloads(&fixture).len(), 1);
+
+        fixture.executor.abort_all(&mut fixture.app);
+
+        assert!(staged_payloads(&fixture).is_empty());
+        assert_eq!(fixture.executor.snapshot().active_total, 0);
+        assert_eq!(
+            std::fs::read(fixture.local_root.join("doc.txt")).expect("local"),
+            b"the last sync"
+        );
     }
 
     #[test]
