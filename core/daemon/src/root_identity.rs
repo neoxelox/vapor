@@ -533,6 +533,49 @@ pub fn look_where_the_configured_path_leads(
     }
 }
 
+/// [`look_at_local_root`] for the folder that the path in the
+/// configuration leads to now, on a worker. A check and an answer see
+/// the same folder: a path that leads elsewhere is `Elsewhere`, and the
+/// watched folder is not looked at. The first contact looks at the path
+/// that the profile was composed on.
+pub fn look_at_the_configured_local_root(
+    configured: Option<&Path>,
+    root: &Path,
+    task: LocalRootTask,
+    device_id: &str,
+    now: SystemTime,
+) -> LocalRootLook {
+    let led = match task {
+        LocalRootTask::Check {
+            first_contact: true,
+        } => None,
+        _ => {
+            configured.and_then(|configured| look_where_the_configured_path_leads(configured, root))
+        }
+    };
+    match (led, task) {
+        // The path leads to no folder while the watched folder is there:
+        // a link whose target went. `recreate` makes no folder through
+        // a link, and waits for a path that leads to one. Any other
+        // answer finds the root missing.
+        (Some(LocalRootLook::Missing), LocalRootTask::Answer { recreate }) if root.is_dir() => {
+            if recreate {
+                LocalRootLook::CannotMake(
+                    "the path of the local root is a link to a folder that does not exist"
+                        .to_string(),
+                )
+            } else {
+                LocalRootLook::Missing
+            }
+        }
+        // The folder at the path went: an answer makes it again.
+        (Some(LocalRootLook::Missing), LocalRootTask::Answer { .. }) | (None, _) => {
+            look_at_local_root(root, task, device_id, now)
+        }
+        (Some(look), _) => look,
+    }
+}
+
 /// Reads, makes, and adopts the local root, on a worker: every read and
 /// write of its marker's content is here. Writes nothing to the state
 /// database; the tick records what this found.

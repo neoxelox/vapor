@@ -1096,7 +1096,10 @@ impl MultiProfileRuntime {
             let profile = self.slots[later].profile.clone();
             // The chain that it was judged by holds it again at the
             // next start, before its first tick.
-            if let Err(error) = self.slots[later].runtime.note_cloud_ancestry(now) {
+            if let Err(error) = self.slots[later]
+                .runtime
+                .found_cloud_ancestry(chains[later].clone(), now)
+            {
                 logging::warning(
                     "Could not record the folders on the way to the cloud root of a held profile",
                     &[
@@ -1123,16 +1126,24 @@ impl MultiProfileRuntime {
             });
             let running = std::mem::replace(&mut self.slots[later], stand_in);
             self.retire_slot(running, now, Retirement::Held);
-            // A profile that is held is no neighbour of a third one.
+            // A profile that is held is no neighbour of a third one. A
+            // profile after it that was held for it looks again at once.
             chains[later].clear();
+            let now_inst = self.clock.now();
+            for slot in &mut self.slots[later + 1..] {
+                if let Some(hold) = slot.neighbour_hold.as_mut() {
+                    hold.next_look = now_inst;
+                }
+            }
             held = true;
         }
         // A profile with no record of its chain from the run before
         // waits while a profile before it, on the same local folder,
         // looks for its cloud folder for the first time: the pair is
         // known when both chains are. A profile in any other state finds
-        // no chain soon, and the wait ends.
-        for later in 1..self.slots.len() {
+        // no chain soon, and the wait ends. The first profile waits for
+        // none: a new order of the profiles can make it the first.
+        for later in 0..self.slots.len() {
             if self.slots[later].failed.is_some() {
                 continue;
             }
@@ -1166,7 +1177,15 @@ impl MultiProfileRuntime {
                         .unwrap_or_default(),
                 )
             });
-            self.slots[later].runtime.wait_for_neighbour(reason);
+            if let Err(error) = self.slots[later].runtime.wait_for_neighbour(reason, now) {
+                logging::warning(
+                    "Could not record whether the chain of folders of a profile is judged",
+                    &[
+                        ("profile_id", self.slots[later].profile.id.clone()),
+                        ("error", format!("{error:?}")),
+                    ],
+                );
+            }
         }
         if held {
             self.after_reshape();
@@ -1183,12 +1202,20 @@ impl MultiProfileRuntime {
         let now_inst = self.clock.now();
         let mode = self.provider_call_mode();
         let mut found = Vec::new();
+        self.retiring.retain(|(_, handle)| !handle.is_finished());
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let Some(hold) = slot.neighbour_hold.as_mut() else {
                 continue;
             };
             let Some(look) = hold.look.as_mut() else {
-                if now_inst >= hold.next_look {
+                // A runtime that still ends on its place holds a state
+                // database: the look starts once it ended.
+                if now_inst >= hold.next_look
+                    && !self
+                        .retiring
+                        .iter()
+                        .any(|(ending, _)| shares_a_place(ending, &slot.profile))
+                {
                     hold.next_look = now_inst
                         + Duration::from_secs(constants::engine::ROOT_CHECK_INTERVAL_SECONDS);
                     let kind = slot.profile.provider_kind.clone();
@@ -4509,33 +4536,64 @@ mod tests {
 
     /// Two profiles on one local folder, the cloud folder of the second
     /// inside the cloud folder of the first, by the ids that each
-    /// provider finds. `chains` gives the ids that the provider of each
-    /// profile finds from then on, as a walk of its path would; `gates`
-    /// how it makes its cloud root.
+    /// provider finds.
     fn nested_pair(
         temp: &TempDir,
         chains: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
         calls: Arc<Mutex<BTreeMap<String, Arc<CallCounts>>>>,
         gates: Arc<Mutex<BTreeMap<String, Arc<RootGate>>>>,
     ) -> PathBuf {
-        let config_path = temp.path().join("vapor.json");
-        let root = |name: &str| temp.path().join(name);
-        std::fs::write(
-            &config_path,
-            serde_json::json!({ "profiles": [
-                { "id": "one", "localRoot": root("shared"), "cloudRoot": root("one-cloud") },
-                { "id": "two", "localRoot": root("shared"), "cloudRoot": root("two-cloud") },
-            ] })
-            .to_string(),
+        nested_profiles(
+            temp,
+            &[
+                ("one", &["top", "vapor"]),
+                ("two", &["top", "vapor", "sub"]),
+            ],
+            chains,
+            calls,
+            gates,
         )
-        .expect("seed config");
+    }
+
+    /// The configuration of profiles on one local folder, each with a
+    /// cloud folder of its own.
+    fn profiles_on_one_folder(temp: &TempDir, ids: &[&str]) -> String {
+        let profiles: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "localRoot": temp.path().join("shared"),
+                    "cloudRoot": temp.path().join(format!("{id}-cloud")),
+                })
+            })
+            .collect();
+        serde_json::json!({ "profiles": profiles }).to_string()
+    }
+
+    /// Profiles on one local folder, each with the ids of the folders on
+    /// the way to its cloud folder that its provider finds. `chains`
+    /// gives the ids that the provider of each profile finds from then
+    /// on, as a walk of its path would; `gates` how it makes its cloud
+    /// root.
+    fn nested_profiles(
+        temp: &TempDir,
+        profiles: &[(&str, &[&str])],
+        chains: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+        calls: Arc<Mutex<BTreeMap<String, Arc<CallCounts>>>>,
+        gates: Arc<Mutex<BTreeMap<String, Arc<RootGate>>>>,
+    ) -> PathBuf {
+        let config_path = temp.path().join("vapor.json");
+        let ids: Vec<&str> = profiles.iter().map(|(id, _)| *id).collect();
+        std::fs::write(&config_path, profiles_on_one_folder(temp, &ids)).expect("seed config");
         {
             let mut chains = chains.lock().expect("chains");
-            chains.insert("one".into(), vec!["top".into(), "vapor".into()]);
-            chains.insert(
-                "two".into(),
-                vec!["top".into(), "vapor".into(), "sub".into()],
-            );
+            for (id, chain) in profiles {
+                chains.insert(
+                    id.to_string(),
+                    chain.iter().map(|id| id.to_string()).collect(),
+                );
+            }
         }
         PROVIDERS_OF_THE_TEST.with(|make| {
             *make.borrow_mut() = Some(Box::new(move |profile_id: &str| {
@@ -4849,6 +4907,143 @@ mod tests {
                 > 0,
             "the later profile waited for a profile that waits for a sign-in"
         );
+    }
+
+    /// [`nested_pair`] with a file that waits to sync, nothing recorded
+    /// yet, and a provider of the first profile that makes its cloud
+    /// folder only once the test opens the gate that this gives.
+    fn nested_pair_with_a_slow_first(
+        temp: &TempDir,
+        calls: Arc<Mutex<BTreeMap<String, Arc<CallCounts>>>>,
+    ) -> (PathBuf, Arc<RootGate>) {
+        let gates: Arc<Mutex<BTreeMap<String, Arc<RootGate>>>> = Arc::default();
+        let config_path = nested_pair(temp, Arc::default(), calls, gates.clone());
+        std::fs::create_dir_all(temp.path().join("shared")).expect("local folder");
+        std::fs::write(temp.path().join("shared/waiting.txt"), "waiting\n").expect("file");
+        let gate = gates
+            .lock()
+            .expect("gates")
+            .entry("one".into())
+            .or_default()
+            .clone();
+        gate.shut();
+        (config_path, gate)
+    }
+
+    fn two_waits_for_one(multi: &MultiProfileRuntime) -> bool {
+        reason_of(multi, "two").starts_with("waiting for profile `one` to find its cloud folder")
+    }
+
+    fn work_of(calls: &Mutex<BTreeMap<String, Arc<CallCounts>>>, profile_id: &str) -> usize {
+        calls
+            .lock()
+            .expect("calls")
+            .get(profile_id)
+            .map_or(0, |calls| {
+                calls.work.load(std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
+    #[test]
+    fn a_profile_that_waits_runs_when_the_profile_that_it_waits_for_leaves() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let calls = Arc::new(Mutex::new(BTreeMap::new()));
+        let (config_path, gate_of_one) = nested_pair_with_a_slow_first(&temp, calls.clone());
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        let _open = OpenAtTheEnd(gate_of_one);
+        multi.enable_transfer_workers();
+        assert!(
+            tick_on_workers_until(&mut multi, &clock, 2_000, two_waits_for_one),
+            "{}",
+            reason_of(&multi, "two")
+        );
+
+        // The first profile leaves the configuration while it looks for
+        // its cloud folder. The second one is the first now: it waits
+        // for no profile, and syncs.
+        rewrite_config(&config_path, &profiles_on_one_folder(&temp, &["two"]), 5);
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            tick_on_workers_until(&mut multi, &clock, 2_000, |multi| {
+                !two_waits_for_one(multi) && work_of(&calls, "two") > 0
+            }),
+            "{}",
+            reason_of(&multi, "two")
+        );
+    }
+
+    #[test]
+    fn a_profile_that_waited_when_the_daemon_stopped_waits_again_after_a_restart() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let calls = Arc::new(Mutex::new(BTreeMap::new()));
+        let (config_path, gate_of_one) = nested_pair_with_a_slow_first(&temp, calls.clone());
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        let _open = OpenAtTheEnd(gate_of_one);
+        multi.enable_transfer_workers();
+        assert!(
+            tick_on_workers_until(&mut multi, &clock, 2_000, two_waits_for_one),
+            "{}",
+            reason_of(&multi, "two")
+        );
+
+        // The daemon stops while the second profile waits. Its chain was
+        // never judged: after a restart it waits again, and does no work.
+        let mut multi = restart(multi, &temp, &config_path, &clock);
+        multi.enable_transfer_workers();
+        assert!(
+            tick_on_workers_until(&mut multi, &clock, 2_000, two_waits_for_one),
+            "{}",
+            reason_of(&multi, "two")
+        );
+        tick_on_workers_until(&mut multi, &clock, 50, |_| false);
+        assert!(two_waits_for_one(&multi), "{}", reason_of(&multi, "two"));
+        assert_eq!(
+            work_of(&calls, "two"),
+            0,
+            "the later profile did work after the restart, before the pair was known"
+        );
+    }
+
+    #[test]
+    fn a_profile_held_for_a_neighbour_that_is_held_in_turn_runs_again_at_once() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let chains = Arc::new(Mutex::new(BTreeMap::new()));
+        let config_path = nested_profiles(
+            &temp,
+            &[
+                ("one", &["apart"]),
+                ("two", &["drive"]),
+                ("three", &["drive", "b"]),
+            ],
+            chains.clone(),
+            Arc::default(),
+            Arc::default(),
+        );
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        tick_until_held(&mut multi, &clock, &["three"]);
+
+        // The cloud folder of the first profile moves into the one of the
+        // second: the second is held now. The third was held for the
+        // second only, and its cloud folder is apart from the one of the
+        // first: it runs again once the runtime of the second ended, with
+        // no wait for the next look of its own.
+        let inside: Vec<String> = vec!["drive".into(), "a".into()];
+        chains
+            .lock()
+            .expect("chains")
+            .insert("one".into(), inside.clone());
+        multi
+            .runtime_for("one")
+            .expect("the profile runs")
+            .replace_provider_for_testing(Box::new(ChainedProvider::new(inside)));
+        tick_until_held(&mut multi, &clock, &["two", "three"]);
+        for (_, ending) in multi.retiring.drain(..) {
+            ending.join().expect("an ending runtime ends");
+        }
+        tick_until_held(&mut multi, &clock, &["two"]);
     }
 
     #[test]
@@ -7537,6 +7732,57 @@ mod tests {
         assert!(profile.path("cloud/a.txt").is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_about_a_local_root_link_whose_target_goes_acts_on_where_the_link_leads() {
+        let mut profile = on_a_link();
+        relink(&profile, "nowhere");
+        assert!(
+            profile.tick_until(|profile| profile.asks("root-missing (local)")),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+
+        // The user asks for the folder again. The link leads to no
+        // folder, and the answer makes none through it: the profile
+        // stays held, the answer waits, and the folder that the link
+        // left does not sync.
+        profile.answer("root-missing", "recreate");
+        let answer_waits = |profile: &ChangingProfile| {
+            profile
+                .database()
+                .decisions(true)
+                .expect("decisions")
+                .iter()
+                .any(|decision| decision.kind == "root-missing" && decision.waits_to_be_applied())
+        };
+        for _ in 0..10 {
+            profile.tick();
+            assert!(
+                !profile.runs(),
+                "the profile ran on a folder that its path does not lead to"
+            );
+            assert!(answer_waits(&profile), "the answer closed");
+            assert!(
+                profile.open_questions().is_empty(),
+                "{:?}",
+                profile.open_questions()
+            );
+        }
+        assert!(!profile.path("nowhere").exists());
+
+        // The link leads to a folder again: the answer closes with no
+        // action, and the profile runs on.
+        relink(&profile, "first");
+        assert!(
+            profile.tick_until(|profile| profile.runs() && !answer_waits(profile)),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert!(profile.open_questions().is_empty());
+        assert!(profile.path("cloud/a.txt").is_file());
+    }
+
     #[test]
     fn a_local_root_that_gets_other_capitals_is_followed_where_the_volume_folds_case() {
         let mut profile = ChangingProfile::with_one_synced_file("vapor", "cloud");
@@ -7575,6 +7821,9 @@ mod tests {
                 .expect("cloud")
                 .filter_map(Result::ok)
                 .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                // Where a file holds no tag of its own (Windows), the tag
+                // is a file next to it.
+                .filter(|entry| !vapor_providers::tags::OpIdTagStore::is_side_file(&entry.path()))
                 .count(),
             2,
             "no copy and no conflict"

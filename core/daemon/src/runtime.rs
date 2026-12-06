@@ -1324,6 +1324,9 @@ impl DaemonRuntime {
             }
             if report.remote_poll.root_changed {
                 self.probe_the_cloud_root_now(now)?;
+                // A probe that landed at once can have found another
+                // chain of folders.
+                self.note_cloud_ancestry(now)?;
             }
             if report.remote_poll.name_collisions > 0
                 && let Some(timeline) = &self.timeline
@@ -1349,6 +1352,7 @@ impl DaemonRuntime {
             || !self.cloud_root_ready
             || self.root_holds.any().is_some()
             || self.cloud_root_in_question
+            || self.cloud_ancestry_unjudged
             || self.sign_in_hold;
 
         // One view of the renames in flight for the whole tick.
@@ -4862,28 +4866,20 @@ impl DaemonRuntime {
         let Some(root) = self.sync_scope.local_root.clone() else {
             return;
         };
-        let configured = match task {
-            crate::root_identity::LocalRootTask::Check {
-                first_contact: false,
-            } => self.configured_local_root.clone(),
-            _ => None,
-        };
+        let configured = self.configured_local_root.clone();
         let device_id = self.device_id.clone();
         let now = self.clock.now_system();
         let call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "look-at-local-root",
             move || {
-                configured
-                    .and_then(|configured| {
-                        crate::root_identity::look_where_the_configured_path_leads(
-                            &configured,
-                            &root,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        crate::root_identity::look_at_local_root(&root, task, &device_id, now)
-                    })
+                crate::root_identity::look_at_the_configured_local_root(
+                    configured.as_deref(),
+                    &root,
+                    task,
+                    &device_id,
+                    now,
+                )
             },
         );
         self.local_root_call = Some((job, call));
@@ -6515,6 +6511,12 @@ impl DaemonRuntime {
             _ => RootSide::Local,
         };
         let recreate = decision.kind == crate::root_identity::MISSING_DECISION_KIND;
+        // The path of the local root leads to another folder now: the
+        // profile is composed again on it, and the runtime of that
+        // folder applies the answer or closes it.
+        if side == RootSide::Local && self.local_root_elsewhere.is_some() {
+            return Ok(None);
+        }
         // An answer is for the hold that asks, about the root that it
         // asked about. It can wait for its turn (a device with no
         // network), and the root can settle another way in that time:
@@ -6606,6 +6608,17 @@ impl DaemonRuntime {
                 match look {
                     LocalRootLook::CannotMake(error) | LocalRootLook::Present(Err(error)) => {
                         return Err(error);
+                    }
+                    LocalRootLook::Elsewhere(path) => {
+                        logging::info(
+                            "The path of the local root leads to another folder, or to its folder under another spelling; holding the profile until it is composed on that path",
+                            &[
+                                ("watched", root.display().to_string()),
+                                ("now", path.display().to_string()),
+                            ],
+                        );
+                        self.local_root_elsewhere = Some(path);
+                        return Ok(None);
                     }
                     LocalRootLook::Adopted(adopted)
                         if !adopted
@@ -7268,7 +7281,9 @@ impl DaemonRuntime {
 
     /// Records the chain of folders that the provider found, when it is
     /// another one than the chain the daemon knows, and keeps the work
-    /// of this tick back until the daemon judged it.
+    /// of this tick back until the daemon judged it. A chain found while
+    /// the profile waits for a neighbour is not recorded: it is not
+    /// judged yet.
     pub(crate) fn note_cloud_ancestry(
         &mut self,
         now: SystemTime,
@@ -7280,7 +7295,11 @@ impl DaemonRuntime {
         if found == self.known_cloud_ancestry {
             return Ok(());
         }
-        self.found_cloud_ancestry(found, now)?;
+        if self.neighbour_wait.is_some() {
+            self.known_cloud_ancestry = found;
+        } else {
+            self.found_cloud_ancestry(found, now)?;
+        }
         self.cloud_ancestry_unjudged = true;
         Ok(())
     }
@@ -7324,9 +7343,18 @@ impl DaemonRuntime {
     /// Keeps the work of this profile back while `reason` is set: a
     /// profile before it, on the same local folder, looks for its cloud
     /// folder for the first time.
-    pub(crate) fn wait_for_neighbour(&mut self, reason: Option<String>) {
+    ///
+    /// The record of the chain goes while the profile waits, and comes
+    /// back when the wait ends: a run that comes up with a record does
+    /// not wait, and a stop in the middle of a wait must not give the
+    /// next run a chain that was never judged.
+    pub(crate) fn wait_for_neighbour(
+        &mut self,
+        reason: Option<String>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
         if self.neighbour_wait == reason {
-            return;
+            return Ok(());
         }
         match &reason {
             Some(reason) => logging::info(
@@ -7345,6 +7373,19 @@ impl DaemonRuntime {
         self.restore_run_state_after_root_recovery(
             "the cloud folders of the profiles on this local folder are known",
         );
+        let judged = if self.neighbour_wait.is_some() {
+            Vec::new()
+        } else {
+            self.known_cloud_ancestry.clone()
+        };
+        crate::root_identity::record_cloud_ancestry(
+            &mut self.state_db,
+            self.app.provider().name(),
+            self.sync_scope.cloud_root.as_str(),
+            &judged,
+            now,
+        )?;
+        Ok(())
     }
 
     /// Forces this runtime into the blocking `Error` run state with a
