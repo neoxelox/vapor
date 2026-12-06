@@ -1098,3 +1098,16 @@ is not counted as open work (`README.md`).
       its own: a plain comparison with the file would then ask for a
       restart at every poll. Found while the first poll of the
       reloader was fixed, 2026-12-05.
+- [ ] E-138 One rule for what a paused profile shows while a hold is
+      on. A new hold keeps the pause on the screen
+      (`hold_for_missing_root`, `hold_for_replaced_root`,
+      `mark_sign_in_required`), but
+      `restore_run_state_after_root_recovery` puts a root hold, a
+      one-way hold, or a cloud root that is not ready in its place. That
+      function runs when the cloud root is ready again, at the first
+      probe of a start, at the confirm of a one-way mode, when the
+      local root is back, and when a root is reattached. Sync starts in
+      neither case, because each hold stops work and the end of a hold
+      sets the pause again; the rule belongs to the design of the
+      status of the Mac app. Found by the review of a fix to the
+      sign-in reason, 2026-12-05.
