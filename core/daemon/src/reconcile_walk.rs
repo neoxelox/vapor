@@ -200,6 +200,10 @@ pub struct ReconcileWalker {
     /// cloud's spelling that waits for work under the name, and a move
     /// that is still owed. Nothing under them was looked at.
     entries_left_out: Vec<PathBuf>,
+    /// Cloud folders that earlier walks set aside. Each one that this
+    /// walk lists with no error moves to `set_aside_dirs_listed`.
+    set_aside_before: std::collections::BTreeSet<PathBuf>,
+    set_aside_dirs_listed: Vec<PathBuf>,
     /// Folders this walk left out because of a disk: they are on
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
@@ -254,6 +258,8 @@ impl ReconcileWalker {
             compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
             entries_left_out: Vec::new(),
+            set_aside_before: std::collections::BTreeSet::new(),
+            set_aside_dirs_listed: Vec::new(),
             other_volume_dirs: Vec::new(),
             volumes: crate::volumes::VolumeBoundary::new(scope_root),
             pending_dirs: VecDeque::from([subtree_root.to_path_buf()]),
@@ -280,6 +286,16 @@ impl ReconcileWalker {
 
     pub fn with_tags(mut self, tags: vapor_providers::tags::OpIdTagStore) -> Self {
         self.tags = Some(tags);
+        self
+    }
+
+    /// The cloud folders that earlier walks set aside. The walk says
+    /// which of them it lists with no error.
+    pub fn with_cloud_dirs_set_aside(
+        mut self,
+        folders: std::collections::BTreeSet<PathBuf>,
+    ) -> Self {
+        self.set_aside_before = folders;
         self
     }
 
@@ -413,6 +429,12 @@ impl ReconcileWalker {
 
     pub fn take_entries_left_out(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.entries_left_out)
+    }
+
+    /// The cloud folders that earlier walks set aside and this walk
+    /// listed with no error so far.
+    pub fn take_set_aside_dirs_listed(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.set_aside_dirs_listed)
     }
 
     /// A local file is set aside under a temp name for the moment a
@@ -827,6 +849,11 @@ impl ReconcileWalker {
                     {
                         listed.insert(old_name.to_string());
                     }
+                    for path in [here, device_path, known_at] {
+                        if !self.entries_left_out.contains(&path) {
+                            self.entries_left_out.push(path);
+                        }
+                    }
                     if sync_mode == SyncMode::PushOnly {
                         self.stats.mirror_reverts += 1;
                     }
@@ -1042,6 +1069,9 @@ impl ReconcileWalker {
                     break;
                 }
                 continue;
+            }
+            if let Some(folder) = self.set_aside_before.take(&directory) {
+                self.set_aside_dirs_listed.push(folder);
             }
             self.compare_directory(
                 sync_mode,
@@ -3961,6 +3991,36 @@ mod tests {
                 .expect("read")
                 .is_some(),
             "the rows wait for the move"
+        );
+    }
+
+    #[test]
+    fn the_walk_that_finds_a_move_owed_to_the_cloud_leaves_out_both_names() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        // The cloud renamed `Photos` to `Pictures`. In push-only the
+        // name of this device stays, and the cloud object is owed a
+        // move back to it.
+        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", ts(0))
+            .expect("folder");
+
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![remote_entry_with_id(
+                "Pictures",
+                RemoteEntryKind::Directory,
+                0,
+                "id-photos",
+            )],
+            SyncMode::PushOnly,
+        );
+        assert_eq!(
+            walker.take_entries_left_out(),
+            vec![root.join("Pictures"), root.join("Photos")],
+            "nothing under the two names is looked at"
         );
     }
 

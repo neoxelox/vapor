@@ -1268,10 +1268,13 @@ time after a permanent failure (`RECONCILE_UNREADABLE_RETRY_SECONDS`).
 After five failures of its own scan, six with the listing of the walk,
 the folder counts as blocked, as a file does: `vapor status` names it
 in `blockedFiles`, with the action `reconcile` and the reason of the
-last try. A folder with a permanent failure therefore shows 75 minutes
+last try. A wait behind another scan does not replace that reason. A
+folder with a permanent failure therefore shows 75 minutes
 after the walk set it aside. `vapor reconcile` (the app's Sync now)
 lists every such folder again at once, and any scan of the whole tree
-that lists such a folder ends its wait. The daemon log has one line
+that lists such a folder ends its wait. A scan that does not reach the
+folder (the walk does not go into a folder above it) leaves the wait as
+it is. The daemon log has one line
 when a folder is set aside ("Cannot list a cloud folder"): a WARNING for
 a permanent failure, which the user may have to act on, and INFO for a
 failure that passes on its own. It has one INFO line when the folder
