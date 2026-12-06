@@ -3008,8 +3008,13 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
             self.inner.begin_download(request)
         }
-        fn delete(&self, path: &RemotePath, op_id: &str) -> Result<(), ProviderError> {
-            self.inner.delete(path, op_id)
+        fn delete(
+            &self,
+            path: &RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            self.inner.delete(path, op_id, seen)
         }
         fn poll_changes(
             &self,

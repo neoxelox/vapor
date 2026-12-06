@@ -16386,8 +16386,9 @@ mod tests {
             &self,
             path: &vapor_providers::RemotePath,
             op_id: &str,
-        ) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.delete(path, op_id)
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
+            self.inner.delete(path, op_id, seen)
         }
         fn move_object(
             &self,
