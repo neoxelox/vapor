@@ -1775,7 +1775,22 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   is closed with no action and keeps the index. A `recreate` of a
   profile that a start parked checks the mode again when its worker
   returns: a profile that is now in a mode that offers no `recreate`
-  for that side adopts nothing, and its first look asks.
+  for that side adopts nothing, and its first look asks. A parked
+  profile names its folder by the path in the configuration, and the
+  runtime by the path with its links resolved; an answer about either
+  spelling is an answer about the folder.
+- **The folder that a local `recreate` makes.** Before a worker makes
+  the folder, the tick records the answer, the path, and the id of the
+  marker that the worker will write (`root_identity.local_pending`).
+  The write of the answer can fail after the worker made the folder (a
+  full drive, a stop before the tick that takes the result). The next
+  try then finds a folder with that marker and applies the answer to
+  it, and a start that finds it holds for the answer that waits and
+  applies it, with no `root-replaced` question. The record counts only
+  while its answer waits to be applied and the profile is on the path
+  that it names. It goes with the answer: in the write that applies
+  it, when it is closed with no action or refused, and at the first
+  read after the profile moved to another folder.
 - **A one-way mode asks again.** The merge flag is a rule of
   `two-way`. A mirror ignores it: it makes the target an exact copy of
   the source, and with an empty sync index it overwrites each file
@@ -1844,10 +1859,20 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   after the probe made the folder and before the write of the answer
   finds that record at its next start: the first probe takes the
   folder at the place as the answer's, and the answer is applied with
-  no second question. The record counts for the same short time as
-  for a new path; a stop that lasts longer finds a folder that it does
-  not know, and asks `root-replaced` about it. Nothing is deleted
-  either way.
+  no second question.
+- **The record knows the folder by its identity.** Time is weak
+  evidence: a device that sleeps between two tries wakes past the end
+  of the record. So once a try learns the identity of the folder that
+  it made (the identity that the adoption returned or that the take
+  read, the identity that a probe read before a try that failed, a
+  folder that a probe in the wait found while the record counted),
+  the tick puts that identity into the record. From then on the record
+  takes that folder only, with no time limit, for an answer and for a
+  new cloud folder path alike. A record with no identity (a create
+  whose answer did not come, on a backend that gives the identity only
+  in the adoption) counts for the short time of a new path; a try or a
+  stop that comes later finds a folder that it does not know, and asks
+  `root-replaced` about it. Nothing is deleted either way.
 - **Another folder starts from an empty sync index.** The index
   describes the pair of folders that the profile had. An answer takes
   another folder as one of the two, and so does a first contact with a

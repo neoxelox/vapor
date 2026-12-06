@@ -38,9 +38,9 @@ pub fn read_marker(root: &Path) -> io::Result<Option<RootMarker>> {
     }
 }
 
-fn fresh_marker(created_by: &str, now: SystemTime) -> RootMarker {
+fn marker_with_id(root_id: String, created_by: &str, now: SystemTime) -> RootMarker {
     RootMarker {
-        root_id: new_root_id(now),
+        root_id,
         created_at_ms: now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -72,7 +72,7 @@ fn stage_marker(root: &Path, marker: &RootMarker) -> io::Result<PathBuf> {
 /// It takes the place of a marker that is there. Atomic: staged under
 /// the internal temp prefix, then renamed.
 pub fn write_marker(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootMarker> {
-    let marker = fresh_marker(created_by, now);
+    let marker = marker_with_id(new_root_id(now), created_by, now);
     let staging = stage_marker(root, &marker)?;
     std::fs::rename(&staging, marker_path(root))?;
     Ok(marker)
@@ -86,10 +86,22 @@ pub fn write_marker(root: &Path, created_by: &str, now: SystemTime) -> io::Resul
 /// one whose marker was replaced would find another identity at its
 /// next check and take the root for a folder that was replaced.
 pub fn adopt(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootMarker> {
+    adopt_with_id(root, new_root_id(now), created_by, now)
+}
+
+/// [`adopt`], with `root_id` as the id of a marker that it writes. The
+/// caller records the id before the marker is written, so a folder
+/// with it is known as one that the caller made.
+pub fn adopt_with_id(
+    root: &Path,
+    root_id: String,
+    created_by: &str,
+    now: SystemTime,
+) -> io::Result<RootMarker> {
     if let Some(marker) = read_marker(root)? {
         return Ok(marker);
     }
-    let marker = fresh_marker(created_by, now);
+    let marker = marker_with_id(root_id, created_by, now);
     let staging = stage_marker(root, &marker)?;
     let target = marker_path(root);
     // A hard link fails when the name is taken, and what it publishes
@@ -123,7 +135,7 @@ pub fn adopt(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootM
 /// A 128-bit id, hex: a hash of the time, the process, the thread, and
 /// a counter. Unique on one machine by construction and wide enough
 /// that two machines do not collide in practice.
-fn new_root_id(now: SystemTime) -> String {
+pub fn new_root_id(now: SystemTime) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = now

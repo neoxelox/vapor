@@ -128,6 +128,14 @@ enum CloudRootOutcome {
     /// that it makes the folder, and the next probe makes it.
     NewPlaceIsFree,
     Unreachable(String),
+    /// A try that makes the cloud folder failed after it read the
+    /// identity of the folder: unreachable as [`Self::Unreachable`],
+    /// and the tick records that identity as the one of the folder that
+    /// the profile makes.
+    TryFailed {
+        message: String,
+        made: String,
+    },
     Replaced {
         found: Option<String>,
     },
@@ -337,18 +345,22 @@ fn probe_cloud_root(
     // Adopts the folder at the path and has the provider take it. The
     // identity is read before the folder is taken, and checked after,
     // so the provider never works in a folder other than the one that
-    // the state database is about to record.
-    let adopt = |make: bool| -> Result<String, CloudRootOutcome> {
+    // the state database is about to record. A failure after the read
+    // carries the identity.
+    let adopt = |make: bool| -> Result<String, (CloudRootOutcome, Option<String>)> {
         if make {
             provider
                 .ensure_cloud_root(cloud_root)
-                .map_err(unreachable)?;
+                .map_err(|error| (unreachable(error), None))?;
         }
         let identity = provider
             .adopt_root(cloud_root, device_id)
-            .map_err(unreachable)?
+            .map_err(|error| (unreachable(error), None))?
             .unwrap_or_default();
-        match take_the_root(provider.as_ref(), cloud_root, &identity).map_err(unreachable)? {
+        let read = Some(identity.clone()).filter(|identity| !identity.is_empty());
+        match take_the_root(provider.as_ref(), cloud_root, &identity)
+            .map_err(|error| (unreachable(error), read.clone()))?
+        {
             Taken::Yes => {
                 logging::info(
                     "Adopted the cloud root",
@@ -366,19 +378,35 @@ fn probe_cloud_root(
                 );
                 Ok(identity)
             }
-            Taken::Gone | Taken::Another(_) => Err(CloudRootOutcome::Unreachable(format!(
-                "the cloud folder {cloud_root} changed while it was adopted"
-            ))),
+            Taken::Gone | Taken::Another(_) => Err((
+                CloudRootOutcome::Unreachable(format!(
+                    "the cloud folder {cloud_root} changed while it was adopted"
+                )),
+                read,
+            )),
         }
     };
-    let first_contact = || match adopt(true) {
+    // A try that makes the folder, or takes the one that the profile
+    // made, and fails after the identity of the folder was read, gives
+    // that identity to the record: the one that the failure carries, or
+    // `found`, which the probe read before the try.
+    let failed_try = |(outcome, read): (CloudRootOutcome, Option<String>),
+                      found: Option<&String>| {
+        match (outcome, read.or_else(|| found.cloned())) {
+            (CloudRootOutcome::Unreachable(message), Some(made)) => {
+                CloudRootOutcome::TryFailed { message, made }
+            }
+            (outcome, _) => outcome,
+        }
+    };
+    let first_contact = |found: Option<&String>| match adopt(true) {
         Ok(identity) => CloudRootOutcome::Ready {
             adopted: Some(identity),
         },
-        Err(outcome) => outcome,
+        Err(failed) => failed_try(failed, found),
     };
     let Some(mut adopted) = adopted else {
-        return first_contact();
+        return first_contact(None);
     };
     if let Some(adopted_at) = adopted.adopted_at.as_deref().filter(|_| adopted.elsewhere) {
         match provider.same_cloud_place(adopted_at, cloud_root) {
@@ -424,36 +452,40 @@ fn probe_cloud_root(
         RootStatus::Missing if answer == Some(CloudAnswer::Recreate) && makes_a_new_folder => {
             match adopt(true) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(outcome) => outcome,
+                Err(failed) => failed_try(failed, None),
             }
         }
         RootStatus::Missing if !makes_a_new_folder => CloudRootOutcome::Missing,
-        RootStatus::Missing if adopted.elsewhere && adopted.creation_recorded => first_contact(),
+        RootStatus::Missing if adopted.elsewhere && adopted.creation.is_recorded() => {
+            first_contact(None)
+        }
         RootStatus::Missing if adopted.elsewhere => CloudRootOutcome::NewPlaceIsFree,
         RootStatus::Missing => CloudRootOutcome::Missing,
         RootStatus::Unreachable(message) => CloudRootOutcome::Unreachable(message),
         // The folder that this profile made before a stop that came
         // ahead of the record of its adoption: at a place that the user
         // set, or for the answer `recreate`.
-        RootStatus::Replaced { .. }
-            if adopted.elsewhere && adopted.creation_recorded && makes_a_new_folder =>
+        RootStatus::Replaced { ref found, .. }
+            if adopted.elsewhere
+                && adopted.creation.made(found.as_deref())
+                && makes_a_new_folder =>
         {
-            first_contact()
+            first_contact(found.as_ref())
         }
-        RootStatus::Replaced { .. }
+        RootStatus::Replaced { ref found, .. }
             if answer == Some(CloudAnswer::Recreate)
-                && adopted.creation_recorded
+                && adopted.creation.made(found.as_deref())
                 && makes_a_new_folder =>
         {
             match adopt(false) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(outcome) => outcome,
+                Err(failed) => failed_try(failed, found.as_ref()),
             }
         }
         RootStatus::Replaced { .. } if answer == Some(CloudAnswer::Reattach) => {
             match adopt(false) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(outcome) => outcome,
+                Err((outcome, _)) => outcome,
             }
         }
         RootStatus::Replaced { found, .. } => CloudRootOutcome::Replaced { found },
@@ -2411,6 +2443,13 @@ impl DaemonRuntime {
             CloudRootOutcome::Ready { adopted } => {
                 match adopted {
                     Some(identity) => {
+                        crate::root_identity::note_made_cloud_folder(
+                            &mut state_db,
+                            provider_name,
+                            sync_scope.cloud_root.as_str(),
+                            &identity,
+                            now,
+                        )?;
                         cloud_root_is_another_folder = crate::root_identity::adopt_cloud(
                             &mut state_db,
                             provider_name,
@@ -2441,6 +2480,16 @@ impl DaemonRuntime {
                 if cloud_missing {
                     crate::root_identity::forget_cloud_creation(&mut state_db)?;
                 }
+                false
+            }
+            CloudRootOutcome::TryFailed { made, .. } => {
+                crate::root_identity::note_made_cloud_folder(
+                    &mut state_db,
+                    provider_name,
+                    sync_scope.cloud_root.as_str(),
+                    &made,
+                    now,
+                )?;
                 false
             }
             CloudRootOutcome::NewPlaceIsFree
@@ -3602,6 +3651,7 @@ impl DaemonRuntime {
         let now = self.clock.now_system();
         let first_probe = std::mem::take(&mut self.first_cloud_probe_pending);
         let provider_name = self.app.provider().name();
+        let outcome = self.note_the_made_cloud_folder(outcome, answer, now)?;
         self.cloud_root_seen_missing = matches!(outcome, CloudRootOutcome::Missing);
         self.cloud_root_error = match &outcome {
             CloudRootOutcome::Unreachable(message)
@@ -3707,13 +3757,23 @@ impl DaemonRuntime {
                 // A try of a `recreate` answer that failed can have made
                 // the folder. While the record of that try holds, the
                 // folder is the answer's: its next try takes it, and
-                // nothing asks about it.
+                // nothing asks about it. The record knows the folder by
+                // its identity from now on.
                 if self
                     .root_holds
                     .of(crate::root_identity::RootSide::Cloud)
                     .is_some_and(|hold| hold.missing)
-                    && self.a_try_of_recreate_waits(now)?
+                    && self.a_try_of_recreate_waits(found.as_deref(), now)?
                 {
+                    if let Some(found) = &found {
+                        crate::root_identity::note_made_cloud_folder(
+                            &mut self.state_db,
+                            provider_name,
+                            self.sync_scope.cloud_root.as_str(),
+                            found,
+                            now,
+                        )?;
+                    }
                     return Ok(());
                 }
                 crate::root_identity::forget_cloud_creation(&mut self.state_db)?;
@@ -3744,6 +3804,7 @@ impl DaemonRuntime {
                 self.last_cloud_root_attempt_inst = None;
             }
             CloudRootOutcome::Unreachable(message)
+            | CloudRootOutcome::TryFailed { message, .. }
             | CloudRootOutcome::StoreUnavailable(message) => {
                 // The root gave no answer: the probe after this one is
                 // still the first of the start.
@@ -3784,8 +3845,13 @@ impl DaemonRuntime {
 
     /// Whether a `recreate` answer about the cloud root waits for its
     /// next try after one that failed, and the record that the profile
-    /// makes the folder is still recent.
-    fn a_try_of_recreate_waits(&self, now: SystemTime) -> Result<bool, StateDbError> {
+    /// makes the folder takes the folder at the place, which has the
+    /// identity `found`, as the one that a try made.
+    fn a_try_of_recreate_waits(
+        &self,
+        found: Option<&str>,
+        now: SystemTime,
+    ) -> Result<bool, StateDbError> {
         use crate::root_identity::{MISSING_DECISION_KIND, OPTION_RECREATE, RootSide};
         let recorded = crate::root_identity::adopted_cloud_root(
             &self.state_db,
@@ -3793,7 +3859,7 @@ impl DaemonRuntime {
             self.sync_scope.cloud_root.as_str(),
             now,
         )?
-        .is_some_and(|adopted| adopted.creation_recorded);
+        .is_some_and(|adopted| adopted.creation.made(found));
         Ok(recorded
             && self
                 .state_db
@@ -3806,6 +3872,54 @@ impl DaemonRuntime {
                         && decision.evidence["root"] == self.sync_scope.cloud_root.as_str()
                         && self.decision_retries.contains_key(&decision.id)
                 }))
+    }
+
+    /// Records the identity of the cloud folder that a probe made or
+    /// took for the profile, before the write that adopts it: a try of
+    /// `recreate` that failed after the read, the folder that such a
+    /// try made, and a folder made at a place that the user set. When
+    /// that write does not land, a later try knows the folder by its
+    /// identity, however long after. A failed try reads as one that did
+    /// not reach the root.
+    fn note_the_made_cloud_folder(
+        &mut self,
+        outcome: CloudRootOutcome,
+        answer: Option<i64>,
+        now: SystemTime,
+    ) -> Result<CloudRootOutcome, StateDbError> {
+        let made = match &outcome {
+            CloudRootOutcome::TryFailed { made, .. } => Some(made.as_str()),
+            CloudRootOutcome::Ready {
+                adopted: Some(identity),
+            } => Some(identity.as_str()),
+            CloudRootOutcome::Answered { identity } => {
+                let recreate = match answer {
+                    Some(decision_id) => {
+                        self.state_db
+                            .decision(decision_id)?
+                            .is_some_and(|decision| {
+                                decision.kind == crate::root_identity::MISSING_DECISION_KIND
+                            })
+                    }
+                    None => false,
+                };
+                recreate.then_some(identity.as_str())
+            }
+            _ => None,
+        };
+        if let Some(made) = made {
+            crate::root_identity::note_made_cloud_folder(
+                &mut self.state_db,
+                self.app.provider().name(),
+                self.sync_scope.cloud_root.as_str(),
+                made,
+                now,
+            )?;
+        }
+        Ok(match outcome {
+            CloudRootOutcome::TryFailed { message, .. } => CloudRootOutcome::Unreachable(message),
+            outcome => outcome,
+        })
     }
 
     /// Whether the answered decision `decision_id` still waits to be
@@ -3979,7 +4093,7 @@ impl DaemonRuntime {
         if !start && hold.is_none() {
             return AnswerToCarry::Nothing;
         }
-        let creation_recorded = adopted.is_some_and(|adopted| adopted.creation_recorded);
+        let creation_recorded = adopted.is_some_and(|adopted| adopted.creation.is_recorded());
         let answers = match self.state_db.resolved_unapplied_decisions() {
             Ok(answers) => answers,
             Err(error) => {
@@ -4373,6 +4487,25 @@ impl DaemonRuntime {
         }
     }
 
+    /// Whether the evidence of a root question names the root of `side`
+    /// that the profile has now. A parked profile names its local folder
+    /// by the path in the configuration, and the runtime by the resolved
+    /// path: `/tmp` and `/private/tmp` on macOS.
+    fn names_this_root(
+        &self,
+        side: crate::root_identity::RootSide,
+        evidence: &serde_json::Value,
+    ) -> bool {
+        let Some(named) = evidence["root"].as_str() else {
+            return false;
+        };
+        named == self.root_text(side)
+            || (side == crate::root_identity::RootSide::Local
+                && self.sync_scope.local_root.as_deref().is_some_and(|root| {
+                    crate::root_identity::same_local_folder(Path::new(named), root)
+                }))
+    }
+
     /// The decision that a hold for a root question waits on. An open
     /// question that asks what the profile asks now is kept. One that
     /// asks about another path or in the words of another mode (the
@@ -4421,7 +4554,7 @@ impl DaemonRuntime {
             .find(|decision| {
                 decision.kind == kind
                     && decision.evidence["side"] == side.label()
-                    && decision.evidence["root"] == root.as_str()
+                    && self.names_this_root(side, &decision.evidence)
             })
         {
             return Ok(answered.id);
@@ -4651,6 +4784,7 @@ impl DaemonRuntime {
                 self.start_local_look(
                     LocalRootJob::Check,
                     crate::root_identity::LocalRootTask::Check { first_contact },
+                    None,
                 );
             }
             match self.harvest_local_look() {
@@ -4723,6 +4857,7 @@ impl DaemonRuntime {
                     self.mark_sign_in_required(&message, now);
                 }
                 CloudRootOutcome::Unreachable(message)
+                | CloudRootOutcome::TryFailed { message, .. }
                 | CloudRootOutcome::StoreUnavailable(message) => logging::debug(
                     "Cloud root check failed; keeping the last known state",
                     &[("error", message)],
@@ -4889,7 +5024,12 @@ impl DaemonRuntime {
 
     /// Starts a worker that looks at the local root for `job`. A check
     /// of an adopted root first resolves the configured path again.
-    fn start_local_look(&mut self, job: LocalRootJob, task: crate::root_identity::LocalRootTask) {
+    fn start_local_look(
+        &mut self,
+        job: LocalRootJob,
+        task: crate::root_identity::LocalRootTask,
+        root_id: Option<String>,
+    ) {
         let Some(root) = self.sync_scope.local_root.clone() else {
             return;
         };
@@ -4904,6 +5044,7 @@ impl DaemonRuntime {
                     configured.as_deref(),
                     &root,
                     task,
+                    root_id.as_deref(),
                     &device_id,
                     now,
                 )
@@ -6249,7 +6390,15 @@ impl DaemonRuntime {
                 | (crate::root_identity::DECISION_KIND, crate::root_identity::OPTION_REATTACH) => {
                     // Recorded as applied in the write of the answer.
                     match self.reattach_root(&decision, now) {
-                        Ok(Some(summary)) => self.note_applied_decision(&decision, &summary, now),
+                        Ok(Some(summary)) => {
+                            // The record of the folder that the answer
+                            // makes ends with the answer.
+                            crate::root_identity::forget_local_creation_of(
+                                &mut self.state_db,
+                                decision.id,
+                            )?;
+                            self.note_applied_decision(&decision, &summary, now);
+                        }
                         Ok(None) => {}
                         Err(message) => self.retry_decision_later(&decision, message, now),
                     }
@@ -6683,7 +6832,7 @@ impl DaemonRuntime {
         };
         let asked = carried
             || (held.is_some_and(|hold| hold.missing == recreate)
-                && decision.evidence["root"] == self.root_text(side).as_str());
+                && self.names_this_root(side, &decision.evidence));
         // The root has not answered yet in this run (the first look of a
         // start, a root that cannot be reached or read), or a worker
         // carries this answer: the answer waits. Closed now, it would be
@@ -6743,12 +6892,52 @@ impl DaemonRuntime {
                     .local_root
                     .clone()
                     .ok_or_else(|| "no local root configured".to_string())?;
-                let Some(look) = self.local_answer_look(decision.id, recreate) else {
+                // For `recreate`, the id of the marker of the folder that
+                // the answer makes is recorded in this tick, and a worker
+                // writes the marker on a later one. A write of the answer
+                // that does not land leaves a folder that the profile
+                // knows as the answer's.
+                let creation = if recreate {
+                    match crate::root_identity::local_creation(&mut self.state_db, &root)
+                        .map_err(|error| error.to_string())?
+                    {
+                        Some(creation) if creation.decision_id == decision.id => Some(creation),
+                        _ => {
+                            crate::root_identity::record_local_creation(
+                                &mut self.state_db,
+                                decision.id,
+                                &root,
+                                now,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(look) = self.local_answer_look(
+                    decision.id,
+                    recreate,
+                    creation.as_ref().map(|creation| creation.root_id.clone()),
+                ) else {
                     return Ok(None);
                 };
                 let recorded =
                     crate::root_identity::recorded_identity(&self.state_db, RootSide::Local)
                         .map_err(|error| error.to_string())?;
+                // The folder that this answer made on a try whose write
+                // did not land.
+                let look = match look {
+                    LocalRootLook::Present(Ok(Some(seen)))
+                        if creation
+                            .as_ref()
+                            .is_some_and(|creation| creation.root_id == seen.root_id) =>
+                    {
+                        LocalRootLook::Adopted(Ok(seen))
+                    }
+                    look => look,
+                };
                 match look {
                     LocalRootLook::CannotMake(error) | LocalRootLook::Present(Err(error)) => {
                         return Err(error);
@@ -6828,7 +7017,7 @@ impl DaemonRuntime {
                             written,
                         )
                         .map_err(|error| error.to_string())?
-                        .is_some_and(|adopted| adopted.creation_recorded);
+                        .is_some_and(|adopted| adopted.creation.is_recorded());
                         if !recorded {
                             crate::root_identity::record_cloud_creation(
                                 &mut self.state_db,
@@ -6940,6 +7129,7 @@ impl DaemonRuntime {
         &mut self,
         decision_id: i64,
         recreate: bool,
+        root_id: Option<String>,
     ) -> Option<crate::root_identity::LocalRootLook> {
         if self
             .local_answer_taken
@@ -6954,6 +7144,7 @@ impl DaemonRuntime {
         self.start_local_look(
             LocalRootJob::Answer(decision_id),
             crate::root_identity::LocalRootTask::Answer { recreate },
+            root_id,
         );
         self.harvest_local_look().map(|(_, look)| look)
     }
@@ -9300,6 +9491,9 @@ mod tests {
         /// How many adoptions of a root fail next, the way a request
         /// with no answer does.
         adopt_fails: std::sync::atomic::AtomicUsize,
+        /// How many adoptions of a root write the marker and then fail
+        /// next, the way a request does whose answer did not come.
+        adopt_answers_lost: std::sync::atomic::AtomicUsize,
         /// While set, each call about the root fails with this message,
         /// the way a provider does whose secret store cannot be asked
         /// (a locked keychain). The store is asked before the cloud, so
@@ -9476,7 +9670,22 @@ mod tests {
                     "the request got no answer",
                 ));
             }
-            self.inner.adopt_root(dir, device_id)
+            let adopted = self.inner.adopt_root(dir, device_id)?;
+            if self
+                .root_calls
+                .adopt_answers_lost
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the answer of the request did not come",
+                ));
+            }
+            Ok(adopted)
         }
         fn enumerate(
             &self,
@@ -11587,7 +11796,7 @@ mod tests {
                 identity: "adopted".to_string(),
                 elsewhere: false,
                 adopted_at: None,
-                creation_recorded: false,
+                creation: crate::root_identity::CloudCreation::None,
             }),
             true,
             false,
@@ -11605,10 +11814,10 @@ mod tests {
 
     #[test]
     fn a_probe_makes_a_cloud_folder_only_at_a_place_that_the_user_set() {
-        use crate::root_identity::AdoptedCloudRoot;
+        use crate::root_identity::{AdoptedCloudRoot, CloudCreation};
         let temp = TempDir::new().expect("temp dir");
         let root = temp.path().join("cloud/Vapor");
-        let probe = |identity: &str, elsewhere: bool, creation_recorded: bool| {
+        let probe = |identity: &str, elsewhere: bool, creation: CloudCreation| {
             probe_cloud_root(
                 Arc::new(vapor_providers::FilesystemProvider::new()),
                 &root.to_string_lossy(),
@@ -11616,7 +11825,7 @@ mod tests {
                     identity: identity.to_string(),
                     elsewhere,
                     adopted_at: None,
-                    creation_recorded,
+                    creation,
                 }),
                 true,
                 false,
@@ -11629,7 +11838,7 @@ mod tests {
         // and no probe makes it again. A root of an older build, which
         // has no place on record, reads the same way.
         assert!(matches!(
-            probe("adopted", false, false),
+            probe("adopted", false, CloudCreation::None),
             CloudRootOutcome::Missing
         ));
         assert!(!root.exists());
@@ -11637,7 +11846,7 @@ mod tests {
         // A place that the user set, with no folder: nothing is made
         // before the profile has its record of that.
         assert!(matches!(
-            probe("adopted", true, false),
+            probe("adopted", true, CloudCreation::None),
             CloudRootOutcome::NewPlaceIsFree
         ));
         assert!(!root.exists());
@@ -11645,7 +11854,7 @@ mod tests {
         // With the record, the folder is made and adopted.
         let CloudRootOutcome::Ready {
             adopted: Some(made),
-        } = probe("adopted", true, true)
+        } = probe("adopted", true, CloudCreation::Recent)
         else {
             panic!("the folder is made and adopted");
         };
@@ -11656,8 +11865,18 @@ mod tests {
         // the folder there at its next start. The record says that the
         // folder is its own, so it adopts it and does not ask.
         assert!(matches!(
-            probe("adopted", true, true),
+            probe("adopted", true, CloudCreation::Recent),
             CloudRootOutcome::Ready { adopted: Some(again) } if again == made
+        ));
+        // A record that knows the folder by its identity takes that
+        // folder only.
+        assert!(matches!(
+            probe("adopted", true, CloudCreation::Made(made.clone())),
+            CloudRootOutcome::Ready { adopted: Some(ref again) } if *again == made
+        ));
+        assert!(matches!(
+            probe("adopted", true, CloudCreation::Made("another".into())),
+            CloudRootOutcome::Replaced { found: Some(ref found) } if *found == made
         ));
 
         // A folder that is there with no such record is another
@@ -11666,7 +11885,7 @@ mod tests {
         for identity in ["adopted", ""] {
             assert!(
                 matches!(
-                    probe(identity, true, false),
+                    probe(identity, true, CloudCreation::None),
                     CloudRootOutcome::Replaced { found: Some(ref found) } if *found == made
                 ),
                 "identity {identity:?}"
@@ -11674,13 +11893,13 @@ mod tests {
         }
         // At its own place, a root with no identity is only present.
         assert!(matches!(
-            probe("", false, false),
+            probe("", false, CloudCreation::None),
             CloudRootOutcome::Ready { adopted: None }
         ));
         // The adopted folder under a path that the user gave it is the
         // adopted folder.
         assert!(matches!(
-            probe(&made, true, false),
+            probe(&made, true, CloudCreation::None),
             CloudRootOutcome::Ready { adopted: None }
         ));
     }
@@ -13589,6 +13808,19 @@ mod tests {
 
     #[test]
     fn a_stop_after_recreate_made_the_cloud_folder_finishes_the_answer_at_the_next_start() {
+        a_stop_after_recreate_made_the_cloud_folder(Duration::ZERO);
+    }
+
+    #[test]
+    fn a_start_an_hour_after_recreate_made_the_cloud_folder_finishes_the_answer() {
+        // Long past the time that a record with no identity counts.
+        a_stop_after_recreate_made_the_cloud_folder(Duration::from_secs(3_600));
+    }
+
+    /// A `recreate` of the cloud root whose probe made and adopted the
+    /// folder, and whose write did not land. The daemon stops and starts
+    /// again `gap` later: the start takes the folder as the answer's.
+    fn a_stop_after_recreate_made_the_cloud_folder(gap: Duration) {
         use crate::root_identity::{DECISION_KIND, MISSING_DECISION_KIND, RootSide};
         let (mut fixture, _calls, _) =
             BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
@@ -13641,6 +13873,9 @@ mod tests {
             ..
         } = fixture;
         drop(runtime);
+        clock.advance(gap);
+        clock.advance_system(gap);
+        let now_ms = now_ms + gap.as_millis() as u64;
 
         // The next start, as a profile of the daemon: the first probe of
         // the cloud root runs at the first tick.
@@ -23151,6 +23386,88 @@ mod tests {
     }
 
     #[test]
+    fn a_recreate_whose_tries_fail_for_long_takes_the_folder_that_they_made() {
+        use crate::root_identity::{DECISION_KIND, MISSING_DECISION_KIND, RootSide};
+        let (mut fixture, calls, _) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        // The age of the record is read on the wall clock.
+        let tick = |fixture: &mut BidirectionalFixture, ms: u64| {
+            fixture.clock.advance_system(Duration::from_millis(ms));
+            fixture.tick(ms);
+        };
+        tick(&mut fixture, 6_000);
+        fixture.write_local("kept.txt", b"kept");
+        fixture.converge(12);
+        std::fs::remove_dir_all(&fixture.cloud_root).expect("delete");
+        for _ in 0..200 {
+            if fixture
+                .open_root_question(MISSING_DECISION_KIND, RootSide::Cloud)
+                .is_some()
+            {
+                break;
+            }
+            tick(&mut fixture, 6_000);
+        }
+        let question = fixture
+            .open_root_question(MISSING_DECISION_KIND, RootSide::Cloud)
+            .expect("question");
+        // Three tries make or find the folder, and the answer of the
+        // request that adopts it does not come. The waits after them
+        // are 5 s, 60 s, and 600 s: the fourth try comes long after the
+        // time that a record with no identity counts.
+        calls
+            .adopt_answers_lost
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        let answered_at = crate::clock::Clock::now_system(fixture.clock.as_ref());
+        let applied = |fixture: &BidirectionalFixture| {
+            fixture
+                .runtime
+                .state_db()
+                .decision(question.id)
+                .expect("read")
+                .is_some_and(|decision| decision.applied_at.is_some())
+        };
+        for _ in 0..1_000 {
+            if applied(&fixture) {
+                break;
+            }
+            tick(&mut fixture, 5_000);
+        }
+        assert!(applied(&fixture), "the answer was not applied");
+        assert_eq!(
+            calls
+                .adopt_answers_lost
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "three tries failed"
+        );
+        assert!(
+            crate::clock::Clock::now_system(fixture.clock.as_ref())
+                .duration_since(answered_at)
+                .expect("time")
+                .as_secs()
+                > constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS
+        );
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .decisions(true)
+                .expect("decisions")
+                .iter()
+                .all(|decision| decision.kind != DECISION_KIND),
+            "a check asked about the folder that the answer made"
+        );
+        fixture.converge(30);
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+    }
+
+    #[test]
     fn a_recreate_that_waits_for_a_sign_in_records_its_folder_once() {
         use crate::root_identity::{DECISION_KIND, MISSING_DECISION_KIND, RootSide};
         let (mut fixture, signed_out) = BidirectionalFixture::new_signing_out(false);
@@ -23302,6 +23619,9 @@ mod tests {
         // before a check sees it.
         std::fs::rename(&parked, &fixture.watch_root).expect("plug in");
         fixture.root_check_just_ran();
+        // The first tick records the folder that the answer makes, and
+        // the next one looks at the root.
+        fixture.tick(1_000);
         fixture.tick(1_000);
         let closed = fixture
             .runtime
@@ -23310,12 +23630,118 @@ mod tests {
             .expect("read")
             .expect("kept");
         assert!(closed.applied_at.is_some());
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .state(constants::state::LOCAL_ROOT_PENDING_KEY)
+                .expect("read")
+                .is_none(),
+            "the record of the folder outlived its answer"
+        );
         assert_eq!(
             fixture.runtime.state_db().sync_index_count().expect("rows"),
             rows,
             "the answer dropped the index of the adopted folder"
         );
         assert!(fixture.runtime.root_holds.any().is_none());
+    }
+
+    /// A profile whose local root went, with a `recreate` answer whose
+    /// worker made and marked the folder, and whose write did not land.
+    fn a_recreate_whose_write_fails() -> (BidirectionalFixture, i64) {
+        use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        fixture.write_local("kept.txt", b"kept");
+        fixture.converge(12);
+        std::fs::rename(&fixture.watch_root, fixture._temp.path().join("parked")).expect("unplug");
+        assert!(fixture.tick_until(6_000, |fixture| {
+            fixture
+                .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+                .is_some()
+        }));
+        let question = fixture
+            .open_root_question(MISSING_DECISION_KIND, RootSide::Local)
+            .expect("question");
+        fixture.runtime.state_db_mut().fail_writes(
+            "INSERT",
+            "state_entries",
+            &format!("NEW.key = '{}'", constants::state::LOCAL_ROOT_IDENTITY_KEY),
+        );
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "recreate", timestamp_ms(fixture.now_ms))
+            .expect("resolve");
+        assert!(fixture.tick_until(250, |fixture| {
+            fixture.runtime.decision_retries.contains_key(&question.id)
+        }));
+        assert!(
+            fixture
+                .watch_root
+                .join(constants::provider::ROOT_MARKER_FILE_NAME)
+                .is_file(),
+            "the worker made and marked the folder"
+        );
+        fixture.runtime.state_db_mut().clear_write_faults();
+        (fixture, question.id)
+    }
+
+    /// The folder that the answer made is the adopted root: the answer
+    /// is applied, no question asks about the folder, and the cloud
+    /// fills it.
+    fn assert_the_answer_adopted_its_folder(fixture: &mut BidirectionalFixture, answer: i64) {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.app().snapshot().run_state
+                == RunState::Running),
+            "{}",
+            fixture.runtime.app().snapshot().reason
+        );
+        let state_db = fixture.runtime.state_db();
+        let decision = state_db.decision(answer).expect("read").expect("kept");
+        assert!(decision.applied_at.is_some(), "the answer is applied");
+        assert!(
+            state_db
+                .decisions(true)
+                .expect("decisions")
+                .iter()
+                .all(|decision| decision.kind != DECISION_KIND),
+            "a question asked about the folder that the answer made"
+        );
+        let marker = vapor_providers::root_marker::read_marker(&fixture.watch_root)
+            .expect("read")
+            .expect("marker");
+        assert_eq!(
+            crate::root_identity::recorded_identity(state_db, RootSide::Local).expect("read"),
+            Some(marker.root_id)
+        );
+        assert!(
+            state_db
+                .state(constants::state::LOCAL_ROOT_PENDING_KEY)
+                .expect("read")
+                .is_none(),
+            "the record of the folder outlived its answer"
+        );
+        fixture.converge(30);
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("kept.txt")).expect("downloaded"),
+            b"kept"
+        );
+    }
+
+    #[test]
+    fn a_recreate_whose_write_failed_adopts_the_folder_that_it_made_at_the_next_try() {
+        let (mut fixture, answer) = a_recreate_whose_write_fails();
+        assert_the_answer_adopted_its_folder(&mut fixture, answer);
+    }
+
+    #[test]
+    fn a_stop_after_recreate_made_the_local_folder_finishes_the_answer_at_the_next_start() {
+        let (fixture, answer) = a_recreate_whose_write_fails();
+        let mut fixture = fixture.restarted_in_the_daemon(|provider| Box::new(provider));
+        assert_the_answer_adopted_its_folder(&mut fixture, answer);
     }
 
     #[test]
