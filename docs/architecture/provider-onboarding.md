@@ -275,12 +275,14 @@ name (`data-flow.md` §Conflict handling, "Two folders"): the merge
 moves a child that came into its folder as the folder went, and leaves
 the folder in the trash. The request that moves a child out of a
 folder in the trash sends `trashed: false` too, because of the second
-row, and so does every `move_object`, because of the last row. When the folder that stays left its path, the
+row, and so does every `move_object`, because of the fifth row. The
+last row shows that this does not bring back what a folder that is not
+in the trash holds there. When the folder that stays left its path, the
 merge is off and the own folder comes back from the trash; the files
 that the merge put in the trash come back with it, which keeps data.
 Measured with the same account on 2026-12-05, with requests of the e2e
 harness. Each `./scripts/e2e.sh --drive-check` reads the second row,
-the third row, and the last row again:
+the third row, and the last two rows again:
 
 | Question | What Drive did | Samples |
 |---|---|---|
@@ -288,7 +290,8 @@ the third row, and the last row again:
 | A file moves out of a folder in the trash, into a folder that is not. Is it out of the trash? | Only when the request says so. Drive marks a file of the folder as in the trash (`trashed: true`, `explicitlyTrashed: false`) 2 to 3 seconds after the file came in. A file that moves out before the mark is out of the trash with the answer of that request, and no mark comes later (read for 20 seconds). A file that moves out after the mark keeps it: it reads `trashed: true` and `explicitlyTrashed: true` in its new folder (read for 140 seconds), and a lookup of its new path does not find it. A request that moves the file and sends `trashed: false` takes it out in both orders, with the modification time as it was, and a read by its new path finds it. A file of the old folder that went by a request of its own stays in the trash. | 1 folder, 5 files; the mark was there before the move in 3 of 19 runs that did not wait for it |
 | Does a listing of a folder show a file that was made in it a moment ago, and a file that went to the trash a moment ago? | Yes, both in the first listing after the answer of the request. | 6 files |
 | What does a read of a file say right after its folder went to the trash? | `trashed: false`, 0.2 to 0.6 seconds after the request, where the row of 2026-11-29 above reads `trashed: true` later. So `trashed` of a child proves nothing at that moment, and only `explicitlyTrashed` says which entry went by a request of its own. | 2 folders |
-| A file and a folder of a folder that went to the trash move out with the request of `move_object` (a new name, new parents, and `trashed: false`), after Drive marked them. What is live after the move? (2026-12-06) | The moved file and the moved folder, in the new folder, and the file that the moved folder held. The old folder stays in the trash, and so does a file of it that went to the trash by a request of its own. A file that the moved folder held in the trash by a request of its own comes back with the folder. | 1 folder with 1 file and 1 folder of 2 files, 3 runs |
+| A file and a folder of a folder that went to the trash move out with the request of `move_object` (a new name, new parents, and `trashed: false`), after Drive marked them. What is live after the move? (2026-12-06) | The moved file and the moved folder, in the new folder. The old folder stays in the trash, and so does a file of it that went to the trash by a request of its own. A file that the moved folder held in the trash by a request of its own comes back with the folder. The file that the moved folder held is live at the first look in 13 of the 14 runs that waited for its mark before the move. In 1 run it still read `trashed: true` and `explicitlyTrashed: false` 10 seconds after the move, so no listing of live entries showed it. | 1 folder with 1 file and 1 folder of 2 files, 17 runs |
+| A folder that is not in the trash gets another name with the request of `move_object`. Does a file that it holds in the trash by a request of its own come back? (2026-12-06) | No. The file reads `explicitlyTrashed: true`, and a lookup of its path in the renamed folder does not find it, for the ten seconds of the read. | 1 folder, 1 file, 13 runs |
 
 ## What Drive does with an upload session that is given up
 

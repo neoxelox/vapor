@@ -959,7 +959,7 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
     while trashed(&late)?["trashed"] != true {
         looks += 1;
         crate::ensure!(
-            looks < 60,
+            looks < 180,
             "Google Drive did not mark a file as in the trash {looks} seconds after it came \
              into a folder there"
         );
@@ -1027,12 +1027,12 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
         &format!("/files/{leaves}?fields=id"),
         Some(serde_json::json!({ "trashed": true })),
     )?;
-    for entry in [&moved, &sub] {
+    for entry in [&moved, &sub, &kept] {
         let mut looks = 0;
         while trashed(entry)?["trashed"] != true {
             looks += 1;
             crate::ensure!(
-                looks < 60,
+                looks < 180,
                 "Google Drive did not mark an entry as in the trash {looks} seconds after its \
                  folder went there"
             );
@@ -1046,16 +1046,36 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
             Some(serde_json::json!({ "name": name, "trashed": false })),
         )?;
     }
-    for (entry, path) in [
-        (&moved, "home/moved.txt"),
-        (&sub, "home/sub"),
-        (&kept, "home/sub/kept.txt"),
-    ] {
-        let now = trashed(entry)?;
+    // The request of the move answers for the moved entries.
+    let mut looks = 0;
+    loop {
+        let mut late = None;
+        for (entry, path) in [(&moved, "home/moved.txt"), (&sub, "home/sub")] {
+            let now = trashed(entry)?;
+            if now["trashed"] != false || cloud.entry(path)?.is_none() {
+                late = Some(format!("{path}: {now}"));
+                break;
+            }
+        }
+        let Some(late) = late else { break };
+        looks += 1;
         crate::ensure!(
-            now["trashed"] == false && cloud.entry(path)?.is_some(),
-            "{path} is not live after a move out of a folder in the trash: {now}"
+            looks < 10,
+            "an entry is not live {looks} seconds after a move out of a folder in the trash: \
+             {late}"
         );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // Drive takes what a moved folder holds out of the trash a moment
+    // after the folder came out, and once in a while leaves the mark
+    // there. The check says which one it saw.
+    let mut kept_is_live = false;
+    for _ in 0..60 {
+        if trashed(&kept)?["trashed"] == false && cloud.entry("home/sub/kept.txt")?.is_some() {
+            kept_is_live = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
     crate::ensure!(
         trashed(&leaves)?["trashed"] == true && cloud.entry("leaves")?.is_none(),
@@ -1065,28 +1085,85 @@ fn exercise_the_cloud_side(run: &DriveRun, run_root: &Path) -> Result<(), Failur
         trashed(&removed_before)?["explicitlyTrashed"] == true,
         "a file that was removed before came back when other entries moved out of its folder"
     );
-    let inside = trashed(&removed_inside)?;
-    let came_back = inside["trashed"] == false;
+    // Drive brings this file back with its folder a moment later, or
+    // leaves it in the trash: either keeps the rules of a deletion.
+    let mut inside = serde_json::Value::Null;
+    let mut came_back = false;
+    for _ in 0..10 {
+        inside = trashed(&removed_inside)?;
+        if inside["trashed"] == false && cloud.entry("home/sub/removed.txt")?.is_some() {
+            came_back = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    crate::ensure!(
+        came_back || inside["trashed"] == true,
+        "a file that left the trash with its folder is not at its new path: {inside}"
+    );
     if came_back {
-        crate::ensure!(
-            cloud.entry("home/sub/removed.txt")?.is_some(),
-            "a file that left the trash with its folder is not at its new path: {inside}"
-        );
         cloud.remove("home/sub/removed.txt")?;
     }
     cloud.remove("home/moved.txt")?;
-    cloud.remove("home/sub/kept.txt")?;
+    if kept_is_live {
+        cloud.remove("home/sub/kept.txt")?;
+    }
     cloud.remove("home/sub")?;
     cloud.remove("home/there.txt")?;
     cloud.remove("home")?;
     step(
-        if came_back {
+        &format!(
             "moved a file and a folder out of a folder that went to the trash; the folder \
-             stayed there, and a file that the moved folder held in the trash came back with it"
-        } else {
-            "moved a file and a folder out of a folder that went to the trash; the folder \
-             stayed there, and a file that the moved folder held in the trash stayed there"
-        },
+             stayed there, the file in the moved folder {}, and a file that the moved folder \
+             held in the trash {}",
+            if kept_is_live {
+                "is live"
+            } else {
+                "still had the mark of the trash after 60 seconds"
+            },
+            if came_back {
+                "came back with it"
+            } else {
+                "stayed there"
+            },
+        ),
+        started,
+    )?;
+
+    // Every move of the provider sends `trashed: false`, so a folder
+    // that is not in the trash gets it too when it gets another name.
+    // A folder that comes out of the trash brings back what it held
+    // there, so a file that the user removed from this folder must
+    // stay removed.
+    let started = clock();
+    cloud.write("named/there.txt", b"in a folder that gets another name\n")?;
+    cloud.write("named/gone.txt", b"went by a request of its own\n")?;
+    let gone = id("named/gone.txt")?;
+    cloud.remove("named/gone.txt")?;
+    let named = id("named")?;
+    run.ask_drive(
+        "PATCH",
+        &format!("/files/{named}?fields=id"),
+        Some(serde_json::json!({ "name": "renamed", "trashed": false })),
+    )?;
+    for _ in 0..10 {
+        let now = trashed(&gone)?;
+        crate::ensure!(
+            now["explicitlyTrashed"] == true && cloud.entry("renamed/gone.txt")?.is_none(),
+            "a file in the trash came back when its live folder got another name with the \
+             request of a move: {now}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    crate::ensure!(
+        cloud.entry("renamed/there.txt")?.is_some() && cloud.entry("named")?.is_none(),
+        "a folder did not get its new name with the request of a move"
+    );
+    cloud.remove("renamed/there.txt")?;
+    cloud.remove("renamed")?;
+    step(
+        "gave a live folder another name with the request of a move; a file that it held in \
+         the trash stayed there",
         started,
     )?;
 
