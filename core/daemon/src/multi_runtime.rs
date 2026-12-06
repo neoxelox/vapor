@@ -3781,6 +3781,13 @@ mod tests {
         ) -> Result<(), vapor_providers::ProviderError> {
             Ok(())
         }
+        fn take_cloud_root(
+            &self,
+            _cloud_root: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            Ok(None)
+        }
         fn enumerate(
             &self,
             _directory: &vapor_providers::RemotePath,
@@ -3850,6 +3857,13 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+            identity: Option<&str>,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir, identity)
         }
         fn root_identity(
             &self,
@@ -4039,6 +4053,13 @@ mod tests {
             _cloud_root: &str,
         ) -> Result<(), vapor_providers::ProviderError> {
             Ok(())
+        }
+        fn take_cloud_root(
+            &self,
+            _cloud_root: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            Ok(None)
         }
         fn root_ancestry(&self) -> Vec<String> {
             self.0.clone()
@@ -6604,6 +6625,50 @@ mod tests {
         profile.holds_nothing_of("home");
         assert!(profile.path("home/first.txt").is_file());
         assert!(profile.path("cloud-a/first.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_spelling_of_the_adopted_cloud_folder_is_the_adopted_folder() {
+        let mut profile = ChangingProfile::with_one_synced_file("home", "disk/cloud");
+        std::os::unix::fs::symlink(profile.path("disk"), profile.path("disk-link"))
+            .expect("a link to the folder above the cloud root");
+        let row = profile
+            .database()
+            .sync_index(&profile.indexed("home", "first.txt"))
+            .expect("index");
+
+        // The folder is there: the profile runs on it, as it was.
+        profile.set_folders("home", "disk-link/cloud");
+        assert!(
+            profile.tick_until(|profile| profile.runs() && profile.open_questions().is_empty()),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        assert_eq!(
+            profile
+                .database()
+                .sync_index(&profile.indexed("home", "first.txt"))
+                .expect("index"),
+            row,
+            "the index is as it was"
+        );
+
+        // The folder is gone, and the user writes its path the first
+        // way again: the adopted root is missing, and is not made again
+        // as a place that the user set.
+        std::fs::remove_dir_all(profile.path("disk/cloud")).expect("the root goes away");
+        profile.set_folders("home", "disk/cloud");
+        assert!(
+            profile.tick_until(|profile| profile.asks("root-missing (cloud)")),
+            "questions: {:?}",
+            profile.open_questions()
+        );
+        for _ in 0..10 {
+            profile.tick();
+        }
+        assert!(!profile.path("disk/cloud").exists());
+        assert!(profile.path("home/first.txt").is_file());
     }
 }
 

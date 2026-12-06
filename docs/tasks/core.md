@@ -27,12 +27,13 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
-- [ ] E-9 Follow a sync root whose own spelling changes while the
-      daemon runs (`vapor` renamed to `Vapor` on a volume that folds
-      case). Names below the root compare right; not checked is whether
-      the watcher still delivers events under the path the daemon holds.
-      The filesystem provider refuses every path under a cloud root that
-      was respelled, until a restart.
+- [ ] E-9 Follow a local sync root whose own spelling changes while
+      the daemon runs (`vapor` renamed to `Vapor` on a volume that
+      folds case). Names below the root compare right. On macOS the
+      watcher delivers no event for a file under the root after the
+      rename, under either spelling, so a change waits for the next
+      scan of everything. The cloud root of the `filesystem` provider
+      is followed.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -300,18 +301,6 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
-- [ ] E-70 A cloud folder path that is another spelling of the adopted
-      one reads as another place. The engine compares the path as
-      text, because only the provider knows what a path means. On a
-      volume that folds case, `/Volumes/Disk/cloud` and
-      `/volumes/disk/cloud` are one folder of the `filesystem`
-      provider, and so are a link and the folder that it names. When
-      that folder is missing (a disk that is not plugged in) and the
-      user gives the profile the other spelling, the profile takes it
-      for a path that the user set and makes the folder. Nothing is
-      deleted, and the files of the device are copied there. A
-      provider call that says whether two paths name one folder would
-      close it. Read from the code; no run showed it.
 - [ ] E-71 A local root that is a link, and that gets another target
       while the daemon runs, keeps syncing the folder of the start.
       The runtime resolves the link one time, when the profile is
@@ -319,23 +308,6 @@ a task costs a user.
       taken at the next start or the next change of the profile, where
       it asks as a folder that the profile did not adopt. Read from
       the code; no run showed it.
-- [ ] E-105 Have the provider take a cloud root without making it.
-      `Provider::ensure_cloud_root` makes a folder that is missing, and
-      it is the one call that makes the provider work in a root. A
-      check that must have the provider take the adopted root (after
-      a start, a hold, or an answer) reads the identity, calls it, and
-      reads the identity again. A root that the user deletes between
-      the first read and the call is made again, empty. It never
-      counts as the adopted root: the read after the call finds
-      another identity, and the profile asks `root-replaced` about it.
-      But the empty folder stays at the path, and on Google Drive a
-      folder that the user restores from the trash then has a
-      namesake. A provider call that takes the root and never makes it
-      would close this. It is a change of the Provider trait, and of
-      the `filesystem` and `gdrive` providers. The Tier 1 test
-      `a_cloud_root_removed_between_its_read_and_its_take_never_counts_as_adopted`
-      shows the window: the folder is removed right after the read of
-      its identity, and the take makes an empty one at the path.
 - [ ] E-117 An answer about a root whose try fails can turn into a
       second question about the folder that the answer made. Nothing
       is deleted; the user answers twice. Two cases, each shown on
@@ -1007,6 +979,21 @@ is not counted as open work (`README.md`).
       went the same way. It needs a mark that Drive left on a folder,
       which no run of the Drive check saw. Idea from the review of the
       look for a removal, 2026-12-06.
+- [ ] P-60 Work in a cloud folder on a disk from a handle of the
+      folder that the provider holds, not from its path. When another
+      folder takes the place of the adopted root at the same path (the
+      root goes away and a new folder gets its name), the feed of the
+      cloud folder asks for a root check, the take of that check finds
+      another identity and keeps the root, and the profile holds. A
+      transfer that a worker runs before then writes by the path, so
+      its file can land in the other folder. A deletion is safe: it
+      removes a file only when the
+      file is what the engine compared, and it moves the file to the
+      trash of the cloud folder. The idea: the provider opens the root
+      one time and reaches every object from that handle (`openat` and
+      the calls like it), so a path that leads to another folder writes
+      nothing there. Found by the review of the pull request that takes
+      a cloud root by its identity, 2026-12-06.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

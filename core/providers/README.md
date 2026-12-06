@@ -78,6 +78,17 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   The look then answers `Absent`, and the other `x` stays in the trash
   of Drive. The file that goes on this device holds the content that
   the person removed.
+- Both take an adopted cloud root without making it
+  (`take_cloud_root`), so a root that the user removed is never made
+  again by a check that read it a moment before. A take holds only a
+  folder with the adopted identity: for another folder at the path,
+  the provider keeps the root that it works in. `ensure_cloud_root`
+  makes a missing root, for a first contact and the answer
+  `recreate`. The filesystem provider also says whether two paths
+  name one folder (`same_cloud_place`: a link, other capitals on a
+  volume that folds case), and follows a cloud root whose name gets
+  other capitals while it runs, to a folder with the identity of the
+  root that it took and to no other.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.

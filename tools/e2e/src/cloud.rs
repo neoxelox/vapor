@@ -254,6 +254,20 @@ impl CloudSide {
         })
     }
 
+    /// Has the provider take the folder at `cloud_root` as the daemon
+    /// takes an adopted root, which makes no folder. `false` when no
+    /// folder is there; the provider keeps the root that it had then.
+    pub fn takes_without_making(&self, cloud_root: &str) -> Result<bool, Failure> {
+        self.patiently(
+            &format!("take {cloud_root} in the cloud, making nothing"),
+            |_| match self.provider.take_cloud_root(cloud_root, None) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind == ProviderErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
     /// What the cloud has at `path`: a file, a folder, or nothing.
     pub fn entry(&self, path: &str) -> Result<Option<RemoteEntry>, Failure> {
         let remote_path = Self::path(path)?;

@@ -541,6 +541,36 @@ pub trait Provider: Send + Sync {
     /// with an actionable configuration error.
     fn ensure_cloud_root(&self, cloud_root: &str) -> Result<(), ProviderError>;
 
+    /// Has the provider work in the folder that is at `cloud_root` when
+    /// that folder carries `identity`, and never makes one: `NotFound`
+    /// when no folder is there. The call for a root that the profile
+    /// adopted, which the user may have removed since it was last read:
+    /// a folder made at that moment would stand, empty, where the user
+    /// removed the root. Returns the identity of the folder at the
+    /// path, as [`root_identity`](Self::root_identity) gives it, from
+    /// the same read: a second read could find another folder. A folder
+    /// with another identity is not taken, and the provider keeps the
+    /// root that it works in: a call in flight, or one that starts
+    /// before the profile holds, writes nothing in that folder. With
+    /// `identity` `None` (a root known by its place alone) the folder
+    /// at the path is taken. Required, as
+    /// [`ensure_cloud_root`](Self::ensure_cloud_root) is.
+    fn take_cloud_root(
+        &self,
+        cloud_root: &str,
+        identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError>;
+
+    /// Whether the cloud root paths `left` and `right` name one
+    /// folder, also when no folder is there. A path that the user
+    /// writes another way (through a link, with other capitals on a
+    /// volume that folds case) is the root that the profile adopted,
+    /// not a new place. Never makes a folder. The default compares the
+    /// paths, for a backend where a folder has one spelling.
+    fn same_cloud_place(&self, left: &str, right: &str) -> Result<bool, ProviderError> {
+        Ok(std::path::Path::new(left) == std::path::Path::new(right))
+    }
+
     /// A stable identity for the cloud root, so a folder that merely
     /// has the same path (a fresh mount, a re-created folder, an
     /// emptied share) is told apart from the one the profile adopted.
@@ -1051,6 +1081,14 @@ impl Provider for SuspendedProvider {
         Self::refuse()
     }
 
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
+        Self::refuse()
+    }
+
     fn root_identity(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {
         Self::refuse()
     }
@@ -1142,6 +1180,14 @@ impl Provider for FilesystemStubProvider {
             &[("cloud_root", cloud_root.to_string())],
         );
         Ok(())
+    }
+
+    fn take_cloud_root(
+        &self,
+        _cloud_root: &str,
+        _identity: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
+        Ok(None)
     }
 
     fn root_identity(&self, _cloud_root: &str) -> Result<Option<String>, ProviderError> {

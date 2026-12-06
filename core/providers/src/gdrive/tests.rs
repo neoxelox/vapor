@@ -93,6 +93,64 @@ fn the_root_ancestry_holds_the_id_of_each_folder_on_the_way_to_the_root() {
     );
 }
 
+#[test]
+fn a_take_of_the_cloud_root_walks_to_it_and_never_makes_a_folder() {
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+
+    // `Docs` is not in `Vapor`: the walk ends there, with no create.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let error = provider
+        .take_cloud_root("/Vapor/Docs", None)
+        .expect_err("no folder to take");
+    assert_eq!(error.kind, ProviderErrorKind::NotFound);
+    let requests = transport.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "a take sends no create: {requests:?}"
+    );
+    assert!(provider.root_id.lock().expect("lock").is_none());
+
+    // The folders are there: the provider works in the last one.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, folder("id-docs", "Docs"));
+    assert_eq!(
+        provider
+            .take_cloud_root("/Vapor/Docs", Some("id-docs"))
+            .expect("take"),
+        Some("id-docs".to_string()),
+        "the identity of the folder taken is its id"
+    );
+    assert_eq!(
+        provider.root_id.lock().expect("lock").as_deref(),
+        Some("id-docs")
+    );
+    assert_eq!(provider.root_ancestry(), ["id-vapor", "id-docs"]);
+
+    // Another folder has the path now: the take answers with its id,
+    // and the provider keeps the root that it works in.
+    transport.push_response(200, folder("id-vapor", "Vapor"));
+    transport.push_response(200, folder("id-other", "Docs"));
+    assert_eq!(
+        provider
+            .take_cloud_root("/Vapor/Docs", Some("id-docs"))
+            .expect("take"),
+        Some("id-other".to_string())
+    );
+    assert_eq!(
+        provider.root_id.lock().expect("lock").as_deref(),
+        Some("id-docs"),
+        "a folder with another id is not taken"
+    );
+}
+
 /// A provider whose cloud root is `/Work/Vapor`: the folder `Work`
 /// (`id-work`) at the top of My Drive (`my-drive`), and `Vapor`
 /// (`id-vapor`) in it.
