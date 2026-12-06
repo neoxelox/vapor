@@ -12,10 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use vapor_e2e::oracle::{FileFacts, OracleOptions, TreeOracle};
+use vapor_e2e::oracle::{Difference, FileFacts, OracleOptions, TreeOracle};
 
 use crate::Failure;
-use crate::workload::{Op, Side};
+use crate::workload::{Op, Side, sha256_hex};
 
 /// The sync mode the daemon under test runs in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -50,9 +50,27 @@ pub struct Expected {
     pub version: u64,
     pub size: u64,
     pub sha256: String,
+    /// The MD5 of the same bytes: what a listing of Google Drive gives.
+    /// Empty for a file the model adopted by its SHA-256.
+    #[serde(default)]
+    pub md5: String,
     pub executable: bool,
     /// Which side wrote this version.
     pub writer: Side,
+}
+
+impl Expected {
+    /// The facts of `bytes` as `writer` wrote them in `version`.
+    pub fn of(version: u64, bytes: &[u8], executable: bool, writer: Side) -> Self {
+        Self {
+            version,
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            md5: vapor_providers::gdrive::md5_hex_of_bytes(bytes),
+            executable,
+            writer,
+        }
+    }
 }
 
 /// A path edited on both sides inside one conflict phase.
@@ -74,6 +92,10 @@ pub struct Model {
     /// Every content hash the generator ever produced, so a file with
     /// unknown content can be recognised as an invention.
     pub known_hashes: BTreeSet<String>,
+    /// The SHA-256 of every content the generator produced, by its MD5,
+    /// so a listing that gives MD5 is checked as a tree is.
+    #[serde(default)]
+    pub sha256_by_md5: BTreeMap<String, String>,
     /// Writes made on the non-authoritative side of a one-way mode,
     /// and the copies that side moved; the daemon must undo them. A
     /// moved copy holds the truth or a write not undone yet, so a path
@@ -292,7 +314,7 @@ impl Model {
             | Op::Append { path, .. }
             | Op::Chmod { path, .. } => {
                 if let Some(expected) = written {
-                    self.known_hashes.insert(expected.sha256.clone());
+                    self.know(&expected);
                     if counts {
                         self.files.insert(path.clone(), expected);
                     } else {
@@ -407,10 +429,24 @@ impl Model {
         }
     }
 
+    /// Remembers a content that the generator produced.
+    fn know(&mut self, expected: &Expected) {
+        self.known_hashes.insert(expected.sha256.clone());
+        if !expected.md5.is_empty() {
+            self.sha256_by_md5
+                .insert(expected.md5.clone(), expected.sha256.clone());
+        }
+    }
+
+    /// The SHA-256 of a content the generator produced, by its MD5.
+    pub fn sha256_of_md5(&self, md5: &str) -> Option<&str> {
+        self.sha256_by_md5.get(md5).map(String::as_str)
+    }
+
     /// Records a deliberate same-path edit on both sides.
     pub fn record_contested(&mut self, path: &str, local: Expected, cloud: Expected) {
-        self.known_hashes.insert(local.sha256.clone());
-        self.known_hashes.insert(cloud.sha256.clone());
+        self.know(&local);
+        self.know(&cloud);
         self.files.remove(path);
         self.contested
             .insert(path.to_string(), Contested { local, cloud });
@@ -461,6 +497,7 @@ impl Model {
                         version: 0,
                         size: facts.size,
                         sha256: facts.sha256.clone(),
+                        md5: String::new(),
                         executable: facts.executable,
                         writer: Side::Local,
                     },
@@ -482,6 +519,7 @@ impl Model {
                         version: 0,
                         size: facts.size,
                         sha256: facts.sha256.clone(),
+                        md5: String::new(),
                         executable: facts.executable,
                         writer: Side::Local,
                     },
@@ -511,8 +549,27 @@ impl Model {
         })?;
         let (local, local_skipped) = oracle.snapshot(local_root)?;
         let (cloud, cloud_skipped) = oracle.snapshot(cloud_root)?;
+        let comparison = oracle.compare(local_root, cloud_root)?;
+        Ok(self.check_trees(
+            &local,
+            &cloud,
+            comparison.differences,
+            local_skipped.into_iter().chain(cloud_skipped).collect(),
+        ))
+    }
+
+    /// The checks of the oracle on the two trees as read: `local` and
+    /// `cloud` by path, the `differences` that a comparison of the two
+    /// found, and the special files that a read `skipped`.
+    pub fn check_trees(
+        &self,
+        local: &BTreeMap<String, FileFacts>,
+        cloud: &BTreeMap<String, FileFacts>,
+        differences: Vec<Difference>,
+        skipped: Vec<String>,
+    ) -> (Vec<Violation>, Vec<CameBack>) {
         let mut violations = Vec::new();
-        for skipped in local_skipped.into_iter().chain(cloud_skipped) {
+        for skipped in skipped {
             violations.push(Violation {
                 kind: "special-file".to_string(),
                 path: skipped,
@@ -523,8 +580,7 @@ impl Model {
         }
 
         // 1. Convergence: both trees hold the same files.
-        let comparison = oracle.compare(local_root, cloud_root)?;
-        for difference in comparison.differences {
+        for difference in differences {
             violations.push(Violation {
                 kind: "divergence".to_string(),
                 path: difference.relative,
@@ -536,7 +592,7 @@ impl Model {
         //    both sides. A path the model no longer holds is not
         //    checked here.
         for (path, expected) in &self.files {
-            for (side, tree) in [("local", &local), ("cloud", &cloud)] {
+            for (side, tree) in [("local", local), ("cloud", cloud)] {
                 match tree.get(path) {
                     None => violations.push(Violation {
                         kind: "loss".to_string(),
@@ -615,7 +671,7 @@ impl Model {
             .iter()
             .flat_map(|(path, writes)| writes.iter().map(move |expected| (path, expected)))
         {
-            for (side, tree) in [("local", &local), ("cloud", &cloud)] {
+            for (side, tree) in [("local", local), ("cloud", cloud)] {
                 if let Some(facts) = tree.get(path)
                     && facts.sha256 == expected.sha256
                     && self
@@ -637,7 +693,7 @@ impl Model {
 
         // 5. No invention: every file's content was written by the
         //    workload at some point (conflict copies included).
-        for (side, tree) in [("local", &local), ("cloud", &cloud)] {
+        for (side, tree) in [("local", local), ("cloud", cloud)] {
             for (path, facts) in tree {
                 if !self.known_hashes.contains(&facts.sha256) {
                     violations.push(Violation {
@@ -656,7 +712,7 @@ impl Model {
         // 6. A removed path stays removed when the sync index had it
         //    and the other copy did not change.
         let mut by_right = Vec::new();
-        for (path, removal) in self.came_back(&local, &cloud) {
+        for (path, removal) in self.came_back(local, cloud) {
             if let Some(reason) = &removal.may_come_back {
                 by_right.push(CameBack {
                     path: path.clone(),
@@ -666,7 +722,7 @@ impl Model {
                 });
                 continue;
             }
-            let sides: Vec<&str> = [("local", &local), ("cloud", &cloud)]
+            let sides: Vec<&str> = [("local", local), ("cloud", cloud)]
                 .into_iter()
                 .filter(|(_, tree)| tree.contains_key(path))
                 .map(|(side, _)| side)
@@ -682,7 +738,7 @@ impl Model {
                 ),
             });
         }
-        Ok((violations, by_right))
+        (violations, by_right)
     }
 
     /// The removed paths that are on one side or both, and that the
@@ -727,19 +783,13 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workload::{SizeClass, content_for, sha256_hex};
+    use crate::workload::{SizeClass, content_for};
     use std::fs;
     use tempfile::TempDir;
 
     fn expected(path: &str, version: u64, size: u64, writer: Side) -> (Vec<u8>, Expected) {
         let bytes = content_for(1, path, version, size);
-        let facts = Expected {
-            version,
-            size,
-            sha256: sha256_hex(&bytes),
-            executable: false,
-            writer,
-        };
+        let facts = Expected::of(version, &bytes, false, writer);
         (bytes, facts)
     }
 

@@ -115,6 +115,10 @@ pub struct Status {
     pub load: String,
     pub faults: Vec<String>,
     pub throttle: String,
+    /// `filesystem`, or `gdrive` for a cloud folder in the test account
+    /// of Google Drive.
+    #[serde(default)]
+    pub provider: String,
     pub sandbox: String,
     pub daemon: String,
     pub daemon_pid: Option<u32>,
@@ -174,6 +178,30 @@ pub struct Report {
     /// Every storm of the run; the summary is in the status.
     #[serde(default)]
     pub storms: Vec<StormRecord>,
+    /// What a run against Google Drive cost the test account.
+    #[serde(default)]
+    pub drive: Option<DriveRecord>,
+}
+
+/// The requests of a run against Google Drive.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DriveRecord {
+    /// The run folder in the test account.
+    pub folder: String,
+    /// The requests that the driver sent: the other device, the
+    /// listings of the oracle, and its looks at the trash.
+    pub driver_requests: u64,
+    pub driver_requests_per_minute: f64,
+    /// The requests that the daemon sent to the Drive API, counted in
+    /// its debug log; refreshes of the access token are not in it.
+    pub daemon_requests: u64,
+    pub daemon_requests_per_minute: f64,
+    /// False when rotation of the daemon log may have dropped lines:
+    /// then the count is a lower bound.
+    pub daemon_requests_complete: bool,
+    /// The pauses of 60 s after an operation that Google refused as
+    /// busy at every try.
+    pub busy_pauses: u32,
 }
 
 pub fn unix_now() -> u64 {

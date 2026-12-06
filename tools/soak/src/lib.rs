@@ -10,6 +10,7 @@
 //!
 //! Process doc: `docs/development/soak-testing.md`.
 
+pub mod drive;
 pub mod driver;
 pub mod faults;
 pub mod health;

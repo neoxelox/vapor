@@ -302,6 +302,97 @@ detaches the volume, and removes everything. A signal that ends the
 driver (an interrupt, a termination, a hang-up) ends the daemons it
 started too, so a run that is stopped leaves none behind.
 
+## Google Drive mode
+
+`--provider gdrive` puts the cloud root in the dedicated test account
+of Google Drive, the account of the Google Drive leg of Tier E2E
+(`docs/development/e2e-verification.md`). The daemon syncs a sandbox
+with a real folder of that account, and the other device acts on the
+folder through the provider crate, as the e2e harness does.
+
+```
+./scripts/soak.sh --provider gdrive --duration 10m --load steady \
+  --faults crash,crash-mid-transfer,freeze,pause-resume,config-reload
+```
+
+- **Sign-in.** The script reads the OAuth client and the sign-in from
+  the environment or from the gitignored `.env`, as `./scripts/e2e.sh
+  --provider gdrive` does. The sign-in stays in the memory of the
+  driver. It reaches the store of the sandbox on the standard input of
+  `vapor auth login --token -`, and that store lives in the driver
+  process (`VAPOR_SECRETS_COMMAND`), so no keychain is involved. A run
+  with no sign-in stops at its start with exit 2, and a run where `CI`
+  is set stops there too.
+- **The folder.** A run works in `/<prefix><run id>/root` and nowhere
+  else. The prefix is `VaporSoak-`, or what `--drive-prefix` gives. A
+  clean run moves the run folder to the trash of the account. A run
+  that keeps its sandbox (a violation, `--keep`, a driver that failed)
+  keeps the folder too, with a record under `.vapor/drive-runs/`.
+  `./scripts/clean.sh` keeps those records, and the first Google
+  Drive run after a sandbox is gone, of the soak or of the e2e suite,
+  moves its folder to the trash.
+- **The other device.** It starts at most one operation a second, and
+  makes no storm: a storm in the cloud is more than a thousand
+  uploads. It sends the whole file for an append, as Google Drive
+  takes no append. A restore takes the same object out of the trash.
+  A change of mode is skipped, as Google Drive keeps no executable
+  bit. The local side runs its whole load, storms included.
+- **A busy account.** The other device tries a call four times, 3
+  seconds apart, while Google says that it is busy. After an operation
+  that failed so at every try, the driver waits 60 seconds. Three such
+  waits are allowed, and the fourth stops the run with exit 1: the
+  account is too busy for a verdict, and the report holds no
+  violation for it. A change whose answer was lost at every try may
+  have landed, so the model cannot know what the cloud holds, and that
+  stops the run at once.
+- **Leaks.** At the end the driver searches every file of the sandbox,
+  the report, the status file, and its own runtime directory for the
+  tokens of the account, the one that the daemon refreshed included.
+  A file that holds one is removed and is a `secret-leak` violation.
+- **The cost.** The `drive` section of the report holds the requests
+  that the driver sent and the requests that the daemon sent, each in
+  total and in a minute. The daemon logs each request at debug level,
+  and the driver counts those lines in the log and in its rotated
+  files. A refresh of the access token is not counted. When rotation
+  may have dropped a file, `daemon_requests_complete` is false and the
+  count is a lower bound.
+
+The oracle reads the cloud folder as a listing after each phase, one
+request for each folder. A listing gives an MD5 for each file, so the
+model keeps the MD5 of every content it made, and checks 1 to 6 run on
+the listing as they run on a tree. Two checks belong to Google Drive:
+
+7. **Every name syncs.** No two objects have one name in one folder,
+   and no name is one that no path can hold (`unsyncable-name`). The
+   workload makes neither.
+8. **A removal goes to the trash.** Each file that left the listing
+   since the phase before is asked for by its id, with the folders
+   above it. In the trash it is fine. When Google has no object of
+   that id, the file is gone for good (`gone-for-good`). A live object
+   outside the cloud folder left the folder that syncs
+   (`left-the-folder`). A live object in the folder that the listing
+   did not show is `listing-missed`.
+
+The listing cannot show the executable bit, a modification time, an
+old revision, or an object that came and went inside one phase.
+
+Three faults and two loads do not run on Google Drive. The driver
+refuses each one with its reason, and `--faults all` leaves them out:
+
+| Refused | Why |
+|---|---|
+| `disk-full` | It fills a volume, and Google Drive has none: the quota of the test account is shared with every other run. |
+| `cloud-root-permissions` | It cannot happen: the owner of a folder in Google Drive always keeps access to it. |
+| `cloud-root-vanish` | It renames the folder, which keeps its id in Google Drive, and the e2e suite covers that case. |
+| `bulk` | It makes thousands of files in a phase: more requests than the shared test account takes. |
+| `large` | It writes files of 96 MiB again and again: more than the shared quota of the test account holds. |
+
+`--cloud-image-mb` is refused too, and `--verify` cannot read the
+cloud side of a Google Drive sandbox: the report holds the verdict of
+its last phase. A Google Drive run never runs in CI: `soak.yml` and
+`perf.yml` have no such step, and the driver stops at its start when
+`CI` is set.
+
 ## Reading a violation
 
 A violation names its kind, the path, and the detail: which side, which

@@ -1,6 +1,6 @@
 ---
 name: vapor-soak
-description: Runs and oversees Vapor's Tier S soak (the real `vapor` and `vapord` under hours of seeded file churn on both sides, fault injection, and a model-checked no-loss oracle) through `./scripts/soak.sh`, watching `soak-status.json` on a loop and triaging the first violation from `ops.jsonl`, the daemon log, and the preserved sandbox. Use when asked to prove the product is safe for real data, before a release, after a change to the executor, reconcile, deletion, or conflict paths, or to reproduce a bug that only shows up under sustained load. Runs on macOS and Linux; the disk-full cell needs macOS.
+description: Runs and oversees Vapor's Tier S soak (the real `vapor` and `vapord` under hours of seeded file churn on both sides, fault injection, and a model-checked no-loss oracle) through `./scripts/soak.sh`, watching `soak-status.json` on a loop and triaging the first violation from `ops.jsonl`, the daemon log, and the preserved sandbox. Use when asked to prove the product is safe for real data, before a release, after a change to the executor, reconcile, deletion, or conflict paths, or to reproduce a bug that only shows up under sustained load, also against a folder of the Google Drive test account. Runs on macOS and Linux; the disk-full cell needs macOS.
 license: GPL-3.0-only
 ---
 
@@ -21,6 +21,10 @@ Process doc: `docs/development/soak-testing.md`. Driver:
 - Everything happens inside `<repo>/.vapor/e2e/soak-<id>/`. Never
   `~/.vapor`, never a service install, never the macOS app, no network
   with the filesystem provider.
+- Google Drive mode (`--provider gdrive`) uses the dedicated test
+  account and nothing else, never in CI. I start it with no question
+  to the owner (`AGENTS.md` §10.1), and I never read or print the
+  sign-in in `.env`.
 - The model is the specification. I never edit the model, the oracle,
   or the workload to make a run green. A violation is a finding until
   the project owner decides otherwise.
@@ -37,7 +41,16 @@ Process doc: `docs/development/soak-testing.md`. Driver:
 ./scripts/soak.sh --duration 1h --mode pull-only --load bulk
 ./scripts/soak.sh --duration 30m --load large --faults crash
 ./scripts/soak.sh --seed 42 --duration 20m --continue-on-violation   # collect everything
+./scripts/soak.sh --provider gdrive --duration 10m --load steady \
+  --faults crash,crash-mid-transfer,freeze,pause-resume,config-reload
 ```
+
+A Google Drive run refuses the faults and loads that the account
+cannot take (`disk-full`, `cloud-root-permissions`,
+`cloud-root-vanish`, `bulk`, `large`), each with its reason. Its run
+folder is `/<prefix><run id>` in the test account (`--drive-prefix`,
+default `VaporSoak-`). The process doc has the rules, under "Google
+Drive mode".
 
 Run it in the background (it prints the sandbox and the status path
 first). Pick `--release` for any run whose CPU numbers matter. Pick a
@@ -63,7 +76,9 @@ output). Nothing to report on a tick means nothing to say.
 The run stops generating, the daemon stays up, the volume stays
 mounted, and `soak-report.json` names every violation: kind (`loss`,
 `wrong-content`, `divergence`, `invention`, `not-reverted`,
-`came-back`, `no-convergence`, `daemon-error`), path, and detail. Triage in this
+`came-back`, `no-convergence`, `daemon-error`; on Google Drive also
+`unsyncable-name`, `gone-for-good`, `left-the-folder`,
+`listing-missed`, `secret-leak`), path, and detail. Triage in this
 order and quote what you find:
 
 1. `grep '<path>' <sandbox>/ops.jsonl`: which side wrote which version
@@ -92,13 +107,20 @@ A path under `came_back` in a phase of the report is no finding
 either: it came back for a reason that the soak document allows, and
 the entry names it.
 
+A Google Drive run that freezes keeps its folder in the test account
+for as long as the sandbox is there; the report names the folder. A
+run that stops on a busy account (four refusals after three waits of
+60 seconds) is no finding: run it again later.
+
 Write the finding up with the seed, the flags, the phase, the op
 sequence, and the daemon log window, so it can be replayed.
 
 ## After a clean run
 
 Quote the report's summary: phases, cycles, operations, faults,
-storms, health maximums, and the SLO checks. Count the storms that hit
+storms, health maximums, and the SLO checks; on Google Drive also its
+`drive` section, the requests of the driver and of the daemon.
+Count the storms that hit
 (a rewrite pass while a transfer of the folder ran) apart from those
 that missed: a run whose storms all missed proves nothing about a
 rewrite during a transfer. `.vapor/e2e/soak-last-report.json`

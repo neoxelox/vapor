@@ -18,6 +18,12 @@
 # --cloud-image-fs apfs|apfs-case-sensitive|exfat  --local-image-mb 1024
 # --local-image-fs apfs|apfs-case-sensitive|exfat  --release  --keep
 # --continue-on-violation  --converge-deadline 20m  --skip-build
+# --provider filesystem|gdrive  --drive-prefix VaporSoak-
+#
+# Google Drive mode (`--provider gdrive`) uses the dedicated test
+# account. It reads the OAuth client and the sign-in of that account
+# from the environment or from the gitignored `.env`, as
+# `./scripts/e2e.sh --provider gdrive` does.
 #
 # Process doc: docs/development/soak-testing.md
 set -euo pipefail
@@ -37,13 +43,21 @@ fi
 subcommand="run"
 args=()
 skip_build=0
+drive_mode=0
+previous=""
 for arg in "$@"; do
   case "$arg" in
     --status) subcommand="status" ;;
     --verify) subcommand="verify" ;;
     --skip-build) skip_build=1; args+=("$arg") ;;
+    --provider=gdrive) drive_mode=1; args+=("$arg") ;;
+    gdrive)
+      [[ "$previous" == "--provider" ]] && drive_mode=1
+      args+=("$arg")
+      ;;
     *) args+=("$arg") ;;
   esac
+  previous="$arg"
 done
 # `status` and `verify` take no build flag; drop it for them.
 if [[ "$subcommand" != "run" ]]; then
@@ -55,8 +69,25 @@ if [[ "$subcommand" != "run" ]]; then
   skip_build=1
 fi
 
+# The driver links the provider crate, which takes the Google Drive
+# OAuth client from the build environment. Neither the driver nor the
+# binaries under test are built with one: a run gets it at run time.
 if [[ "$skip_build" -eq 0 || ! -x "$SOAK_BIN" ]]; then
-  cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-soak
+  env -u VAPOR_GDRIVE_CLIENT_ID -u VAPOR_GDRIVE_CLIENT_SECRET \
+    cargo build --quiet --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-soak
+fi
+
+if [[ "$subcommand" == "run" && "$drive_mode" -eq 1 ]]; then
+  # The OAuth client reaches the driver and the daemon in their
+  # environment. The sign-in of the test account does not: the driver
+  # reads it from `.env` itself and hands it to the sandbox on a pipe.
+  # shellcheck source=scripts/dotenv.sh
+  source "$ROOT_DIR/scripts/dotenv.sh"
+  vapor_load_build_env "$ROOT_DIR"
+  # The driver is a client of Google Drive here, and the provider crate
+  # logs under the runtime directory of its process: a directory of the
+  # harness, never the one of a real install.
+  export VAPOR_DIR="$ROOT_DIR/.vapor/e2e/harness"
 fi
 
 # Exit 3 from the driver names a host need the cell cannot do without
