@@ -2184,22 +2184,36 @@ impl DurableStateDb {
         let from_text = &lower[..lower.len() - std::path::MAIN_SEPARATOR.len_utf8()];
         let to_text = &to[..to.len() - std::path::MAIN_SEPARATOR.len_utf8()];
         // The folders of the rows follow them: those under the folder go
-        // under its new name, and the old name goes with them.
-        note_index_folder(&transaction, &to_folder)?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO index_folders (path_text, fold_key)
-             SELECT ?1 || substr(path_text, ?2), ?5 || substr(fold_key, ?6) FROM index_folders
-             WHERE path_text >= ?3 AND path_text < ?4",
-            params![
-                to,
-                lower.chars().count() as i64 + 1,
-                lower,
-                upper,
-                folded_to,
-                folded_from_chars + 1
-            ],
-        )?;
+        // under its new name, and the old name goes. The new names are
+        // read before the old ones go, because one name can be under
+        // the other.
+        let folders: Vec<(String, String)> = transaction
+            .prepare_cached(
+                "SELECT ?1 || substr(path_text, ?2), ?3 || substr(fold_key, ?4) FROM index_folders
+                 WHERE path_text >= ?5 AND path_text < ?6",
+            )?
+            .query_map(
+                params![
+                    to,
+                    lower.chars().count() as i64 + 1,
+                    folded_to,
+                    folded_from_chars + 1,
+                    lower,
+                    upper
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
         forget_index_folder(&transaction, from_text)?;
+        if !replaced.is_empty() {
+            note_index_folder(&transaction, &to_folder)?;
+            let mut note = transaction.prepare_cached(
+                "INSERT OR IGNORE INTO index_folders (path_text, fold_key) VALUES (?1, ?2)",
+            )?;
+            for (path, fold) in &folders {
+                note.execute(params![path, fold])?;
+            }
+        }
         transaction.execute(
             "DELETE FROM sync_folders WHERE path_text = ?1 OR path_text IN (
                  SELECT ?2 || substr(path_text, ?3) FROM sync_folders
@@ -2242,7 +2256,7 @@ impl DurableStateDb {
         // A row under another spelling of the folder is under a folder
         // of the index with that spelling: one seek finds the folder,
         // and one more the row. A folder whose rows all left since is
-        // forgotten here.
+        // forgotten here, once no spelling has a row.
         let others: Vec<String> = self
             .connection
             .prepare_cached(
@@ -2250,6 +2264,7 @@ impl DurableStateDb {
             )?
             .query_map(params![folded, path_text], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut stale = Vec::new();
         for other in others {
             let (lower, upper) = rows_under_bounds(Path::new(&other))?;
             let below: Option<String> = self
@@ -2262,8 +2277,11 @@ impl DurableStateDb {
                 .optional()?;
             match below {
                 Some(row) => return Ok(Some(path_from_text(row))),
-                None => forget_index_folder(&self.connection, &other)?,
+                None => stale.push(other),
             }
+        }
+        for other in stale {
+            forget_index_folder(&self.connection, &other)?;
         }
         Ok(None)
     }
@@ -4353,10 +4371,6 @@ fn fetch_failed_intent(
         .transpose()
 }
 
-/// The durable spelling of a path. On Windows a path may arrive with
-/// either separator (`docs/keep.txt` joined onto `C:\\watch`), and the
-/// same file must key the same row, so the text is rebuilt from the
-/// path's components, which spells every separator the OS way.
 /// Notes `folder` and the folders it is in as folders of the sync
 /// index, from `folder` up to the first one that is noted already: a
 /// noted folder has the folders it is in noted, so a new file in a
@@ -4389,6 +4403,10 @@ fn forget_index_folder(connection: &Connection, folder_text: &str) -> Result<(),
     Ok(())
 }
 
+/// The durable spelling of a path. On Windows a path may arrive with
+/// either separator (`docs/keep.txt` joined onto `C:\\watch`), and the
+/// same file must key the same row, so the text is rebuilt from the
+/// path's components, which spells every separator the OS way.
 fn path_to_text(path: &Path) -> Result<String, StateDbError> {
     #[cfg(windows)]
     let normalized: PathBuf = path.components().collect();
@@ -6369,17 +6387,6 @@ mod tests {
         // thousand steps of the database engine.
         assert!(taken < 500, "the look took {taken} steps");
 
-        let folder_noted = |database: &DurableStateDb, folder: &Path| -> bool {
-            database
-                .connection
-                .query_row(
-                    "SELECT count(*) FROM index_folders WHERE path_text = ?",
-                    params![path_to_text(folder).expect("text")],
-                    |row| row.get::<_, i64>(0),
-                )
-                .expect("count")
-                > 0
-        };
         // A row deep under another spelling of the folder is found,
         // from either spelling.
         seed(&mut database, &root.join("photos/2024/c.jpg"));
@@ -6413,6 +6420,123 @@ mod tests {
 
         database.forget_the_sync_index().expect("forget");
         assert!(!folder_noted(&database, &photos));
+    }
+
+    fn folder_noted(database: &DurableStateDb, folder: &Path) -> bool {
+        database
+            .connection
+            .query_row(
+                "SELECT count(*) FROM index_folders WHERE path_text = ?",
+                params![path_to_text(folder).expect("text")],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count")
+            > 0
+    }
+
+    #[test]
+    fn a_move_keeps_the_folders_of_its_rows_when_one_name_is_under_the_other() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        let seed = |database: &mut DurableStateDb, path: &Path| {
+            database
+                .set_sync_index(path, "hash", 1, None, None, "op", timestamp_ms(1))
+                .expect("seed");
+        };
+        let look = |database: &DurableStateDb, path: &Path| {
+            database
+                .sync_index_row_spelled_otherwise(path)
+                .expect("look")
+        };
+
+        // Up into the folder it was in.
+        seed(&mut database, &root.join("x/y/y/q/f.txt"));
+        database
+            .rekey_sync_index_under(&root.join("x/y"), &root.join("x"))
+            .expect("rekey");
+        for folder in ["x", "x/y", "x/y/q"] {
+            assert!(folder_noted(&database, &root.join(folder)), "{folder}");
+        }
+        assert_eq!(
+            look(&database, &root.join("x/Y/Q")),
+            Some(root.join("x/y/q/f.txt"))
+        );
+
+        // Down into a folder of its own name.
+        seed(&mut database, &root.join("a/f.txt"));
+        database
+            .rekey_sync_index_under(&root.join("a"), &root.join("a/a"))
+            .expect("rekey");
+        assert!(folder_noted(&database, &root.join("a/a")));
+        assert_eq!(
+            look(&database, &root.join("A/a")),
+            Some(root.join("a/a/f.txt"))
+        );
+
+        // Names that are not ASCII fold the same after the move.
+        seed(&mut database, &root.join("Ñandú/Ärger/f.txt"));
+        database
+            .rekey_sync_index_under(&root.join("Ñandú"), &root.join("Émile"))
+            .expect("rekey");
+        assert!(!folder_noted(&database, &root.join("Ñandú")));
+        assert_eq!(
+            look(&database, &root.join("ÉMILE/ärger")),
+            Some(root.join("Émile/Ärger/f.txt"))
+        );
+
+        // A file has no rows under it, so its new name is no folder.
+        seed(&mut database, &root.join("report.txt"));
+        database
+            .rekey_sync_index(&root.join("report.txt"), &root.join("Report.txt"))
+            .expect("rekey");
+        database
+            .rekey_sync_index_under(&root.join("report.txt"), &root.join("Report.txt"))
+            .expect("rekey");
+        assert!(!folder_noted(&database, &root.join("Report.txt")));
+    }
+
+    #[test]
+    fn the_look_finds_a_spelling_with_rows_past_one_that_it_cannot_forget() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let root = PathBuf::from("/tmp/vapor-root");
+        database
+            .set_sync_index(
+                &root.join("PHOTOS/a.jpg"),
+                "hash",
+                1,
+                None,
+                None,
+                "op",
+                timestamp_ms(1),
+            )
+            .expect("seed");
+        database
+            .remove_sync_index(&root.join("PHOTOS/a.jpg"))
+            .expect("remove");
+        database
+            .set_sync_index(
+                &root.join("photos/b.jpg"),
+                "hash",
+                1,
+                None,
+                None,
+                "op",
+                timestamp_ms(1),
+            )
+            .expect("seed");
+        assert!(folder_noted(&database, &root.join("PHOTOS")));
+        // The stale spelling sorts first, and the database takes no
+        // write.
+        database
+            .connection
+            .pragma_update(None, "query_only", true)
+            .expect("read only");
+        assert_eq!(
+            database
+                .sync_index_row_spelled_otherwise(&root.join("Photos"))
+                .expect("look"),
+            Some(root.join("photos/b.jpg"))
+        );
     }
 
     #[test]

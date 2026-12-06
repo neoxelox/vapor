@@ -1712,34 +1712,38 @@ impl DaemonRuntime {
             }
         }
 
-        if !paused {
-            let started_intent_ids = self.process_ready_queue(now, &mut report)?;
+        let started_intent_ids = if paused {
+            Vec::new()
+        } else {
+            self.process_ready_queue(now, &mut report)?
+        };
+        let mut admission_report = crate::executor::StagedExecutorReport::default();
+        {
+            let mut env = ExecutionEnv {
+                local_root: self.sync_scope.local_root.as_deref(),
+                cloud_root: Some(self.sync_scope.cloud_root.as_str()),
+                sync_mode: self.sync_scope.sync_mode,
+                device_id: &self.device_id,
+                profile_id: &self.profile_id,
+                hash_algorithm: self.app.provider().content_hash_algorithm(),
+                bandwidth: &self.bandwidth,
+                move_hints: &mut move_hints,
+                tags: &self.tags,
+                local_echoes: &mut self.local_echoes,
+                remote_echoes: &mut self.remote_echoes,
+                trash: self.trash.as_ref(),
+                device_room: self.device_room.as_ref(),
+                local_changes_pending,
+                remote_changes_pending,
+                cloud_removals_settle_in,
+                started_at,
+                path_filter: self.path_filter.as_deref(),
+                volumes: self.volumes.as_ref(),
+            };
             if !started_intent_ids.is_empty() {
                 // Freshly-leased intents start planning in their lease
                 // tick: without this pass every file would pay one full
                 // tick of dead latency between admission and its planner.
-                let mut env = ExecutionEnv {
-                    local_root: self.sync_scope.local_root.as_deref(),
-                    cloud_root: Some(self.sync_scope.cloud_root.as_str()),
-                    sync_mode: self.sync_scope.sync_mode,
-                    device_id: &self.device_id,
-                    profile_id: &self.profile_id,
-                    hash_algorithm: self.app.provider().content_hash_algorithm(),
-                    bandwidth: &self.bandwidth,
-                    move_hints: &mut move_hints,
-                    tags: &self.tags,
-                    local_echoes: &mut self.local_echoes,
-                    remote_echoes: &mut self.remote_echoes,
-                    trash: self.trash.as_ref(),
-                    device_room: self.device_room.as_ref(),
-                    local_changes_pending,
-                    remote_changes_pending,
-                    cloud_removals_settle_in,
-                    started_at,
-                    path_filter: self.path_filter.as_deref(),
-                    volumes: self.volumes.as_ref(),
-                };
-                let mut admission_report = crate::executor::StagedExecutorReport::default();
                 self.staged_executor.advance_intents(
                     &mut self.app,
                     &mut self.state_db,
@@ -1748,8 +1752,14 @@ impl DaemonRuntime {
                     &started_intent_ids,
                     &mut admission_report,
                 )?;
-                self.take_executor_report(admission_report, &mut report, now)?;
             }
+            // After the admission: a scan that it started had the first
+            // free planner place. A probe in work goes on in a pause.
+            self.staged_executor
+                .send_waiting_probes(&mut self.app, &env);
+        }
+        if !started_intent_ids.is_empty() {
+            self.take_executor_report(admission_report, &mut report, now)?;
         }
 
         report.staged_executor = self.staged_executor.snapshot();
