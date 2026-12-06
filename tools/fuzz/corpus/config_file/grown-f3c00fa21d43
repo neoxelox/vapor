@@ -1,0 +1,1 @@
+{"provider": "gdrive", "profiles": [{"id": "work", "name": "Work", "localRoot": "~/Work", "clot": "/Wory", "enabled": true, "resourceLimits": "pull-only"}, {"id": "Bad Id!"}, {"id": "work"}]}
