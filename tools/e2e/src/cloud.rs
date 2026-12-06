@@ -431,9 +431,11 @@ impl CloudSide {
                         ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
                     ) {
                         self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
-                        if answer_lost || error.kind == ProviderErrorKind::Transient {
-                            self.gave_up_maybe_landed.fetch_add(1, Ordering::Relaxed);
-                        }
+                    }
+                    // A try whose answer was lost may have landed, whatever
+                    // the last try answered.
+                    if answer_lost || error.kind == ProviderErrorKind::Transient {
+                        self.gave_up_maybe_landed.fetch_add(1, Ordering::Relaxed);
                     }
                     return Err(Failure::new(format!("could not {what}: {error}")));
                 }
@@ -457,6 +459,32 @@ mod tests {
             "other-device",
             &temp.path().join("scratch"),
         )
+    }
+
+    #[test]
+    fn a_change_whose_answer_was_lost_may_have_landed_whatever_the_last_try_says() {
+        let temp = TempDir::new().expect("temp");
+        let cloud = cloud_side(&temp);
+        let refused: Result<(), Failure> =
+            cloud.patiently("write a.txt", |_| Err(ProviderError::permanent("refused")));
+        assert!(refused.is_err());
+        assert_eq!(cloud.give_ups(), GiveUps::default());
+
+        let mut answers = vec![
+            ProviderError::permanent("the name is taken now"),
+            ProviderError::transient("the answer timed out"),
+        ];
+        let lost: Result<(), Failure> =
+            cloud.patiently("write a.txt", |_| Err(answers.pop().unwrap()));
+        assert!(lost.is_err());
+        assert_eq!(
+            cloud.give_ups(),
+            GiveUps {
+                busy: 0,
+                maybe_landed: 1
+            },
+            "the first try may have written the file before its answer was lost"
+        );
     }
 
     #[test]

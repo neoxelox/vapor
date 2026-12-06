@@ -212,11 +212,17 @@ pub fn unix_now() -> u64 {
 }
 
 pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Failure> {
+    write_text(path, &serde_json::to_string_pretty(value)?)
+}
+
+/// Writes `text` to `path` in one step: a reader sees the old file or
+/// the new one.
+pub fn write_text(path: &Path, text: &str) -> Result<(), Failure> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_string_pretty(value)?)?;
+    std::fs::write(&temp, text)?;
     std::fs::rename(&temp, path)?;
     Ok(())
 }

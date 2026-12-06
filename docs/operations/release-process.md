@@ -266,8 +266,9 @@ tests is the tree that merges, and the tag step checks it.
      secret store of its own in the memory of the harness
      (`docs/development/e2e-verification.md`, "Google Drive mode").
      Then one soak cell runs against a folder of the same test
-     account: two-way mode, steady load, seed 7, 30 minutes, with the
-     faults `crash`, `crash-mid-transfer`, `freeze`, `pause-resume`,
+     account: two-way mode, steady load, seed 7, 30 minutes, the
+     throttle inputs on a walk (`--throttle walk`), and the faults
+     `crash`, `crash-mid-transfer`, `freeze`, `pause-resume`,
      `throttle-walk`, and `config-reload`. The other faults and loads
      need a volume or more requests than the shared account takes. A
      violation fails the gate and keeps the sandbox and the folder for

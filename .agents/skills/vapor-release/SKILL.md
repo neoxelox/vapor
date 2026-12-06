@@ -33,7 +33,8 @@ form; the runbook wins on any disagreement.
    client, exported or in `.env`. The gate asks Google first, and
    `./scripts/e2e.sh --drive-sign-in` renews a sign-in that is over.
    The soak cell runs after it in the same account (two-way, steady
-   load, seed 7, every fault that Google Drive takes). A violation in
+   load, seed 7, `--throttle walk`, every fault that Google Drive
+   takes). A violation in
    it is a finding: triage it with `vapor-soak` before anything else.
    An account that stays busy stops the cell with no verdict: run the
    gate again later. Neither leg runs in CI or against a personal

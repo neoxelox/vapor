@@ -148,6 +148,12 @@ struct PhaseTrack {
     touched: BTreeMap<String, Vec<Side>>,
 }
 
+/// The start of a content key, for a message. A key from a listing can
+/// be shorter than a SHA-256.
+fn short(key: &str) -> &str {
+    key.get(..12).unwrap_or(key)
+}
+
 /// Every folder above the given files, sorted.
 pub fn directories_of<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<String> {
     let mut dirs = BTreeSet::new();
@@ -610,11 +616,11 @@ impl Model {
                         detail: format!(
                             "{side} side holds {} bytes (sha256 {}…) but version {} written by the {} side has {} bytes (sha256 {}…)",
                             facts.size,
-                            &facts.sha256[..12],
+                            short(&facts.sha256),
                             expected.version,
                             expected.writer.label(),
                             expected.size,
-                            &expected.sha256[..12]
+                            short(&expected.sha256)
                         ),
                     }),
                     Some(_) => {}
@@ -654,7 +660,7 @@ impl Model {
                     path: path.clone(),
                     detail: format!(
                         "the canonical holds neither contested version (sha256 {}…)",
-                        &facts.sha256[..12]
+                        short(&facts.sha256)
                     ),
                 }),
                 None => violations.push(Violation {
@@ -702,7 +708,7 @@ impl Model {
                         detail: format!(
                             "{side} side holds {} bytes (sha256 {}…) the workload never wrote: a truncated or corrupted payload",
                             facts.size,
-                            &facts.sha256[..12]
+                            short(&facts.sha256)
                         ),
                     });
                 }

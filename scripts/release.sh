@@ -51,10 +51,11 @@ done
 
 # The same cell each release, so a change in what it costs or finds is
 # the change of the release: two-way, steady load, every fault that
-# Google Drive takes, seed 7. A violation or a busy account fails it.
+# Google Drive takes, the throttle inputs on a walk (the throttle-walk
+# fault moves them), seed 7. A violation or a busy account fails it.
 step "soak --provider gdrive (30 minutes)"
 "$ROOT_DIR/scripts/soak.sh" --provider gdrive --duration 30m --seed 7 \
-  --mode two-way --load steady \
+  --mode two-way --load steady --throttle walk \
   --faults crash,crash-mid-transfer,freeze,pause-resume,throttle-walk,config-reload
 
 step "vm (Tier VM)"

@@ -16,11 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vapor_e2e::cloud::{CloudListing, CloudSide};
-use vapor_e2e::drive::DriveRun;
+use vapor_e2e::cloud::{CloudFile, CloudListing, CloudSide};
+use vapor_e2e::drive::{DriveChild, DriveRun};
 use vapor_e2e::oracle::{FileFacts, ListedFile, OracleOptions, TreeOracle};
 use vapor_e2e::secrets::Leak;
-use vapor_providers::{HashAlgorithm, RemoteEntry, RemoteEntryKind};
+use vapor_providers::{HashAlgorithm, RemoteEntry, RemoteEntryKind, RemotePath};
 
 use crate::Failure;
 use crate::faults::FaultKind;
@@ -216,6 +216,63 @@ fn md5_of_file(path: &Path) -> Result<String, Failure> {
     )?)
 }
 
+/// The listing of the cloud folder from the objects of each folder
+/// (`children`, by folder id), with no rule of the provider: every live
+/// object counts. A second object at a path, and a name that no path
+/// can hold, go into `unsyncable`, and a second folder of one name is
+/// read too. The checks read no time, so a file has none.
+pub fn listing_from_drive(
+    root_id: &str,
+    mut children: impl FnMut(&str) -> Result<Vec<DriveChild>, Failure>,
+) -> Result<CloudListing, Failure> {
+    let mut listing = CloudListing::default();
+    let mut pending = vec![(RemotePath::root(), root_id.to_string())];
+    while let Some((folder, id)) = pending.pop() {
+        let mut objects = children(&id)?;
+        objects.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        for object in objects {
+            let Ok(path) = folder.join(&object.name) else {
+                let above = if folder.is_root() {
+                    String::new()
+                } else {
+                    format!("{folder}/")
+                };
+                listing.unsyncable.push(format!(
+                    "{above}{}: no path can hold this name",
+                    object.name
+                ));
+                continue;
+            };
+            let key = path.as_str().to_string();
+            let taken = listing.files.contains_key(&key) || listing.folders.contains_key(&key);
+            if taken {
+                listing
+                    .unsyncable
+                    .push(format!("{key}: two objects have this name"));
+            }
+            if object.folder {
+                if !taken {
+                    listing.folders.insert(key, Some(object.id.clone()));
+                }
+                pending.push((path, object.id));
+            } else if !taken {
+                listing.files.insert(
+                    key,
+                    CloudFile {
+                        size: object.size,
+                        hash: object.md5,
+                        id: Some(object.id),
+                        modified: std::time::UNIX_EPOCH,
+                    },
+                );
+            }
+        }
+    }
+    listing.unsyncable.sort();
+    listing.unsyncable.dedup();
+    Ok(listing)
+}
+
 /// The oracle over a listing of the cloud folder: every check of the
 /// model, and the names of the folder that do not sync.
 pub fn check_listing(
@@ -261,6 +318,17 @@ pub fn check_listing(
         model.check_trees(&local, &cloud, comparison.differences, skipped);
     violations.extend(unsyncable_names(&listing.unsyncable));
     Ok((violations, came_back))
+}
+
+/// How far an operation of the other device got before it failed.
+#[derive(Default)]
+struct Steps {
+    /// A call that changes the cloud started.
+    changing: bool,
+    /// The file of a restore went to the trash.
+    removed_its_file: bool,
+    /// Whether a change landed cannot be known.
+    unknown: bool,
 }
 
 /// The cloud side of a soak in Google Drive.
@@ -322,6 +390,12 @@ impl DriveCloud {
         self.run.watch_sign_in(document)
     }
 
+    /// `text` with every secret of the run replaced by a note, and the
+    /// kinds of secret that were in it.
+    pub fn scrub(&self, text: &str) -> (String, Vec<String>) {
+        self.run.guard.scrub(text)
+    }
+
     /// Where the secrets of the run went that should not have: every
     /// file under `roots` that holds one.
     pub fn leaks(&self, roots: &[&Path]) -> Vec<Leak> {
@@ -367,23 +441,19 @@ impl DriveCloud {
         size: u64,
     ) -> Result<Outcome, Failure> {
         self.pace();
-        let before = self.side.give_ups();
-        let mut removed_its_file = false;
-        let mut changing = false;
-        let result = self.apply_op(
-            op,
-            seed,
-            version,
-            size,
-            &mut removed_its_file,
-            &mut changing,
-        );
+        let give_ups = |cloud: &Self| {
+            let (side, run) = (cloud.side.give_ups(), cloud.run.give_ups());
+            (side.busy + run.busy, side.maybe_landed + run.maybe_landed)
+        };
+        let (busy_before, maybe_landed_before) = give_ups(self);
+        let mut steps = Steps::default();
+        let result = self.apply_op(op, seed, version, size, &mut steps);
         let failure = match result {
             Ok(bytes) => return Ok(Outcome::Applied(bytes)),
             Err(failure) => failure,
         };
-        let after = self.side.give_ups();
-        if changing && after.maybe_landed > before.maybe_landed {
+        let (busy_after, maybe_landed_after) = give_ups(self);
+        if steps.changing && (steps.unknown || maybe_landed_after > maybe_landed_before) {
             return Err(Failure::new(format!(
                 "Google Drive did not answer a {} at any try, and a try may have landed, so \
                  the driver cannot know what the cloud holds: {}",
@@ -393,9 +463,9 @@ impl DriveCloud {
         }
         let not_applied = NotApplied {
             failure,
-            removed_its_file,
+            removed_its_file: steps.removed_its_file,
         };
-        Ok(if after.busy > before.busy {
+        Ok(if busy_after > busy_before {
             Outcome::Busy(not_applied)
         } else {
             Outcome::NotApplied(not_applied)
@@ -426,29 +496,27 @@ impl DriveCloud {
         Ok(())
     }
 
-    /// The operation, call by call. `changing` is set while a call that
-    /// changes the cloud runs, so a failure says whether it may have
-    /// changed something.
+    /// The operation, call by call. `steps` says how far a failed one
+    /// got.
     fn apply_op(
         &self,
         op: &Op,
         seed: u64,
         version: u64,
         size: u64,
-        removed_its_file: &mut bool,
-        changing: &mut bool,
+        steps: &mut Steps,
     ) -> Result<Option<Vec<u8>>, Failure> {
         match op {
             Op::Create { path, .. } | Op::Overwrite { path, .. } => {
                 let bytes = content_for(seed, path, version, size);
-                *changing = true;
+                steps.changing = true;
                 self.side.write(path, &bytes)?;
                 Ok(Some(bytes))
             }
             Op::SameSizeEdit { path } => {
                 let current = self.file(path)?.size_bytes;
                 let bytes = content_for(seed, path, version, current);
-                *changing = true;
+                steps.changing = true;
                 self.side.write(path, &bytes)?;
                 Ok(Some(bytes))
             }
@@ -465,7 +533,7 @@ impl DriveCloud {
                     version,
                     *count,
                 ));
-                *changing = true;
+                steps.changing = true;
                 self.side.write(path, &bytes)?;
                 Ok(Some(bytes))
             }
@@ -475,19 +543,19 @@ impl DriveCloud {
                 }
                 self.file(from)?;
                 self.refuse_a_taken_name(from, to)?;
-                *changing = true;
+                steps.changing = true;
                 self.side.rename(from, to)?;
                 Ok(None)
             }
             Op::Delete { path } => {
                 self.file(path)?;
-                *changing = true;
+                steps.changing = true;
                 self.side.remove(path)?;
                 Ok(None)
             }
             Op::DeleteTree { dir } => {
                 self.folder_at(dir)?;
-                *changing = true;
+                steps.changing = true;
                 self.side.remove(dir)?;
                 Ok(None)
             }
@@ -497,21 +565,26 @@ impl DriveCloud {
                 let id = self.file(path)?.id.ok_or_else(|| {
                     Failure::new(format!("Google Drive gave the file at {path} no id"))
                 })?;
-                *changing = true;
+                steps.changing = true;
                 self.side.remove(path)?;
-                *removed_its_file = true;
+                steps.removed_its_file = true;
                 std::thread::sleep(Duration::from_millis(*pause_ms));
                 if let Err(failure) = self.run.untrash(&id) {
-                    // A request whose answer was lost may have landed.
+                    // A request whose answer was lost may have landed:
+                    // the object says whether it did.
                     match self.run.object_state(&id) {
                         Ok(Some(state)) if !state.trashed => {}
-                        _ => return Err(failure),
+                        Ok(_) => return Err(failure),
+                        Err(_) => {
+                            steps.unknown = true;
+                            return Err(failure);
+                        }
                     }
                 }
                 Ok(None)
             }
             Op::Mkdir { dir } => {
-                *changing = true;
+                steps.changing = true;
                 self.run
                     .make_folder(&format!("{}/{dir}", self.cloud_root))?;
                 Ok(None)
@@ -520,7 +593,7 @@ impl DriveCloud {
             Op::RenameDir { from, to } | Op::MoveDir { from, to } => {
                 self.folder_at(from)?;
                 self.refuse_a_taken_name(from, to)?;
-                *changing = true;
+                steps.changing = true;
                 self.side.rename(from, to)?;
                 Ok(None)
             }
@@ -535,7 +608,7 @@ impl DriveCloud {
         model: &Model,
         local_root: &Path,
     ) -> Result<(Vec<Violation>, Vec<CameBack>), Failure> {
-        let listing = self.side.listing()?;
+        let listing = listing_from_drive(&self.root_id, |id| self.run.children(id))?;
         let (mut violations, came_back) = check_listing(model, local_root, &listing)?;
         for (id, path) in ids_that_left(&self.listed, &listing) {
             let whereabouts = self.whereabouts(id)?;
@@ -714,6 +787,62 @@ mod tests {
         assert_eq!(away.kind, "left-the-folder");
         let missed = left_the_listing("a.txt", "id-0", Whereabouts::InTheFolder).unwrap();
         assert_eq!(missed.kind, "listing-missed");
+    }
+
+    #[test]
+    fn the_raw_listing_shows_every_live_object_that_the_provider_could_hide() {
+        let child = |id: &str, name: &str, folder: bool, md5: Option<&str>| DriveChild {
+            id: id.to_string(),
+            name: name.to_string(),
+            folder,
+            md5: md5.map(str::to_string),
+            size: 3,
+        };
+        let listing = listing_from_drive("root", |id| {
+            Ok(match id {
+                "root" => vec![
+                    child("f2", "a.txt", false, Some("aa")),
+                    child("f1", "a.txt", false, Some("aa")),
+                    child("d1", "docs", true, None),
+                    child("d2", "docs", true, None),
+                    child("f3", "x/y", false, Some("bb")),
+                    child("g1", "notes", false, None),
+                ],
+                "d1" => vec![child("f4", "b.md", false, Some("cc"))],
+                "d2" => vec![
+                    child("f5", "b.md", false, Some("cc")),
+                    child("f6", "c.md", false, Some("dd")),
+                ],
+                other => panic!("no folder {other}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            listing.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["a.txt", "docs/b.md", "docs/c.md", "notes"],
+            "the files of a second folder of one name are read too"
+        );
+        assert_eq!(listing.files["a.txt"].id.as_deref(), Some("f1"));
+        assert_eq!(
+            listing.files["notes"].hash, None,
+            "a document of Google is listed, with no hash"
+        );
+        assert_eq!(
+            listing.unsyncable,
+            [
+                "a.txt: two objects have this name",
+                "docs/b.md: two objects have this name",
+                "docs: two objects have this name",
+                "x/y: no path can hold this name",
+            ]
+        );
+        assert_eq!(
+            unsyncable_names(&listing.unsyncable)
+                .iter()
+                .map(|violation| violation.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.txt", "docs/b.md", "docs", "x/y"]
+        );
     }
 
     #[test]

@@ -342,13 +342,20 @@ folder through the provider crate, as the e2e harness does.
   that failed so at every try, the driver waits 60 seconds. Three such
   waits are allowed, and the fourth stops the run with exit 1: the
   account is too busy for a verdict, and the report holds no
-  violation for it. A change whose answer was lost at every try may
-  have landed, so the model cannot know what the cloud holds, and that
-  stops the run at once.
-- **Leaks.** At the end the driver searches every file of the sandbox,
-  the report, the status file, and its own runtime directory for the
-  tokens of the account, the one that the daemon refreshed included.
-  A file that holds one is removed and is a `secret-leak` violation.
+  violation for it. A change that failed after a try whose answer was
+  lost (a time-out, a failure of the server) may have landed, so the
+  model cannot know what the cloud holds, and that stops the run at
+  once. A restore asks for its object first, and stops the run only
+  when that look fails too.
+- **Leaks.** The driver writes the report, the status file, and its
+  own output without the tokens of the account, and a token that would
+  have been in them is a `secret-leak` violation. At the end it
+  searches every file of the sandbox and its own runtime directory for
+  the tokens, the one that the daemon refreshed included, and searches
+  its directory once more after the run folder went to the trash. A
+  file that holds one is removed and is a violation. A frozen run
+  keeps its daemon up for triage, so a file that the daemon writes
+  after the search is not searched.
 - **The cost.** The `drive` section of the report holds the requests
   that the driver sent and the requests that the daemon sent, each in
   total and in a minute. The daemon logs each request at debug level,
@@ -357,8 +364,11 @@ folder through the provider crate, as the e2e harness does.
   may have dropped a file, `daemon_requests_complete` is false and the
   count is a lower bound.
 
-The oracle reads the cloud folder as a listing after each phase, one
-request for each folder. A listing gives an MD5 for each file, so the
+The oracle reads the cloud folder after each phase with requests of
+its own, one for each folder, and with none of the rules of the
+provider: a second object at a path shows, and so does a document of
+Google, which the workload never makes. A listing gives an MD5 for
+each file, so the
 model keeps the MD5 of every content it made, and checks 1 to 6 run on
 the listing as they run on a tree. Two checks belong to Google Drive:
 
@@ -445,8 +455,9 @@ the matrix when the daemon's native watcher ships there.
 
 The Google Drive cell runs in `./scripts/release.sh`, by hand on the
 release commit and never in CI: two-way mode, steady load, seed 7, 30
-minutes, with the faults `crash`, `crash-mid-transfer`, `freeze`,
-`pause-resume`, `throttle-walk`, and `config-reload`. The gate checks
+minutes, `--throttle walk`, and the faults `crash`,
+`crash-mid-transfer`, `freeze`, `pause-resume`, `throttle-walk`, and
+`config-reload`. The gate checks
 the sign-in of the test account before its first leg, and the cell
 stops at its start when there is none
 (`docs/operations/release-process.md`).

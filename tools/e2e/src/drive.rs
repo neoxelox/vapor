@@ -31,7 +31,7 @@ use vapor_providers::{Provider, ProviderError, RemoteEntry, RemotePath};
 use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
-use crate::cloud::{BUSY_PAUSE, BUSY_TRIES, CloudSide};
+use crate::cloud::{BUSY_PAUSE, BUSY_TRIES, CloudSide, GiveUps};
 use crate::secrets::SecretGuard;
 
 /// The variable that holds the sign-in of the test account: the JSON
@@ -62,6 +62,12 @@ const KEPT_RECORDS: &str = "drive-runs";
 
 /// Where the harness sends its own requests to Google Drive.
 const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+
+/// How long before its end the harness gets a new access token for a
+/// request of its own: more than a run of such requests lasts.
+const OWN_REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
+
+const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
 
 const ACCESS_TOKEN: &str = "accessToken";
 const REFRESH_TOKEN: &str = "refreshToken";
@@ -373,11 +379,47 @@ pub struct DriveRun {
     device_id: String,
     /// The requests that the harness itself sent to Google.
     requests: Arc<AtomicU64>,
+    /// The calls of its own that the harness gave up while Google was
+    /// busy, and those of them that may have landed.
+    gave_up_busy: AtomicU64,
+    gave_up_maybe_landed: AtomicU64,
     pub guard: Arc<SecretGuard>,
     /// The provider that made the run folder, until the folder is in
     /// the trash.
     root: Mutex<Option<GoogleDriveProvider>>,
     record: PathBuf,
+}
+
+/// One live object of a folder, as the Drive API lists it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriveChild {
+    pub id: String,
+    pub name: String,
+    pub folder: bool,
+    /// None for a document of Google, which has no bytes of its own.
+    pub md5: Option<String>,
+    pub size: u64,
+}
+
+/// The objects of one page of a `files.list` answer.
+fn drive_children(page: &serde_json::Value) -> Result<Vec<DriveChild>, Failure> {
+    let files = page["files"]
+        .as_array()
+        .ok_or_else(|| Failure::new("a listing of Google Drive has no files"))?;
+    files
+        .iter()
+        .map(|file| {
+            let text = |key: &str| file[key].as_str().map(str::to_string);
+            Ok(DriveChild {
+                id: text("id")
+                    .ok_or_else(|| Failure::new("Google Drive listed an object with no id"))?,
+                name: text("name").unwrap_or_default(),
+                folder: file["mimeType"] == FOLDER_MIME_TYPE,
+                md5: text("md5Checksum").filter(|md5| !md5.is_empty()),
+                size: text("size").and_then(|size| size.parse().ok()).unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 /// Whether a Google Drive answer says that Google is busy: a request to
@@ -536,6 +578,8 @@ impl DriveRun {
             store: Arc::new(InMemorySecretStore::new()),
             device_id: place.device_id,
             requests: Arc::default(),
+            gave_up_busy: AtomicU64::new(0),
+            gave_up_maybe_landed: AtomicU64::new(0),
             guard,
             root: Mutex::new(None),
             record: place.record,
@@ -694,9 +738,46 @@ impl DriveRun {
                     return Ok((status, answer));
                 }
                 Ok(_) | Err(_) if tries < BUSY_TRIES => std::thread::sleep(BUSY_PAUSE),
-                other => return other,
+                other => {
+                    self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
+                    return other;
+                }
             }
         }
+    }
+
+    /// The access token for a request of the harness itself. A token
+    /// near its end, or one that Google refused (`refused`), is
+    /// replaced by a refresh, as a provider does, and the new one goes
+    /// into the memory that every provider of the run reads.
+    fn access_token(&self, refused: bool) -> Result<String, Failure> {
+        let sign_in = self.sign_in()?;
+        let now = epoch_millis();
+        if !refused && sign_in.expires_at_ms > now + OWN_REFRESH_MARGIN_MS {
+            return Ok(sign_in.access_token);
+        }
+        let transport = CountedTransport {
+            inner: NativeHttpTransport::default(),
+            requests: self.requests.clone(),
+        };
+        let tokens = oauth::refresh_tokens(
+            &transport,
+            &self.client.client_id,
+            self.client.client_secret.as_deref(),
+            &sign_in.refresh_token,
+            now,
+        )
+        .map_err(|error| sign_in_refused(&error))?;
+        let refresh_token = tokens
+            .refresh_token
+            .unwrap_or_else(|| sign_in.refresh_token.clone());
+        self.store
+            .set(
+                &self.config().token_secret_name(),
+                &SignIn::render(&tokens.access_token, &refresh_token, tokens.expires_at_ms),
+            )
+            .map_err(|error| Failure::new(format!("cannot hold the sign-in in memory: {error}")))?;
+        Ok(self.sign_in()?.access_token)
     }
 
     /// One request to the Drive API: the status and the body of the
@@ -712,36 +793,78 @@ impl DriveRun {
             "{method} {}",
             path_and_query.split('?').next().unwrap_or_default()
         );
-        let sign_in = self.sign_in()?;
-        let mut headers = vec![(
-            "Authorization".to_string(),
-            format!("Bearer {}", sign_in.access_token),
-        )];
-        let body = match body {
-            Some(body) => {
-                headers.push(("Content-Type".to_string(), "application/json".to_string()));
-                serde_json::to_vec(&body)?
-            }
+        let body = Arc::new(match body {
+            Some(body) => serde_json::to_vec(&body)?,
             None => Vec::new(),
-        };
+        });
         let transport = CountedTransport {
             inner: NativeHttpTransport::default(),
             requests: self.requests.clone(),
         };
-        let response = transport
-            .execute(HttpRequest {
-                method,
-                url: format!("{DRIVE_API}{path_and_query}"),
-                headers,
-                body: Arc::new(body),
-            })
-            .map_err(|error| {
-                Failure::new(format!(
-                    "Google Drive did not answer ({what}): {}",
-                    error.message
-                ))
-            })?;
-        Ok((response.status, response.body))
+        let mut refused = false;
+        loop {
+            let mut headers = vec![(
+                "Authorization".to_string(),
+                format!("Bearer {}", self.access_token(refused)?),
+            )];
+            if !body.is_empty() {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            }
+            let response = transport
+                .execute(HttpRequest {
+                    method,
+                    url: format!("{DRIVE_API}{path_and_query}"),
+                    headers,
+                    body: body.clone(),
+                })
+                .map_err(|error| {
+                    Failure::new(format!(
+                        "Google Drive did not answer ({what}): {}",
+                        error.message
+                    ))
+                })?;
+            // A token that Google refused gets one refresh, as a
+            // provider gives it.
+            if response.status == 401 && !refused {
+                refused = true;
+                continue;
+            }
+            return Ok((response.status, response.body));
+        }
+    }
+
+    /// Every live object that the folder `folder_id` holds, as the API
+    /// lists it: with no rule of the provider, so two objects with one
+    /// name both show, and so does a document of Google that no device
+    /// can hold.
+    pub fn children(&self, folder_id: &str) -> Result<Vec<DriveChild>, Failure> {
+        let query = oauth::url_encode(&format!(
+            "'{}' in parents and trashed = false",
+            folder_id.replace('\\', "\\\\").replace('\'', "\\'")
+        ));
+        let mut children = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut path = format!(
+                "/files?q={query}&fields=nextPageToken,files(id,name,mimeType,md5Checksum,size)\
+                 &pageSize=1000"
+            );
+            if let Some(token) = &page_token {
+                path.push_str(&format!("&pageToken={}", oauth::url_encode(token)));
+            }
+            let (status, body) = self.send_to_drive_patiently("GET", &path, None)?;
+            crate::ensure!(
+                (200..300).contains(&status),
+                "Google Drive answered {status} to a listing of a folder"
+            );
+            let value: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|_| Failure::new("Google Drive answered no JSON to a listing"))?;
+            children.extend(drive_children(&value)?);
+            match value["nextPageToken"].as_str() {
+                Some(token) => page_token = Some(token.to_string()),
+                None => return Ok(children),
+            }
+        }
     }
 
     /// Whether the object `id` is in the trash, and the folders that
@@ -800,10 +923,46 @@ impl DriveRun {
 
     /// Makes the folder at `path` (a path from the top of the account)
     /// and every folder above it that is missing.
+    /// Tries again while Google is busy, as a device does; a try again
+    /// finds a folder that an earlier try made.
     pub fn make_folder(&self, path: &str) -> Result<(), Failure> {
-        self.provider()
-            .ensure_cloud_root(path)
-            .map_err(|error| Failure::new(format!("cannot make the folder {path}: {error}")))
+        let mut tries = 0;
+        let mut answer_lost = false;
+        loop {
+            tries += 1;
+            let error = match self.provider().ensure_cloud_root(path) {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let busy = matches!(
+                error.kind,
+                ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+            );
+            answer_lost |= error.kind == ProviderErrorKind::Transient;
+            if busy && tries < BUSY_TRIES {
+                std::thread::sleep(BUSY_PAUSE);
+                continue;
+            }
+            if busy {
+                self.gave_up_busy.fetch_add(1, Ordering::Relaxed);
+            }
+            if answer_lost {
+                self.gave_up_maybe_landed.fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(Failure::new(format!(
+                "cannot make the folder {path}: {error}"
+            )));
+        }
+    }
+
+    /// The calls of the harness itself that it gave up while Google was
+    /// busy: [`Self::make_folder`], and the requests that it sends with
+    /// no provider.
+    pub fn give_ups(&self) -> GiveUps {
+        GiveUps {
+            busy: self.gave_up_busy.load(Ordering::Relaxed),
+            maybe_landed: self.gave_up_maybe_landed.load(Ordering::Relaxed),
+        }
     }
 
     /// The requests that the harness itself sent to Google so far.

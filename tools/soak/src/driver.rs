@@ -29,7 +29,7 @@ use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::reaper::Reaped;
 use crate::report::{
     DriveRecord, FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, StormRecord,
-    StormSummary, unix_now, write_json,
+    StormSummary, unix_now, write_text,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
@@ -577,10 +577,51 @@ impl Driver {
             }
             self.last_health_sample = Instant::now();
         }
+        let path = self.status_path.clone();
         let status = self.status();
-        write_json(&self.status_path, &status)?;
+        if self.write_scrubbed(&path, &status)? {
+            let status = self.status();
+            self.write_scrubbed(&path, &status)?;
+        }
         self.last_status_write = Instant::now();
         Ok(())
+    }
+
+    /// Writes `value` as JSON to `path`. In Google Drive mode every
+    /// secret of the test account goes out of the text first, and each
+    /// one that was in it is a `secret-leak` violation, so the file never
+    /// holds one. `true` when that added a violation: the caller writes
+    /// the file again, with it.
+    fn write_scrubbed<T: serde::Serialize>(
+        &mut self,
+        path: &Path,
+        value: &T,
+    ) -> Result<bool, Failure> {
+        let text = serde_json::to_string_pretty(value)?;
+        let text = self.scrubbed(text, &path.display().to_string());
+        let added = self.violations.len();
+        write_text(path, &text)?;
+        Ok(self.violations.len() > added)
+    }
+
+    /// `text` with every secret of the test account replaced by a note.
+    /// Each one that was in it is a `secret-leak` violation at `place`.
+    fn scrubbed(&mut self, text: String, place: &str) -> String {
+        let Some(drive) = &self.drive else {
+            return text;
+        };
+        let (clean, kinds) = drive.scrub(&text);
+        for what in kinds {
+            let violation = Violation {
+                kind: "secret-leak".to_string(),
+                path: place.to_string(),
+                detail: format!("would have held {what}; the driver left it out"),
+            };
+            if !self.violations.contains(&violation) {
+                self.violations.push(violation);
+            }
+        }
+        clean
     }
 
     fn status(&mut self) -> Status {
@@ -635,6 +676,17 @@ impl Driver {
     }
 
     fn write_report(&mut self) -> Result<(), Failure> {
+        let path = self.report_path.clone();
+        let report = self.report()?;
+        if self.write_scrubbed(&path, &report)? {
+            let report = self.report()?;
+            self.write_scrubbed(&path, &report)?;
+        }
+        self.model.save(&self.model_path)?;
+        Ok(())
+    }
+
+    fn report(&mut self) -> Result<Report, Failure> {
         let health = self.health.summary();
         let daemon_requests = self
             .drive
@@ -681,13 +733,11 @@ impl Driver {
                 },
             ),
         };
-        write_json(&self.report_path, &report)?;
-        self.model.save(&self.model_path)?;
-        Ok(())
+        Ok(report)
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.message = text.into();
+        self.message = self.scrubbed(text.into(), "the output of the driver");
         println!(
             "[soak] {:>7.1}s  {}",
             self.started.elapsed().as_secs_f64(),
@@ -731,37 +781,27 @@ impl Driver {
             Err(error) => {
                 if self.state != RunState::Frozen {
                     self.state = RunState::Failed;
-                    self.message = format!("driver failed: {error}");
+                    self.message = self.scrubbed(
+                        format!("driver failed: {error}"),
+                        "the output of the driver",
+                    );
+                    // The search below reads files that a daemon no
+                    // longer writes.
+                    let _ = self.stop_daemon();
                 }
             }
         }
         self.remove_leaks(&[&self.sandbox.root.clone()]);
-        let preserve =
-            self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
-        if preserve {
-            // A preserved sandbox keeps its trees: the volumes stay
-            // mounted (`./scripts/clean.sh` detaches them).
-            for image in [self.image.take(), self.local_image.take()]
-                .into_iter()
-                .flatten()
-            {
-                std::mem::forget(image);
-            }
-        }
+        // A secret that the report or the status file would hold is a
+        // violation too, so both are written before the run is judged.
         self.write_report()?;
         self.write_status(true)?;
-        // The report and the status file name what leaked, never the
-        // secret; a search of them proves it.
-        if self.remove_leaks(&[&self.report_path.clone(), &self.status_path.clone()]) {
-            self.write_report()?;
-            self.write_status(true)?;
-        }
-        println!("[soak] {}", self.message);
-        println!("[soak] report: {}", self.report_path.display());
-        let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
+        let mut preserve =
+            self.state != RunState::Finished || !self.violations.is_empty() || self.cfg.keep;
         if let Some(drive) = &self.drive {
-            if let Err(error) = drive.finish(preserve) {
-                println!("[soak] {error}");
+            match drive.finish(preserve) {
+                Ok(()) => {}
+                Err(error) => println!("[soak] {}", drive.scrub(&error.message).0),
             }
             match crate::drive::daemon_requests(&self.home.daemon_log()) {
                 Ok((daemon, complete)) => println!(
@@ -773,7 +813,27 @@ impl Driver {
                     println!("[soak] could not count the requests of the daemon: {error}")
                 }
             }
+            // The end of the run sent requests of its own: its log lines
+            // get the last search.
+            if self.remove_leaks(&[]) {
+                self.write_report()?;
+                self.write_status(true)?;
+                preserve = true;
+            }
         }
+        if preserve {
+            // A preserved sandbox keeps its trees: the volumes stay
+            // mounted (`./scripts/clean.sh` detaches them).
+            for image in [self.image.take(), self.local_image.take()]
+                .into_iter()
+                .flatten()
+            {
+                std::mem::forget(image);
+            }
+        }
+        println!("[soak] {}", self.message);
+        println!("[soak] report: {}", self.report_path.display());
+        let report_text = fs::read_to_string(&self.report_path).unwrap_or_default();
         if !preserve {
             // The report outlives the sandbox it describes.
             let kept = runner::e2e_root(&self.cfg.repo_root).join("soak-last-report.json");
