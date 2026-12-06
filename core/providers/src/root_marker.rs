@@ -49,22 +49,30 @@ fn marker_with_id(root_id: String, created_by: &str, now: SystemTime) -> RootMar
     }
 }
 
+/// The name of the file that holds the marker with the id `root_id`
+/// before the marker gets its name. The name holds the id: two adopters
+/// of one root, in one process or on two devices, never share it.
+pub fn staging_name(root_id: &str) -> String {
+    format!("{}root-{root_id}", constants::provider::TEMP_FILE_PREFIX)
+}
+
 /// Writes the whole marker to a file of its own under the internal
-/// temp prefix. The name holds the id of the marker: two adopters of
-/// one root, in one process or on two devices, never share it.
+/// temp prefix ([`staging_name`]).
 fn stage_marker(root: &Path, marker: &RootMarker) -> io::Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
-    let staging = root.join(format!(
-        "{}root-{}",
-        constants::provider::TEMP_FILE_PREFIX,
-        marker.root_id
-    ));
+    let staging = root.join(staging_name(&marker.root_id));
     // On disk before it gets its name: the profile records the id, and
     // a marker that a power loss left empty would read as another
     // folder at the next start.
-    let mut file = std::fs::File::create(&staging)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let written = std::fs::File::create(&staging).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        // A full drive leaves the folder as it was.
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
     Ok(staging)
 }
 

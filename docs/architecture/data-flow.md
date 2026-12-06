@@ -1786,7 +1786,13 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   full drive, a stop before the tick that takes the result). The next
   try then finds a folder with that marker and applies the answer to
   it, and a start that finds it holds for the answer that waits and
-  applies it, with no `root-replaced` question. The record counts only
+  applies it, with no `root-replaced` question. A full drive or a stop
+  can also come after the folder and before its marker. The answer
+  then takes the folder when it holds nothing, or only the marker that
+  the worker staged, and a check that finds a folder with no marker
+  while the record counts holds for the missing root. A folder that
+  holds anything else is not the answer's: the answer closes, and the
+  profile asks `root-replaced` about it. The record counts only
   while its answer waits to be applied and the profile is on the path
   that it names. It goes with the answer: in the write that applies
   it, when it is closed with no action or refused, and at the first
@@ -1839,8 +1845,10 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   holds for the cloud root, the next probe of the root carries the
   answer out on the worker: for `reattach` it reads the folder at the path, adopts
   it, and has the provider take it; for `recreate` it makes the
-  folder, adopts it, and has the provider take it. Each adoption reads
-  the identity again after the take. The tick that harvests the probe
+  folder, adopts it, and has the provider take it. An adoption takes
+  only the folder that the probe read: when another folder took its
+  place before the adoption, the try fails and the next one looks
+  again. Each adoption reads the identity again after the take. The tick that harvests the probe
   applies the answer in one write, with the record that it was
   applied, and lifts the hold after that write. No probe starts while
   that write waits (a full drive): a write that failed is tried again
@@ -1872,7 +1880,12 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   whose answer did not come, on a backend that gives the identity only
   in the adoption) counts for the short time of a new path; a try or a
   stop that comes later finds a folder that it does not know, and asks
-  `root-replaced` about it. Nothing is deleted either way.
+  `root-replaced` about it. A try that finds no folder at the place and
+  learns no identity of the one that it makes leaves such a record,
+  which counts from that try: the folder that the record knew is gone.
+  A write of the record that fails (a full drive) loses what the try
+  learned, and the outcome of the try stands. Nothing is deleted
+  either way.
 - **Another folder starts from an empty sync index.** The index
   describes the pair of folders that the profile had. An answer takes
   another folder as one of the two, and so does a first contact with a

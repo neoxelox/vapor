@@ -360,15 +360,20 @@ pub fn record_cloud_creation(
         .map(|_| ())
 }
 
-/// Puts into the record of [`record_cloud_creation`] for this place the
-/// identity of the folder that a try made there. From then on the
-/// record knows the folder by it, and not by the time of the try. With
-/// no record for this place, or with no identity, nothing is written.
+/// Puts into the record of [`record_cloud_creation`] for this place
+/// what a try learned about the folder that it made there. With the
+/// identity of the folder, the record knows the folder by it from then
+/// on, and not by the time of the try. With none, the try may have made
+/// a folder that it could not read (a create whose answer did not
+/// come): the record holds no identity, and counts from this try. An
+/// identity that it held is of a folder that is gone, since the try
+/// found no folder at the place. With no record for this place, nothing
+/// is written.
 pub fn note_made_cloud_folder(
     state_db: &mut DurableStateDb,
     provider: &str,
     cloud_root: &str,
-    identity: &str,
+    identity: Option<&str>,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
     let key = constants::state::CLOUD_ROOT_PENDING_KEY;
@@ -376,11 +381,14 @@ pub fn note_made_cloud_folder(
         return Ok(());
     };
     let (place, made) = creation_record(&entry.value);
-    if identity.is_empty() || !is_cloud_place(place, provider, cloud_root) || made == Some(identity)
-    {
+    if !is_cloud_place(place, provider, cloud_root) {
         return Ok(());
     }
-    let value = format!("{place}\n{identity}");
+    let value = match identity.filter(|identity| !identity.is_empty()) {
+        Some(identity) if made == Some(identity) => return Ok(()),
+        Some(identity) => format!("{place}\n{identity}"),
+        None => place.to_string(),
+    };
     state_db.set_state(key, &value, now).map(|_| ())
 }
 
@@ -818,6 +826,16 @@ pub fn look_at_local_root(
                 return adopt();
             }
             match read_marker_seen(root) {
+                // The folder that this answer made, when a full drive or
+                // a stop came before its marker: it holds nothing, or
+                // only the marker that the answer staged.
+                Ok(None)
+                    if recreate
+                        && root_id
+                            .is_some_and(|root_id| holds_only_its_staged_marker(root, root_id)) =>
+                {
+                    adopt()
+                }
                 found if recreate => LocalRootLook::Present(found),
                 Ok(Some(seen)) => LocalRootLook::Adopted(Ok(seen)),
                 Ok(None) => adopt(),
@@ -827,6 +845,15 @@ pub fn look_at_local_root(
             }
         }
     }
+}
+
+/// Whether the folder at `root` holds nothing, or only the marker with
+/// the id `root_id` before it got its name.
+fn holds_only_its_staged_marker(root: &Path, root_id: &str) -> bool {
+    let staged = root_marker::staging_name(root_id);
+    std::fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == staged.as_str()))
+    })
 }
 
 /// The size and the modification time of the marker file of `root`
@@ -898,6 +925,13 @@ pub fn settle_local_look(
         (Some(expected), LocalRootLook::Present(Ok(Some(seen)))) if seen.root_id != *expected => {
             local_creation(state_db, root)?.is_some_and(|creation| creation.root_id == seen.root_id)
         }
+        // A folder with no marker can be the one that the answer made
+        // before a full drive or a stop kept its marker out. The look of
+        // the answer, on a worker, tells: it takes a folder that holds
+        // nothing, and closes the answer on any other.
+        (Some(expected), LocalRootLook::Present(Ok(None))) if !expected.is_empty() => {
+            local_creation(state_db, root)?.is_some()
+        }
         _ => false,
     };
     match (recorded, look) {
@@ -943,9 +977,7 @@ pub fn settle_local_look(
         // The folder that a `recreate` answer made, and whose write did
         // not land: the answer waits to be applied, and its question
         // stands.
-        (Some(_), LocalRootLook::Present(Ok(Some(_)))) if made_by_an_answer => {
-            Ok(RootStatus::Missing)
-        }
+        (Some(_), LocalRootLook::Present(Ok(_))) if made_by_an_answer => Ok(RootStatus::Missing),
         (Some(expected), LocalRootLook::Present(Ok(found))) => Ok(RootStatus::Replaced {
             expected,
             found: found.map(|seen| seen.root_id),
@@ -2062,23 +2094,52 @@ mod tests {
         // identity from then on, with no time limit: only that folder
         // is the one that the profile makes.
         record_cloud_creation(&mut state_db, "filesystem", "/cloud/Other", at(10)).expect("record");
-        note_made_cloud_folder(&mut state_db, "filesystem", "/cloud/Other", "made", at(11))
-            .expect("note");
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Other",
+            Some("made"),
+            at(11),
+        )
+        .expect("note");
         let creation = recorded_at(&state_db, 7 * 24 * 3600);
         assert_eq!(creation, CloudCreation::Made("made".into()));
         assert!(creation.made(Some("made")));
         assert!(!creation.made(Some("another")));
         assert!(!creation.made(None));
         // The identity is for the record of its own place only.
-        note_made_cloud_folder(&mut state_db, "filesystem", "/cloud/Third", "third", at(12))
-            .expect("note");
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Third",
+            Some("third"),
+            at(12),
+        )
+        .expect("note");
         assert_eq!(
             recorded_at(&state_db, 7 * 24 * 3600),
             CloudCreation::Made("made".into())
         );
-        forget_cloud_creation(&mut state_db).expect("forget");
-        note_made_cloud_folder(&mut state_db, "filesystem", "/cloud/Other", "made", at(13))
+        // A try that found no folder at the place made one and learned
+        // no identity of it: the folder that the record knew is gone,
+        // and the record counts from that try.
+        note_made_cloud_folder(&mut state_db, "filesystem", "/cloud/Other", None, at(20))
             .expect("note");
+        assert_eq!(
+            recorded_at(&state_db, 17 + limit),
+            CloudCreation::Recent,
+            "the record counts from the try"
+        );
+        assert_eq!(recorded_at(&state_db, 18 + limit), CloudCreation::None);
+        forget_cloud_creation(&mut state_db).expect("forget");
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Other",
+            Some("made"),
+            at(13),
+        )
+        .expect("note");
         assert_eq!(
             recorded_at(&state_db, 10),
             CloudCreation::None,
