@@ -896,6 +896,18 @@ impl StagedExecutor {
         self.jobs.discard_held_uploads();
     }
 
+    /// For the stop of the runtime: no compared deletion starts from
+    /// now on.
+    pub fn stop_compared_deletions(&self) {
+        self.jobs.stop_compared_deletions();
+    }
+
+    /// For the stop of the runtime: how many compared deletions still
+    /// run after a wait until `deadline` at most.
+    pub fn wait_for_compared_deletions(&self, deadline: std::time::Instant) -> usize {
+        self.jobs.wait_for_compared_deletions(deadline)
+    }
+
     /// Lets a new transfer that the provider owes start, or holds it,
     /// as the profile leases new work or does not.
     pub(crate) fn let_owed_transfers_start(&mut self, may: bool) {

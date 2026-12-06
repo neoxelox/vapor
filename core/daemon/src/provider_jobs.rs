@@ -30,8 +30,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use vapor_providers::{
     DownloadRequest, Provider, ProviderError, RemoteEntry, RemotePath, TransferOutcome,
@@ -52,6 +52,17 @@ pub(crate) struct TransferGates {
     /// Bumped on abort/shutdown; jobs dispatched under an older
     /// generation abort their session and report `Cancelled`.
     generation: AtomicU64,
+    /// The compared deletions that workers run, and whether the stop
+    /// of the runtime lets no new one start
+    /// ([`ProviderJobPool::stop_compared_deletions`]).
+    compared_deletions: Mutex<ComparedDeletions>,
+    compared_deletion_ended: Condvar,
+}
+
+#[derive(Default)]
+struct ComparedDeletions {
+    running: usize,
+    stopped: bool,
 }
 
 impl TransferGates {
@@ -61,7 +72,38 @@ impl TransferGates {
             allow_downloads: AtomicBool::new(true),
             allow_hashing: AtomicBool::new(true),
             generation: AtomicU64::new(0),
+            compared_deletions: Mutex::new(ComparedDeletions::default()),
+            compared_deletion_ended: Condvar::new(),
         }
+    }
+
+    /// Counts a compared deletion that a worker starts, until the
+    /// guard drops. `None` once the stop of the runtime began: the
+    /// deletion does not start.
+    fn compared_deletion_starts(&self) -> Option<ComparedDeletionRuns<'_>> {
+        let mut deletions = self
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if deletions.stopped {
+            return None;
+        }
+        deletions.running += 1;
+        Some(ComparedDeletionRuns(self))
+    }
+}
+
+struct ComparedDeletionRuns<'a>(&'a TransferGates);
+
+impl Drop for ComparedDeletionRuns<'_> {
+    fn drop(&mut self) {
+        let mut deletions = self
+            .0
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deletions.running = deletions.running.saturating_sub(1);
+        self.0.compared_deletion_ended.notify_all();
     }
 }
 
@@ -585,6 +627,38 @@ impl ProviderJobPool {
         self.gates.generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// For the stop of the runtime: lets no compared deletion start
+    /// from now on. A deletion reports the work that its provider owes
+    /// after it while it runs, and the last save of the runtime must
+    /// hold that ([`Self::wait_for_compared_deletions`]).
+    pub fn stop_compared_deletions(&self) {
+        self.gates
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopped = true;
+    }
+
+    /// Waits until `deadline` at most for the compared deletions that
+    /// workers run. Returns how many still run at the end of the wait.
+    pub fn wait_for_compared_deletions(&self, deadline: Instant) -> usize {
+        let deletions = self
+            .gates
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (deletions, _) = self
+            .gates
+            .compared_deletion_ended
+            .wait_timeout_while(
+                deletions,
+                deadline.saturating_duration_since(Instant::now()),
+                |deletions| deletions.running > 0,
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deletions.running
+    }
+
     /// Jobs dispatched and not yet harvested.
     #[cfg(test)]
     pub fn in_flight(&self) -> usize {
@@ -770,6 +844,25 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         context,
         kind,
     } = job;
+    // Counted before the look at the generation, so a stop that saw
+    // none running knows that none starts after it.
+    let compared_deletion = match &kind {
+        ProviderJobKind::RemoteDelete { seen: Some(_), .. } => {
+            match gates.compared_deletion_starts() {
+                Some(runs) => Some(runs),
+                None => {
+                    return CompletedJob {
+                        intent_id,
+                        outcome: ProviderJobOutcome::RemoteDelete(Err(ProviderError::transient(
+                            "the daemon stops: the deletion waits for the next start",
+                        ))),
+                        generation,
+                    };
+                }
+            }
+        }
+        _ => None,
+    };
     if gates.generation.load(Ordering::SeqCst) != generation {
         // The dispatching execution was aborted while this job waited in
         // the queue: abort any session and report a droppable outcome.
@@ -933,6 +1026,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             Some(TransferDirection::Download),
         ),
     };
+    drop(compared_deletion);
     CompletedJob {
         intent_id,
         outcome,
@@ -1410,6 +1504,15 @@ mod tests {
         delete_calls: AtomicUsize,
         upload_calls: AtomicUsize,
         panic_on_delete: bool,
+        delete_gate: Option<DeleteGate>,
+    }
+
+    /// A deletion that says when it runs, and that reports its record
+    /// only when the test lets it go on.
+    struct DeleteGate {
+        runs: Mutex<Sender<()>>,
+        goes_on: Mutex<Receiver<()>>,
+        reported: AtomicBool,
     }
 
     impl StubProvider {
@@ -1418,6 +1521,7 @@ mod tests {
                 delete_calls: AtomicUsize::new(0),
                 upload_calls: AtomicUsize::new(0),
                 panic_on_delete: false,
+                delete_gate: None,
             }
         }
 
@@ -1476,6 +1580,11 @@ mod tests {
         ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
             self.delete_calls.fetch_add(1, Ordering::SeqCst);
             assert!(!self.panic_on_delete, "simulated provider bug");
+            if let Some(gate) = &self.delete_gate {
+                let _ = gate.runs.lock().expect("runs").send(());
+                let _ = gate.goes_on.lock().expect("goes on").recv();
+                gate.reported.store(true, Ordering::SeqCst);
+            }
             Ok(vapor_providers::DeleteOutcome::Removed)
         }
         fn poll_changes(
@@ -1631,6 +1740,88 @@ mod tests {
         else {
             panic!("the worker read the file");
         };
+    }
+
+    #[test]
+    fn the_stop_waits_for_a_compared_deletion_and_starts_no_new_one() {
+        let (runs, deletion_runs) = channel();
+        let (go_on, goes_on) = channel();
+        let provider = Arc::new(StubProvider {
+            delete_gate: Some(DeleteGate {
+                runs: Mutex::new(runs),
+                goes_on: Mutex::new(goes_on),
+                reported: AtomicBool::new(false),
+            }),
+            ..StubProvider::new()
+        });
+        let waker = Arc::new(TickWaker::default());
+        let mut pool = ProviderJobPool::threaded(2, Some(waker.clone()));
+        let compared = || ProviderJobKind::RemoteDelete {
+            remote_path: RemotePath::root().join("a.txt").expect("path"),
+            op_id: "op".to_string(),
+            seen: Some(Box::new(RemoteEntry {
+                path: RemotePath::root().join("a.txt").expect("path"),
+                kind: vapor_providers::RemoteEntryKind::File,
+                size_bytes: 4,
+                modified_at: std::time::SystemTime::UNIX_EPOCH,
+                content_hash: Some("hash".to_string()),
+                op_id: None,
+                id: Some("id".to_string()),
+            })),
+        };
+        pool.dispatch(1, context(provider.clone()), compared());
+        deletion_runs.recv().expect("the deletion runs");
+
+        // The deletion reports its record after the stop began: the
+        // stop waits for it, and a wait that ends first counts it.
+        pool.stop_compared_deletions();
+        assert_eq!(
+            pool.wait_for_compared_deletions(Instant::now() + Duration::from_millis(50)),
+            1
+        );
+        assert!(
+            !provider
+                .delete_gate
+                .as_ref()
+                .expect("gate")
+                .reported
+                .load(Ordering::SeqCst)
+        );
+        go_on.send(()).expect("the deletion waits");
+        let still_running =
+            pool.wait_for_compared_deletions(Instant::now() + Duration::from_secs(600));
+        assert_eq!(still_running, 0);
+        assert!(
+            provider
+                .delete_gate
+                .as_ref()
+                .expect("gate")
+                .reported
+                .load(Ordering::SeqCst),
+            "the stop ended after the deletion"
+        );
+
+        // A compared deletion after the stop asks the provider nothing,
+        // and waits for the next start.
+        pool.dispatch(2, context(provider.clone()), compared());
+        let mut harvested = Vec::new();
+        for _ in 0..1_000 {
+            harvested.extend(pool.harvest());
+            if harvested.iter().any(|job| job.intent_id == 2) {
+                break;
+            }
+            waker.wait_timeout(Duration::from_millis(50));
+        }
+        let stopped = harvested
+            .iter()
+            .find(|job| job.intent_id == 2)
+            .expect("the second deletion ended");
+        assert!(matches!(
+            &stopped.outcome,
+            ProviderJobOutcome::RemoteDelete(Err(error))
+                if error.kind == vapor_shared::ProviderErrorKind::Transient
+        ));
+        assert_eq!(provider.delete_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

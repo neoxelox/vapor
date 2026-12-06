@@ -651,6 +651,9 @@ pub struct DaemonRuntime {
     recorder: Option<Arc<BoundedFsEventRecorder>>,
     debounce: DebounceLoop,
     staged_executor: StagedExecutor,
+    /// How long a stop waits for the compared deletions that run
+    /// ([`Self::end_compared_deletions`]).
+    stop_waits_for_deletions: Duration,
     scheduler: KeyedSupersedingScheduler,
     watcher: Option<FsEventsWatcher>,
     /// Ignore-rule filter for this scope, shared with the watcher (when
@@ -2542,6 +2545,9 @@ impl DaemonRuntime {
             recorder,
             debounce,
             staged_executor: StagedExecutor::with_clock(clock.clone()),
+            stop_waits_for_deletions: Duration::from_secs(
+                constants::engine::STOP_WAITS_FOR_DELETIONS_SECONDS,
+            ),
             scheduler: KeyedSupersedingScheduler::default(),
             watcher,
             path_filter,
@@ -5869,9 +5875,26 @@ impl DaemonRuntime {
     /// of its debounce window and writes the resulting intents to the
     /// durable queue, so nothing the watcher reported lives only in
     /// memory when the process exits. The work a provider reported
-    /// since the last tick is stored too. Returns the number of
+    /// since the last tick is stored too, after the wait for the
+    /// compared deletions that still run
+    /// ([`Self::end_compared_deletions`]). Returns the number of
     /// intents enqueued.
     pub fn flush_for_shutdown(&mut self, now: SystemTime) -> Result<usize, DaemonRuntimeError> {
+        let deadline = self.deadline_of_the_stop();
+        let flushed = self.flush_and_stop_deletions(now)?;
+        self.end_compared_deletions(deadline)?;
+        Ok(flushed)
+    }
+
+    /// The flush of [`Self::flush_for_shutdown`] with no wait: no
+    /// compared deletion starts from now on, and the work that the
+    /// provider reported so far is stored.
+    pub fn flush_and_stop_deletions(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<usize, DaemonRuntimeError> {
+        // Before the flush, whose failure ends the stop here.
+        self.staged_executor.stop_compared_deletions();
         self.stabilize_events_with(now, true);
         self.drain_pending_intents();
         let flushed = self.flush_scheduler_to_durable_queue()?;
@@ -5884,6 +5907,43 @@ impl DaemonRuntime {
                 .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;
         }
         Ok(flushed)
+    }
+
+    /// Waits until `deadline` at most for the compared deletions that
+    /// still run, and stores the work that the provider reported. A
+    /// deletion that compares what it takes out reports its record
+    /// before it takes anything out, and its end when the comparison
+    /// ends: a deletion that outlasts the wait after it reported its
+    /// record leaves that record stored, and the next start ends its
+    /// comparison.
+    pub fn end_compared_deletions(&mut self, deadline: Instant) -> Result<(), DaemonRuntimeError> {
+        let still_running = self.staged_executor.wait_for_compared_deletions(deadline);
+        if still_running > 0 {
+            logging::info(
+                "A deletion in the cloud still ran at the end of the wait of the stop; a record that it reported is stored, and the next start ends its comparison",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("deletions", still_running.to_string()),
+                ],
+            );
+        }
+        let now = self.clock.now_system();
+        crate::follow_ups::save(&mut self.state_db, self.app.provider(), now)?;
+        Ok(())
+    }
+
+    /// The end of the wait of a stop that starts now
+    /// ([`Self::end_compared_deletions`]).
+    pub fn deadline_of_the_stop(&self) -> Instant {
+        Instant::now() + self.stop_waits_for_deletions
+    }
+
+    /// How long a stop of this runtime waits for its compared
+    /// deletions. A test that holds a deletion past the wait sets a
+    /// short one.
+    #[cfg(test)]
+    pub(crate) fn set_stop_wait_for_deletions(&mut self, wait: Duration) {
+        self.stop_waits_for_deletions = wait;
     }
 
     /// Whether the durable queue and a scan that already ended account
@@ -9351,19 +9411,23 @@ mod tests {
         changes: Arc<Mutex<Vec<vapor_providers::FollowUpChange>>>,
         resumed: Arc<Mutex<Vec<String>>>,
         told: Arc<Mutex<Vec<ToldWrite>>>,
-        poll_gate: Arc<PollGate>,
+        poll_gate: Arc<CallGate>,
+        /// In each deletion that compares what it takes out, after the
+        /// deletion reported its record.
+        delete_gate: Arc<CallGate>,
     }
 
-    /// A gate in each poll of an [`OwingUploads`] provider: a test
-    /// holds a poll open on its thread, and lets it go.
+    /// A gate in a call of an [`OwingUploads`] provider: a test holds
+    /// the call open on its thread, and lets it go.
     #[derive(Default)]
-    struct PollGate {
+    struct CallGate {
         held: Mutex<bool>,
         opened: std::sync::Condvar,
-        polls: Mutex<usize>,
+        passes: Mutex<usize>,
+        passed: std::sync::Condvar,
     }
 
-    impl PollGate {
+    impl CallGate {
         fn hold(&self) {
             *self.held.lock().expect("lock") = true;
         }
@@ -9374,15 +9438,26 @@ mod tests {
         }
 
         fn pass(&self) {
-            *self.polls.lock().expect("lock") += 1;
+            *self.passes.lock().expect("lock") += 1;
+            self.passed.notify_all();
             let mut held = self.held.lock().expect("lock");
             while *held {
                 held = self.opened.wait(held).expect("lock");
             }
         }
 
-        fn polls(&self) -> usize {
-            *self.polls.lock().expect("lock")
+        fn passes(&self) -> usize {
+            *self.passes.lock().expect("lock")
+        }
+
+        /// Waits until a call reached the gate, `timeout` at most.
+        fn reached(&self, timeout: Duration) -> bool {
+            let passes = self.passes.lock().expect("lock");
+            let (passes, _) = self
+                .passed
+                .wait_timeout_while(passes, timeout, |passes| *passes == 0)
+                .expect("lock");
+            *passes > 0
         }
     }
 
@@ -9520,7 +9595,19 @@ mod tests {
             op_id: &str,
             seen: Option<&vapor_providers::RemoteEntry>,
         ) -> Result<vapor_providers::DeleteOutcome, vapor_providers::ProviderError> {
-            self.inner.delete(path, op_id, seen)
+            if seen.is_none() {
+                return self.inner.delete(path, op_id, seen);
+            }
+            // A provider that compares what it takes out owes that
+            // comparison from before it takes anything out.
+            let record = format!("compare the deletion of {path}");
+            self.owed
+                .report(vapor_providers::FollowUpChange::Started(record.clone()));
+            self.owed.delete_gate.pass();
+            let outcome = self.inner.delete(path, op_id, seen)?;
+            self.owed
+                .report(vapor_providers::FollowUpChange::Finished(record));
+            Ok(outcome)
         }
         fn move_object(
             &self,
@@ -10036,7 +10123,7 @@ mod tests {
                 .expect("tick");
         }
         assert_eq!(
-            next.poll_gate.polls(),
+            next.poll_gate.passes(),
             0,
             "no poll while the old one is out"
         );
@@ -10057,7 +10144,7 @@ mod tests {
         runtime
             .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
             .expect("tick");
-        assert_eq!(next.poll_gate.polls(), 1, "the poll of this runtime");
+        assert_eq!(next.poll_gate.passes(), 1, "the poll of this runtime");
     }
 
     #[test]
@@ -10071,6 +10158,60 @@ mod tests {
                 .expect("tick");
         }
         assert!(owed.told().is_empty(), "{:?}", owed.told());
+    }
+
+    #[test]
+    fn a_stop_ends_at_its_deadline_and_stores_the_record_of_a_deletion_that_still_runs() {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        fixture.tick(6_000);
+        let file = fixture.watch_root.join("doc.txt");
+        std::fs::write(&file, b"base").expect("seed");
+        fixture.record_local_event(&file, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.converge(12) >= 1, "the base is synced");
+
+        // The deletion reports its record and hangs on its worker. Its
+        // probe runs on a worker too, and a later tick dispatches it:
+        // each tick waits for a worker to end before the next one.
+        let waker = Arc::new(TickWaker::default());
+        fixture.runtime.enable_transfer_workers(Some(waker.clone()));
+        owed.delete_gate.hold();
+        std::fs::remove_file(&file).expect("the local deletion");
+        fixture.record_local_event(&file, FsEventKind::Removed, fixture.now_ms);
+        for _ in 0..300 {
+            fixture.tick(6_000);
+            if owed.delete_gate.passes() > 0 {
+                break;
+            }
+            waker.wait_timeout(Duration::from_millis(100));
+        }
+        assert!(
+            owed.delete_gate.reached(Duration::from_secs(30)),
+            "the deletion runs"
+        );
+
+        fixture
+            .runtime
+            .set_stop_wait_for_deletions(Duration::from_millis(50));
+        let now = timestamp_ms(fixture.now_ms);
+        let runtime = &mut fixture.runtime;
+        let stopped = std::thread::scope(|scope| {
+            let (ended, stop) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = ended.send(runtime.flush_for_shutdown(now).is_ok());
+            });
+            let stopped = stop.recv_timeout(Duration::from_secs(30));
+            owed.delete_gate.release();
+            stopped
+        });
+
+        assert_eq!(stopped, Ok(true), "the stop ends while the deletion runs");
+        assert_eq!(owed.delete_gate.passes(), 1);
+        assert!(
+            stored_follow_ups(&fixture.runtime)
+                .contains(&"compare the deletion of doc.txt".to_string()),
+            "{:?}",
+            stored_follow_ups(&fixture.runtime)
+        );
     }
 
     #[test]

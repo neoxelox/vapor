@@ -28,6 +28,7 @@
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
 
+mod deletions;
 mod feed;
 
 pub use feed::ManualFeedHandle;
@@ -48,9 +49,9 @@ use vapor_shared::constants;
 
 use crate::tags::OpIdTagStore;
 use crate::{
-    ChangesPoll, DeleteOutcome, DownloadRequest, HashAlgorithm, LeftOut, LeftOutUnder, Provider,
-    ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath,
-    RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
+    ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, LeftOut,
+    LeftOutUnder, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
+    RemotePath, RemotePrecondition, TransferOutcome, TransferSession, TransferStep, UploadRequest,
 };
 
 /// Hex-encoded SHA-256 of a byte slice. Shared by the provider, the
@@ -203,6 +204,10 @@ pub struct FilesystemProvider {
     /// found it when it took the root. A new spelling of the root is
     /// followed only to a folder with that identity.
     held_identity: Mutex<Option<String>>,
+    /// The compared deletions whose comparison has not ended
+    /// ([`deletions`]). A deletion adds to it, and the changes poll
+    /// works it off.
+    deletions: crate::deletion_checks::SharedChecks<deletions::DiskDeletion>,
 }
 
 /// The mount points inside the cloud root, as one reading of the
@@ -426,6 +431,7 @@ impl FilesystemProvider {
             mounts_seen: Mutex::new(None),
             root_names: Mutex::new(NameRule::Exact),
             held_identity: Mutex::new(None),
+            deletions: Arc::default(),
         }
     }
 
@@ -512,18 +518,36 @@ impl FilesystemProvider {
     /// of date by the time of the rename. A file that is not what the
     /// caller saw goes back to its name. With `keep` unset (the trash
     /// is off) the trash is only the place of the comparison, and the
-    /// file that was seen is removed from it.
+    /// file that was seen is removed from it. A compared deletion
+    /// leaves a record until its comparison ends, so a put-back that
+    /// fails is made by a later poll.
     fn take_out_file(
         &self,
         root: &Path,
         resolved: &Path,
+        path: &RemotePath,
         seen: Option<&RemoteEntry>,
         keep: bool,
     ) -> io::Result<DeleteOutcome> {
-        let taken = self.move_to_trash(root, resolved, SystemTime::now())?;
+        let mut check = seen
+            .map(|seen| self.open_deletion_check(root, path, seen, keep))
+            .transpose()?;
+        let taken = match self.move_to_trash(root, resolved, SystemTime::now()) {
+            Ok(taken) => taken,
+            Err(error) => {
+                // The rename did not happen: nothing is in the trash.
+                if let Some(check) = check {
+                    check.done();
+                }
+                return Err(error);
+            }
+        };
+        if let Some(check) = check.as_mut() {
+            Self::note_the_place(check, root, &taken);
+        }
         let outcome = match seen {
             Some(seen) if !holds_what_was_seen(&taken, seen) => {
-                self.put_back(&taken, resolved, keep)?
+                self.put_back(&taken, resolved, deletions::When::InTheDeletion)?
             }
             _ => {
                 if !keep {
@@ -540,48 +564,16 @@ impl FilesystemProvider {
         if !keep {
             remove_empty_trash_folders(root, &taken);
         }
+        if let Some(check) = check {
+            check.done();
+        }
         Ok(outcome)
-    }
-
-    /// Gives the file at `taken` its name `resolved` back and replaces
-    /// nothing. When a newer write has the name already, the file that
-    /// was taken out stays in the trash of the cloud root; with the
-    /// trash off it becomes a copy next to the name, as a version that
-    /// a write replaced unseen does.
-    fn put_back(&self, taken: &Path, resolved: &Path, keep: bool) -> io::Result<DeleteOutcome> {
-        if let Some(folder) = resolved.parent() {
-            // The folder can be gone by now: it held this one file.
-            fs::create_dir_all(folder)?;
-        }
-        match vapor_platform::fs_ops::atomic_noclobber_rename(taken, resolved) {
-            Ok(()) => {
-                crate::logging::info(
-                    "Put a cloud file back: it is not the file that the deletion compared",
-                    &[("path", resolved.display().to_string())],
-                );
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let kept_at = if keep {
-                    taken.to_path_buf()
-                } else {
-                    keep_replaced_version(taken, resolved, self.caps.as_ref())?
-                };
-                crate::logging::info(
-                    "Kept a cloud file that a deletion took out and did not compare: a newer file has its name",
-                    &[
-                        ("path", resolved.display().to_string()),
-                        ("kept_at", kept_at.display().to_string()),
-                    ],
-                );
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(DeleteOutcome::NotAsSeen)
     }
 
     /// Removes the day folders of the trash that are past the
     /// retention, at most one time in
-    /// `CLOUD_TRASH_PURGE_INTERVAL_SECONDS`. Best effort: a day that
+    /// `CLOUD_TRASH_PURGE_INTERVAL_SECONDS`, but not a day that holds
+    /// a file whose comparison did not end. Best effort: a day that
     /// cannot be removed is tried again at the next look.
     fn purge_trash_when_due(&self, root: &Path, now: SystemTime) {
         let Some(retention) = *self
@@ -604,7 +596,7 @@ impl FilesystemProvider {
             }
             *last = Some(std::time::Instant::now());
         }
-        purge_cloud_trash(root, retention, now);
+        purge_cloud_trash(root, retention, now, &self.trash_days_in_use(root));
     }
 
     fn canonical_root(&self) -> Result<PathBuf, ProviderError> {
@@ -1820,7 +1812,7 @@ impl Provider for FilesystemProvider {
         }
         let is_file = metadata.is_ok_and(|metadata| metadata.is_file());
         let removed = if is_file && (retention.is_some() || seen.is_some()) {
-            self.take_out_file(&root, &resolved, seen, retention.is_some())
+            self.take_out_file(&root, &resolved, path, seen, retention.is_some())
         } else {
             fs::remove_file(&resolved).map(|()| DeleteOutcome::Removed)
         };
@@ -1892,6 +1884,7 @@ impl Provider for FilesystemProvider {
         self.feed
             .watch_root(&root, self.feed_mode == FeedMode::Native)?;
         self.purge_trash_when_due(&root, SystemTime::now());
+        self.settle_deletion_checks(&root);
         let edge = self.volume_edge(&root);
         self.feed
             .poll_within(&root, &self.tags, &edge, cursor, max_changes)
@@ -1902,6 +1895,18 @@ impl Provider for FilesystemProvider {
             .deleted_retention
             .lock()
             .expect("filesystem provider retention mutex poisoned") = retention;
+    }
+
+    fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
+        crate::deletion_checks::lock(&self.deletions).take_changes()
+    }
+
+    fn resume_follow_ups(&self, records: Vec<String>) -> Vec<String> {
+        let mut checks = crate::deletion_checks::lock(&self.deletions);
+        records
+            .into_iter()
+            .filter_map(|record| checks.resume(record).err())
+            .collect()
     }
 }
 
@@ -1972,10 +1977,16 @@ fn cloud_trash_day(at: SystemTime) -> String {
 }
 
 /// Removes each day folder of the trash whose day ended more than
-/// `retention` before `now`. A folder that is no day of this trash is
-/// left alone, and so is a day after `now`: a wall clock that went
-/// back says nothing about the age of what is in it.
-fn purge_cloud_trash(root: &Path, retention: std::time::Duration, now: SystemTime) {
+/// `retention` before `now`, except the days `in_use`. A folder that
+/// is no day of this trash is left alone, and so is a day after `now`:
+/// a wall clock that went back says nothing about the age of what is
+/// in it.
+fn purge_cloud_trash(
+    root: &Path,
+    retention: std::time::Duration,
+    now: SystemTime,
+    in_use: &std::collections::BTreeSet<String>,
+) {
     // The oldest day that may still hold a file inside the retention.
     let Some(oldest_kept) = now.checked_sub(retention).map(cloud_trash_day) else {
         return;
@@ -1990,7 +2001,7 @@ fn purge_cloud_trash(root: &Path, retention: std::time::Duration, now: SystemTim
                 4 | 7 => byte == b'-',
                 _ => byte.is_ascii_digit(),
             });
-        if is_a_day && name < oldest_kept {
+        if is_a_day && name < oldest_kept && !in_use.contains(&name) {
             let _ = fs::remove_dir_all(day.path());
         }
     }
@@ -4621,47 +4632,35 @@ mod tests {
     }
 
     #[test]
-    fn a_file_on_its_way_back_replaces_no_newer_file() {
+    fn a_file_on_its_way_back_replaces_no_newer_file_and_becomes_a_copy_next_to_it() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let cloud = dir.path().join("cloud");
         let provider = provider_at(&cloud);
         let root = vapor_shared::paths::canonicalize(&cloud).expect("root");
         let file = root.join("a.txt");
-
-        // With a trash, the file that was taken out stays in it.
         fs::write(&file, b"taken out").expect("seed");
         let taken = provider
             .move_to_trash(&root, &file, SystemTime::now())
             .expect("taken out");
         fs::write(&file, b"newer").expect("a write got the name first");
+
         assert_eq!(
-            provider.put_back(&taken, &file, true).expect("way back"),
+            provider
+                .put_back(&taken, &file, deletions::When::InTheDeletion)
+                .expect("way back"),
             DeleteOutcome::NotAsSeen
-        );
-        assert_eq!(fs::read(&file).expect("the newer file"), b"newer");
-        assert_eq!(
-            trashed_files(&cloud),
-            vec![("a.txt".to_string(), b"taken out".to_vec())]
         );
 
-        // With the trash off, it becomes a copy next to the name.
-        let other = root.join("b.txt");
-        fs::write(&other, b"taken out").expect("seed");
-        let taken = provider
-            .move_to_trash(&root, &other, SystemTime::now())
-            .expect("taken out");
-        fs::write(&other, b"newer").expect("a write got the name first");
-        assert_eq!(
-            provider.put_back(&taken, &other, false).expect("way back"),
-            DeleteOutcome::NotAsSeen
-        );
-        assert_eq!(fs::read(&other).expect("the newer file"), b"newer");
+        assert_eq!(fs::read(&file).expect("the newer file"), b"newer");
+        // The trash holds no file that no listing shows: the version
+        // is a copy that syncs.
+        assert_eq!(trashed_files(&cloud), Vec::new());
         let copies: Vec<_> = fs::read_dir(&root)
             .expect("listing")
             .flatten()
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with("b") && name != "b.txt"
+                name.starts_with("a~conflict-replaced-") && name.ends_with(".txt")
             })
             .map(|entry| fs::read(entry.path()).expect("a copy"))
             .collect();
@@ -4796,7 +4795,7 @@ mod tests {
         fs::create_dir_all(&tomorrow).expect("tomorrow");
         fs::create_dir_all(trash.join("notes")).expect("another folder");
 
-        purge_cloud_trash(root, day * 7, now);
+        purge_cloud_trash(root, day * 7, now, &std::collections::BTreeSet::new());
 
         for days_ago in [0, 6, 7] {
             assert!(folder_of(days_ago).is_dir(), "{days_ago} days ago is kept");

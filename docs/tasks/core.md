@@ -544,23 +544,6 @@ a task costs a user.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
-- [ ] P-52 Bring back a cloud object that a compared deletion took out
-      and did not put back. A deletion takes the object out of its
-      name first (Google Drive moves it to its trash, a cloud folder
-      on a disk to the trash of the cloud root), compares it with what
-      the engine saw, and puts back an object that is another one or
-      holds other content. When the request that puts it back fails,
-      or the daemon stops between the two steps, the version of the
-      other writer stays in that trash. The next try of the deletion
-      finds no object at the path and reads the deletion as done, so
-      nothing brings the version back. Drive keeps it for 30 days, and
-      a user can restore it by hand. It takes another writer and a
-      fault in the same moment. The fix: a follow-up record that
-      outlives the daemon, as the check after a create has
-      (`take_follow_up_changes`, `resume_follow_ups`), written before
-      the object leaves its name and ended when the comparison is
-      done. Found by the review of the pull request for removals on a
-      look of that moment, 2026-12-05.
 - [ ] P-54 A folder that a user deletes on the device takes to the
       trash of Google Drive what the device never showed. A Google
       Doc, Sheet, or Slide, a shortcut, and a file with `/` in its

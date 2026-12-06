@@ -885,6 +885,11 @@ pub mod service {
     /// a mount that hangs) must not keep the process alive: the state
     /// is durable, so the process ends without it.
     pub const SHUTDOWN_JOIN_LIMIT_SECONDS: u64 = 5;
+    /// How long `vapor service stop` on macOS waits for the daemon to
+    /// end after SIGTERM, before it sends SIGKILL. It is the shortest
+    /// bound of a stop: launchd gives a job that it stops 20 seconds,
+    /// and the systemd unit of Vapor sets `TimeoutStopSec=30`.
+    pub const STOP_KILL_AFTER_SECONDS: u64 = 10;
     /// The crash-loop policy. Crashes inside the window count together.
     /// The first restarts at once; from the second on, the restart
     /// waits a delay that doubles from the base up to the maximum; the
@@ -1310,6 +1315,18 @@ pub mod engine {
     /// not this cap, bounds how much work is admitted.
     pub const PROVIDER_JOB_WORKERS_MIN: usize = 8;
     pub const PROVIDER_JOB_WORKERS_MAX: usize = 96;
+    /// How long a stop of the daemon waits for the deletions in the
+    /// cloud that workers run and that compare what they take out, one
+    /// wait for all profiles. A deletion reports the work that its
+    /// provider owes after it while it runs, and the last save of the
+    /// stop must hold that.
+    pub const STOP_WAITS_FOR_DELETIONS_SECONDS: u64 = 4;
+    // The last save of a stop, and the wait for the workers after it,
+    // end before the SIGKILL of `vapor service stop`.
+    const _: () = assert!(
+        STOP_WAITS_FOR_DELETIONS_SECONDS + super::service::SHUTDOWN_JOIN_LIMIT_SECONDS
+            < super::service::STOP_KILL_AFTER_SECONDS
+    );
     /// Remote changes-feed poll cadence per throttle state, for a feed
     /// that is a network call. Suspended never polls.
     pub const REMOTE_POLL_IDLE_SECONDS: u64 = 5;

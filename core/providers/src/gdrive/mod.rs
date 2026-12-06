@@ -29,6 +29,7 @@
 //! metadata `md5Checksum` (the engine's hash stage follows
 //! [`HashAlgorithm::Md5`] for this provider).
 
+mod deletions;
 pub mod oauth;
 mod twins;
 
@@ -1863,6 +1864,10 @@ pub struct GoogleDriveProvider {
     twins: Arc<Mutex<twins::TwinState>>,
     /// Held by the one poll that works on those checks.
     twins_running: Mutex<()>,
+    /// The compared deletions whose comparison has not ended
+    /// ([`deletions`]). A deletion adds to it, and the changes poll
+    /// works it off.
+    deletions: crate::deletion_checks::SharedChecks<deletions::DriveDeletion>,
 }
 
 impl GoogleDriveProvider {
@@ -1904,6 +1909,7 @@ impl GoogleDriveProvider {
             own_version_listed_within: OWN_VERSION_LISTED_WITHIN,
             twins: Arc::default(),
             twins_running: Mutex::new(()),
+            deletions: Arc::default(),
         }
     }
 
@@ -3644,20 +3650,6 @@ impl GoogleDriveProvider {
         )
     }
 
-    /// Takes the object `id` back out of the trash.
-    fn put_back_from_the_trash(&self, id: &str) -> Result<(), ProviderError> {
-        let restored: Result<GdFile, ProviderError> = self.api_json(
-            "PATCH",
-            format!("{API_BASE}/files/{id}?fields=id,trashed"),
-            Some(serde_json::json!({ "trashed": false })),
-        );
-        match restored {
-            // Gone for good by another hand: nothing is left to put back.
-            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => Ok(()),
-            restored => restored.map(|_| ()),
-        }
-    }
-
     /// One page of what the folder query `query` answers, with what a
     /// deletion of the folder needs of each entry.
     fn page_of_a_folder(
@@ -4611,6 +4603,12 @@ impl Provider for GoogleDriveProvider {
             // now. Nothing is taken out.
             return Ok(DeleteOutcome::NotAsSeen);
         }
+        // A request whose answer does not come can have landed, so a
+        // compared deletion leaves a record before it goes out. A
+        // mirror compares nothing and leaves none.
+        let check = seen
+            .map(|seen| self.open_deletion_check(path, &file, seen))
+            .transpose()?;
         // Trash, don't purge: recoverable removal fits the
         // data-preservation posture. The answer is the object as it
         // went, which is what the caller's look is compared with: a
@@ -4622,53 +4620,13 @@ impl Provider for GoogleDriveProvider {
             Some(serde_json::json!({ "trashed": true })),
         )?;
         self.evict_path(path.as_str());
-        let Some(seen) = seen else {
+        let (Some(seen), Some(check)) = (seen, check) else {
             // A mirror: the path goes with whatever it holds.
             return Ok(DeleteOutcome::Removed);
         };
-        if gone.mime_type == FOLDER_MIME {
-            // Drive takes a folder with everything in it. An entry
-            // that came in after the listing above went with it. When
-            // this listing fails, the folder stays in the trash on the
-            // listing of a moment before: its way back would bring
-            // back every entry that a deletion removed from it.
-            let went = self.went_with_the_folder(&gone.id)?;
-            if !went.iter().any(a_listing_shows) {
-                return Ok(DeleteOutcome::Removed);
-            }
-            if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
-                // The entries have no other way out of the trash than
-                // with the folder. Keeping them wins over the
-                // deletions that come back with it.
-                logging::warning(
-                    "Took a folder back out of the trash of Google Drive with every entry in it: an entry that no deletion compared could not move out of it",
-                    &[
-                        ("path", path.as_str().to_string()),
-                        ("error", error.to_string()),
-                    ],
-                );
-                self.put_back_from_the_trash(&gone.id)?;
-                self.evict_path(path.as_str());
-                return Ok(DeleteOutcome::NotAsSeen);
-            }
-            logging::info(
-                "Moved entries out of a folder in the trash of Google Drive: they came in after the deletion saw the folder empty",
-                &[
-                    ("path", path.as_str().to_string()),
-                    ("entries", went.len().to_string()),
-                ],
-            );
-            return Ok(DeleteOutcome::NotAsSeen);
-        }
-        if is_the_object_seen(&Self::entry_from_file(path, &gone), seen) {
-            return Ok(DeleteOutcome::Removed);
-        }
-        self.put_back_from_the_trash(&gone.id)?;
-        logging::info(
-            "Took an object back out of the trash of Google Drive: it is not the object that the deletion compared",
-            &[("path", path.as_str().to_string())],
-        );
-        Ok(DeleteOutcome::NotAsSeen)
+        let outcome = self.end_the_comparison(path, seen, &gone, deletions::When::InTheDeletion)?;
+        check.done();
+        Ok(outcome)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
@@ -4686,6 +4644,7 @@ impl Provider for GoogleDriveProvider {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .changes,
         );
+        changes.append(&mut crate::deletion_checks::lock(&self.deletions).take_changes());
         changes
     }
 
@@ -4694,8 +4653,12 @@ impl Provider for GoogleDriveProvider {
         let mut not_taken = Vec::new();
         let mut resumed = Vec::new();
         for record in records {
-            // The record of a create is of another kind than the one
-            // of an overwrite, and neither reads as the other.
+            // The record of a create, of a deletion, and of an
+            // overwrite are of three kinds, and none reads as another.
+            let record = match crate::deletion_checks::lock(&self.deletions).resume(record) {
+                Ok(()) => continue,
+                Err(record) => record,
+            };
             let record = match self.resume_twin_record(record) {
                 Ok(()) => continue,
                 Err(record) => record,
@@ -4929,6 +4892,7 @@ impl Provider for GoogleDriveProvider {
         // the answer of this poll or of the next.
         self.keep_replaced_versions();
         self.settle_twins();
+        self.settle_deletion_checks();
         let Some(cursor) = cursor else {
             // The feed starts again here, and the changes before this
             // point are not read.
