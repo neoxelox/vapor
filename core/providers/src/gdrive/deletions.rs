@@ -1,0 +1,350 @@
+//! The end of a compared deletion in Google Drive.
+//!
+//! A compared deletion sends its object to the trash, and the answer
+//! of that request is the object as it went: the comparison reads it,
+//! and an object that is not the one compared comes back out of the
+//! trash. A request whose answer does not come can still have landed,
+//! so the deletion leaves a record before it sends the request
+//! ([`crate::deletion_checks`]), and a changes poll reads the object
+//! of each record that is left by its id.
+
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, a_listing_shows,
+    is_the_object_seen, oauth, parse_rfc3339_millis, twins,
+};
+use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
+use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, logging};
+
+/// What the daemon stores for one compared deletion in Google Drive.
+/// It holds ids, a path, a size, and a hash: no token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum DriveDeletion {
+    DeletionCheck(Trashed),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Trashed {
+    /// The cloud root the deletion was in.
+    root_id: String,
+    /// The object that the deletion sent to the trash.
+    id: String,
+    path: String,
+    folder: bool,
+    /// What the engine saw of a file.
+    size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    md5: Option<String>,
+    noted_at_ms: u64,
+}
+
+impl DeletionRecord for DriveDeletion {
+    fn object(&self) -> Option<&str> {
+        let Self::DeletionCheck(trashed) = self;
+        Some(&trashed.id)
+    }
+
+    fn path(&self) -> &str {
+        let Self::DeletionCheck(trashed) = self;
+        &trashed.path
+    }
+
+    fn noted_at_ms(&self) -> u64 {
+        let Self::DeletionCheck(trashed) = self;
+        trashed.noted_at_ms
+    }
+}
+
+impl Trashed {
+    /// The look of the engine that the deletion compares with.
+    fn seen(&self, path: &RemotePath) -> RemoteEntry {
+        RemoteEntry {
+            path: path.clone(),
+            kind: if self.folder {
+                RemoteEntryKind::Directory
+            } else {
+                RemoteEntryKind::File
+            },
+            size_bytes: self.size,
+            modified_at: SystemTime::UNIX_EPOCH,
+            content_hash: self.md5.clone(),
+            op_id: None,
+            id: Some(self.id.clone()),
+        }
+    }
+}
+
+/// Whether the comparison runs in the deletion, or in a poll after a
+/// deletion whose comparison did not end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    InTheDeletion,
+    AfterALostEnd,
+}
+
+/// How a put-back ended.
+enum PutBack {
+    /// The object is out of the trash, under this name.
+    Back(String),
+    /// The object is gone for good.
+    GoneForGood,
+}
+
+/// The names that a copy of a replaced version can get next to its
+/// file, after the name of the file itself.
+const COPY_NAMES: u64 = 8;
+
+impl GoogleDriveProvider {
+    /// Opens the check of the compared deletion of `file` at `path`,
+    /// before its request goes out.
+    pub(super) fn open_deletion_check(
+        &self,
+        path: &RemotePath,
+        file: &GdFile,
+        seen: &RemoteEntry,
+    ) -> Result<OpenCheck<DriveDeletion>, ProviderError> {
+        let record = DriveDeletion::DeletionCheck(Trashed {
+            root_id: self.require_root_id()?,
+            id: file.id.clone(),
+            path: path.as_str().to_string(),
+            folder: seen.kind == RemoteEntryKind::Directory,
+            size: seen.size_bytes,
+            md5: seen.content_hash.clone(),
+            noted_at_ms: super::epoch_millis_now(),
+        });
+        OpenCheck::begin(&self.deletions, record)
+    }
+
+    /// Ends the comparison of a deletion: `gone` is the object as it
+    /// went to the trash, and `seen` is what the engine saw.
+    pub(super) fn end_the_comparison(
+        &self,
+        path: &RemotePath,
+        seen: &RemoteEntry,
+        gone: &GdFile,
+        when: When,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        if gone.mime_type == FOLDER_MIME {
+            // Drive takes a folder with everything in it. An entry
+            // that came in after the listing of the deletion went with
+            // it. When this listing fails, the folder stays in the
+            // trash on the listing of a moment before: its way back
+            // would bring back every entry that a deletion removed
+            // from it.
+            let went = self.went_with_the_folder(&gone.id)?;
+            if !went.iter().any(a_listing_shows) {
+                return Ok(DeleteOutcome::Removed);
+            }
+            if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
+                // The entries have no other way out of the trash than
+                // with the folder. Keeping them wins over the
+                // deletions that come back with it.
+                let back = self.put_back_under_a_free_name(path, gone)?;
+                self.evict_path(path.as_str());
+                if let PutBack::Back(name) = back {
+                    logging::warning(
+                        "Took a folder back out of the trash of Google Drive with every entry in it: an entry that no deletion compared could not move out of it",
+                        &[
+                            ("path", path.as_str().to_string()),
+                            ("name", name),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                } else {
+                    deletion_checks::log_gone_for_good(path.as_str());
+                }
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            logging::info(
+                "Moved entries out of a folder in the trash of Google Drive: they came in after the deletion saw the folder empty",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("entries", went.len().to_string()),
+                ],
+            );
+            return Ok(DeleteOutcome::NotAsSeen);
+        }
+        if is_the_object_seen(&Self::entry_from_file(path, gone), seen) {
+            return Ok(DeleteOutcome::Removed);
+        }
+        match self.put_back_under_a_free_name(path, gone)? {
+            PutBack::Back(name) => logging::info(
+                match when {
+                    When::InTheDeletion => {
+                        "Took an object back out of the trash of Google Drive: it is not the object that the deletion compared"
+                    }
+                    When::AfterALostEnd => {
+                        "Took an object back out of the trash of Google Drive after a deletion whose comparison did not end: it is not the object that the deletion compared"
+                    }
+                },
+                &[("path", path.as_str().to_string()), ("name", name)],
+            ),
+            PutBack::GoneForGood => deletion_checks::log_gone_for_good(path.as_str()),
+        }
+        Ok(DeleteOutcome::NotAsSeen)
+    }
+
+    /// Takes `object`, which a deletion of `path` sent to the trash,
+    /// back out of it, under its own name when that is free in its
+    /// folder, and else under the name of a copy of a replaced version
+    /// next to it. The new name goes in the request that takes the
+    /// object out of the trash, so the folder never holds two objects
+    /// under one name.
+    ///
+    /// Drive takes an object out of the trash into the folder it was
+    /// in, also when that folder is in the trash now or outside the
+    /// cloud folder, where no device sees it. The same request then
+    /// moves the object into the folder of `path`, made again when
+    /// the path has none.
+    fn put_back_under_a_free_name(
+        &self,
+        path: &RemotePath,
+        object: &GdFile,
+    ) -> Result<PutBack, ProviderError> {
+        let root_id = self.require_root_id()?;
+        let (folder, moved_from) = match object.parents.first() {
+            Some(folder) if self.folder_is_under_the_root(folder, &root_id)? => {
+                (folder.clone(), None)
+            }
+            was_in => {
+                // The cache can trust a folder on the way to the path
+                // that went to the trash a moment ago.
+                if let Some((top, _)) = path.as_str().split_once('/') {
+                    self.evict_path(top);
+                }
+                let folder = self.ensure_parent_id(path)?;
+                // Taken back out of the trash since the read above.
+                let moved_from = Some(was_in.cloned())
+                    .filter(|was_in| was_in.as_deref() != Some(folder.as_str()));
+                (folder, moved_from)
+            }
+        };
+        let at_ms = object
+            .modified_time
+            .as_deref()
+            .and_then(parse_rfc3339_millis)
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |age| age.as_millis() as u64);
+        let copies = std::iter::once(None)
+            .chain((2..=COPY_NAMES).map(Some))
+            .map(|sequence| {
+                vapor_shared::conflict::copy_name(
+                    &object.name,
+                    vapor_shared::constants::conflict::REPLACED_VERSION,
+                    at_ms,
+                    sequence,
+                )
+            });
+        for name in std::iter::once(object.name.clone()).chain(copies) {
+            if self
+                .find_child(&folder, &name)?
+                .is_some_and(|holder| holder.id != object.id)
+            {
+                continue;
+            }
+            let mut change = serde_json::json!({ "trashed": false });
+            if name != object.name {
+                change["name"] = serde_json::Value::String(name.clone());
+            }
+            let mut url = format!("{API_BASE}/files/{}?fields=id", object.id);
+            // The object and the folder it goes into are not taken out
+            // while the request that moves it runs.
+            let _open = match &moved_from {
+                Some(was_in) => {
+                    url.push_str(&format!("&addParents={}", oauth::url_encode(&folder)));
+                    if let Some(was_in) = was_in {
+                        url.push_str(&format!("&removeParents={}", oauth::url_encode(was_in)));
+                    }
+                    Some(twins::OpenUpload::begin(
+                        &self.twins,
+                        Some(&object.id),
+                        Some(&folder),
+                    )?)
+                }
+                None => None,
+            };
+            let back: Result<GdFile, ProviderError> = self.api_json("PATCH", url, Some(change));
+            return match back {
+                Ok(_) => Ok(PutBack::Back(name)),
+                // A move answers 404 also for a folder that it names.
+                Err(error)
+                    if error.kind == vapor_shared::ProviderErrorKind::NotFound
+                        && moved_from.is_some()
+                        && self.object_is_there(&object.id)? =>
+                {
+                    Err(ProviderError::permanent(format!(
+                        "the move of {path} out of the trash names a folder that Drive does not find: {}",
+                        error.message
+                    )))
+                }
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                    Ok(PutBack::GoneForGood)
+                }
+                Err(error) => Err(error),
+            };
+        }
+        Err(ProviderError::permanent(
+            "every name for an object that comes back out of the trash is taken",
+        ))
+    }
+
+    /// Whether Drive still has the object `id`, in its trash or not.
+    fn object_is_there(&self, id: &str) -> Result<bool, ProviderError> {
+        let read: Result<GdFile, ProviderError> =
+            self.api_json("GET", format!("{API_BASE}/files/{id}?fields=id"), None);
+        match read {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Ends the comparison of each deletion whose end was lost, up to
+    /// the budget of one poll. A changes poll calls it, on a worker.
+    pub(super) fn settle_deletion_checks(&self) {
+        deletion_checks::settle(&self.deletions, |record| self.end_a_lost_comparison(record));
+    }
+
+    fn end_a_lost_comparison(&self, record: &DriveDeletion) -> Result<(), ProviderError> {
+        let DriveDeletion::DeletionCheck(trashed) = record;
+        if trashed.root_id != self.require_root_id()? {
+            // The object is outside the cloud folder that the profile
+            // syncs now, and Vapor writes nothing there.
+            deletion_checks::log_left_in_the_trash(
+                &trashed.path,
+                "the profile syncs another cloud folder now",
+            );
+            return Ok(());
+        }
+        let url = format!(
+            "{API_BASE}/files/{}?fields={FILE_FIELDS},explicitlyTrashed",
+            trashed.id
+        );
+        let object: GdFile = match self.api_json("GET", url, None) {
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                deletion_checks::log_gone_for_good(&trashed.path);
+                return Ok(());
+            }
+            object => object?,
+        };
+        // Out of the trash, or there only with a folder above it: the
+        // request of the deletion did not land, or a person or another
+        // device took the object back out.
+        if !object.explicitly_trashed {
+            return Ok(());
+        }
+        let path = RemotePath::new(&trashed.path).map_err(|error| {
+            ProviderError::permanent(format!("{} is no sync path: {error}", trashed.path))
+        })?;
+        // The path does not name an object in the trash, and the
+        // way out of the trash looks it up.
+        self.evict_path(path.as_str());
+        self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)
+            .map(|_| ())
+    }
+}

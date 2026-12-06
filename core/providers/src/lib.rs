@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 use vapor_shared::{ProviderErrorKind, ThrottleState};
 
 pub mod bandwidth;
+mod deletion_checks;
 pub mod filesystem;
 pub mod gdrive;
 pub mod http;

@@ -408,9 +408,12 @@ fn job_process_runs(listing: &str, executable: &str) -> bool {
 }
 
 /// How long a stop waits for the daemon's process to go, and how often
-/// it looks. The daemon's own shutdown takes well under a second, and
-/// it ends itself when a worker holds it longer than its own limit.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// it looks. The daemon's own shutdown takes well under a second. It
+/// waits a bounded time for the deletions in the cloud that still run
+/// and for its workers, and the two limits together stay under this
+/// wait (`constants.rs` asserts it).
+const STOP_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(vapor_shared::constants::service::STOP_KILL_AFTER_SECONDS);
 /// How long a kill waits for the process to go.
 const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);

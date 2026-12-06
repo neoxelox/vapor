@@ -7,6 +7,7 @@ use crate::http::ScriptedHttpTransport;
 use vapor_platform::{InMemorySecretStore, SecretStore};
 use vapor_shared::ProviderErrorKind;
 
+mod deletions;
 mod twins;
 
 fn provider_with(transport: Arc<dyn HttpTransport>) -> GoogleDriveProvider {
@@ -1951,6 +1952,8 @@ fn a_delete_takes_back_a_file_that_changed_before_the_request_landed() {
         format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
     );
     transport.push_response(200, file_object("victim", "bbb"));
+    // The name is free.
+    transport.push_response(200, NO_ENTRY);
     transport.push_response(200, r#"{"id":"victim","trashed":false}"#);
 
     let outcome = provider
@@ -1998,6 +2001,7 @@ fn a_file_that_is_gone_for_good_on_its_way_back_is_no_failure() {
         format!(r#"{{"files":[{}]}}"#, file_object("victim", "aaa")),
     );
     transport.push_response(200, file_object("victim", "bbb"));
+    transport.push_response(200, NO_ENTRY);
     transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
 
     let outcome = provider
@@ -2215,6 +2219,8 @@ fn a_folder_comes_back_when_an_entry_cannot_move_out_of_it() {
         (200, entries(&[REMOVED_BEFORE, CAME_IN])),
         (200, NO_ENTRY.to_string()),
         (500, "{}".to_string()),
+        // The name of the folder is free.
+        (200, NO_ENTRY.to_string()),
         (200, r#"{"id":"d1","trashed":false}"#.to_string()),
     ]);
     assert_eq!(outcome.expect("delete"), DeleteOutcome::NotAsSeen);

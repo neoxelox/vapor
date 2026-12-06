@@ -1423,8 +1423,13 @@ impl MultiProfileRuntime {
             entry,
             now,
         );
+        // The wait for the compared deletions of the runtime runs on the
+        // thread that ends it, not on the tick thread.
+        let deadline = slot.runtime.deadline_of_the_stop();
         if slot.failed.is_none() {
-            match catch_unwind(AssertUnwindSafe(|| slot.runtime.flush_for_shutdown(now))) {
+            match catch_unwind(AssertUnwindSafe(|| {
+                slot.runtime.flush_and_stop_deletions(now)
+            })) {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => logging::warning(
                     "The last flush of a profile that ends failed; its pending changes wait for its next startup reconcile",
@@ -1451,6 +1456,17 @@ impl MultiProfileRuntime {
         let ended = std::thread::Builder::new()
             .name("vapor-profile-retire".to_string())
             .spawn(move || {
+                if slot.failed.is_none()
+                    && let Err(error) = slot.runtime.end_compared_deletions(deadline)
+                {
+                    logging::warning(
+                        "Could not store the work that the deletions of a profile that ends left; their comparison is lost",
+                        &[
+                            ("profile_id", slot.profile.id.clone()),
+                            ("error", format!("{error:?}")),
+                        ],
+                    );
+                }
                 drop(slot);
                 waker.notify();
             });
@@ -1955,11 +1971,17 @@ impl MultiProfileRuntime {
         }
         let mut flushed = 0usize;
         let now = self.clock.now_system();
+        // One wait for the compared deletions of every profile: each
+        // profile stops them first, and all wait for one deadline.
+        let deadline = Instant::now()
+            + Duration::from_secs(constants::engine::STOP_WAITS_FOR_DELETIONS_SECONDS);
         for slot in &mut self.slots {
             if slot.failed.is_some() {
                 continue;
             }
-            match catch_unwind(AssertUnwindSafe(|| slot.runtime.flush_for_shutdown(now))) {
+            match catch_unwind(AssertUnwindSafe(|| {
+                slot.runtime.flush_and_stop_deletions(now)
+            })) {
                 Ok(Ok(count)) => flushed += count,
                 Ok(Err(error)) => logging::warning(
                     "Shutdown flush failed for a profile; its pending changes wait for the startup reconcile",
@@ -1972,6 +1994,48 @@ impl MultiProfileRuntime {
                     "Shutdown flush panicked for a profile; its pending changes wait for the startup reconcile",
                     &[("profile_id", slot.profile.id.clone())],
                 ),
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.failed.is_some() {
+                continue;
+            }
+            match catch_unwind(AssertUnwindSafe(|| {
+                slot.runtime.end_compared_deletions(deadline)
+            })) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => logging::warning(
+                    "Could not store the work that the deletions of a profile left at the stop; their comparison is lost",
+                    &[
+                        ("profile_id", slot.profile.id.clone()),
+                        ("error", format!("{error:?}")),
+                    ],
+                ),
+                Err(_) => logging::warning(
+                    "The wait for the deletions of a profile panicked at the stop; their comparison is lost",
+                    &[("profile_id", slot.profile.id.clone())],
+                ),
+            }
+        }
+        // A profile that ended on its own thread stores the work of
+        // its deletions there; the stop waits for it until the same
+        // deadline.
+        let retiring: Vec<_> = std::mem::take(&mut self.retiring)
+            .into_iter()
+            .map(|(_, handle)| handle)
+            .collect();
+        if !retiring.is_empty() {
+            let (all_ended, ended) = std::sync::mpsc::channel::<()>();
+            let joins = std::thread::Builder::new()
+                .name("vapor-profile-retire-wait".to_string())
+                .spawn(move || {
+                    for handle in retiring {
+                        let _ = handle.join();
+                    }
+                    let _ = all_ended.send(());
+                });
+            if joins.is_ok() {
+                let _ = ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
         logging::info(
