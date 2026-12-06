@@ -180,6 +180,23 @@ build, by what a user loses:
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).
 
+### Before the next wave: found by the review of a removal that stays removed, 2026-12-06
+
+Status: open. A download no longer brings back a file that this
+device removed: a scan of its folder decides the removal
+(`docs/architecture/data-flow.md`, step 13 of Local to remote). Its
+review found these, by what a user loses:
+
+- A cloud copy that goes to the trash of the provider for a removal
+  that the user did not make in `two-way`: `core.md` E-141 (a removal
+  made under `pull-only`, then the mode changes to `two-way`; the
+  meaning comes first), E-142 (a failure or a crash inside an apply
+  of keep both).
+- An answer with no effect: `core.md` E-143 (the approval of a
+  `prefer-local` answer is lost when a deletion of the path waits).
+- A rename or an atomic save that does not wait: `core.md` E-144 (a
+  deletion with no index row).
+
 ### Wave 9: macOS app UX
 
 Status: pending and unblocked.
