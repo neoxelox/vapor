@@ -287,9 +287,15 @@ pub(crate) fn answer_conflict(
     }
     db.resolve_decision(id, choice, now)
         .map_err(|error| error.to_string())?;
-    let kept = conflict::keep(&found, choice, |path| {
+    let kept = conflict::keep(&found, choice, |path, recorded| {
         trash
-            .discard(path, constants::trash::REASON_CONFLICT, now, root_is_there)
+            .discard_recorded_as(
+                path,
+                recorded,
+                constants::trash::REASON_CONFLICT,
+                now,
+                root_is_there,
+            )
             .map(|_| ())
     });
     if let Err(error) = kept {

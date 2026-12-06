@@ -414,6 +414,11 @@ pub struct StagedExecutor {
     /// piece back at once.
     owed_transfer_failures: u32,
     owed_transfer_waits_until: Option<Instant>,
+    /// The local files that lost a race of uploads and wait for the
+    /// save of the tick that planned their conflict copy, while the
+    /// runtime holds its tick ([`Self::hold_until_saved`]). `None`
+    /// while nothing is held: the rename runs at once.
+    held_conflict_renames: Option<Vec<ConflictRename>>,
 }
 
 /// The job id of the owed transfer. The ids of intents are row ids of
@@ -859,6 +864,7 @@ impl StagedExecutor {
             owed_transfers_may_start: true,
             owed_transfer_failures: 0,
             owed_transfer_waits_until: None,
+            held_conflict_renames: None,
         }
     }
 
@@ -880,19 +886,52 @@ impl StagedExecutor {
         self.jobs = crate::provider_jobs::ProviderJobPool::threaded(worker_cap, waker);
     }
 
-    /// Keeps the uploads dispatched from now on away from the worker
-    /// threads until [`Self::release_uploads`]: the runtime holds them
-    /// until the writes of its tick, the record of each upload among
-    /// them, are saved.
-    pub fn hold_uploads(&mut self) {
+    /// Holds two kinds of work until [`Self::release_after_save`]: the
+    /// uploads dispatched from now on stay away from the worker
+    /// threads, and a local file that lost a race of uploads keeps its
+    /// name. The runtime holds them until the writes of its tick are
+    /// saved: the record of each upload, and the removal of the index
+    /// row of each file that goes to a conflict name. Work for a path
+    /// that a held rename moves from or to waits.
+    pub fn hold_until_saved(&mut self) {
         self.jobs.hold_uploads();
+        self.held_conflict_renames.get_or_insert_with(Vec::new);
     }
 
-    pub fn release_uploads(&mut self) {
+    /// Runs what [`Self::hold_until_saved`] held, once the writes of
+    /// the tick are saved. The local root is checked again before a
+    /// held rename: the rest of the tick ran since its plan, and in a
+    /// root that is another folder now the file is no file of the
+    /// profile. It stays, and the download that waits for its name
+    /// keeps both versions once the root is back.
+    pub fn release_after_save(
+        &mut self,
+        state_db: &DurableStateDb,
+        local_root: Option<&Path>,
+        local_echoes: &mut SelfWriteCache,
+        tags: &OpIdTagStore,
+    ) {
+        let renames = self.held_conflict_renames.take().unwrap_or_default();
+        let root_in_doubt = !renames.is_empty()
+            && local_root
+                .is_some_and(|root| !crate::root_identity::local_root_is_adopted(state_db, root));
+        for rename in renames {
+            if root_in_doubt {
+                crate::logging::info(
+                    "The local root is not the folder of the profile; a file that lost a race of uploads keeps its name",
+                    &[("path", rename.from.display().to_string())],
+                );
+                continue;
+            }
+            rename_to_the_conflict_name(&rename, local_echoes, tags);
+        }
         self.jobs.release_uploads();
     }
 
-    pub fn discard_held_uploads(&mut self) {
+    /// Drops what [`Self::hold_until_saved`] held: the writes of the
+    /// tick are lost, so nothing that they planned may happen.
+    pub fn discard_held(&mut self) {
+        self.held_conflict_renames = None;
         self.jobs.discard_held_uploads();
     }
 
@@ -906,6 +945,14 @@ impl StagedExecutor {
     /// run after a wait until `deadline` at most.
     pub fn wait_for_compared_deletions(&self, deadline: std::time::Instant) -> usize {
         self.jobs.wait_for_compared_deletions(deadline)
+    }
+
+    /// Whether a held conflict rename moves a file from or to the path
+    /// with this [`path_in_work_key`].
+    fn a_held_rename_names(&self, path_key: &str) -> bool {
+        self.held_conflict_renames.iter().flatten().any(|rename| {
+            path_in_work_key(&rename.from) == path_key || path_in_work_key(&rename.to) == path_key
+        })
     }
 
     /// Lets a new transfer that the provider owes start, or holds it,
@@ -978,7 +1025,10 @@ impl StagedExecutor {
         // would corrupt the loop-prevention bookkeeping). The blocked
         // intent requeues and runs after the active one finishes.
         let path_key = path_in_work_key(&intent.path);
-        if self.active_paths.contains(&path_key) || self.a_move_takes_from(&intent.path, None) {
+        if self.active_paths.contains(&path_key)
+            || self.a_move_takes_from(&intent.path, None)
+            || self.a_held_rename_names(&path_key)
+        {
             return StartDecision::PathBusy;
         }
 
@@ -5249,10 +5299,17 @@ fn plan_delete(
     // it is there or in the queue), and on every planning while an
     // upload of the same size is queued. With neither, nothing can turn
     // this deletion into a move, and waiting only costs the user time.
-    if let Some(index) = &index
+    //
+    // A file that this device sent with no recorded outcome waits too:
+    // the record of its upload is the evidence for its deletion. The
+    // record has no size, so only the quiet window holds it.
+    let a_record_vouches = index.is_none() && upload_record(state_db, &intent.path).is_some();
+    if (index.is_some() || a_record_vouches)
         && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
         && ((intent.tries() == 0 && local_changes_pending)
-            || move_hints.upload_of_size_is_queued(state_db, index.size_bytes))
+            || index.as_ref().is_some_and(|index| {
+                move_hints.upload_of_size_is_queued(state_db, index.size_bytes)
+            }))
     {
         return PlanOutcome::Defer {
             delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
@@ -5265,7 +5322,7 @@ fn plan_delete(
     let hash = match &index {
         _ if sync_mode != vapor_shared::SyncMode::TwoWay => ProbeHash::Never,
         Some(index) => probe_hash_for(index),
-        None if upload_record(state_db, &intent.path).is_some() => hash_of_any_object(),
+        None if a_record_vouches => hash_of_any_object(),
         None => ProbeHash::Never,
     };
     PlanOutcome::Probe {
@@ -7096,83 +7153,133 @@ fn cloud_root_is_adopted(
     }
 }
 
-/// Keep-both resolution when the local side lost an upload race: move
-/// the local loser to its conflict-copy path (suppressing the rename's
-/// delete echo), enqueue an upload for the copy, and, when the caller
-/// does not itself hold the canonical remote payload: a download for the
-/// remote canonical, letting the caller complete the original intent.
-/// Deterministic: the conflict path derives from the device id and the
-/// intent's durable event time.
-///
-/// Ordering is crash-safe: the Download(original) restore is enqueued
-/// *before* the rename, so a crash between rename and the copy's
-/// Upload-enqueue cannot strand the canonical path with nothing pending
-/// to restore it.
-fn resolve_upload_conflict(
-    env: &mut ExecutionEnv<'_>,
-    state_db: &mut DurableStateDb,
-    intent: &DurableIntentRecord,
-    now: SystemTime,
-) -> PlanOutcome {
-    let timestamp_ms = intent
-        .enqueued_at
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let conflict_local = crate::conflict::conflict_copy_path(
-        &intent.path,
-        env.device_id,
-        timestamp_ms,
-        |candidate: &Path| candidate.exists(),
-    );
-    if let Err(error) = state_db.enqueue_intents_coalesced(
-        &[(intent.path.clone(), PendingIntentKind::Download, now)],
-        crate::safeguards::IntentSource::Fresh,
-    ) {
-        return PlanOutcome::Fail {
-            failure: RetryFailureKind::Transient,
-            message: format!("cannot enqueue conflict canonical-restore download: {error}"),
-        };
-    }
-    if let Err(error) = fs::rename(&intent.path, &conflict_local) {
-        if error.kind() == std::io::ErrorKind::NotFound {
+/// A local file that lost a race of uploads, on its way to its
+/// conflict name.
+struct ConflictRename {
+    from: PathBuf,
+    to: PathBuf,
+    at: SystemTime,
+}
+
+impl StagedExecutor {
+    /// Keep-both resolution when the local side lost an upload race: the
+    /// local loser goes to its conflict-copy path, an upload for the
+    /// copy and a download of the cloud version are queued, and the
+    /// index row and the upload record of the path go. Deterministic:
+    /// the conflict path derives from the device id and the intent's
+    /// durable event time.
+    ///
+    /// The file keeps its name until the writes of the tick are saved
+    /// ([`Self::hold_until_saved`]). A name that is empty while its row
+    /// is still on disk reads as a removal made on this device, and the
+    /// next walk would delete the cloud version. A crash before the save
+    /// loses the writes and the rename together, and the upload runs
+    /// again. A crash after it leaves the file at its name with no row,
+    /// and the download that waits keeps both versions.
+    fn resolve_upload_conflict(
+        &mut self,
+        env: &mut ExecutionEnv<'_>,
+        state_db: &mut DurableStateDb,
+        intent: &DurableIntentRecord,
+        now: SystemTime,
+    ) -> PlanOutcome {
+        match fs::symlink_metadata(&intent.path) {
+            Ok(_) => {}
             // The local loser vanished mid-conflict: nothing to keep.
-            return PlanOutcome::Noop("local file vanished during conflict resolution");
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return PlanOutcome::Noop("local file vanished during conflict resolution");
+            }
+            Err(error) => {
+                return PlanOutcome::Fail {
+                    failure: RetryFailureKind::Transient,
+                    message: format!("cannot read the local file of a conflict: {error}"),
+                };
+            }
         }
-        return PlanOutcome::Fail {
-            failure: RetryFailureKind::Transient,
-            message: format!("cannot stage conflict copy: {error}"),
+        let timestamp_ms = intent
+            .enqueued_at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let conflict_local = crate::conflict::conflict_copy_path(
+            &intent.path,
+            env.device_id,
+            timestamp_ms,
+            |candidate: &Path| {
+                candidate.exists() || self.a_held_rename_names(&path_in_work_key(candidate))
+            },
+        );
+        if let Err(error) = state_db.enqueue_intents_coalesced(
+            &[(intent.path.clone(), PendingIntentKind::Download, now)],
+            crate::safeguards::IntentSource::Fresh,
+        ) {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot enqueue conflict canonical-restore download: {error}"),
+            };
+        }
+        // The index entry described the pre-conflict canonical; it no
+        // longer holds for either path. While it stays, the file keeps
+        // its name.
+        if let Err(error) = state_db.remove_sync_index(&intent.path) {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot clear the sync index entry of a conflict: {error}"),
+            };
+        }
+        forget_upload_record(state_db, &intent.path);
+        if let Err(error) = state_db.enqueue_intents_coalesced(
+            &[(conflict_local.clone(), PendingIntentKind::Upload, now)],
+            crate::safeguards::IntentSource::Fresh,
+        ) {
+            return PlanOutcome::Fail {
+                failure: RetryFailureKind::Transient,
+                message: format!("cannot enqueue conflict-copy upload: {error}"),
+            };
+        }
+        let rename = ConflictRename {
+            from: intent.path.clone(),
+            to: conflict_local,
+            at: now,
         };
+        match &mut self.held_conflict_renames {
+            Some(held) => held.push(rename),
+            None => rename_to_the_conflict_name(&rename, env.local_echoes, env.tags),
+        }
+        PlanOutcome::ConflictResolved
+    }
+}
+
+/// Moves a local file that lost a race of uploads to its conflict name.
+/// Its index row is gone, and a download of the cloud version waits:
+/// when the rename fails, the file stays at its name with no row, and
+/// that download keeps both versions.
+fn rename_to_the_conflict_name(
+    rename: &ConflictRename,
+    local_echoes: &mut SelfWriteCache,
+    tags: &OpIdTagStore,
+) {
+    if let Err(error) = fs_ops::atomic_noclobber_rename(&rename.from, &rename.to) {
+        crate::logging::warning(
+            "Could not move a local file to its conflict name; the download of the cloud version keeps both",
+            &[
+                ("path", rename.from.display().to_string()),
+                ("conflict_copy", rename.to.display().to_string()),
+                ("error", error.to_string()),
+            ],
+        );
+        return;
     }
     // The rename emits Removed(original): an echo of our own write.
-    env.local_echoes.record_delete(path_key(&intent.path), now);
-    let _ = env.tags.relocate_side_file(&intent.path, &conflict_local);
-    // The index entry described the pre-conflict canonical; it no longer
-    // holds for either path.
-    if let Err(error) = state_db.remove_sync_index(&intent.path) {
-        crate::logging::warning(
-            "Conflict resolution could not clear the sync index entry",
-            &[("error", error.to_string())],
-        );
-    }
-    forget_upload_record(state_db, &intent.path);
-    if let Err(error) = state_db.enqueue_intents_coalesced(
-        &[(conflict_local.clone(), PendingIntentKind::Upload, now)],
-        crate::safeguards::IntentSource::Fresh,
-    ) {
-        return PlanOutcome::Fail {
-            failure: RetryFailureKind::Transient,
-            message: format!("cannot enqueue conflict-copy upload: {error}"),
-        };
-    }
+    local_echoes.record_delete(path_key(&rename.from), rename.at);
+    let _ = tags.relocate_side_file(&rename.from, &rename.to);
     crate::logging::warning(
         "Resolved concurrent divergence by keeping both versions",
         &[
-            ("canonical", intent.path.display().to_string()),
-            ("conflict_copy", conflict_local.display().to_string()),
+            ("canonical", rename.from.display().to_string()),
+            ("conflict_copy", rename.to.display().to_string()),
         ],
     );
-    PlanOutcome::ConflictResolved
 }
 
 /// Deletion guard: returns the preservation reason when a remote
@@ -7827,7 +7934,7 @@ impl StagedExecutor {
         if local_root_is_in_doubt(env, state_db) {
             return self.hold_for_local_root(state_db, intent, now, report);
         }
-        match resolve_upload_conflict(env, state_db, intent, now) {
+        match self.resolve_upload_conflict(env, state_db, intent, now) {
             PlanOutcome::ConflictResolved => {
                 report.conflict_paths.push(intent.path.clone());
                 self.complete(state_db, intent, report)
@@ -11706,6 +11813,110 @@ mod tests {
         assert_eq!(std::fs::read(&copies[0]).expect("copy"), b"a local edit");
     }
 
+    /// A name that is empty while its index row is on disk reads as a
+    /// removal made on this device. So the file that lost the race keeps
+    /// its name until the writes of the tick are saved, and the work
+    /// queued for its two names waits for the rename.
+    #[test]
+    fn a_conflict_copy_waits_for_the_save_of_its_tick() {
+        #[derive(Debug)]
+        enum After {
+            Saved,
+            NotSaved,
+            SavedWithAnotherRoot,
+        }
+        for after in [After::Saved, After::NotSaved, After::SavedWithAnotherRoot] {
+            let (mut fixture, local_file, cloud_file) =
+                fixture_with_a_row_with_no_time(b"cloud  edit");
+            fixture.adopt_local_root();
+            fixture
+                .state_db
+                .set_sync_index(&local_file, "", 11, None, None, "op-ours", timestamp_ms(0))
+                .expect("a row with no hash");
+            std::fs::write(&local_file, b"a local edit").expect("local edit");
+            fixture.executor.hold_until_saved();
+
+            run_intent(&mut fixture, &local_file, PendingIntentKind::Upload);
+
+            assert_eq!(
+                std::fs::read(&local_file).expect("the file keeps its name"),
+                b"a local edit"
+            );
+            assert!(fixture.conflict_copies_of("doc").is_empty());
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index(&local_file)
+                    .expect("read")
+                    .is_none(),
+                "the row goes in the writes of the tick"
+            );
+            let queued = fixture
+                .state_db
+                .lease_ready_batch(fixture_now() + Duration::from_secs(3_600), 10)
+                .expect("lease");
+            let mut kinds: Vec<_> = queued.iter().map(|intent| intent.kind).collect();
+            kinds.sort_by_key(|kind| format!("{kind:?}"));
+            assert_eq!(
+                kinds,
+                vec![PendingIntentKind::Download, PendingIntentKind::Upload],
+                "the cloud version comes down and the copy goes up"
+            );
+            for intent in queued {
+                assert_eq!(
+                    fixture
+                        .executor
+                        .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+                    StartDecision::PathBusy,
+                    "work at both names waits for the rename"
+                );
+            }
+
+            match after {
+                After::Saved => {
+                    fixture.executor.release_after_save(
+                        &fixture.state_db,
+                        Some(&fixture.local_root),
+                        &mut fixture.local_echoes,
+                        &fixture.tags,
+                    );
+                    assert!(!local_file.exists());
+                    let copies = fixture.conflict_copies_of("doc");
+                    assert_eq!(copies.len(), 1, "{copies:?}");
+                    assert_eq!(std::fs::read(&copies[0]).expect("copy"), b"a local edit");
+                }
+                After::NotSaved => {
+                    fixture.executor.discard_held();
+                    assert_eq!(
+                        std::fs::read(&local_file).expect("unsaved: nothing moves"),
+                        b"a local edit"
+                    );
+                    assert!(fixture.conflict_copies_of("doc").is_empty());
+                }
+                After::SavedWithAnotherRoot => {
+                    swap_the_local_root(&fixture.local_root, &["doc.txt"]);
+                    fixture.executor.release_after_save(
+                        &fixture.state_db,
+                        Some(&fixture.local_root),
+                        &mut fixture.local_echoes,
+                        &fixture.tags,
+                    );
+                    assert_eq!(
+                        std::fs::read(&local_file).expect("the file of the other folder stays"),
+                        b"a local edit"
+                    );
+                    assert!(fixture.conflict_copies_of("doc").is_empty(), "{after:?}");
+                    let parked = where_the_root_went(&fixture.local_root);
+                    assert_eq!(
+                        std::fs::read(parked.join("doc.txt")).expect("the file of the root stays"),
+                        b"a local edit"
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(&cloud_file).expect("cloud"), b"cloud  edit");
+        }
+    }
+
     #[test]
     fn upload_with_a_tag_preserving_in_place_remote_edit_is_not_a_blind_overwrite() {
         // The remote still carries our op-id tag (an in-place write on
@@ -15466,6 +15677,74 @@ mod tests {
             );
             assert!(upload_record(&fixture.state_db, &local).is_none(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_deletion_with_only_the_record_of_an_upload_waits_for_an_atomic_save() {
+        // The first save of the file went up, and the daemon stopped
+        // before it stored the outcome: no index row, only the record
+        // of the upload. A program then saves the file again: it
+        // removes the file and writes the new one. The deletion comes
+        // while the events of that save are in their quiet window.
+        let (mut fixture, _noted, local) =
+            fixture_with_the_same_content_on_both_sides(Some(&lost_op_id()));
+        record_the_upload(
+            &mut fixture,
+            &local,
+            &lost_op_id(),
+            b"our edit",
+            timestamp_ms(1),
+        );
+        std::fs::remove_file(&local).expect("the program removes the file");
+        fixture.local_changes_pending = true;
+        fixture
+            .state_db
+            .enqueue_intent(&local, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("enqueue");
+        let intent = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the deletion");
+        assert_eq!(intent.tries(), 0, "its first planning");
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!(
+            (report.completed, report.retried),
+            (0, 1),
+            "the deletion waits"
+        );
+        let cloud = fixture.cloud_root.join("doc.txt");
+        assert!(cloud.exists(), "the new file may still come");
+
+        // The new file lands, and the deletion that waited keeps the
+        // cloud object for the upload of the new file.
+        std::fs::write(&local, b"the new save").expect("the program writes the new file");
+        fixture.local_changes_pending = false;
+        let later =
+            fixture_now() + Duration::from_secs(2 * constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+        let intent = fixture
+            .state_db
+            .lease_next_ready(later)
+            .expect("lease")
+            .expect("the deletion that waited");
+        assert_eq!(intent.kind, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture.executor.try_start(&mut fixture.app, intent, later),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!((report.completed, report.failed), (1, 0));
+        assert_eq!(
+            std::fs::read(&cloud).ok().as_deref(),
+            Some(&b"our edit"[..]),
+            "the cloud object stays"
+        );
     }
 
     #[test]

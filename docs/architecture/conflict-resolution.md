@@ -157,21 +157,46 @@ copies from the cloud and from the other devices. The command:
    question is rewritten and the user looks again;
 2. claims the answer, which only succeeds while the question is still
    open, so two answers cannot both apply;
-3. moves the file under the name to the trash, moves the kept copy onto
+3. puts the kept copy under the name. A daemon reads an empty name as
+   a removal and deletes the cloud file, so the command keeps the name
+   empty for as short a time as the volume allows. A kept copy that is
+   gone stops the answer before anything moves. The kept copy and the
+   file under the name change places in one exchange (`renamex_np` on
+   macOS, `renameat2` on Linux), so the name is never empty. A volume
+   with no exchange sets the file under the name aside under a
+   temporary name that carries its name, then moves the kept copy onto
    the name with a rename that never replaces anything (a file that
-   lands there meanwhile stays, and the answer stops), and only then
-   moves the other copies to the trash;
-4. records the answer as applied. When a step fails, nothing is lost
-   (every removed version is in the trash) and the question opens again
-   with the versions there are then.
+   lands there meanwhile stays, and the answer stops). A name too long
+   for such a temporary name stops the answer there, before anything
+   moves. Between the two renames the name is empty. A scan leaves the
+   name alone while the set-aside file waits for it, and puts that
+   file back at its name when a stop left it there. A command killed in
+   that moment while a daemon runs can still let the daemon send the
+   cloud file to the trash of the provider. The file then waits under
+   the temporary name for about a minute, until the daemon opens the
+   question again and walks its folder, which puts the file back and
+   uploads it again. The replaced version then goes to the
+   trash under the name it had, and the other copies follow. With
+   `trash.useSystem` on, the replaced version goes to the trash of
+   Vapor all the same: the trash of the system names an item by the
+   name where it stands, and for a moment that is the name of the kept
+   copy or the temporary name. A Put Back from there would make a file
+   whose name says another version. The other copies go to the trash
+   of the system as usual;
+4. records the answer as applied. When a step fails, nothing is lost:
+   the step before it is undone where it can be, every removed version
+   is in the trash, and the question opens again with the versions
+   there are then.
 
 An answer still recorded but not applied a minute later
 (`constants::conflict::ANSWER_GRACE_SECONDS`) belongs to a command that
 died; the daemon opens the question again rather than touching the
-files. Every file an answer touches comes from `Conflict::find`: the
-file under the name and the machine-named copies of it, never anything
-else. Manual resolution (the Finder, `rm`, the cloud web UI) remains
-fully supported and equivalent: the question closes on its own.
+files, and walks the folder of the question, which puts back a file
+that the command left aside. Every file an answer touches comes from
+`Conflict::find`: the file under the name and the machine-named copies
+of it, never anything else. Manual resolution (the Finder, `rm`, the
+cloud web UI) remains fully supported and equivalent: the question
+closes on its own.
 
 When the file under the name was deleted and copies remain, the
 question asks which copy takes the name; with a single copy left it

@@ -293,6 +293,17 @@ recommendation (owner, 2026-11-22).
 | D61 | A `pull-only` profile does not share its local folder with another profile. It removes every file that its own cloud folder does not hold, so it would remove the files of the other profile, and a `two-way` partner would then delete them in its cloud. The later profile of the pair in `vapor.json` is suspended with the reason in `vapor status`, and `vapor profiles add` refuses to write it. D61 limits D57. |
 | D62 | Two `filesystem` profiles that share a local folder are refused when their cloud folders are one folder, or one inside the other: each file would be copied into the other folder without end. The later profile of the pair does not run. For Google Drive this check is not built: two accounts can both use `/Vapor`, so a path does not say whether two folders are one. That check is a design of its own (`docs/tasks/core.md` E-12). D62 limits D57. |
 
+### Round 10, 2026-12-06: a change of mode and the work that waits
+
+The review of a fix to the removal of a file that a late download
+brought back asked which mode the work in the queue follows after a
+change of mode. The coordinator of the build decided, and the owner
+can change it.
+
+| # | Decision |
+|---|---|
+| D63 | Work that waits in the queue runs under the mode of now. A removal made on this device under `pull-only`, whose revert did not run, reaches the cloud after a change to `two-way`, with the index row as its evidence (coordinator, 2026-12-06). |
+
 ## Design
 
 How the decisions were built. The system documents describe the result
