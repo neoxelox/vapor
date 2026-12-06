@@ -130,6 +130,8 @@ impl VolumeBoundary {
     /// volume, and then no path counts as outside: the root identity
     /// check is what answers for a root that is away.
     pub fn look(&self) -> VolumeLook<'_> {
+        #[cfg(test)]
+        LOOKS.with(|looks| looks.set(looks.get() + 1));
         // Through a symbolic link: a root that is a link to a folder is
         // that folder.
         let root = std::fs::metadata(&self.root).ok();
@@ -139,6 +141,17 @@ impl VolumeBoundary {
             root_volume: root.and_then(|metadata| fs_ops::volume_of_metadata(&metadata)),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many looks at the volume of a root this thread took so far.
+#[cfg(test)]
+pub(crate) fn looks_of_this_thread() -> usize {
+    LOOKS.with(std::cell::Cell::get)
 }
 
 /// One reading of the root's volume ([`VolumeBoundary::look`]).

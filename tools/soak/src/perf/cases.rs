@@ -488,9 +488,11 @@ pub fn bulk(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
     let mut drained = Vec::new();
     let mut rate_ratios = Vec::new();
     let mut drained_ratios = Vec::new();
+    let mut cpu_shares = Vec::new();
     for sample in 0..HEAVY_SAMPLES {
         let create = bench.file_create_rate()?;
         let folder = format!("small-{sample}");
+        let cpu_from = bench.daemon_cpu()?;
         for index in 0..6_000 {
             write_file(
                 &local.join(format!(
@@ -505,6 +507,7 @@ pub fn bulk(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
         let there = cloud.join(&folder);
         early_note(round, "small-files", count_files(&there));
         let arrived = bench.until(from, "6 000 small files", || count_files(&there) >= 6_000)?;
+        cpu_shares.push(bench.daemon_cpu()?.share_of_host_since(&cpu_from));
         rates.push(6_000.0 / arrived);
         rate_ratios.push(6_000.0 / arrived / create);
         let db = bench.db.clone();
@@ -518,6 +521,7 @@ pub fn bulk(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
         bench.settle(Duration::from_secs(180))?;
     }
     round.median("small-files-rate", rates)?;
+    round.median("small-files-cpu", cpu_shares)?;
     round.median("storm-drained", drained)?;
     round.median("small-files-ratio", rate_ratios)?;
     round.median("storm-drained-ratio", drained_ratios)?;

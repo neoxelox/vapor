@@ -575,6 +575,15 @@ struct SeenObject {
     content_hash: Option<String>,
 }
 
+/// A probe of the planner, ready to go: what it asks, what the plan
+/// does with the answer, and when it was planned. An answer is never
+/// taken for newer than `asked_at`.
+struct ProbeToSend {
+    request: Box<ProbeRequest>,
+    pending: PendingPlan,
+    asked_at: SystemTime,
+}
+
 enum ActiveStage {
     Planner {
         permit: crate::workgate::WorkPermit,
@@ -589,6 +598,14 @@ enum ActiveStage {
         /// no newer than this, and a removal compares it with what the
         /// index recorded since.
         asked_at: SystemTime,
+    },
+    /// A probe that reads content, planned on a place in the lane of
+    /// small work, waits for a planner place
+    /// ([`StagedExecutor::send_waiting_probes`]). It keeps its place in
+    /// the lane, so the lane bounds how many probes wait.
+    WaitingForProbePlace {
+        lane: crate::workgate::WorkPermit,
+        probe: ProbeToSend,
     },
     WaitingForHash {
         plan: TransferPlan,
@@ -940,7 +957,8 @@ impl StagedExecutor {
         intent: DurableIntentRecord,
         _now: SystemTime,
     ) -> StartDecision {
-        if self.active.len() >= max_in_flight_items(app.workgate_snapshot()) {
+        if self.active.len() >= max_in_flight_items(app.workgate_snapshot(), small_lanes_open(app))
+        {
             return StartDecision::AtCapacity;
         }
         // Per-path serialization: two intents on the same path must not
@@ -952,7 +970,7 @@ impl StagedExecutor {
             return StartDecision::PathBusy;
         }
 
-        let Ok(permit) = app.try_acquire_work(WorkClass::Planner) else {
+        let Some(permit) = acquire_planning_place(app, !self.a_probe_waits()) else {
             return StartDecision::AtCapacity;
         };
 
@@ -1268,7 +1286,8 @@ impl StagedExecutor {
                 // part in no step of the planner: no rename by spelling
                 // in the cloud, and no wait for one. `plan_intent` ends
                 // the intent with no action.
-                let outside = is_on_another_volume(env, &intent.path);
+                let path_here = PathOnThisDevice::read(env, &intent.path);
+                let outside = path_here.outside;
                 if !outside {
                     // The deletion of a folder that has a new name next
                     // to its old one owes the cloud a move. It is found
@@ -1277,7 +1296,7 @@ impl StagedExecutor {
                 }
                 if !outside
                     && let Some((respelling, from, to)) =
-                        respelling_to_carry(app, state_db, env, &intent)
+                        respelling_to_carry(app, state_db, env, &intent, &path_here)
                 {
                     if self.respells_running.contains_key(&respelling.old) {
                         // Another intent carries this rename right now.
@@ -1406,22 +1425,17 @@ impl StagedExecutor {
                     report.retried += 1;
                     return Ok(None);
                 }
-                let outcome = plan_intent(env, state_db, &intent, now);
+                let outcome = plan_intent(env, state_db, &intent, &path_here, now);
                 if let PlanOutcome::Probe { request, pending } = outcome {
-                    // The planner permit stays held across the probe so
-                    // planner concurrency bounds in-flight probes.
-                    self.jobs.dispatch(
-                        intent.id,
-                        job_context(app, env, &self.clock, &self.root_identity),
-                        ProviderJobKind::Probe(*request),
-                    );
+                    let probe = ProbeToSend {
+                        request,
+                        pending,
+                        asked_at: now,
+                    };
+                    let stage = self.send_probe(app, env, intent.id, permit, probe);
                     return Ok(Some(ActiveExecution {
                         intent,
-                        stage: ActiveStage::PlannerProbe {
-                            permit,
-                            pending,
-                            asked_at: now,
-                        },
+                        stage,
                         stage_started_inst: now_inst,
                     }));
                 }
@@ -1430,8 +1444,10 @@ impl StagedExecutor {
             }
 
             // Waiting on an in-flight provider job: nothing to do until
-            // the harvest applies its outcome.
+            // the harvest applies its outcome. A probe that waits for a
+            // planner place gets it after the admission of the tick.
             stage @ (ActiveStage::PlannerProbe { .. }
+            | ActiveStage::WaitingForProbePlace { .. }
             | ActiveStage::HashRunning { .. }
             | ActiveStage::UploadPreflight { .. }
             | ActiveStage::UploadRunning { .. }
@@ -1834,18 +1850,15 @@ impl StagedExecutor {
                         | PendingPlan::DownloadOwnWriteCheck { .. }),
                 } = plan_outcome
                 {
-                    self.jobs.dispatch(
-                        intent.id,
-                        job_context(app, env, &self.clock, &self.root_identity),
-                        ProviderJobKind::Probe(*request),
-                    );
+                    let probe = ProbeToSend {
+                        request,
+                        pending,
+                        asked_at,
+                    };
+                    let stage = self.send_probe(app, env, intent.id, permit, probe);
                     return Ok(Some(ActiveExecution {
                         intent,
-                        stage: ActiveStage::PlannerProbe {
-                            permit,
-                            pending,
-                            asked_at,
-                        },
+                        stage,
                         stage_started_inst: now_inst,
                     }));
                 }
@@ -3106,7 +3119,18 @@ impl StagedExecutor {
         now_inst: Instant,
         report: &mut StagedExecutorReport,
     ) -> Result<Option<ActiveExecution>, StateDbError> {
-        let Ok(permit) = app.try_acquire_work(WorkClass::Hash) else {
+        // Capture (size, mtime) as the hash begins so a mid-transfer
+        // edit can be detected at index-write time (a same-length edit
+        // would otherwise pair a post-edit mtime with the pre-edit
+        // content hash and let the mtime fast-path skip a needed
+        // re-hash). Read before the file is opened: a file replaced
+        // between the two reads as changed when its row is written. The
+        // size also picks the place of the hash.
+        let metadata = fs::symlink_metadata(&plan.local_path).ok();
+        let small = metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.len() <= constants::engine::SMALL_TRANSFER_MAX_BYTES);
+        let Ok(permit) = acquire_hash(app, small) else {
             return Ok(Some(ActiveExecution {
                 intent,
                 stage: ActiveStage::WaitingForHash { plan },
@@ -3115,14 +3139,8 @@ impl StagedExecutor {
         };
         match StreamingFileHash::open(&plan.local_path, env.hash_algorithm) {
             Ok(hasher) => {
-                // Capture (size, mtime) as the hash begins so a
-                // mid-transfer edit can be detected at index-write
-                // time (a same-length edit would otherwise pair a
-                // post-edit mtime with the pre-edit content hash and
-                // let the mtime fast-path skip a needed re-hash).
-                plan.hashed_local_state = fs::symlink_metadata(&plan.local_path)
-                    .map(|metadata| (metadata.len(), metadata.modified().ok()))
-                    .ok();
+                plan.hashed_local_state =
+                    metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
                 Ok(Some(self.dispatch_hash(
                     app, env, intent, permit, plan, hasher, now_inst,
                 )))
@@ -3147,6 +3165,84 @@ impl StagedExecutor {
                 )?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Sends a probe of the planner, and gives the stage it leaves the
+    /// execution in. The place to plan stays held across the probe, so
+    /// the places bound the probes in flight. A probe that reads
+    /// content needs a planner place: one planned on a place in the
+    /// lane of small work waits for one.
+    fn send_probe(
+        &mut self,
+        app: &DaemonApp,
+        env: &ExecutionEnv<'_>,
+        intent_id: i64,
+        place: crate::workgate::WorkPermit,
+        probe: ProbeToSend,
+    ) -> ActiveStage {
+        if place.class == WorkClass::SmallProbe && !probe_reads_no_content(&probe.request) {
+            return ActiveStage::WaitingForProbePlace { lane: place, probe };
+        }
+        self.dispatch_probe(app, env, intent_id, place, probe)
+    }
+
+    fn dispatch_probe(
+        &mut self,
+        app: &DaemonApp,
+        env: &ExecutionEnv<'_>,
+        intent_id: i64,
+        permit: crate::workgate::WorkPermit,
+        probe: ProbeToSend,
+    ) -> ActiveStage {
+        self.jobs.dispatch(
+            intent_id,
+            job_context(app, env, &self.clock, &self.root_identity),
+            ProviderJobKind::Probe(*probe.request),
+        );
+        ActiveStage::PlannerProbe {
+            permit,
+            pending: probe.pending,
+            asked_at: probe.asked_at,
+        }
+    }
+
+    /// Gives the free planner places to the probes that wait for one,
+    /// in the order of their intents. Each gives its place in the lane
+    /// back. The runtime calls it after the admission of the tick: a
+    /// scan gets a free planner place first, and no new plan takes one
+    /// while a probe waits, so in a long burst each waiting probe gets
+    /// its turn.
+    pub fn send_waiting_probes(&mut self, app: &mut DaemonApp, env: &ExecutionEnv<'_>) {
+        let waiting: Vec<i64> = self
+            .active
+            .iter()
+            .filter(|(_, execution)| {
+                matches!(execution.stage, ActiveStage::WaitingForProbePlace { .. })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let now_inst = self.clock.now();
+        for id in waiting {
+            let Ok(permit) = app.try_acquire_work(WorkClass::Planner) else {
+                return;
+            };
+            let Some(mut execution) = self.active.remove(&id) else {
+                app.release_work(permit);
+                continue;
+            };
+            execution.stage = match execution.stage {
+                ActiveStage::WaitingForProbePlace { lane, probe } => {
+                    app.release_work(lane);
+                    execution.stage_started_inst = now_inst;
+                    self.dispatch_probe(app, env, id, permit, probe)
+                }
+                stage => {
+                    app.release_work(permit);
+                    stage
+                }
+            };
+            self.active.insert(id, execution);
         }
     }
 
@@ -4143,8 +4239,34 @@ impl StagedExecutor {
         Ok(())
     }
 
-    pub fn admission_capacity(&self, workgate: WorkgateSnapshot) -> usize {
-        max_in_flight_items(workgate).saturating_sub(self.active.len())
+    /// How many intents the runtime may lease for this executor now:
+    /// no more than it has room for, and no more than it has places to
+    /// plan them.
+    pub fn admission_capacity(&self, app: &DaemonApp) -> usize {
+        let workgate = app.workgate_snapshot();
+        let lanes = small_lanes_open(app);
+        let planner = if self.a_probe_waits() {
+            0
+        } else {
+            workgate.available_planner_workers()
+        };
+        let places = planner
+            + if lanes {
+                workgate.available_small_probes()
+            } else {
+                0
+            };
+        max_in_flight_items(workgate, lanes)
+            .saturating_sub(self.active.len())
+            .min(places)
+    }
+
+    /// Whether a probe waits for a planner place. While one does, a
+    /// new plan takes no planner place.
+    fn a_probe_waits(&self) -> bool {
+        self.active
+            .values()
+            .any(|execution| matches!(execution.stage, ActiveStage::WaitingForProbePlace { .. }))
     }
 
     /// Drops every in-flight execution: it releases the shared-workgate
@@ -4183,6 +4305,7 @@ impl StagedExecutor {
             match execution.stage {
                 ActiveStage::Planner { permit }
                 | ActiveStage::PlannerProbe { permit, .. }
+                | ActiveStage::WaitingForProbePlace { lane: permit, .. }
                 | ActiveStage::HashRunning { permit, .. }
                 | ActiveStage::HashHeld { permit, .. }
                 | ActiveStage::UploadPreflight { permit, .. }
@@ -4240,6 +4363,7 @@ impl ActiveExecution {
         match self.stage {
             ActiveStage::Planner { .. }
             | ActiveStage::PlannerProbe { .. }
+            | ActiveStage::WaitingForProbePlace { .. }
             | ActiveStage::RespellRunning { .. }
             | ActiveStage::DiscardRunning { .. } => ExecutionStage::Planner,
             ActiveStage::WaitingForHash { .. } => ExecutionStage::WaitingForHash,
@@ -4258,6 +4382,59 @@ impl ActiveExecution {
     }
 }
 
+/// Whether small work has lanes of its own: the provider commits the
+/// transfers of a moment together, so many small ones cost the device
+/// about what one costs.
+fn small_lanes_open(app: &DaemonApp) -> bool {
+    app.provider().capabilities().small_transfers_share_a_commit
+}
+
+/// A place to plan an intent: where small work has lanes, a place in
+/// the lane of probes, else a planner place when `planner_place` allows
+/// one. Which probe a plan needs is known once it is made, and a probe
+/// that reads content waits in the lane for a planner place
+/// ([`StagedExecutor::send_waiting_probes`]). The lane comes first, so
+/// the planner places stay free for those probes and for a scan.
+fn acquire_planning_place(
+    app: &mut DaemonApp,
+    planner_place: bool,
+) -> Option<crate::workgate::WorkPermit> {
+    if small_lanes_open(app)
+        && let Ok(permit) = app.try_acquire_work(WorkClass::SmallProbe)
+    {
+        return Some(permit);
+    }
+    if !planner_place {
+        return None;
+    }
+    app.try_acquire_work(WorkClass::Planner).ok()
+}
+
+/// A probe that reads no content: no hash, no listing of a folder, no
+/// hash of a local file. It costs one look at an entry whatever its
+/// size, so it may go in the lane of small work.
+fn probe_reads_no_content(request: &ProbeRequest) -> bool {
+    matches!(request.hash, ProbeHash::Never)
+        && !request.want_subtree_listing
+        && request.local_hashes_if_absent.is_none()
+}
+
+/// A permit for a hash. A small file, where small work has lanes, takes
+/// a place in the lane of small hashes; when the lane is full or closed
+/// it takes a hash place like any other.
+fn acquire_hash(
+    app: &mut DaemonApp,
+    small: bool,
+) -> Result<crate::workgate::WorkPermit, crate::workgate::WorkPermitDenied> {
+    if small
+        && small_lanes_open(app)
+        && let Ok(permit) = app.try_acquire_work(WorkClass::SmallHash)
+    {
+        return Ok(permit);
+    }
+    app.try_acquire_work(WorkClass::Hash)
+}
+
 /// A permit for a transfer. A small one, on a provider whose commits
 /// are shared by the transfers of the moment, takes a place in the
 /// lane of small transfers; when the lane is full or closed it takes a
@@ -4267,7 +4444,7 @@ fn acquire_transfer(
     class: WorkClass,
     small: bool,
 ) -> Result<crate::workgate::WorkPermit, crate::workgate::WorkPermitDenied> {
-    if small && app.provider().capabilities().small_transfers_share_a_commit {
+    if small && small_lanes_open(app) {
         let lane = match class {
             WorkClass::Download => WorkClass::SmallDownload,
             _ => WorkClass::SmallUpload,
@@ -4459,6 +4636,7 @@ fn respelling_to_carry(
     state_db: &DurableStateDb,
     env: &mut ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
+    path_here: &PathOnThisDevice<'_>,
 ) -> Option<(Respelling, RemotePath, RemotePath)> {
     let local_root = env.local_root?;
     if intent.kind == PendingIntentKind::ReconcileSubtree
@@ -4470,8 +4648,8 @@ fn respelling_to_carry(
         return None;
     }
     // The intent may name the entry by the spelling it had.
-    let stored = match crate::name_collision::local_spelling(&intent.path) {
-        crate::name_collision::LocalSpelling::Other(stored) => stored,
+    let stored = match path_here.spelling() {
+        crate::name_collision::LocalSpelling::Other(stored) => stored.clone(),
         _ => intent.path.clone(),
     };
     // A move that the cloud is owed goes before everything else at the
@@ -4643,6 +4821,33 @@ fn abandon_respelling(
 
 const ON_ANOTHER_VOLUME: &str = "the path is on another volume than the sync root";
 
+/// What the planner reads of the path of one intent on this device:
+/// whether a disk keeps it out of sync, and the spelling under which
+/// the entry is stored. Each costs calls to the OS on the tick thread,
+/// so each is read once for the whole planning of the intent.
+struct PathOnThisDevice<'a> {
+    path: &'a Path,
+    outside: bool,
+    spelling: std::cell::OnceCell<crate::name_collision::LocalSpelling>,
+}
+
+impl<'a> PathOnThisDevice<'a> {
+    fn read(env: &ExecutionEnv<'_>, path: &'a Path) -> Self {
+        Self {
+            path,
+            outside: is_on_another_volume(env, path),
+            spelling: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Read at the first question: the planning of some intents never
+    /// asks.
+    fn spelling(&self) -> &crate::name_collision::LocalSpelling {
+        self.spelling
+            .get_or_init(|| crate::name_collision::local_spelling(self.path))
+    }
+}
+
 /// Whether `path` is on a disk that is mounted inside the local root.
 /// Such a path syncs in no direction.
 fn is_on_another_volume(env: &ExecutionEnv<'_>, path: &Path) -> bool {
@@ -4669,6 +4874,7 @@ fn plan_intent(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,
+    path_here: &PathOnThisDevice<'_>,
     now: SystemTime,
 ) -> PlanOutcome {
     let Some(local_root) = env.local_root else {
@@ -4740,7 +4946,7 @@ fn plan_intent(
             | PendingIntentKind::Delete
             | PendingIntentKind::Download
             | PendingIntentKind::ApplyRemoteDelete
-    ) && is_on_another_volume(env, &intent.path)
+    ) && path_here.outside
     {
         return PlanOutcome::Noop(ON_ANOTHER_VOLUME);
     }
@@ -4765,9 +4971,7 @@ fn plan_intent(
 
     match intent.kind {
         PendingIntentKind::Upload | PendingIntentKind::Rename => {
-            if let crate::name_collision::LocalSpelling::Other(_) =
-                crate::name_collision::local_spelling(&intent.path)
-            {
+            if let crate::name_collision::LocalSpelling::Other(_) = path_here.spelling() {
                 // The file is stored under another spelling now; that
                 // name has its own intent. Uploading through this one
                 // would write the old name back to the cloud.
@@ -4878,9 +5082,7 @@ fn plan_intent(
                     message: reason,
                 };
             }
-            if let crate::name_collision::LocalSpelling::Other(_) =
-                crate::name_collision::local_spelling(&intent.path)
-            {
+            if let crate::name_collision::LocalSpelling::Other(_) = path_here.spelling() {
                 // The cloud removed a name; what this device stores
                 // under another spelling of it is a different entry.
                 return PlanOutcome::Noop(
@@ -8588,11 +8790,19 @@ pub(crate) fn path_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn max_in_flight_items(workgate: WorkgateSnapshot) -> usize {
-    workgate.caps.planner_workers
+/// The executions that may be in flight at once: one for each place of
+/// each stage, and where small work has lanes, one for each place in
+/// them. A cap below the places leaves some of them empty.
+fn max_in_flight_items(workgate: WorkgateSnapshot, small_lanes: bool) -> usize {
+    let places = workgate.caps.planner_workers
         + workgate.caps.hash_workers
         + workgate.caps.upload_concurrency
-        + workgate.caps.download_concurrency
+        + workgate.caps.download_concurrency;
+    if small_lanes {
+        places * (1 + workgate.small_transfers_per_slot)
+    } else {
+        places
+    }
 }
 
 /// Chunked content hash of a local file in the provider's algorithm:
@@ -8790,36 +9000,7 @@ mod tests {
         ) -> StagedExecutorReport {
             let mut total = StagedExecutorReport::default();
             for _ in 0..max_ticks {
-                self.clock.advance(Duration::from_millis(250));
-                let hash_algorithm = self.app.provider().content_hash_algorithm();
-                let mut env = ExecutionEnv {
-                    local_root: Some(&self.local_root),
-                    cloud_root: self.cloud_root_text.as_deref(),
-                    sync_mode: self.sync_mode,
-                    device_id: self.device_id,
-                    profile_id: self.profile_id,
-                    hash_algorithm,
-                    bandwidth: &self.bandwidth,
-                    move_hints: &mut MoveHints::default(),
-                    tags: &self.tags,
-                    local_echoes: &mut self.local_echoes,
-                    remote_echoes: &mut self.remote_echoes,
-                    trash: self.trash.as_ref(),
-                    device_room: None,
-                    local_changes_pending: self.local_changes_pending,
-                    remote_changes_pending: false,
-                    cloud_removals_settle_in: self.cloud_removals_settle_in,
-                    started_at: timestamp_ms(0),
-                    path_filter: None,
-                    volumes: self.volumes.as_ref(),
-                };
-                // Wall time sits past the move-settle window, so a
-                // delete under test is never mistaken for a rename in
-                // flight; move tests seed their own timing.
-                let report = self
-                    .executor
-                    .advance(&mut self.app, &mut self.state_db, &mut env, now)
-                    .expect("advance");
+                let report = self.tick_at(now, |_| {});
                 total.completed += report.completed;
                 total.retried += report.retried;
                 total.failed += report.failed;
@@ -8833,6 +9014,49 @@ mod tests {
                 }
             }
             total
+        }
+
+        /// One tick as the runtime runs it: the pass of the executor,
+        /// then the admission (`admit`), then the probes that wait get
+        /// the free planner places.
+        fn tick_at(
+            &mut self,
+            now: SystemTime,
+            admit: impl FnOnce(&mut DaemonApp),
+        ) -> StagedExecutorReport {
+            self.clock.advance(Duration::from_millis(250));
+            let hash_algorithm = self.app.provider().content_hash_algorithm();
+            let mut env = ExecutionEnv {
+                local_root: Some(&self.local_root),
+                cloud_root: self.cloud_root_text.as_deref(),
+                sync_mode: self.sync_mode,
+                device_id: self.device_id,
+                profile_id: self.profile_id,
+                hash_algorithm,
+                bandwidth: &self.bandwidth,
+                move_hints: &mut MoveHints::default(),
+                tags: &self.tags,
+                local_echoes: &mut self.local_echoes,
+                remote_echoes: &mut self.remote_echoes,
+                trash: self.trash.as_ref(),
+                device_room: None,
+                local_changes_pending: self.local_changes_pending,
+                remote_changes_pending: false,
+                cloud_removals_settle_in: self.cloud_removals_settle_in,
+                started_at: timestamp_ms(0),
+                path_filter: None,
+                volumes: self.volumes.as_ref(),
+            };
+            // Wall time sits past the move-settle window, so a delete
+            // under test is never mistaken for a rename in flight; move
+            // tests seed their own timing.
+            let report = self
+                .executor
+                .advance(&mut self.app, &mut self.state_db, &mut env, now)
+                .expect("advance");
+            admit(&mut self.app);
+            self.executor.send_waiting_probes(&mut self.app, &env);
+            report
         }
 
         /// Adopts the local root as a profile does at its first contact:
@@ -8924,6 +9148,7 @@ mod tests {
                     .executor
                     .advance(&mut self.app, &mut self.state_db, &mut env, fixture_now())
                     .expect("advance");
+                self.executor.send_waiting_probes(&mut self.app, &env);
                 total.completed += report.completed;
                 total.failed += report.failed;
                 total.mirror_reverts += report.mirror_reverts;
@@ -11899,14 +12124,18 @@ mod tests {
     #[test]
     fn staged_executor_respects_workgate_caps() {
         let mut fixture = Fixture::new();
-        // User activity drives the throttle to `Throttled`: exactly one
-        // planner worker is available.
+        // User activity drives the throttle to `Throttled`: one planner
+        // place, and next to it the lane of small work, which the
+        // filesystem provider has.
         fixture.app.apply_throttle_inputs(ThrottleInputs {
             user_active: true,
             ..ThrottleInputs::default()
         });
+        let gate = fixture.app.workgate_snapshot();
+        assert_eq!(gate.caps.planner_workers, 1);
+        let places = 1 + gate.small_transfers_per_slot;
 
-        for index in 0..2 {
+        for index in 0..=places {
             let path = fixture.local_root.join(format!("file-{index}.txt"));
             std::fs::write(&path, b"x").expect("seed");
             fixture
@@ -11914,32 +12143,31 @@ mod tests {
                 .enqueue_intent(&path, PendingIntentKind::Upload, timestamp_ms(0))
                 .expect("enqueue intent");
         }
-
-        let first = fixture
-            .state_db
-            .lease_next_ready(fixture_now())
-            .expect("lease")
-            .expect("first");
-        let second = fixture
-            .state_db
-            .lease_next_ready(fixture_now())
-            .expect("lease")
-            .expect("second");
-
+        let lease = |fixture: &mut Fixture| {
+            fixture
+                .state_db
+                .lease_next_ready(fixture_now())
+                .expect("lease")
+                .expect("an intent")
+        };
+        for _ in 0..places {
+            let intent = lease(&mut fixture);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+                StartDecision::Started
+            );
+        }
+        let last = lease(&mut fixture);
         assert_eq!(
             fixture
                 .executor
-                .try_start(&mut fixture.app, first, timestamp_ms(0)),
-            StartDecision::Started
-        );
-        assert_eq!(
-            fixture
-                .executor
-                .try_start(&mut fixture.app, second, timestamp_ms(0)),
+                .try_start(&mut fixture.app, last, timestamp_ms(0)),
             StartDecision::AtCapacity,
-            "throttled state must cap planner admission at one"
+            "throttled state must cap planner admission at its places"
         );
-        assert_eq!(fixture.executor.snapshot().planner_running, 1);
+        assert_eq!(fixture.executor.snapshot().planner_running, places);
     }
 
     #[test]
@@ -16477,6 +16705,287 @@ mod tests {
             StartDecision::Started
         );
         carrier
+    }
+
+    #[test]
+    fn the_planning_of_an_upload_reads_the_spelling_and_the_disk_of_its_path_once() {
+        let held = Arc::new(Held::default());
+        {
+            let mut state = held.state.lock().expect("held");
+            state.hold = true;
+            state.hold_answers = true;
+        }
+        let for_provider = held.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(HoldingProvider {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                held: for_provider,
+            })
+        });
+        // Made after the fixture, so the hold ends before the fixture.
+        let held = HeldWork(held);
+        fixture.executor.enable_worker_threads(None);
+        fixture.volumes = Some(crate::volumes::VolumeBoundary::new(&fixture.local_root));
+        let file = fixture.local_root.join("notes.txt");
+        std::fs::write(&file, b"a new file").expect("new file");
+        let upload = fixture.enqueue_and_lease(&file, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let spellings = crate::name_collision::spelling_reads_of_this_thread();
+        let looks = crate::volumes::looks_of_this_thread();
+
+        // The planner sends its probe, and the answer waits: what the
+        // tick thread read until then is the planning of the upload.
+        fixture.run_on_worker_threads_until(|_| held.waiting() == 1);
+
+        assert_eq!(
+            crate::name_collision::spelling_reads_of_this_thread() - spellings,
+            1,
+            "the spelling of the path"
+        );
+        assert_eq!(
+            crate::volumes::looks_of_this_thread() - looks,
+            1,
+            "the disk of the path"
+        );
+    }
+
+    #[test]
+    fn the_planner_has_a_lane_of_small_work_only_where_the_provider_shares_its_commits() {
+        let executor = StagedExecutor::new();
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let per_slot = vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT;
+        for state in [
+            vapor_shared::ThrottleState::Idle,
+            vapor_shared::ThrottleState::Light,
+            vapor_shared::ThrottleState::Throttled,
+            vapor_shared::ThrottleState::Suspended,
+        ] {
+            let mut shared = DaemonApp::new(Box::new(
+                FilesystemProvider::with_root(temp.path()).expect("provider"),
+            ));
+            let mut own = DaemonApp::default();
+            shared.set_throttle_state(state, "a test");
+            own.set_throttle_state(state, "a test");
+            let planners = shared.workgate_snapshot().caps.planner_workers;
+            assert_eq!(
+                executor.admission_capacity(&shared),
+                planners * (1 + per_slot),
+                "{state:?}"
+            );
+            assert_eq!(executor.admission_capacity(&own), planners, "{state:?}");
+        }
+    }
+
+    /// A fixture with two synced files edited on this device, in
+    /// `Throttled`, with the one planner place held by the test: the
+    /// probe of each edit reads content.
+    fn fixture_with_two_edits_and_the_planner_place_taken()
+    -> (Fixture, crate::workgate::WorkPermit, [PathBuf; 2]) {
+        let mut fixture = Fixture::new();
+        let edits = ["first.txt", "second.txt"].map(|name| fixture.local_root.join(name));
+        for path in &edits {
+            std::fs::write(path, b"synced").expect("file");
+            run_intent(&mut fixture, path, PendingIntentKind::Upload);
+            std::fs::write(path, b"edited here").expect("edit");
+        }
+        fixture
+            .app
+            .set_throttle_state(vapor_shared::ThrottleState::Throttled, "a test");
+        assert_eq!(fixture.app.workgate_snapshot().caps.planner_workers, 1);
+        let busy = fixture
+            .app
+            .try_acquire_work(WorkClass::Planner)
+            .expect("the planner place");
+        (fixture, busy, edits)
+    }
+
+    fn waits_for_a_planner_place(fixture: &Fixture, id: i64) -> bool {
+        matches!(
+            fixture
+                .executor
+                .active
+                .get(&id)
+                .map(|execution| &execution.stage),
+            Some(ActiveStage::WaitingForProbePlace { .. })
+        )
+    }
+
+    #[test]
+    fn a_probe_that_reads_content_waits_for_a_planner_place_in_its_place_of_the_lane() {
+        let (mut fixture, busy, [edited, _]) = fixture_with_two_edits_and_the_planner_place_taken();
+        let edit = fixture.enqueue_and_lease(&edited, PendingIntentKind::Upload);
+        let edit_id = edit.id;
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, edit, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_to_quiescence(1);
+        assert!(waits_for_a_planner_place(&fixture, edit_id));
+        assert_eq!(
+            fixture.app.workgate_snapshot().active_small_probes,
+            1,
+            "it keeps its place in the lane"
+        );
+
+        // A new file: its probe reads no content, and it goes to the
+        // cloud while the planner place is taken.
+        let new_file = fixture.local_root.join("new.txt");
+        std::fs::write(&new_file, b"new").expect("new file");
+        let upload = fixture.enqueue_and_lease(&new_file, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        assert_eq!(fixture.run_to_quiescence(16).completed, 1);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("new.txt")).expect("in the cloud"),
+            b"new"
+        );
+        assert!(waits_for_a_planner_place(&fixture, edit_id));
+
+        // An abort gives the place of the lane back.
+        fixture.executor.abort_all(&mut fixture.app);
+        let gate = fixture.app.workgate_snapshot();
+        assert_eq!(gate.active_small_probes, 0);
+        assert_eq!(gate.active_planner_workers, 1, "the place of the test");
+        assert!(fixture.app.release_work(busy));
+    }
+
+    #[test]
+    fn a_probe_that_waits_for_a_planner_place_gets_one_after_the_scan_and_before_new_plans() {
+        let (mut fixture, busy, edits) = fixture_with_two_edits_and_the_planner_place_taken();
+        let mut ids = Vec::new();
+        for path in &edits {
+            let edit = fixture.enqueue_and_lease(path, PendingIntentKind::Upload);
+            ids.push(edit.id);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, edit, timestamp_ms(0)),
+                StartDecision::Started
+            );
+        }
+        let mut total = fixture.run_to_quiescence(1);
+        assert!(
+            ids.iter()
+                .all(|id| waits_for_a_planner_place(&fixture, *id))
+        );
+
+        // New files take the rest of the lane.
+        let lane = fixture.app.workgate_snapshot().small_transfers_per_slot;
+        for index in 0..lane - ids.len() {
+            let path = fixture.local_root.join(format!("new-{index}.txt"));
+            std::fs::write(&path, b"new").expect("new file");
+            let upload = fixture.enqueue_and_lease(&path, PendingIntentKind::Upload);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+                StartDecision::Started
+            );
+        }
+
+        // The planner place is free, and probes wait: no new intent
+        // takes it.
+        assert!(fixture.app.release_work(busy));
+        assert_eq!(fixture.executor.admission_capacity(&fixture.app), 0);
+        let extra = fixture.local_root.join("extra.txt");
+        std::fs::write(&extra, b"new").expect("new file");
+        let extra = fixture.enqueue_and_lease(&extra, PendingIntentKind::Upload);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, extra, timestamp_ms(0)),
+            StartDecision::AtCapacity
+        );
+
+        // The pass of the tick leaves the place free, so the scan that
+        // the admission starts gets it.
+        let mut scan = None;
+        total.completed += fixture
+            .tick_at(fixture_now(), |app| {
+                scan = app.try_acquire_work(WorkClass::Reconcile).ok();
+            })
+            .completed;
+        let scan = scan.expect("the scan gets the free planner place");
+        assert!(
+            ids.iter()
+                .all(|id| waits_for_a_planner_place(&fixture, *id))
+        );
+
+        // When the scan lets it go, the probe of the older intent gets
+        // the place, and the other waits for the next one.
+        assert!(fixture.app.release_work(scan));
+        total.completed += fixture.tick_at(fixture_now(), |_| {}).completed;
+        assert!(!waits_for_a_planner_place(&fixture, ids[0]));
+        assert!(waits_for_a_planner_place(&fixture, ids[1]));
+
+        total.completed += fixture.run_to_quiescence(32).completed;
+        assert_eq!(total.completed, lane);
+        assert!(fixture.executor.active.is_empty());
+        for path in &edits {
+            let name = path.file_name().expect("name");
+            assert_eq!(
+                std::fs::read(fixture.cloud_root.join(name)).expect("in the cloud"),
+                b"edited here"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_file_is_hashed_in_the_lane_while_the_hash_places_are_taken() {
+        let mut fixture = Fixture::new();
+        fixture
+            .app
+            .set_throttle_state(vapor_shared::ThrottleState::Throttled, "a test");
+        let mut hashes = Vec::new();
+        while let Ok(permit) = fixture.app.try_acquire_work(WorkClass::Hash) {
+            hashes.push(permit);
+        }
+        assert!(!hashes.is_empty());
+        let small = fixture.local_root.join("small.txt");
+        std::fs::write(&small, b"small").expect("small file");
+        let large = fixture.local_root.join("large.bin");
+        let large_len = constants::engine::SMALL_TRANSFER_MAX_BYTES as usize + 1;
+        std::fs::write(&large, vec![7u8; large_len]).expect("large file");
+        for path in [&small, &large] {
+            let upload = fixture.enqueue_and_lease(path, PendingIntentKind::Upload);
+            assert_eq!(
+                fixture
+                    .executor
+                    .try_start(&mut fixture.app, upload, timestamp_ms(0)),
+                StartDecision::Started
+            );
+        }
+
+        // The small file needs no hash place and no read token. The
+        // large one waits for a hash place.
+        assert_eq!(fixture.run_to_quiescence(16).completed, 1);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("small.txt")).expect("in the cloud"),
+            b"small"
+        );
+        assert_eq!(fixture.executor.snapshot().waiting_for_hash, 1);
+
+        for permit in hashes {
+            assert!(fixture.app.release_work(permit));
+        }
+        assert_eq!(fixture.run_to_quiescence(16).completed, 1);
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("large.bin"))
+                .expect("in the cloud")
+                .len(),
+            large_len
+        );
     }
 
     #[test]

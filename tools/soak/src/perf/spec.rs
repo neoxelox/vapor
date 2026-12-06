@@ -273,6 +273,12 @@ pub const SPECS: &[Spec] = &[
         "6 000 files of 100 bytes to the cloud folder",
     ),
     lower(
+        "small-files-cpu",
+        Group::Bulk,
+        Unit::Percent,
+        "CPU of the daemon during that burst, from its first write until the last file is in the cloud folder, as a share of the whole host",
+    ),
+    lower(
         "storm-drained",
         Group::Bulk,
         Unit::Seconds,

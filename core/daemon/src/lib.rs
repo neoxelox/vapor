@@ -808,6 +808,71 @@ mod tests {
     }
 
     #[test]
+    fn own_cpu_above_the_ceiling_takes_workers_while_the_lanes_of_small_work_are_full() {
+        let mut app = DaemonApp::default();
+        app.apply_throttle_inputs(ThrottleInputs::default());
+        let full = app.workgate_snapshot();
+        let per_slot = full.small_transfers_per_slot;
+        assert!(per_slot > 0, "the lanes are open");
+        let mut held = Vec::new();
+        for class in [
+            WorkClass::SmallProbe,
+            WorkClass::SmallHash,
+            WorkClass::SmallUpload,
+        ] {
+            while let Ok(permit) = app.try_acquire_work(class) {
+                held.push(permit);
+            }
+        }
+        assert_eq!(
+            held.len(),
+            per_slot
+                * (full.caps.planner_workers
+                    + full.caps.hash_workers
+                    + full.caps.upload_concurrency)
+        );
+
+        let ceiling = vapor_shared::constants::resource_limits::DEFAULT_CPU_PERCENT;
+        app.apply_throttle_inputs(ThrottleInputs {
+            vapor_cpu_load_percent: ceiling + 5,
+            ..ThrottleInputs::default()
+        });
+        assert!(
+            app.cpu_regulation_steps() >= 1,
+            "the full lanes leave the regulator its work"
+        );
+        let caps = app.workgate_snapshot().caps;
+        assert!(caps.planner_workers < full.caps.planner_workers);
+        assert!(caps.hash_workers < full.caps.hash_workers);
+        assert!(caps.upload_concurrency < full.caps.upload_concurrency);
+
+        // The work that runs ends as it would. No lane gives a place
+        // until its work is under the narrower width, which the lane
+        // then holds to.
+        for class in [
+            WorkClass::SmallProbe,
+            WorkClass::SmallHash,
+            WorkClass::SmallUpload,
+        ] {
+            assert!(app.try_acquire_work(class).is_err(), "{class:?}");
+        }
+        for permit in held {
+            assert!(app.release_work(permit));
+        }
+        for (class, width) in [
+            (WorkClass::SmallProbe, caps.planner_workers),
+            (WorkClass::SmallHash, caps.hash_workers),
+            (WorkClass::SmallUpload, caps.upload_concurrency),
+        ] {
+            let mut places = 0;
+            while app.try_acquire_work(class).is_ok() {
+                places += 1;
+            }
+            assert_eq!(places, per_slot * width, "{class:?}");
+        }
+    }
+
+    #[test]
     fn throttled_workgate_limits_new_uploads_to_single_concurrency() {
         let mut app = DaemonApp::default();
         app.apply_throttle_inputs(ThrottleInputs {

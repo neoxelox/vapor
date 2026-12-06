@@ -342,6 +342,19 @@ impl Bench {
         daemon.is_alive().then(|| daemon.pid())
     }
 
+    /// The CPU time that the daemon used so far, and when it was read.
+    pub fn daemon_cpu(&mut self) -> Result<CpuReading, Failure> {
+        let pid = self
+            .pid()
+            .ok_or_else(|| Failure::new("no daemon runs to read its CPU time"))?;
+        let usage = process_usage(pid)
+            .ok_or_else(|| Failure::new("this host gives no CPU time for the daemon's process"))?;
+        Ok(CpuReading {
+            at: Instant::now(),
+            cpu: usage.cpu,
+        })
+    }
+
     /// The next daemon reads the throttle inputs of the host, as an
     /// installed daemon does.
     pub fn read_host_inputs(&mut self) {
@@ -524,6 +537,25 @@ impl Bench {
             * 100.0;
         watch.rss_last_bytes = rss(pid)?;
         Ok(watch)
+    }
+}
+
+/// The CPU time of the daemon at one moment.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuReading {
+    at: Instant,
+    cpu: Duration,
+}
+
+impl CpuReading {
+    /// The CPU that the daemon used from `earlier` to this reading, in
+    /// percent of the whole host: the unit of `resourceLimits.cpuPercent`.
+    pub fn share_of_host_since(&self, earlier: &CpuReading) -> f64 {
+        let capacity = self.at.duration_since(earlier.at).as_secs_f64() * super::host_cpus() as f64;
+        if capacity <= 0.0 {
+            return 0.0;
+        }
+        self.cpu.saturating_sub(earlier.cpu).as_secs_f64() / capacity * 100.0
     }
 }
 

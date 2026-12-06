@@ -300,36 +300,6 @@ says nothing else, the second run showed the same. E-24, E-29, and
 E-37 were not run again. `docs/tasks/README.md` has the order by what
 a task costs a user.
 
-- [ ] E-31 Small files move at about 530 a second to a cloud folder on
-      this device, and the tick thread is the limit. Measured on
-      2026-11-24 with a release build in `Idle` on 12 cores: 6 000
-      files of 100 bytes reach the cloud folder in 11 s, the first
-      after 2.5 s (310 a second and 19.3 s before, on the same host).
-      Three changes gave that: small transfers run 30 at a time next
-      to the 6 transfer slots and share each flush of the drive
-      (`F_FULLFSYNC`), every write of a tick is one write to the log of
-      the state database, and a status snapshot is built four times a
-      second under load and not at each tick. With every stage at 32
-      at a time the same burst ran at 610 a second, so the stages
-      before the upload (the probe of the planner and the hash, 6 at a
-      time each) hold a little, and the rest is the tick thread: one
-      commit and one harvest for each wake-up, and the checks of a
-      name's spelling on the volume (`stored_spelling`). Left to try:
-      fewer wake-ups under load, so a tick harvests more than a few
-      outcomes, and the planner and hash stages wider for small files.
-      The removal of a folder of 6 000 files is one deletion in the
-      cloud and takes 3 s.
-- [ ] E-44 The first look for another spelling of a folder still
-      reads every index row under the folder when all of them are
-      spelled as the folder is (`sync_index_row_spelled_otherwise`): 8
-      ms for a folder of 100 000 files, in a release build, on the
-      tick thread. The answer is now remembered until the index gets a
-      new path, so a folder removal that is planned again while it
-      waits costs no second read. A seek that needs no read at all is
-      still to find: no index answers "in this range of folded keys
-      and outside that range of paths". A table of the folder
-      spellings the index holds would, at the cost of a write for each
-      new folder. Found by the review of the pull request, 2026-11-23.
 - [ ] E-75 On Linux the look for a disk inside a folder that a
       `pull-only` mirror removes still walks the folders under it on
       the tick thread. A btrfs subvolume that is not mounted on its
