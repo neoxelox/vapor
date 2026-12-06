@@ -857,7 +857,8 @@ work once, end to end. Procedure: the `vapor-e2e` skill and
   dedicated test account: never part of the default run, never in CI,
   never against the project owner's account. It runs as a leg of
   `./scripts/release.sh`, which runs the suite for every provider
-  the harness knows before a version bump.
+  the harness knows on the release commit, before its branch is
+  pushed.
 - The dedicated test account is there to be used. An agent runs
   whatever a Drive check needs in it (the e2e leg, a Tier VM guest
   with the Internet, files made, moved, and removed in that account)
@@ -945,18 +946,19 @@ The invariants behind them:
   A request to open a PR covers the pushes of that PR's branch (the
   first push, the fix commits, a rebase onto a moved `main`) and
   nothing else. An explicit release request counts as asking for the
-  one push the release flow requires; it does not authorize any other
-  push. The owner's approval of a coordinator's plan
-  (`vapor-coordinate`) asks for one PR for each stage of that project,
-  the stages that the coordinator adds later included, and for
-  nothing else (owner, 2026-11-26).
-- Never commit, rebase, or push on `main` outside the release flow.
-  The release flow puts one commit there, the release-prep commit,
-  with its tag. A fix that the release gate finds goes through a pull
-  request like any other change (owner, 2026-11-14). A branch that was
-  rewritten on purpose is pushed with `--force-with-lease
-  --force-if-includes`, never a bare `--force` (the exact command is in
-  the `vapor-pr` skill).
+  pushes of the release flow: the release branch and, after its
+  merge, the tag. It does not authorize any other push. The owner's
+  approval of a coordinator's plan (`vapor-coordinate`) asks for one
+  PR for each stage of that project, the stages that the coordinator
+  adds later included, and for nothing else (owner, 2026-11-26).
+- Never commit, rebase, or push on `main`. Every commit reaches `main`
+  through a pull request, the release-prep commit too: it goes on a
+  release branch, and its tag follows the merge (owner, 2026-12-05).
+  GitHub refuses a direct push to `main`. A fix that the release gate
+  finds goes through a pull request like any other change (owner,
+  2026-11-14). A branch that was rewritten on purpose is pushed with
+  `--force-with-lease --force-if-includes`, never a bare `--force`
+  (the exact command is in the `vapor-pr` skill).
 - A branch is one commit when its PR opens, and the PR title is that
   commit's subject. A PR merges as a squash, the only method the
   repository allows, so that subject is the commit on `main`. The
@@ -1055,8 +1057,8 @@ for what is already granted nor acts on what is not.
 - Only with the owner's permission, which holds for one session: a
   coordinator merges a PR that it checked and judges ready (§10;
   owner, 2026-12-05).
-- Never: merge a PR as any agent but that coordinator, push to `main`
-  outside the release flow, launch a packaged app on the host (inside
+- Never: merge a PR as any agent but that coordinator, push to `main`,
+  launch a packaged app on the host (inside
   a Tier VM guest is that tier's job),
   run `./scripts/e2e.sh --full` on a contributor machine,
   write to `~/.vapor` or run a test or a reproduction against it,

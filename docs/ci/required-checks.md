@@ -68,21 +68,35 @@ The ruleset targets the default branch and enforces:
   of the pull request, it does not run the tests and the build again:
   `main` runs them on that tree at the merge.
 - **No force pushes** (`non_fast_forward`) and **no deletion** of `main`.
-- **Bypass**: the *Repository admin* role, mode `always`. It does two
-  jobs. With a single maintainer it is how pull requests get merged at
-  all (GitHub offers *Merge without waiting for requirements*). And the
-  release flow pushes the release-prep commit and its tag straight to
-  `main` (`git push origin main --follow-tags`, see
-  `docs/operations/release-process.md`), which the ruleset would otherwise
-  reject. GitHub records every bypass in the push output and the audit
-  log. Narrow it the day a second admin exists, alongside
-  `can_admins_bypass` on the release environments (`AGENTS.md` §7.1).
+- **Bypass**: the *Repository admin* role, mode *pull requests only*
+  (`bypass_mode: pull_request`). It does one job: with a single
+  maintainer it is how pull requests get merged at all (GitHub offers
+  *Merge without waiting for requirements*). It lets no push through:
+  GitHub refuses a direct push to `main` from every account, the
+  admin's included. Every commit reaches `main` through a pull request,
+  the release-prep commit too, and the release tag goes on the commit
+  of its merge (`docs/operations/release-process.md`). GitHub records
+  every bypass in the audit log. Narrow it the day a second admin
+  exists, alongside `can_admins_bypass` on the release environments
+  (`AGENTS.md` §7.1).
 
 Inspect the live configuration:
 
 ```bash
 gh api repos/neoxelox/vapor/rulesets --jq '.[] | {id,name,enforcement}'
 gh api repos/neoxelox/vapor/rules/branches/main --jq '[.[] | .type]'
+```
+
+Set the bypass of the existing ruleset to *pull requests only*, and
+read it back:
+
+```bash
+id="$(gh api repos/neoxelox/vapor/rulesets --jq '.[] | select(.name == "main") | .id')"
+gh api -X PUT "repos/neoxelox/vapor/rulesets/$id" --input - <<'EOF'
+{ "bypass_actors": [
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" } ] }
+EOF
+gh api "repos/neoxelox/vapor/rulesets/$id" --jq '.bypass_actors'
 ```
 
 Recreate it from scratch (for example on a fresh repository):
@@ -95,7 +109,7 @@ gh api -X POST repos/neoxelox/vapor/rulesets --input - <<'EOF'
   "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
   "bypass_actors": [
-    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always" }
+    { "actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request" }
   ],
   "rules": [
     { "type": "deletion" },
@@ -178,7 +192,7 @@ to scripts.
   - `./scripts/soak.sh`, one cell per matrix entry
 - Release workflow (`.github/workflows/release.yml`)
   - trigger: pushed `v*` tags
-  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, and the changelog section
+  - `preflight` validates tag format, `VERSION` match, tag ancestry on `main`, that the tag commit is the release commit (`./scripts/version.sh check-release`), and the changelog section
   - calls `lint`, `test`, `perf`, and `soak` in parallel
   - `package (<platform>)` declares `needs: [preflight, lint, test, perf, soak]`, one matrix entry per shipping platform (`macos` on `macos-latest` under `release-macos` today), `./scripts/build.sh package`, the installer checked and installed on the runner (`verify-package.sh --install`), assets uploaded as the `release-<platform>` artifact
   - `publish` declares `needs: [preflight, package]`, downloads every platform's assets, writes `Checksums.txt`, `gh release create/edit/upload`

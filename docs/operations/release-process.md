@@ -11,6 +11,7 @@ Release invariants:
 - `dist/Vapor.app` is the local packaged bundle used for validation and for building the installer.
 - The release payload of a platform is its install packages, named `Vapor-<os>-<arch>.<ext>`. Each holds the app, the `vapor` CLI, and `vapord`, and its installer puts `vapor` on the `PATH`. On macOS it is `Vapor-macos-arm64.pkg`. Vapor ships no standalone CLI and no detached signature file.
 - Packaged app metadata uses Apple-valid bundle version keys, while raw semver/prerelease value and git commit SHA are stored in dedicated Vapor build-info fields.
+- No step pushes to `main`. The release-prep commit reaches it through a pull request, as every commit does, and the tag goes on the commit of the merge.
 - Stable releases (`vX.Y.Z`) require signing and notarization and fail hard if prerequisites are unavailable.
 - Tag history is immutable for released versions.
 
@@ -43,8 +44,9 @@ Release invariants:
 - `VERSION` updated to the exact stable or prerelease version being released.
 - `Cargo.toml` synced from `VERSION` via `./scripts/version.sh`.
 - `Cargo.lock` refreshed after the version change so workspace package versions stay aligned.
-- Run release preparation from `main`.
+- Run release preparation from a `main` that equals `origin/main`.
 - Before invoking `./scripts/version.sh`, the worktree must be clean except for `CHANGELOG.md`.
+- A quiet `main`: nothing else merges between the release gate and the merge of the release pull request.
 - The platform's GitHub Environment (`release-macos`; `release-windows` /
   `release-linux` when those surfaces ship) exists, and its protections were
   applied **before** its secrets were added, see "GitHub release environment
@@ -111,8 +113,9 @@ is inherited from an already-configured platform.
 
    This is enforced by repository settings on purpose. The workflow already
    restricts itself (tag-only trigger, preflight asserting the tag matches
-   `VERSION` and descends from `origin/main`), but that YAML is part of the
-   ref being released and is editable by anyone with write access. The
+   `VERSION`, descends from `origin/main`, and names the release commit),
+   but that YAML is part of the ref being released and is editable by
+   anyone with write access. The
    environment policy is not.
 
 2. **Require a reviewer**, so producing a signed artifact is a deliberate
@@ -204,13 +207,20 @@ one it gates.
 
 ## End-to-end flow
 
+No step of the flow pushes to `main`. The release-prep commit goes on a
+release branch and merges through a pull request, and the tag goes on
+the commit of that merge (owner, 2026-12-05). The tree that the gate
+tests is the tree that merges, and the tag step checks it.
+
 1. Prepare release changes
-   - Start from a clean `main` that is up to date with `origin/main`.
-     Every non-release change is already there, merged through its
-     pull request.
+   - Start from a clean `main` that equals `origin/main`. Every
+     non-release change is already there, merged through its pull
+     request.
+   - Keep `main` quiet from here to the merge of the release pull
+     request: nothing else merges in between. A merge in between puts
+     a tree on `main` that the gate did not test.
    - Choose the target version. `./scripts/version.sh current` prints
-     the current one. Do not run any other `version.sh` command yet:
-     each of them commits and tags at once (step 3).
+     the current one.
    - Update `CHANGELOG.md`:
      - Move items from `Unreleased` into a new `## [<VERSION>] - YYYY-MM-DD` section.
      - Keep the section short: one line for each change a user can
@@ -218,13 +228,34 @@ one it gates.
        the workflow cuts a longer section at a line end and links the
        changelog, so a long section costs the reader, not the release.
    - Ensure docs and CI references are current.
+   - Confirm only `CHANGELOG.md` is dirty.
 
-2. Validate before tagging
-   - Run the release gate: `./scripts/release.sh`. It asks Google
-     first whether the sign-in of the dedicated test account is good
-     (`./scripts/e2e.sh --drive-check`), then runs the format check
-     (it changes no file), `lint`, `test`, and the e2e suite once per
-     provider the harness knows (`./scripts/e2e.sh --providers`). The
+2. Run release preparation
+   - Run one `./scripts/version.sh` command:
+     - An exact version, stable or prerelease: `./scripts/version.sh set 0.2.0`, `./scripts/version.sh set 0.3.0-rc.1`
+     - The next prerelease of the current track, or the first of a later track: `./scripts/version.sh prerelease alpha|beta|rc`
+     - The stable release of the current prerelease: `./scripts/version.sh release`
+     - The next stable version from a stable one: `./scripts/version.sh bump patch|minor|major`
+   - The script refuses a version that does not sort above the current
+     one. It also refuses `prerelease` on a stable version (name the
+     next version with `set`) and `bump` on a prerelease (use `release`
+     or `set`), because each would skip or go below a version.
+   - The script validates the clean-worktree rule and matching
+     `CHANGELOG.md` entry. It refuses another branch than `main`, a
+     `main` that is not `origin/main`, and a release branch or a tag of
+     the version that exists here or on `origin`.
+   - The script updates `VERSION`, syncs `Cargo.toml`, refreshes
+     `Cargo.lock`, and creates the commit `release: v$(cat VERSION)` on
+     a new branch, `release/v$(cat VERSION)`. `main` does not move and
+     no tag is made. It prints the commands of steps 3 to 5.
+
+3. Validate the release commit
+   - Run the release gate on the release branch: `./scripts/release.sh`.
+     It asks Google first whether the sign-in of the dedicated test
+     account is good (`./scripts/e2e.sh --drive-check`), then runs the
+     format check (it changes no file), `lint`, `test`, and the e2e
+     suite once per provider the harness knows
+     (`./scripts/e2e.sh --providers`). The
      Google Drive leg runs only here and by hand, never in CI. It
      needs the sign-in of the test account (`VAPOR_E2E_GDRIVE_TOKEN`)
      and the OAuth client in the environment or in `.env`, and a
@@ -239,44 +270,61 @@ one it gates.
      and the guest image on the maintainer's Mac
      (`docs/development/vm-verification.md`), and a missing leg fails
      the gate here too.
-   - If the gate finds a bug, stop the release. Fix it in a pull
-     request. When that pull request is merged, update `main` and run
-     the gate again. No fix is committed on `main` directly: the
-     release push carries the release-prep commit and its tag, nothing
-     else.
-   - Confirm only `CHANGELOG.md` remains dirty before release preparation.
+   - If the gate finds a bug, stop the release. Switch to `main` and
+     delete the release branch. Fix the bug in a pull request. When
+     that pull request is merged, update `main` and start again at
+     step 1. The same version can be prepared again, because `main`
+     never got it.
    - Optionally run local package rehearsal: `./scripts/build.sh package`.
 
-3. Run release preparation
-   - Run one `./scripts/version.sh` command:
-     - An exact version, stable or prerelease: `./scripts/version.sh set 0.2.0`, `./scripts/version.sh set 0.3.0-rc.1`
-     - The next prerelease of the current track, or the first of a later track: `./scripts/version.sh prerelease alpha|beta|rc`
-     - The stable release of the current prerelease: `./scripts/version.sh release`
-     - The next stable version from a stable one: `./scripts/version.sh bump patch|minor|major`
-   - The script refuses a version that does not sort above the current
-     one. It also refuses `prerelease` on a stable version (name the
-     next version with `set`) and `bump` on a prerelease (use `release`
-     or `set`), because each would skip or go below a version.
-   - The script validates the clean-worktree rule and matching `CHANGELOG.md` entry.
-   - The script updates `VERSION`, syncs `Cargo.toml`, refreshes `Cargo.lock`, creates commit `release: v$(cat VERSION)`, creates tag `v$(cat VERSION)`, and prints the push command.
+4. Push the release branch and open its pull request
+   - `git push origin refs/heads/release/v$(cat VERSION):refs/heads/release/v$(cat VERSION)`
+   - `gh pr create --base main --head release/v$(cat VERSION) --title "release: v$(cat VERSION)" --label release`
+     (the script prints the full command).
+   - The nine required checks run on the pull request. A red check
+     stops the release as a red gate does: close the pull request,
+     delete the branch, fix in a pull request, and start again.
+   - The pull request merges as a squash, as every pull request does.
+     `AGENTS.md` §10 says who merges. Merge it only while it is not
+     behind `main`.
 
-4. Push release commit and tag
-   - `git push origin "$(git branch --show-current)" --follow-tags`
+5. Tag the merged commit and push the tag alone
+   - `./scripts/version.sh tag`, in the checkout that prepared the
+     release. It fetches `origin/main` and finds the release commit on
+     its first-parent line, and tags it when all of these hold:
+     - its subject is `release: v<version>`, with or without the
+       ` (#N)` of the squash merge;
+     - it holds `VERSION` `<version>`;
+     - no later commit of `main` changed `VERSION`: a revert of the
+       release, or a later release;
+     - its tree is the tree of the local branch `release/v<version>`,
+       which the gate tested;
+     - the tag `v<version>` exists neither here nor on `origin`.
+   - The tag is annotated, with the message `release: v<version>`.
+   - When the tree differs, something else reached `main` before the
+     merge, and the step refuses. Its message gives the one override
+     in two steps: run `./scripts/release.sh` on a checkout of the
+     merged commit (`git switch --detach <commit>`), then
+     `./scripts/version.sh tag --gated <commit>`. The step checks that
+     `<commit>` is the release commit of `origin/main`. The same two
+     steps apply to a checkout without the release branch.
+   - `git push origin refs/tags/v$(cat VERSION)`: the tag alone, with a
+     full target. This push starts the release workflow.
 
-5. Workflow execution (`.github/workflows/release.yml`)
+6. Workflow execution (`.github/workflows/release.yml`)
      - Triggered on `push.tags: ["v*"]`.
      - Calls reusable `lint.yml`, `test.yml`, `perf.yml`, and `soak.yml` in parallel; the soak matrix takes about an hour.
-     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, and `CHANGELOG.md` holds the tag's section.
+     - Preflight verifies the tag ref is valid, exactly matches `VERSION`, the tag commit is reachable from `origin/main`, the tag commit is the release commit (`./scripts/version.sh check-release`: its subject is `release: v<version>`, with or without ` (#N)`; a later commit of `main` holds the same `VERSION` and fails here), and `CHANGELOG.md` holds the tag's section.
      - `package (<platform>)` runs once per shipping platform (`macos` on `macos-latest` under the `release-macos` environment today; Windows and Linux entries join the matrix when those surfaces ship, each under its own environment) and declares `needs: [preflight, lint, test, perf, soak]`, so packaging does not begin unless ref validation and all four gates pass.
      - The macOS entry imports the Developer ID certificate into a temporary keychain and creates the `notarytool` profile on-runner when signing/notarization is configured, verifies the imported keychain actually contains `VAPOR_SIGN_IDENTITY` and `VAPOR_INSTALLER_SIGN_IDENTITY` before packaging begins, and passes the temporary keychain path into packaging so `notarytool submit` resolves the stored profile explicitly.
      - Every entry runs `./scripts/build.sh package`, validates its own artifact structure, and uploads its assets as the `release-<platform>` workflow artifact. The macOS entry runs `apps/macos/scripts/verify-package.sh --install`: it checks what the installer holds, installs it on the runner, and checks that `vapor` is on the `PATH` and finds the daemon inside the app.
      - `publish` (on `ubuntu-latest`, the only job with `contents: write`) downloads every platform's assets into `dist/`, writes one `Checksums.txt` with a SHA-256 line per asset, builds the release body with `scripts/notes.sh` (one line on what the Mac app runs on, then the changelog section of the tag, cut at GitHub's limit with a link to the changelog when it is longer), and creates or updates the GitHub Release. Assets are uploaded with replacement (`--clobber`) while the release is a draft. The job refuses to replace the assets of a published release.
 
-6. Publish policy
+7. Publish policy
    - Every release is created as a draft for operator verification before publishing.
    - Prerelease tags are marked prerelease in GitHub Release metadata.
 
-7. Post-run verification
+8. Post-run verification
      - Confirm release assets include:
        - `Vapor-macos-arm64.pkg`
        - `Checksums.txt` (one `sha256sum` line per asset, verifiable with `sha256sum -c` next to the downloaded files)
@@ -356,7 +404,7 @@ are in, since a prerelease signs when the material is present.
 - Do not move or rewrite release tags.
 - If a release is broken:
   - Keep the failing draft for audit context.
-  - Create a corrective commit and publish a new tag (for example `v0.2.1`).
+  - Merge the correction through a pull request, then release a new version (for example `v0.2.1`) with the flow above.
 - If an accidental prerelease tag was pushed:
   - Delete the GitHub Release draft if unused.
   - Remove tag from remote only if no consumers rely on it and incident owner approves.
@@ -364,11 +412,13 @@ are in, since a prerelease signs when the material is present.
 ## Release checklist
 
 - [ ] Changelog entry exists for target version.
-- [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`.
-- [ ] `./scripts/release.sh` passed (`format`, `lint`, `test`, e2e for every provider, Tier VM).
+- [ ] Worktree is clean except for `CHANGELOG.md` before running `./scripts/version.sh`, on a `main` that equals `origin/main`.
+- [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` on the branch `release/v$(cat VERSION)`.
+- [ ] `./scripts/release.sh` passed on that commit (`format`, `lint`, `test`, e2e for every provider, Tier VM).
 - [ ] No fix was committed on `main` for this release; every gate fix went through a pull request.
-- [ ] `./scripts/version.sh ...` created commit `release: v$(cat VERSION)` and tag `v$(cat VERSION)`.
-- [ ] Release push command used: `git push origin "$(git branch --show-current)" --follow-tags`.
+- [ ] Nothing else merged into `main` between the gate and the merge of the release pull request.
+- [ ] The release pull request merged with its nine checks green.
+- [ ] `./scripts/version.sh tag` tagged the merged commit, and the tag alone was pushed: `git push origin refs/tags/v$(cat VERSION)`.
 - [ ] Release gates passed (`lint`, `test`, `perf`, `soak` reusable workflows / local script equivalents).
 - [ ] Deployment to the platform release environment approved in the Actions
       UI (the run pauses there after the gates pass, before signing).

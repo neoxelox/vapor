@@ -244,7 +244,7 @@ The full list (build, package, clean, the pre-commit hook, the soak, the perform
 
 ### Releases
 
-Releases are cut from a clean `main`: run the release gate (`./scripts/release.sh`), then `./scripts/version.sh` (`set` / `bump patch|minor|major` / `prerelease` / `release`), which refuses a version that does not sort above the current one, validates the worktree, updates `VERSION`, syncs Cargo metadata, and creates the release commit plus matching `v$(cat VERSION)` tag. Pushing them together (`git push origin main --follow-tags`) runs the gated pipeline that builds, packages, and drafts the GitHub Release. A stable tag ships only signed artifacts; a prerelease (`-alpha`, `-beta`, `-rc`) ships unsigned when no signing material is configured. Full runbook: `docs/operations/release-process.md`.
+Releases go through a pull request like every other change. From a clean `main` that equals `origin/main`, `./scripts/version.sh` (`set` / `bump patch|minor|major` / `prerelease` / `release`) refuses a version that does not sort above the current one, validates the worktree, updates `VERSION`, syncs Cargo metadata, and commits the release on a branch of its own, `release/v<version>`. The release gate (`./scripts/release.sh`) runs on that commit, and the branch merges through its pull request. `./scripts/version.sh tag` then tags the merged commit, and pushing the tag alone (`git push origin refs/tags/v<version>`) runs the gated pipeline that builds, packages, and drafts the GitHub Release. A stable tag ships only signed artifacts; a prerelease (`-alpha`, `-beta`, `-rc`) ships unsigned when no signing material is configured. Full runbook: `docs/operations/release-process.md`.
 
 ## Agents
 
