@@ -1791,7 +1791,7 @@ impl StagedExecutor {
                         )
                     }
                     PendingPlan::Download { plan } => {
-                        continue_plan_download(env, state_db, plan, &probe, now)
+                        continue_plan_download(env, state_db, plan, &probe, intent.approved, now)
                     }
                     PendingPlan::DownloadMoveCheck { plan, candidate } => {
                         continue_download_move_check(env, state_db, plan, candidate, &probe, now)
@@ -5837,11 +5837,15 @@ fn hash_of_any_object() -> ProbeHash {
 /// Continuation of the Download planner probe: record the remote
 /// writer's op-id (best-effort: a failed stat only disables the op-id
 /// correlator for this path).
+/// `approved`: an answer of the user, or the merge after an answer
+/// about a root, asked for the download. It restores a file that this
+/// device removed.
 fn continue_plan_download(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     mut plan: TransferPlan,
     probe: &ProbeResult,
+    approved: bool,
     now: SystemTime,
 ) -> PlanOutcome {
     if probe.found_hidden {
@@ -5951,9 +5955,13 @@ fn continue_plan_download(
     // changed (a `touch`, a rewrite with the same bytes). Its content
     // says so, and then there is nothing to download. A local edit
     // that waits for its upload must not become a conflict over it.
+    // With the local file gone, the same content says that the file
+    // was removed here: a change of the feed that came late (an echo
+    // of an earlier upload) must not bring it back.
     if let Some(remote) = remote_entry
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
-        && let Some(index) = last_sync_the_remote_may_still_hold(state_db, &plan.local_path, remote)
+        && let Some(index) =
+            last_sync_the_remote_may_still_hold(state_db, &plan.local_path, remote, !approved)
     {
         return match remote.content_hash.as_deref() {
             Some(hash) if hash == index.content_hash => {
@@ -6013,19 +6021,28 @@ fn continue_plan_download(
 
 /// The index row of a download target whose cloud object may still
 /// hold the content of the last sync: the row has a hash to compare,
-/// the object has the size of that content, and a regular file is at
-/// the target. With no local file the download restores it, as before.
+/// and the object has the size of that content. A regular file is at
+/// the target, or nothing at all when `a_removal_counts`: the file was
+/// removed on this device then, and its deletion takes the cloud copy.
+/// A row that an ignore rule hid says nothing about a removal.
 fn last_sync_the_remote_may_still_hold(
     state_db: &DurableStateDb,
     target: &Path,
     remote: &vapor_providers::RemoteEntry,
+    a_removal_counts: bool,
 ) -> Option<crate::state_db::SyncIndexEntry> {
     let index = state_db.sync_index(target).ok().flatten()?;
+    let comparable = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata.is_file() && crate::name_collision::exactly_present(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            a_removal_counts && !state_db.sync_index_was_hidden(target).unwrap_or(true)
+        }
+        Err(_) => false,
+    };
     (known_hash(&index.content_hash).is_some()
         && index.size_bytes == remote.size_bytes
-        && fs::symlink_metadata(target).is_ok_and(|metadata| metadata.is_file())
-        && crate::name_collision::exactly_present(target))
-    .then_some(index)
+        && comparable)
+        .then_some(index)
 }
 
 /// Continuation of the unchanged check: the remote hash says whether
@@ -6190,7 +6207,18 @@ fn record_unchanged_remote(
     state_db
         .set_sync_index_remote_state(local_path, remote_modified_at, remote_op_id.unwrap_or(""))
         .map_err(|error| format!("cannot record the state of an unchanged cloud copy: {error}"))?;
-    let local_changed = fs::symlink_metadata(local_path).is_ok_and(|metadata| {
+    let local = fs::symlink_metadata(local_path);
+    if local
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        crate::logging::info(
+            "The file was removed on this device and the cloud copy holds the content last synced; nothing to download, the deletion takes the cloud copy",
+            &[("path", local_path.display().to_string())],
+        );
+        return Ok(());
+    }
+    let local_changed = local.is_ok_and(|metadata| {
         metadata.is_file() && !index.matches_local(metadata.len(), metadata.modified().ok())
     });
     if local_changed {
@@ -9087,6 +9115,114 @@ mod tests {
             .expect("download intent enqueued");
         assert_eq!(restored.kind, PendingIntentKind::Download);
         assert_eq!(restored.path, local_file);
+    }
+
+    /// A synced file that this device removed, while the cloud object
+    /// still holds `body`, the content that the last sync saw.
+    fn fixture_with_a_removed_synced_file(body: &[u8]) -> (Fixture, PathBuf) {
+        let mut fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.local_root.join("notes")).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("notes")).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join("notes/first.txt"), body).expect("seed remote");
+        let local_file = fixture.local_root.join("notes/first.txt");
+        seed_synced_index(&mut fixture, &local_file, body);
+        (fixture, local_file)
+    }
+
+    fn run_alone(fixture: &mut Fixture, intent: DurableIntentRecord) {
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        fixture.run_to_quiescence(16);
+    }
+
+    #[test]
+    fn a_late_download_of_a_file_removed_here_brings_nothing_and_the_deletion_reaches_the_cloud() {
+        // The row and the cloud object are the second upload of the
+        // file. A change of the feed from before that upload asks for a
+        // download, and the user removed the file in that time.
+        let (mut fixture, local_file) =
+            fixture_with_a_removed_synced_file(b"second, after an edit");
+        let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+        assert!(!local_file.exists(), "the download brought the file back");
+
+        let deletion = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Delete);
+        run_alone(&mut fixture, deletion);
+        assert!(!local_file.exists());
+        assert!(!fixture.cloud_root.join("notes/first.txt").exists());
+    }
+
+    #[test]
+    fn a_pull_only_download_brings_back_a_file_removed_here() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"the source of truth");
+        fixture.sync_mode = vapor_shared::SyncMode::PullOnly;
+        let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"the source of truth"
+        );
+    }
+
+    #[test]
+    fn an_approved_download_brings_back_a_file_removed_here() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"merged");
+        // The merge after an answer about a root queues its downloads
+        // with an approval.
+        fixture
+            .state_db
+            .enqueue_intents_coalesced_with(
+                &[(
+                    local_file.clone(),
+                    PendingIntentKind::Download,
+                    timestamp_ms(0),
+                )],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+                crate::state_db::Approval::Guards,
+            )
+            .expect("enqueue");
+        let download = fixture
+            .state_db
+            .lease_next_ready(fixture_now())
+            .expect("lease")
+            .expect("the download");
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"merged"
+        );
+    }
+
+    #[test]
+    fn a_download_brings_back_a_file_removed_while_an_ignore_rule_hid_it() {
+        let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"hidden body");
+        fixture
+            .state_db
+            .mark_sync_index_hidden(&local_file, timestamp_ms(0))
+            .expect("mark");
+        let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+        run_alone(&mut fixture, download);
+        assert_eq!(
+            std::fs::read(&local_file).expect("the file is back"),
+            b"hidden body"
+        );
+    }
+
+    #[test]
+    fn a_download_brings_back_a_file_removed_here_when_the_cloud_copy_changed() {
+        // Another size, and the same size with other bytes.
+        for cloud in [&b"a longer body from another device"[..], b"synced bodY"] {
+            let (mut fixture, local_file) = fixture_with_a_removed_synced_file(b"synced body");
+            std::fs::write(fixture.cloud_root.join("notes/first.txt"), cloud)
+                .expect("the other device");
+            let download = fixture.enqueue_and_lease(&local_file, PendingIntentKind::Download);
+            run_alone(&mut fixture, download);
+            assert_eq!(std::fs::read(&local_file).expect("the file is back"), cloud);
+        }
     }
 
     /// Wraps the filesystem provider, and plays another device that
