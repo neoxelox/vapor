@@ -199,7 +199,9 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   for the cloud to stop removing spends no try and never counts
   (`data-flow.md` §Remote to local). `blockedFiles` names
   the first ten with the reason of the last try and the time of the
-  next one; `vapor diagnostics` lists all. A new event for the path, a
+  next one; `vapor diagnostics` lists all. A cloud folder that a scan
+  cannot list is there too, with the action `reconcile` (`data-flow.md`
+  §A cloud folder that cannot be listed). A new event for the path, a
   `vapor reconcile`, and an answer about the path make the next try due
   at once.
 - `suspended: true` means the profile is not syncing: it was stopped by

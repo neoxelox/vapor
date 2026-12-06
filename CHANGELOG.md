@@ -92,6 +92,7 @@ in its pull request and in the documents under `docs/`.
 - A disk that you mount inside a sync folder while Vapor removes or uploads there no longer has its files moved to the trash or left behind on it, and the files that a disk hid in a cloud folder sync again as soon as it leaves. A file outside a sync folder that a link in it points to never goes to the trash.
 - A file named `meta.json` that Vapor removed can be listed and restored from the trash.
 - A sync folder that is read-only syncs. Before, it was read as a replaced folder after the first check.
+- A cloud folder that Vapor cannot list no longer stops every scan: the scan syncs the other folders, tries that folder again with a growing wait, and `vapor status` names it when it keeps failing. A rate limit no longer starts a scan again each second.
 - Google Drive: two uploads at once into a new folder no longer make that folder twice, and a file whose name differs only in capitals, or a Google Doc of the same name, is no longer taken for the file at a path (built from the API documents, not yet checked against a live account).
 - A command run in a test or development directory can no longer read or remove the sign-in of the real install.
 - A long changelog section no longer fails a release: the release body is cut at GitHub's limit and links the changelog.

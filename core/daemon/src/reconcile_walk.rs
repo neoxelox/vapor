@@ -54,6 +54,17 @@ pub enum WalkError {
     StateDb(StateDbError),
 }
 
+/// The walk stopped at a listing that failed for the provider, not for
+/// its folder. The folder, and the folders whose listings were on their
+/// way, go back in the queue of the walk, and the walk goes on from
+/// there after a wait.
+#[derive(Debug)]
+pub struct WalkStop {
+    pub error: ProviderError,
+    /// The walk compared a folder since it started or last stopped.
+    pub after_progress: bool,
+}
+
 impl From<StateDbError> for WalkError {
     fn from(error: StateDbError) -> Self {
         Self::StateDb(error)
@@ -167,11 +178,32 @@ pub struct ReconcileWalker {
     /// folder that was not compared is not converged; the runtime
     /// walks each again later.
     unreadable_dirs: Vec<(PathBuf, std::io::ErrorKind)>,
+    /// Folders this walk set aside because their cloud listing failed,
+    /// with the error. A listing that failed says nothing about what
+    /// the folder holds, so nothing at or under one was compared on
+    /// either side; the runtime walks each again later.
+    unlisted_dirs: Vec<(PathBuf, ProviderError)>,
+    /// The last listing the walk took failed with a network fault. A
+    /// second one in a row stops the walk: the device is likely
+    /// offline, and every folder would be set aside.
+    transient_failure_before: bool,
+    /// Why the last step ended, when the walk stopped for the provider.
+    stop: Option<WalkStop>,
+    /// The walk compared a folder since it started or last stopped.
+    compared_since_stop: bool,
     /// Folders that hold an ignore file whose rules are not in force
     /// yet. They were not compared: with the old rules, a file that the
     /// new ones hide would upload. A reload was asked for, and the
     /// runtime walks them again when it lands.
     dirs_waiting_for_rules: Vec<PathBuf>,
+    /// Entries that this walk met and did not compare: a rename to the
+    /// cloud's spelling that waits for work under the name, and a move
+    /// that is still owed. Nothing under them was looked at.
+    entries_left_out: Vec<PathBuf>,
+    /// Cloud folders that earlier walks set aside. Each one that this
+    /// walk lists with no error moves to `set_aside_dirs_listed`.
+    set_aside_before: std::collections::BTreeSet<PathBuf>,
+    set_aside_dirs_listed: Vec<PathBuf>,
     /// Folders this walk left out because of a disk: they are on
     /// another volume than the local root (a disk mounted inside it),
     /// or the provider leaves their place in the cloud out (a disk
@@ -220,7 +252,14 @@ impl ReconcileWalker {
             renamed: Vec::new(),
             tags: None,
             unreadable_dirs: Vec::new(),
+            unlisted_dirs: Vec::new(),
+            transient_failure_before: false,
+            stop: None,
+            compared_since_stop: false,
             dirs_waiting_for_rules: Vec::new(),
+            entries_left_out: Vec::new(),
+            set_aside_before: std::collections::BTreeSet::new(),
+            set_aside_dirs_listed: Vec::new(),
             other_volume_dirs: Vec::new(),
             volumes: crate::volumes::VolumeBoundary::new(scope_root),
             pending_dirs: VecDeque::from([subtree_root.to_path_buf()]),
@@ -247,6 +286,16 @@ impl ReconcileWalker {
 
     pub fn with_tags(mut self, tags: vapor_providers::tags::OpIdTagStore) -> Self {
         self.tags = Some(tags);
+        self
+    }
+
+    /// The cloud folders that earlier walks set aside. The walk says
+    /// which of them it lists with no error.
+    pub fn with_cloud_dirs_set_aside(
+        mut self,
+        folders: std::collections::BTreeSet<PathBuf>,
+    ) -> Self {
+        self.set_aside_before = folders;
         self
     }
 
@@ -359,6 +408,15 @@ impl ReconcileWalker {
         std::mem::take(&mut self.unreadable_dirs)
     }
 
+    pub fn take_unlisted_dirs(&mut self) -> Vec<(PathBuf, ProviderError)> {
+        std::mem::take(&mut self.unlisted_dirs)
+    }
+
+    /// The stop of the last step, taken once.
+    pub fn take_stop(&mut self) -> Option<WalkStop> {
+        self.stop.take()
+    }
+
     /// The folders this walk left out so far because a disk keeps them
     /// out of sync, each with the side of the disk.
     pub fn take_other_volume_dirs(&mut self) -> Vec<(PathBuf, DiskSide)> {
@@ -367,6 +425,16 @@ impl ReconcileWalker {
 
     pub fn take_dirs_waiting_for_rules(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.dirs_waiting_for_rules)
+    }
+
+    pub fn take_entries_left_out(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.entries_left_out)
+    }
+
+    /// The cloud folders that earlier walks set aside and this walk
+    /// listed with no error so far.
+    pub fn take_set_aside_dirs_listed(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.set_aside_dirs_listed)
     }
 
     /// A local file is set aside under a temp name for the moment a
@@ -590,6 +658,7 @@ impl ReconcileWalker {
                 ));
                 pairs.remove(local_name);
                 pairs.remove(remote_name);
+                self.entries_left_out.extend([local_path, cloud_spelled]);
                 continue;
             }
             // The listings are of an earlier tick. An entry of another
@@ -657,6 +726,7 @@ impl ReconcileWalker {
                     here = true;
                     pairs.remove(name);
                     listed.insert(name.to_string());
+                    self.entries_left_out.push(path.clone());
                 }
             }
             if here {
@@ -778,6 +848,11 @@ impl ReconcileWalker {
                         && let Some(old_name) = known_at.file_name().and_then(|name| name.to_str())
                     {
                         listed.insert(old_name.to_string());
+                    }
+                    for path in [here, device_path, known_at] {
+                        if !self.entries_left_out.contains(&path) {
+                            self.entries_left_out.push(path);
+                        }
                     }
                     if sync_mode == SyncMode::PushOnly {
                         self.stats.mirror_reverts += 1;
@@ -948,14 +1023,29 @@ impl ReconcileWalker {
                 .pending_enumerations
                 .pop_front()
                 .expect("pending listing");
-            let (listing, left_out) = match result {
-                Ok(Ok(listing)) => listing,
-                Ok(Err(error)) if error.kind == ProviderErrorKind::NotFound => Default::default(),
-                Ok(Err(error)) => return Err(WalkError::Provider(error)),
-                Err(panic) => {
-                    return Err(WalkError::Provider(ProviderError::permanent(format!(
-                        "enumerate panicked: {panic}"
-                    ))));
+            let listed = match result {
+                Ok(Ok(listing)) => Ok(listing),
+                Ok(Err(error)) if error.kind == ProviderErrorKind::NotFound => {
+                    Ok(Default::default())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(panic) => Err(ProviderError::permanent(format!(
+                    "enumerate panicked: {panic}"
+                ))),
+            };
+            let (listing, left_out) = match listed {
+                Ok(listing) => {
+                    self.transient_failure_before = false;
+                    listing
+                }
+                Err(error) => {
+                    if self.set_aside_or_stop(directory, error)? {
+                        return Ok(false);
+                    }
+                    if !should_continue() {
+                        break;
+                    }
+                    continue;
                 }
             };
             // A name the cloud folder holds and no sync path can carry
@@ -980,6 +1070,9 @@ impl ReconcileWalker {
                 }
                 continue;
             }
+            if let Some(folder) = self.set_aside_before.take(&directory) {
+                self.set_aside_dirs_listed.push(folder);
+            }
             self.compare_directory(
                 sync_mode,
                 state_db,
@@ -993,6 +1086,7 @@ impl ReconcileWalker {
                 now,
             )?;
             self.stats.directories_compared += 1;
+            self.compared_since_stop = true;
             if !self.set_aside_found.is_empty() {
                 let found = std::mem::take(&mut self.set_aside_found);
                 self.pending_set_aside = Some(ProviderCall::start(mode, "set-aside", move || {
@@ -1009,6 +1103,58 @@ impl ReconcileWalker {
         Ok(self.pending_dirs.is_empty()
             && self.pending_enumerations.is_empty()
             && self.pending_set_aside.is_none())
+    }
+
+    /// What a listing that failed does to the walk. A fault of the
+    /// folder (no permission, a folder the provider refuses) sets the
+    /// folder aside, and the walk goes on with the others. A fault of
+    /// the provider stops the walk, which keeps its place: a rate limit,
+    /// a second network fault in a row, and a store of secrets that is
+    /// locked. The count of network faults starts again after a stop, so
+    /// the walk passes each folder at its second visit. The folder that
+    /// the walk is about cannot be set aside: the walk ends with its
+    /// error. Returns whether the walk stopped.
+    fn set_aside_or_stop(
+        &mut self,
+        directory: PathBuf,
+        error: ProviderError,
+    ) -> Result<bool, WalkError> {
+        let stops = match error.kind {
+            ProviderErrorKind::Authentication | ProviderErrorKind::CloudRootUnavailable => {
+                return Err(WalkError::Provider(error));
+            }
+            ProviderErrorKind::RateLimited { .. } | ProviderErrorKind::StoreUnavailable => true,
+            ProviderErrorKind::Transient => {
+                std::mem::replace(&mut self.transient_failure_before, true)
+            }
+            _ => {
+                self.transient_failure_before = false;
+                false
+            }
+        };
+        if directory == self.subtree_root {
+            return Err(WalkError::Provider(error));
+        }
+        if stops {
+            self.transient_failure_before = false;
+            // A listing that was on its way when the walk stopped is
+            // taken again when the walk goes on: its answer is old by
+            // then, and a failure in it says nothing about that moment.
+            for pending in std::mem::take(&mut self.pending_enumerations)
+                .into_iter()
+                .rev()
+            {
+                self.pending_dirs.push_front(pending.directory);
+            }
+            self.pending_dirs.push_front(directory);
+            self.stop = Some(WalkStop {
+                error,
+                after_progress: std::mem::replace(&mut self.compared_since_stop, false),
+            });
+            return Ok(true);
+        }
+        self.unlisted_dirs.push((directory, error));
+        Ok(false)
     }
 
     /// Asks for the listings of the next folders of the walk, up to the
@@ -2796,6 +2942,533 @@ mod tests {
         );
     }
 
+    /// The cloud folder of a fixture, where the listing of each folder
+    /// that a test names fails with the error that it gives.
+    struct FailingListings {
+        inner: Arc<dyn Provider>,
+        faults: std::sync::Mutex<BTreeMap<String, ProviderError>>,
+    }
+
+    impl FailingListings {
+        /// Puts the provider of `fixture` behind the faults.
+        fn around(fixture: &mut Fixture) -> Arc<Self> {
+            let failing = Arc::new(Self {
+                inner: fixture.provider.clone(),
+                faults: std::sync::Mutex::default(),
+            });
+            fixture.provider = failing.clone();
+            failing
+        }
+
+        /// The listing of `folder`, a folder under the cloud root,
+        /// fails with `error` until `heal`.
+        fn fail(&self, folder: &str, error: ProviderError) {
+            self.faults
+                .lock()
+                .expect("faults")
+                .insert(folder.to_string(), error);
+        }
+
+        fn heal(&self, folder: &str) {
+            self.faults.lock().expect("faults").remove(folder);
+        }
+    }
+
+    impl Provider for FailingListings {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn ensure_cloud_root(&self, root: &str) -> Result<(), ProviderError> {
+            self.inner.ensure_cloud_root(root)
+        }
+        fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
+            if let Some(error) = self.faults.lock().expect("faults").get(directory.as_str()) {
+                return Err(error.clone());
+            }
+            self.inner.enumerate(directory)
+        }
+        fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
+            self.inner.stat(path)
+        }
+        fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
+            self.inner.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
+            self.inner.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            self.inner.delete(path, op_id, seen)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    /// Steps `walker` until the walk ends (`None`), stops for the
+    /// provider, or fails.
+    fn walk_to_a_stop(
+        fixture: &mut Fixture,
+        walker: &mut ReconcileWalker,
+        mode: SyncMode,
+    ) -> Result<Option<WalkStop>, WalkError> {
+        for _ in 0..64 {
+            let done = walker.process(
+                fixture.provider.clone(),
+                &ProviderCallMode::Inline,
+                mode,
+                &mut fixture.state_db,
+                8,
+                ts(0),
+                &|| true,
+            )?;
+            if let Some(stop) = walker.take_stop() {
+                assert!(!done, "a walk that stopped is not done");
+                return Ok(Some(stop));
+            }
+            if done {
+                return Ok(None);
+            }
+        }
+        panic!("the walk does not end");
+    }
+
+    fn walk_to_the_end(fixture: &mut Fixture, walker: &mut ReconcileWalker, mode: SyncMode) {
+        let end = walk_to_a_stop(fixture, walker, mode);
+        assert!(matches!(end, Ok(None)), "the walk ends: {end:?}");
+    }
+
+    fn whole_scope_walker(fixture: &Fixture) -> ReconcileWalker {
+        ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+            .with_volumes(fixture.volumes())
+    }
+
+    /// A folder with the same name on both sides, and a file that only
+    /// the cloud holds in it: any walk that compares the folder queues
+    /// work for that file.
+    fn folder_with_a_cloud_file(fixture: &Fixture, folder: &str) -> PathBuf {
+        std::fs::create_dir_all(fixture.local_root.join(folder)).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join(folder)).expect("cloud folder");
+        std::fs::write(fixture.cloud_root.join(folder).join("new.txt"), b"new").expect("seed");
+        fixture.local_root.join(folder).join("new.txt")
+    }
+
+    fn unlisted_folders(walker: &mut ReconcileWalker) -> Vec<PathBuf> {
+        walker
+            .take_unlisted_dirs()
+            .into_iter()
+            .map(|(folder, _)| folder)
+            .collect()
+    }
+
+    /// A scan in `mode` while the listing of one cloud folder fails.
+    /// Each file in that folder would be a transfer or a removal in
+    /// some mode, were the folder compared.
+    fn a_scan_with_a_cloud_folder_that_cannot_be_listed(mode: SyncMode) {
+        let mut fixture = Fixture::new();
+        let stuck = fixture.local_root.join("stuck");
+        let cloud_stuck = fixture.cloud_root.join("stuck");
+        std::fs::create_dir_all(stuck.join("sub")).expect("local folders");
+        std::fs::create_dir_all(cloud_stuck.join("sub")).expect("cloud folders");
+        let mut synced = Vec::new();
+        for (file, on_the_cloud) in [
+            (stuck.join("kept.txt"), true),
+            (stuck.join("sub").join("deep.txt"), true),
+            (stuck.join("gone-in-the-cloud.txt"), false),
+        ] {
+            std::fs::write(&file, b"synced").expect("seed");
+            let relative = file
+                .strip_prefix(&fixture.local_root)
+                .expect("under the root");
+            if on_the_cloud {
+                std::fs::write(fixture.cloud_root.join(relative), b"synced").expect("cloud");
+            }
+            let modified = std::fs::metadata(&file)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            fixture
+                .state_db
+                .set_sync_index(&file, "hash", 6, modified, Some(ts(0)), "op", ts(0))
+                .expect("index");
+            synced.push(file);
+        }
+        std::fs::write(stuck.join("only-here.txt"), b"here").expect("seed");
+        std::fs::write(cloud_stuck.join("only-there.txt"), b"there").expect("seed");
+        let elsewhere = folder_with_a_cloud_file(&fixture, "other");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "stuck",
+            ProviderError::transient("cannot enumerate remote directory stuck: Permission denied"),
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        walk_to_the_end(&mut fixture, &mut walker, mode);
+        assert_eq!(
+            unlisted_folders(&mut walker),
+            vec![stuck.clone()],
+            "{mode:?}"
+        );
+        let for_the_other_folder = if mode == SyncMode::PushOnly {
+            PendingIntentKind::Delete
+        } else {
+            PendingIntentKind::Download
+        };
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(elsewhere, for_the_other_folder)],
+            "{mode:?}: the other folder is compared, and nothing in the folder set aside"
+        );
+        for file in &synced {
+            assert!(file.is_file(), "{mode:?}: {}", file.display());
+            assert!(
+                fixture.state_db.sync_index(file).expect("row").is_some(),
+                "{mode:?}: the row of {} is forgotten",
+                file.display()
+            );
+        }
+        assert!(stuck.join("only-here.txt").is_file(), "{mode:?}");
+        assert!(cloud_stuck.join("only-there.txt").is_file(), "{mode:?}");
+
+        // The listing works again: the folder is compared.
+        failing.heal("stuck");
+        let mut walker = whole_scope_walker(&fixture);
+        walk_to_the_end(&mut fixture, &mut walker, mode);
+        assert!(unlisted_folders(&mut walker).is_empty(), "{mode:?}");
+        assert!(
+            fixture
+                .queued_kinds()
+                .iter()
+                .any(|(path, _)| path.starts_with(&stuck)),
+            "{mode:?}: the folder syncs again"
+        );
+    }
+
+    #[test]
+    fn a_cloud_folder_that_cannot_be_listed_is_set_aside_in_two_way() {
+        a_scan_with_a_cloud_folder_that_cannot_be_listed(SyncMode::TwoWay);
+    }
+
+    #[test]
+    fn a_cloud_folder_that_cannot_be_listed_is_set_aside_by_a_pull_only_mirror() {
+        a_scan_with_a_cloud_folder_that_cannot_be_listed(SyncMode::PullOnly);
+    }
+
+    #[test]
+    fn a_cloud_folder_that_cannot_be_listed_is_set_aside_by_a_push_only_mirror() {
+        a_scan_with_a_cloud_folder_that_cannot_be_listed(SyncMode::PushOnly);
+    }
+
+    #[test]
+    fn two_network_faults_in_a_row_stop_the_walk_and_it_goes_on_from_there() {
+        let mut fixture = Fixture::new();
+        let first = folder_with_a_cloud_file(&fixture, "a");
+        folder_with_a_cloud_file(&fixture, "b");
+        let last = folder_with_a_cloud_file(&fixture, "c");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail("a", ProviderError::transient("the cloud is unreachable"));
+        failing.fail("b", ProviderError::transient("the cloud is unreachable"));
+
+        let mut walker = whole_scope_walker(&fixture);
+        let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert!(
+            matches!(stop, Ok(Some(_))),
+            "a second fault in a row is the provider's: {stop:?}"
+        );
+        assert_eq!(
+            unlisted_folders(&mut walker),
+            vec![fixture.local_root.join("a")]
+        );
+        assert!(fixture.queued_kinds().is_empty(), "c is not walked yet");
+
+        // After the stop the count starts again: the walk passes the
+        // folder that stopped it at its second visit, and goes on.
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert_eq!(
+            unlisted_folders(&mut walker),
+            vec![fixture.local_root.join("b")]
+        );
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(last, PendingIntentKind::Download)]
+        );
+        assert!(!first.exists());
+    }
+
+    #[test]
+    fn faults_of_the_folders_themselves_never_stop_the_walk() {
+        let mut fixture = Fixture::new();
+        folder_with_a_cloud_file(&fixture, "a");
+        folder_with_a_cloud_file(&fixture, "b");
+        let last = folder_with_a_cloud_file(&fixture, "c");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::permanent("Drive denied the operation (403)"),
+        );
+        failing.fail(
+            "b",
+            ProviderError::precondition_failed("Drive resource is gone (410)"),
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay)
+            .expect("two neighbours that fail on their own do not stop the walk");
+        assert_eq!(
+            unlisted_folders(&mut walker),
+            vec![fixture.local_root.join("a"), fixture.local_root.join("b")]
+        );
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(last, PendingIntentKind::Download)]
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_stops_the_walk_at_once_and_it_goes_on_from_there() {
+        let mut fixture = Fixture::new();
+        let first = folder_with_a_cloud_file(&fixture, "a");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::rate_limited(
+                Some(std::time::Duration::from_secs(30)),
+                "Drive rate limit exceeded (429)",
+            ),
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert!(matches!(stop, Ok(Some(_))), "{stop:?}");
+        assert!(
+            unlisted_folders(&mut walker).is_empty(),
+            "nothing is set aside"
+        );
+
+        failing.heal("a");
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![(first, PendingIntentKind::Download)],
+            "the folder that the limit stopped is listed again"
+        );
+    }
+
+    #[test]
+    fn a_locked_store_of_secrets_stops_the_walk_at_once_and_it_goes_on_from_there() {
+        let mut fixture = Fixture::new();
+        let first = folder_with_a_cloud_file(&fixture, "a");
+        let last = folder_with_a_cloud_file(&fixture, "b");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::new(
+                ProviderErrorKind::StoreUnavailable,
+                "the store of secrets is locked",
+            ),
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert!(
+            matches!(&stop, Ok(Some(stop)) if stop.error.kind == ProviderErrorKind::StoreUnavailable),
+            "{stop:?}"
+        );
+        assert!(
+            unlisted_folders(&mut walker).is_empty(),
+            "nothing is set aside"
+        );
+        assert!(fixture.queued_kinds().is_empty(), "b is not walked yet");
+
+        failing.heal("a");
+        walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert_eq!(
+            fixture.queued_kinds(),
+            vec![
+                (first, PendingIntentKind::Download),
+                (last, PendingIntentKind::Download)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_listings_on_their_way_when_the_walk_stops_are_asked_again_when_it_goes_on() {
+        let mut fixture = Fixture::new();
+        let folders = ["a", "b", "c", "d", "e"];
+        for folder in folders {
+            folder_with_a_cloud_file(&fixture, folder);
+        }
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail(
+            "a",
+            ProviderError::rate_limited(
+                Some(std::time::Duration::from_secs(30)),
+                "Drive rate limit exceeded (429)",
+            ),
+        );
+        let mode = ProviderCallMode::Threaded { waker: None };
+        let mut walker = whole_scope_walker(&fixture);
+        walker.set_listings_in_flight(4);
+        let step = |walker: &mut ReconcileWalker, fixture: &mut Fixture| {
+            walker
+                .process(
+                    fixture.provider.clone(),
+                    &mode,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+        // Bounded by iteration count: each loop ends as soon as the
+        // threads deliver.
+        let mut stopped = false;
+        for _ in 0..1_000_000 {
+            let done = step(&mut walker, &mut fixture);
+            stopped = walker.take_stop().is_some();
+            if stopped || done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(stopped, "the walk stops at the rate limit");
+
+        // While the walk waits, the cloud changes in the folders whose
+        // listings were on their way when it stopped.
+        for folder in &folders[1..] {
+            std::fs::write(fixture.cloud_root.join(folder).join("late.txt"), b"late")
+                .expect("seed");
+        }
+        failing.heal("a");
+        let mut done = false;
+        for _ in 0..1_000_000 {
+            done = step(&mut walker, &mut fixture);
+            assert!(walker.take_stop().is_none());
+            if done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(done);
+        let queued = fixture.queued_kinds();
+        for folder in &folders[1..] {
+            let late = fixture.local_root.join(folder).join("late.txt");
+            assert!(
+                queued.contains(&(late, PendingIntentKind::Download)),
+                "{folder} is listed after the wait: {queued:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_google_drive_folder_that_cannot_be_listed_is_set_aside_and_a_rate_limit_stops() {
+        let mut fixture = Fixture::new();
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(fixture.local_root.join(folder)).expect("local folder");
+        }
+        let script = Arc::new(vapor_providers::http::ScriptedHttpTransport::default());
+        let config = vapor_providers::gdrive::GdriveConfig {
+            client_id: "client".to_string(),
+            client_secret: None,
+            profile_id: "default".to_string(),
+        };
+        let secrets = vapor_platform::InMemorySecretStore::new();
+        vapor_platform::SecretStore::set(
+            &secrets,
+            &config.token_secret_name(),
+            &format!(
+                r#"{{"accessToken":"ya29.test","refreshToken":"1//rt","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("the tokens");
+        let provider =
+            vapor_providers::GoogleDriveProvider::new(config, Arc::new(secrets), script.clone());
+        let folder = |id: &str, name: &str| {
+            format!(
+                r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}}"#
+            )
+        };
+        script.push_response(
+            200,
+            format!(r#"{{"files":[{}]}}"#, folder("root-folder", "Vapor")),
+        );
+        Provider::ensure_cloud_root(&provider, "/Vapor").expect("the cloud root");
+        fixture.provider = Arc::new(provider);
+        // The root holds the two folders. The listing of `a` is refused
+        // for good, and the one of `b` meets the rate limit.
+        script.push_response(
+            200,
+            format!(
+                r#"{{"files":[{},{}]}}"#,
+                folder("a-id", "a"),
+                folder("b-id", "b")
+            ),
+        );
+        script.push_response(
+            403,
+            r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#,
+        );
+        script.push_response_with_headers(
+            429,
+            "",
+            vec![("Retry-After".to_string(), "30".to_string())],
+        );
+
+        let mut walker = whole_scope_walker(&fixture);
+        let stop = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        let requests: Vec<String> = script
+            .recorded_requests()
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.url))
+            .collect();
+        assert!(
+            matches!(&stop, Ok(Some(stop))
+                if matches!(stop.error.kind, ProviderErrorKind::RateLimited { .. })),
+            "{stop:?}; requests: {requests:#?}"
+        );
+        let unlisted = walker.take_unlisted_dirs();
+        assert_eq!(unlisted.len(), 1, "{unlisted:?}; requests: {requests:#?}");
+        assert_eq!(unlisted[0].0, fixture.local_root.join("a"));
+        assert_eq!(unlisted[0].1.kind, ProviderErrorKind::Permanent);
+    }
+
+    #[test]
+    fn the_folder_that_a_walk_is_about_ends_the_walk_with_its_error() {
+        let mut fixture = Fixture::new();
+        folder_with_a_cloud_file(&fixture, "a");
+        let failing = FailingListings::around(&mut fixture);
+        failing.fail("a", ProviderError::transient("the cloud is unreachable"));
+        let mut walker =
+            ReconcileWalker::new(&fixture.local_root, &fixture.local_root.join("a"), None)
+                .with_volumes(fixture.volumes());
+        let end = walk_to_a_stop(&mut fixture, &mut walker, SyncMode::TwoWay);
+        assert!(matches!(end, Err(WalkError::Provider(_))), "{end:?}");
+        assert!(unlisted_folders(&mut walker).is_empty());
+        assert!(fixture.queued_kinds().is_empty());
+    }
+
     #[test]
     fn a_cloud_file_with_no_index_row_downloads_whatever_its_age() {
         // Deleted here once, then put back in the cloud by a tool that
@@ -3288,7 +3961,7 @@ mod tests {
             )
             .expect("carry");
 
-        walk_listing(
+        let mut walker = walk_listing(
             &mut fixture,
             vec![remote_entry_with_id(
                 "Pictures",
@@ -3297,6 +3970,15 @@ mod tests {
                 "id-photos",
             )],
             SyncMode::TwoWay,
+        );
+        assert_eq!(
+            walker.take_entries_left_out(),
+            vec![
+                root.join("Pics"),
+                root.join("Pictures"),
+                root.join("Photos")
+            ],
+            "nothing under the three names is looked at"
         );
 
         // Compared now, `Pics` would upload as a new folder, `Pictures`
@@ -3314,6 +3996,36 @@ mod tests {
                 .expect("read")
                 .is_some(),
             "the rows wait for the move"
+        );
+    }
+
+    #[test]
+    fn the_walk_that_finds_a_move_owed_to_the_cloud_leaves_out_both_names() {
+        let mut fixture = Fixture::new();
+        let root = fixture.local_root.clone();
+        // The cloud renamed `Photos` to `Pictures`. In push-only the
+        // name of this device stays, and the cloud object is owed a
+        // move back to it.
+        seed_synced(&mut fixture, "Photos/a.jpg", b"123", Some("id-a"));
+        fixture
+            .state_db
+            .record_synced_folder(&root.join("Photos"), "id-photos", ts(0))
+            .expect("folder");
+
+        let mut walker = walk_listing(
+            &mut fixture,
+            vec![remote_entry_with_id(
+                "Pictures",
+                RemoteEntryKind::Directory,
+                0,
+                "id-photos",
+            )],
+            SyncMode::PushOnly,
+        );
+        assert_eq!(
+            walker.take_entries_left_out(),
+            vec![root.join("Pictures"), root.join("Photos")],
+            "nothing under the two names is looked at"
         );
     }
 
@@ -4182,7 +4894,13 @@ mod tests {
         // of the folder is compared, and one walk of the folder above
         // is in the queue for a later time.
         for _ in 0..2 {
-            fixture.run_walk(SyncMode::TwoWay);
+            let mut walker = whole_scope_walker(&fixture);
+            walk_to_the_end(&mut fixture, &mut walker, SyncMode::TwoWay);
+            assert_eq!(
+                walker.take_entries_left_out(),
+                vec![local.join("docs"), local.join("Docs")],
+                "nothing in the folder is looked at"
+            );
             assert_eq!(stored_names(&local), vec!["docs"], "the rename waits");
             assert!(has_row(&fixture, "docs/kept.txt") && !has_row(&fixture, "Docs/kept.txt"));
             let queued: Vec<_> = fixture

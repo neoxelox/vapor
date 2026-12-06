@@ -101,11 +101,9 @@ decides the order; this is the order by what a user loses.
 - The rest: `core.md` E-44, P-12, P-14, P-15, P-16, CT-12,
   `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
-  (2026-11-29): `core.md`
-  E-73 (a scan fails each second without end when the listing of one
-  cloud folder keeps failing), E-75 (on Linux the look for a
-  disk still walks the folder, for a btrfs subvolume), C6-15 (the
-  mounts of a Windows host).
+  (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
+  walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
+  Windows host).
 - Left by the profile change with no restart (2026-11-29): `core.md`
   P-23 (the trash of a cloud folder on a disk holds its room), E-62
   (a profile is composed one time before two nested cloud folders are
