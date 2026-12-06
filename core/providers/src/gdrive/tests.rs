@@ -6800,6 +6800,54 @@ fn the_records_that_come_back_run_in_the_order_of_their_writes() {
 }
 
 #[test]
+fn a_move_takes_its_object_out_of_a_trash_that_the_old_folder_went_to() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+
+    // This device moves `Old/plan.txt` to `plan.txt`. The look finds
+    // both live; another device puts `Old` in the trash before the
+    // move, and Google Drive then marks `plan.txt` as in the trash too.
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"old-id","name":"Old","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"plan-id","name":"plan.txt","mimeType":"text/plain","size":"4","parents":["old-id"]}]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"id":"plan-id"}"#);
+    provider
+        .move_object(
+            &RemotePath::new("Old/plan.txt").expect("path"),
+            &RemotePath::new("plan.txt").expect("path"),
+            "dev-op-move",
+        )
+        .expect("move");
+
+    let moved = transport.recorded_requests().pop().expect("the move");
+    assert_eq!(moved.method, "PATCH");
+    assert!(
+        moved.url.contains("addParents=root-folder") && moved.url.contains("removeParents=old-id"),
+        "{}",
+        moved.url
+    );
+    let body: serde_json::Value = serde_json::from_slice(&moved.body).expect("a JSON body");
+    assert_eq!(
+        body["trashed"],
+        serde_json::json!(false),
+        "the move takes the object out of the trash, or it stays there in its new folder, \
+         where no listing shows it: {body}"
+    );
+    assert_eq!(body["name"], serde_json::json!("plan.txt"), "{body}");
+    assert_eq!(
+        body["appProperties"]["vaporOpId"],
+        serde_json::json!("dev-op-move"),
+        "{body}"
+    );
+}
+
+#[test]
 fn a_move_marks_its_tag_and_a_check_for_that_tag_ends_with_no_copy() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());

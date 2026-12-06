@@ -323,7 +323,7 @@ gate print when the sign-in ends and the command that renews it. On
 day 7 Google refuses the sign-in, and the same step stops with that
 answer and the same command.
 
-`./scripts/e2e.sh --drive-check` says in about 40 seconds whether the
+`./scripts/e2e.sh --drive-check` says in about 100 seconds whether the
 mode can run. It asks Google whether the sign-in is good, makes a
 folder of its own, makes, edits, renames, moves, and removes a file and
 a folder in it through the provider crate, and moves the folder to the
@@ -336,8 +336,14 @@ its own: a file that comes into a folder in the trash, and that Drive
 then marks as in the trash too, moves out to another folder with one
 request and is live there, the folder stays in the trash, and a file
 that was removed before stays removed. The merge of two folders of one
-name rests on that (`data-flow.md` §Conflict handling). It
-starts no daemon and costs about 125 requests.
+name rests on that (`data-flow.md` §Conflict handling). Then a file
+and a folder move out of a folder that went to the trash, with the
+request of the provider's move and after Drive marked them: both are
+live in their new folder, and the old folder stays in the trash. The
+step prints whether Drive took the file in the moved folder out of the
+trash within 60 seconds. Last, a folder that is not in the trash gets another
+name with the same request, and a file that it holds in the trash stays
+there for ten seconds. It starts no daemon and costs about 260 requests.
 `./scripts/release.sh` runs it first, so a sign-in that is missing or
 over stops the gate at its start.
 
