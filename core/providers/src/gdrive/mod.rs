@@ -3061,6 +3061,14 @@ impl GoogleDriveProvider {
         (!another_has_it).then_some(path)
     }
 
+    /// The object `id` left `path`, its place: the path stands for no
+    /// object, and the cache holds no place for the object. A look can
+    /// have freed the path before.
+    fn leave_place(&self, path: &str, id: &str) {
+        self.unbind_path(path);
+        self.forget_file(id);
+    }
+
     /// Forgets every file and folder the cache holds under `path`. A
     /// folder that got another name or another place takes them along,
     /// and what the cache says about them names the old place: a lookup
@@ -3300,6 +3308,45 @@ impl GoogleDriveProvider {
         Ok(file.parents.iter().any(|parent| parent == &expected_parent))
     }
 
+    /// Whether a look that found `file` away from `path`, where the
+    /// cache had it, leaves the object its old place. The entry of the
+    /// object, or the one of a folder above it, moves that place or
+    /// ends it. A folder above whose path another object holds now gets
+    /// an entry that ends no place under it, so a place there is gone.
+    fn keeps_its_place(&self, path: &RemotePath, file: &GdFile) -> bool {
+        let Some(parent_path) = path.parent().filter(|parent| !parent.is_root()) else {
+            return true;
+        };
+        // The folders above that the cache had at the parent path. A
+        // folder that the cache does not know is another one: the
+        // object left the synced folder, or went into a folder that no
+        // listing saw, and its own entry comes.
+        let above: Vec<String> = {
+            let path_by_id = self
+                .path_by_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            file.parents
+                .iter()
+                .filter(|parent| {
+                    path_by_id
+                        .get(parent.as_str())
+                        .is_some_and(|known| known == parent_path.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        let id_by_path = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !above.iter().any(|folder| {
+            id_by_path
+                .get(parent_path.as_str())
+                .is_some_and(|bound| bound != folder)
+        })
+    }
+
     /// Resolves a remote path to a Drive file, walking (and caching)
     /// each segment under the ensured root.
     fn resolve(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
@@ -3508,13 +3555,17 @@ impl GoogleDriveProvider {
                 // fall through to the fresh segment walk so we never
                 // write into (or read) whatever file the id now names.
                 Ok(file) if file.trashed => self.evict_path(path.as_str()),
-                // Renamed or moved away: the path is no longer the
-                // object's, and the walk looks for it again. The object
-                // keeps its old place until the feed reports the move,
-                // which can come after this look.
-                Ok(_) => {
+                // Renamed or moved away, itself or with a folder above
+                // it: the path is no longer the object's, and the walk
+                // looks for it again. The object keeps its old place
+                // until an entry in the feed, which can come after this
+                // look, moves it or ends it. Under a folder whose path
+                // another object holds now, no entry moves or ends a
+                // place, so the look forgets it.
+                Ok(file) if self.keeps_its_place(path, &file) => {
                     self.unbind_path(path.as_str());
                 }
+                Ok(_) => self.evict_path(path.as_str()),
                 Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
                     self.evict_path(path.as_str());
                 }
@@ -3910,13 +3961,14 @@ impl GoogleDriveProvider {
         // different path is a rename/move the caller must surface as a
         // Removed(old) + CreatedOrModified(new) pair so the local side
         // converges (the old file is removed, the new one downloaded).
-        // Only the file a path names left that path when it moved.
+        // A file left its old path only when that path was its place: a
+        // path that another object holds names that one.
         let has_a_new_place = cached.as_deref() != Some(new_path.as_str());
         let old_path = cached
             .filter(|cached_path| cached_path != &new_path)
-            .filter(|cached_path| self.path_is_bound_to(cached_path, &file.id));
+            .filter(|cached_path| self.place_of(&file.id).as_ref() == Some(cached_path));
         if let Some(old) = &old_path {
-            self.evict_path(old);
+            self.leave_place(old, &file.id);
         }
         let binding = self.bind_changed_file(&new_path, file);
         // It resolved in scope, so no verdict on it stands. A folder
@@ -5007,13 +5059,13 @@ impl Provider for GoogleDriveProvider {
                     );
                     continue;
                 };
-                if !self.path_is_bound_to(&path, &change.file_id) {
+                if self.place_of(&change.file_id).is_none() {
                     // Another file has this name now. The path still
                     // names that one.
                     self.forget_file(&change.file_id);
                     continue;
                 }
-                self.evict_path(&path);
+                self.leave_place(&path, &change.file_id);
                 // A person put the object that holds the path in the
                 // trash: a look for the removal needs no query for the
                 // trash of its name.
@@ -5108,7 +5160,7 @@ impl Provider for GoogleDriveProvider {
                 }
                 // The folder got another name or another place. What
                 // the cache holds for it names the old place.
-                self.evict_path(&path_before);
+                self.leave_place(&path_before, &file.id);
                 let resolved = match self.path_for_changed_file(file) {
                     ChangedPath::InScope(resolved) => Some(resolved),
                     ChangedPath::OutOfScope => None,
@@ -5184,8 +5236,8 @@ impl Provider for GoogleDriveProvider {
                         .get(&file.id)
                         .cloned();
                     if let Some(path) = had_path {
-                        if self.path_is_bound_to(&path, &file.id) {
-                            self.evict_path(&path);
+                        if self.place_of(&file.id).is_some() {
+                            self.leave_place(&path, &file.id);
                             if let Ok(path) = RemotePath::new(path) {
                                 changes.push(bare_change(
                                     path,

@@ -84,9 +84,10 @@ impl DeviceRenames<'_> {
     /// - The entry is still at `from` on this device: only the cloud
     ///   changed. `two-way` and `pull-only` rename it here. `push-only`
     ///   keeps the device's path and owes the cloud a move back. A
-    ///   folder at `from` is the entry only when it holds one of the
-    ///   first files of the rows unchanged, or the rows hold no file: a
-    ///   new folder can take the path of one that left.
+    ///   folder at `from` is the entry only when one of the first files
+    ///   of the rows is at its place in it, with any content, or the
+    ///   rows hold no file: a new folder can take the path of one that
+    ///   left.
     /// - The entry is under another name in the folder of `from`, or
     ///   at a new path that the queue names: both sides changed.
     ///   `two-way` and `push-only` keep the device's name and owe the

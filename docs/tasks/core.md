@@ -959,6 +959,21 @@ is not counted as open work (`README.md`).
       the inode of the folder, kept with its index row and compared at
       the rename. Idea from the review of the cloud folder rename,
       2026-12-06.
+- [ ] E-149 Give no place in the Google Drive cache under a folder
+      name that another object took. The cache keeps the paths under
+      a folder by name. When the cloud renames a folder and another
+      object then takes its old name (a save of this device under
+      that name makes a new folder), an entry for a file under the
+      renamed folder reads at its old path until the walk of the
+      folder sets it right. A place that a look kept two folders or
+      more below the renamed one stays the same way: the look forgets
+      the folder between, so it cannot judge the place. Nothing is
+      lost: a download through that path finds nothing, and the entry
+      of the folder makes the engine walk it. Two ways: keep the
+      folder above each object in the cache, so that a place holds
+      only while its chain does, or forget the cache under a path when
+      a new object takes it. Found by the review of the cloud folder
+      rename, 2026-12-06.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with

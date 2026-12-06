@@ -3144,6 +3144,261 @@ fn a_folder_that_takes_the_old_name_first_keeps_the_feed_from_a_move_from_it() {
 }
 
 #[test]
+fn a_folder_in_a_renamed_folder_keeps_no_place_under_the_folder_that_took_the_name() {
+    // The cloud renames `Reports` (d1), a look at the old name frees
+    // it, and a save makes a new `Reports` (d7). A look at
+    // `Reports/2024` (d3, still in d1) finds it in a folder that the
+    // cache cannot place. d3 has no feed entry of its own to come, so
+    // it keeps no place under d7.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    provider.restore_remote_ids(vec![
+        identity("Reports", RemoteEntryKind::Directory, "d1"),
+        identity("Reports/2024", RemoteEntryKind::Directory, "d3"),
+        identity("Reports/2024/x.pdf", RemoteEntryKind::File, "f3"),
+    ]);
+    look_at_the_old_name(&provider, &transport);
+    save_under_the_old_name(&provider, &transport);
+
+    let in_d1 = r#"{"id":"d3","name":"2024","mimeType":"application/vnd.google-apps.folder","parents":["d1"]}"#;
+    transport.push_response(200, in_d1);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports/2024").expect("path"))
+            .expect("stat")
+            .is_none(),
+        "no folder `2024` in d7"
+    );
+    assert_eq!(provider.place_of("d3"), None);
+
+    // Another device changes a file in d3. The entry comes before the
+    // one of d1.
+    let reported = poll_the_feed(
+        &provider,
+        &transport,
+        &file_entry("f3", "x.pdf", "d3", "h3"),
+        &[(200, in_d1), (200, &reports_renamed())],
+    );
+    assert!(
+        !reported.is_empty()
+            && reported
+                .iter()
+                .all(|(path, _)| path.starts_with("reports/")),
+        "the file is where d1 is now, not in the new folder: {reported:?}"
+    );
+}
+
+/// `Reports` (`d1`) as Drive answers for it after it left the synced
+/// folder.
+fn reports_outside() -> String {
+    r#"{"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["outside"]}"#
+        .to_string()
+}
+
+#[test]
+fn a_folder_that_a_look_finds_outside_the_root_is_reported_and_keeps_no_place() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    transport.push_response(200, reports_outside());
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports").expect("path"))
+            .expect("stat")
+            .is_none()
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "outside"),
+            &[(200, &outside())],
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)],
+        "the folder left"
+    );
+    assert_eq!(provider.place_of("d1"), None);
+    assert_eq!(
+        provider.place_of("f1"),
+        None,
+        "nothing under `Reports` keeps a place"
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "root-folder"),
+            &[(200, &folder_listed("d1", "Reports", "root-folder"))],
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)],
+        "the folder came back"
+    );
+}
+
+#[test]
+fn a_folder_in_a_renamed_folder_keeps_its_place_until_the_entry_of_the_folder_above() {
+    // The cloud renames `Reports` (d1). A look at `Reports/2024` (d3)
+    // comes first: d3 itself did not move, and the entry of d1 moves
+    // its place along.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    provider.restore_remote_ids(vec![
+        identity("Reports", RemoteEntryKind::Directory, "d1"),
+        identity("Reports/2024", RemoteEntryKind::Directory, "d3"),
+    ]);
+    transport.push_response(
+        200,
+        r#"{"id":"d3","name":"2024","mimeType":"application/vnd.google-apps.folder","parents":["d1"]}"#,
+    );
+    transport.push_response(200, reports_renamed());
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports/2024").expect("path"))
+            .expect("stat")
+            .is_none()
+    );
+    assert_eq!(provider.place_of("d3").as_deref(), Some("Reports/2024"));
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "reports", "root-folder"),
+            &[(200, &folder_listed("d1", "reports", "root-folder"))],
+        ),
+        vec![("reports".to_string(), folder_moved_from("Reports"))]
+    );
+    assert_eq!(provider.place_of("d3").as_deref(), Some("reports/2024"));
+}
+
+/// The parent of the cloud root: a folder outside the synced folder.
+fn outside() -> String {
+    r#"{"id":"outside","name":"Elsewhere","mimeType":"application/vnd.google-apps.folder","parents":[]}"#
+        .to_string()
+}
+
+#[test]
+fn a_folder_that_leaves_the_root_after_a_look_is_reported_when_it_comes_back() {
+    // A look finds `Reports` (d1) renamed in the root, and the folder
+    // then leaves the root before the feed reports it. Its entry ends
+    // the old place, so the folder that comes back under its old name
+    // is a change.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    look_at_the_old_name(&provider, &transport);
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "reports", "outside"),
+            &[(200, &outside())],
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)],
+        "the folder left its old place"
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "Reports", "root-folder"),
+            &[(200, &folder_listed("d1", "Reports", "root-folder"))],
+        ),
+        vec![("Reports".to_string(), RemoteChangeKind::FolderMoved)],
+        "the folder came back"
+    );
+}
+
+#[test]
+fn a_file_that_the_cloud_renames_after_a_look_at_its_old_name_is_one_move() {
+    for looked in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        if looked {
+            transport.push_response(
+                200,
+                r#"{"id":"f9","name":"notes2.txt","mimeType":"text/plain","parents":["root-folder"]}"#,
+            );
+            transport.push_response(200, r#"{"files":[]}"#);
+            assert!(
+                provider
+                    .stat(&RemotePath::new("notes.txt").expect("path"))
+                    .expect("stat")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &file_entry("f9", "notes2.txt", "root-folder", "h9"),
+                &[(200, &file_listed("f9", "notes2.txt", "root-folder"))],
+            ),
+            vec![(
+                "notes2.txt".to_string(),
+                RemoteChangeKind::Moved {
+                    from: RemotePath::new("notes.txt").expect("path"),
+                    entry_kind: RemoteEntryKind::File,
+                }
+            )],
+            "looked: {looked}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_trashed_after_a_look_at_its_old_name_is_removed_at_that_name() {
+    for looked in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        if looked {
+            look_at_the_old_name(&provider, &transport);
+        }
+        let trashed = r#"{"fileId":"d1","file":{"id":"d1","name":"reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"],"trashed":true}}"#;
+        assert_eq!(
+            poll_the_feed(&provider, &transport, trashed, &[]),
+            vec![("Reports".to_string(), RemoteChangeKind::Removed)],
+            "looked: {looked}"
+        );
+    }
+}
+
+#[test]
+fn a_file_looked_at_under_a_renamed_folder_and_trashed_later_is_removed_at_its_new_place() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    // A look at `Reports/q1.pdf` after the cloud renamed `Reports`.
+    transport.push_response(
+        200,
+        r#"{"id":"f1","name":"q1.pdf","mimeType":"text/plain","parents":["d1"]}"#,
+    );
+    transport.push_response(200, reports_renamed());
+    transport.push_response(200, r#"{"files":[]}"#);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert!(
+        provider
+            .stat(&RemotePath::new("Reports/q1.pdf").expect("path"))
+            .expect("stat")
+            .is_none()
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &folder_entry("d1", "reports", "root-folder"),
+            &[(200, &folder_listed("d1", "reports", "root-folder"))],
+        ),
+        vec![("reports".to_string(), folder_moved_from("Reports"))]
+    );
+    let trashed = r#"{"fileId":"f1","file":{"id":"f1","name":"q1.pdf","mimeType":"text/plain","parents":["d1"],"trashed":true}}"#;
+    assert_eq!(
+        poll_the_feed(&provider, &transport, trashed, &[]),
+        vec![("reports/q1.pdf".to_string(), RemoteChangeKind::Removed)]
+    );
+}
+
+#[test]
 fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_that_got_its_ids_back(&transport);

@@ -1276,10 +1276,7 @@ impl GoogleDriveProvider {
         if self.require_root_id().ok().as_deref() == Some(parent_id) {
             return Some(name.to_string());
         }
-        self.path_by_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(parent_id)
+        self.place_of(parent_id)
             .map(|parent| format!("{parent}/{name}"))
     }
 

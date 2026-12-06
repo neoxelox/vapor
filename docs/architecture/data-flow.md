@@ -94,8 +94,11 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    daemon ran is reported the same way. A look by path (the probe of
    a removal on this device) can find the object under its new name
    before the feed reports it. The look frees the path, and the
-   provider keeps the old place until the entry comes, so a file of a
-   renamed folder reads at the old place until the folder moves. When no one
+   provider keeps the old place until an entry moves it or ends it:
+   the entry of the object, or the one of a folder above it. An object
+   under a folder whose path another object holds now keeps no place.
+   A file of a renamed folder reads at the old place until the folder
+   moves. When no one
    place in the synced folder names the folder afterwards (it left the
    synced folder, or another folder has the name it got), the provider
    sends a `FolderMoved` change with each path of the folder, and the

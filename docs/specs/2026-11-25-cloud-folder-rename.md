@@ -331,8 +331,15 @@ file is kept and not sent.
   removal on this device can make that look before the feed entry
   of a rename comes. When the look forgot the object, the entry had no
   old place, and the files of the folder came down again under the
-  new name. While another object holds the old path, the entry is no
-  move from it.
+  new name. The old place waits for an entry that moves it or ends
+  it: the entry of the object, or the one of a folder above it
+  (coordinator, 2026-12-06). An entry ends it as a removal or as a
+  move out of the synced folder. Under a folder above whose path
+  another object holds now, no entry moves the place, so the look
+  forgets it. A folder above that the cache does not know is another
+  folder: the object left the synced folder, or went into one that no
+  listing saw. While another object holds the old path, the entry is
+  no move from it (`docs/tasks/core.md` E-149).
 - A rename in the cloud to a name that an ignore rule hides, or from
   one, is not applied as a rename. It is a removal or a new entry, as
   before.
