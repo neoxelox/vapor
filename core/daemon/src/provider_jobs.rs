@@ -280,6 +280,12 @@ pub(crate) enum ProviderJobKind {
         direction: TransferDirection,
         displaced: Option<crate::local_hash::DisplacedFileCheck>,
     },
+    /// The read of the local file that a finished download displaces,
+    /// which waited for the throttle to allow hashing.
+    DisplacedRead {
+        outcome: TransferOutcome,
+        check: crate::local_hash::DisplacedFileCheck,
+    },
     /// The content hash of a local file before its upload: disk reads
     /// and digest work that must not run on the tick thread.
     Hash(crate::executor::StreamingFileHash),
@@ -321,6 +327,14 @@ pub(crate) enum ProviderJobOutcome {
         /// job asked for it and only the content could say whether the
         /// file equals the payload or the bytes last synced.
         displaced: Option<crate::local_hash::LocalFileHash>,
+    },
+    /// A download finished, and only the content of the local file
+    /// that it displaces can say how it lands, while the throttle
+    /// allows no hashing: nothing was read. The payload stays staged
+    /// until a [`ProviderJobKind::DisplacedRead`] job reads the file.
+    LandingHeld {
+        outcome: TransferOutcome,
+        check: crate::local_hash::DisplacedFileCheck,
     },
     /// The local file is hashed (or could not be read).
     Hashed(std::io::Result<String>),
@@ -732,12 +746,14 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             generation,
         };
     }
+    // A job of an older generation is dropped at the harvest, so it
+    // reads nothing either.
+    let may_hash = || {
+        gates.generation.load(Ordering::SeqCst) == generation
+            && gates.allow_hashing.load(Ordering::Relaxed)
+    };
     let outcome = match kind {
         ProviderJobKind::Probe(request) => {
-            let may_hash = || {
-                gates.generation.load(Ordering::SeqCst) == generation
-                    && gates.allow_hashing.load(Ordering::Relaxed)
-            };
             ProviderJobOutcome::Probe(Box::new(run_probe(&context, request, &may_hash)))
         }
         ProviderJobKind::RemoteDelete {
@@ -813,6 +829,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                     TransferDirection::Download,
                 ),
                 displaced,
+                &may_hash,
             ),
             Err(error) => match cloud_root_if_missing {
                 Some(cloud_root) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
@@ -837,6 +854,15 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
         } => with_displaced_hash(
             run_transfer(&context, gates, generation, session, direction),
             displaced,
+            &may_hash,
+        ),
+        ProviderJobKind::DisplacedRead { outcome, check } => with_displaced_hash(
+            ProviderJobOutcome::TransferCompleted {
+                outcome,
+                displaced: None,
+            },
+            Some(check),
+            &may_hash,
         ),
     };
     CompletedJob {
@@ -847,15 +873,23 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
 }
 
 /// Reads the local file a completed download displaces, so the apply
-/// on the tick thread compares bytes it never reads.
+/// on the tick thread compares bytes it never reads. A read that the
+/// throttle does not allow holds the landing instead: an apply with no
+/// read would keep both copies of a file that was only touched, or
+/// count a mirror revert for it.
 fn with_displaced_hash(
     outcome: ProviderJobOutcome,
     check: Option<crate::local_hash::DisplacedFileCheck>,
+    may_hash: &dyn Fn() -> bool,
 ) -> ProviderJobOutcome {
     match (outcome, check) {
         (ProviderJobOutcome::TransferCompleted { outcome, .. }, Some(check)) => {
-            let displaced = check.run(outcome.bytes_total);
-            ProviderJobOutcome::TransferCompleted { outcome, displaced }
+            match check.run(outcome.bytes_total, may_hash) {
+                Ok(displaced) => ProviderJobOutcome::TransferCompleted { outcome, displaced },
+                Err(crate::local_hash::HashingOnHold) => {
+                    ProviderJobOutcome::LandingHeld { outcome, check }
+                }
+            }
         }
         (outcome, _) => outcome,
     }
@@ -1384,6 +1418,62 @@ mod tests {
             completed[0].outcome,
             ProviderJobOutcome::RemoteDelete(Ok(vapor_providers::DeleteOutcome::Removed))
         ));
+    }
+
+    #[test]
+    fn a_finished_download_reads_no_byte_of_the_file_it_replaces_while_hashing_is_on_hold() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let local = temp.path().join("doc.txt");
+        std::fs::write(&local, b"touched").expect("local");
+        let provider: Arc<dyn Provider> = Arc::new(StubProvider::new());
+        // The inline pool runs a job on this thread, so the reads of the
+        // worker are the reads counted here.
+        let mut pool = ProviderJobPool::inline();
+        let read_the_displaced_file = |pool: &mut ProviderJobPool, outcome, check| {
+            let reads_before = crate::local_hash::content_reads_on_this_thread();
+            pool.dispatch(
+                7,
+                context(provider.clone()),
+                ProviderJobKind::DisplacedRead { outcome, check },
+            );
+            let mut completed = pool.harvest();
+            assert_eq!(completed.len(), 1);
+            let reads = crate::local_hash::content_reads_on_this_thread() - reads_before;
+            (completed.remove(0).outcome, reads)
+        };
+        // The payload has the size of the local file: only its content
+        // can say whether the download replaces other bytes.
+        let finished = TransferOutcome {
+            bytes_total: 7,
+            content_hash: "the payload".to_string(),
+            remote_modified_at: None,
+            remote_id: None,
+        };
+        let check = crate::local_hash::DisplacedFileCheck {
+            local_path: local,
+            index: None,
+            algorithm: vapor_providers::HashAlgorithm::Sha256,
+        };
+
+        // The throttle stops hashing: the worker reads nothing and the
+        // landing waits with what it needs.
+        pool.update_gates(true, true, false);
+        let (held, reads) = read_the_displaced_file(&mut pool, finished, check);
+        assert_eq!(reads, 0, "no byte is read while hashing is on hold");
+        let ProviderJobOutcome::LandingHeld { outcome, check } = held else {
+            panic!("the landing waits for the read");
+        };
+
+        // Hashing is allowed again: one read, and the landing goes on.
+        pool.update_gates(true, true, true);
+        let (read, reads) = read_the_displaced_file(&mut pool, outcome, check);
+        assert_eq!(reads, 1);
+        let ProviderJobOutcome::TransferCompleted {
+            displaced: Some(_), ..
+        } = read
+        else {
+            panic!("the worker read the file");
+        };
     }
 
     #[test]

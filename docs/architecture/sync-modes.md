@@ -244,7 +244,9 @@ turned the trash off. The rules:
   any time: a first sync onto the same files and a touch count
   nothing. The download worker reads the hash of a touched file of the
   same size as one of those two, up to one hash step (8 MiB); a larger
-  touched file counts, because nobody compared its bytes.
+  touched file counts, because nobody compared its bytes. While the
+  throttle puts hashing on hold, the worker reads nothing: the download
+  waits, staged, and lands and counts once a worker may read the file.
 
 ## Config surface
 

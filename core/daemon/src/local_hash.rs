@@ -146,7 +146,7 @@ impl TouchedFileCheck {
     }
 }
 
-/// The local file a two-way download is about to displace.
+/// The local file a download is about to displace.
 pub(crate) struct DisplacedFileCheck {
     pub local_path: PathBuf,
     /// The index row of the path when the download was dispatched.
@@ -154,22 +154,37 @@ pub(crate) struct DisplacedFileCheck {
     pub algorithm: HashAlgorithm,
 }
 
+/// Only the content of a file can answer, and the throttle puts
+/// hashing on hold: nothing was read.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct HashingOnHold;
+
 impl DisplacedFileCheck {
     /// Reads the file when only its content can say that it equals the
     /// downloaded payload or the bytes last synced: the quick check
     /// does not clear it, and its size is the size of one of the two.
-    pub fn run(&self, incoming_size_bytes: u64) -> Option<LocalFileHash> {
-        let (size_bytes, modified_at) = file_state(&self.local_path)?;
+    /// `may_read` is asked before the read.
+    pub fn run(
+        &self,
+        incoming_size_bytes: u64,
+        may_read: &dyn Fn() -> bool,
+    ) -> Result<Option<LocalFileHash>, HashingOnHold> {
+        let Some((size_bytes, modified_at)) = file_state(&self.local_path) else {
+            return Ok(None);
+        };
         let index = self.index.as_ref();
         if index.is_some_and(|index| index.matches_local(size_bytes, Some(modified_at))) {
-            return None;
+            return Ok(None);
         }
         let size_could_match = size_bytes == incoming_size_bytes
             || index.is_some_and(|index| index.size_bytes == size_bytes);
-        if !size_could_match {
-            return None;
+        if !size_could_match || size_bytes > constants::engine::HASH_STAGE_STEP_BYTES {
+            return Ok(None);
         }
-        hash_small_file(&self.local_path, self.algorithm)
+        if !may_read() {
+            return Err(HashingOnHold);
+        }
+        Ok(hash_small_file(&self.local_path, self.algorithm))
     }
 }
 
@@ -355,18 +370,43 @@ mod tests {
             algorithm: HashAlgorithm::Sha256,
         };
 
+        let read = |check: DisplacedFileCheck, incoming| {
+            check.run(incoming, &|| true).expect("hashing is allowed")
+        };
         // Another size than the payload and no index row: it diverged,
         // and nobody has to read it to know.
-        assert!(check(None).run(4).is_none());
+        assert!(read(check(None), 4).is_none());
         // The size of the payload: only the content can say.
-        assert!(check(None).run(10).is_some());
+        assert!(read(check(None), 10).is_some());
         // The size the index recorded, touched since.
         let row = index_row(&file, b"last sync!", None);
-        assert!(check(Some(row)).run(4).is_some());
+        assert!(read(check(Some(row)), 4).is_some());
         // Untouched since the last sync: the quick check clears it.
         let (_, modified_at) = state_of(&file);
         let row = index_row(&file, b"last sync!", modified_at);
-        assert!(check(Some(row)).run(10).is_none());
+        assert!(read(check(Some(row)), 10).is_none());
+    }
+
+    #[test]
+    fn a_displaced_file_is_not_read_while_hashing_is_on_hold() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let file = temp.path().join("report.md");
+        fs::write(&file, b"local edit").expect("seed");
+        let check = |index| DisplacedFileCheck {
+            local_path: file.clone(),
+            index,
+            algorithm: HashAlgorithm::Sha256,
+        };
+
+        // Only the content can say, and nothing may be read.
+        let reads_before = content_reads_on_this_thread();
+        assert_eq!(check(None).run(10, &|| false), Err(HashingOnHold));
+        assert_eq!(content_reads_on_this_thread() - reads_before, 0);
+        // A file that needs no read is no reason to wait.
+        assert_eq!(check(None).run(4, &|| false), Ok(None));
+        let (_, modified_at) = state_of(&file);
+        let row = index_row(&file, b"last sync!", modified_at);
+        assert_eq!(check(Some(row)).run(10, &|| false), Ok(None));
     }
 
     #[test]
