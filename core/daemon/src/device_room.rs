@@ -218,13 +218,15 @@ impl DeviceRoom {
         self.forget_the_count_of(&volume);
         // Another download, or another program, can take the room that
         // came before the claim below: that is no reason to pause. A
-        // volume that did not get the room back is.
-        let room_came = match (before, after) {
-            (Ok(before), Ok(after)) => {
-                after.available_bytes.saturating_sub(before.available_bytes) >= bytes / 2
-            }
-            _ => true,
-        };
+        // volume that did not get the room back is, and so is a take
+        // whose every removal failed.
+        let room_came = bytes > 0
+            && match (before, after) {
+                (Ok(before), Ok(after)) => {
+                    after.available_bytes.saturating_sub(before.available_bytes) >= bytes / 2
+                }
+                _ => true,
+            };
         if !room_came {
             self.no_room_from_trash
                 .lock()
@@ -844,6 +846,81 @@ mod tests {
         );
         assert_eq!(trash.list().len(), 1);
         assert!(room.take_gifts_of("p").iter().all(|gift| gift.room_came));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_take_that_removes_nothing_starts_the_pause() {
+        use std::os::unix::fs::PermissionsExt;
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        // 10 000 bytes stay free of 100 000, and 5 000 of them are the
+        // reserve.
+        let space = Arc::new(InMemoryVolumeSpace::new(VolumeSpaceReading {
+            available_bytes: 10_000,
+            capacity_bytes: 100_000,
+        }));
+        let room = DeviceRoom::with_trash(space, Some(home.clone()));
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let mut entries = Vec::new();
+        for (name, day) in [("a.bin", 3), ("b.bin", 4)] {
+            let file = local.join(name);
+            std::fs::write(&file, vec![1u8; 30_000]).expect("seed");
+            let crate::trash::Disposition::Managed(id) = trash
+                .discard(
+                    &file,
+                    "cloud-delete",
+                    std::time::UNIX_EPOCH + Duration::from_secs(day * DAY),
+                    &|| true,
+                )
+                .expect("discard")
+            else {
+                panic!("the managed trash holds it");
+            };
+            entries.push(home.join("p").join(id));
+        }
+        // Nothing can be removed from an entry.
+        let lock = |mode: u32| {
+            for entry in &entries {
+                std::fs::set_permissions(entry, std::fs::Permissions::from_mode(mode)).ok();
+            }
+        };
+        lock(0o555);
+        let payload = local.join(".vapor-tmp-dl-p-op1");
+
+        let first = room.claim_with_the_trash("p", &payload, Some(20_000));
+        let left = trash.list().len();
+        let gifts = room.take_gifts_of("p");
+        let second = room.claim_with_the_trash("p", &payload, Some(20_000));
+        let gifts_after = room.take_gifts_of("p");
+        lock(0o755);
+        if left < 2 {
+            // Running as a user that permissions do not stop.
+            return;
+        }
+        assert!(first.is_err());
+        assert_eq!(
+            gifts,
+            vec![TrashGift {
+                profile_id: "p".to_string(),
+                days: 1,
+                bytes: 0,
+                room_came: false,
+            }]
+        );
+        assert!(second.is_err());
+        assert!(
+            gifts_after.is_empty(),
+            "a take that removed nothing repeats"
+        );
     }
 
     #[test]

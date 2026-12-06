@@ -334,10 +334,10 @@ its worker, so two never remove days for one shortfall. One INFO line
 and one `trash-room` timeline entry say how many days and bytes went.
 The read of the room while a download waits counts what the trash can
 give, and that count holds for 5 minutes
-(`TRASH_ROOM_RECOUNT_SECONDS`); a take forgets it. When the volume
-gets back less than half of the bytes that a take removed, as when a
-local snapshot of APFS keeps the blocks of the removed files, the
-trash of that volume gives no room for 24 hours
+(`TRASH_ROOM_RECOUNT_SECONDS`); a take forgets it. When a take could
+remove nothing, or the volume gets back less than half of the bytes
+that it removed, as when a local snapshot of APFS keeps the blocks of
+the removed files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
 pause. The trash of the OS (`trash.useSystem`) is never touched. The trash of
