@@ -113,13 +113,9 @@ decides the order; this is the order by what a user loses.
   of the trash of a cloud folder runs only with the changes poll),
   C6-14 (`vapor run` on Windows).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
-  E-70 (another spelling of the adopted cloud folder path reads as
-  another place), E-71 (a local root that is a link and gets another
-  target), P-25 (two devices that make one new Google Drive folder at
-  the same moment).
-- Left by the checks of the cloud root and the answers about it
-  (2026-11-29): `core.md` E-105 (a provider call that takes the root
-  and never makes it).
+  E-71 (a local root that is a link and gets another target), P-25
+  (two devices that make one new Google Drive folder at the same
+  moment).
 - Left by the review of the reads of the local root on a worker
   (2026-12-05): `core.md` E-117 (an answer whose try fails can turn
   into a second question).

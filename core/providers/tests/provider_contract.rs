@@ -48,7 +48,54 @@ struct ProviderUnderTest {
     /// in place of the bytes that it was sent. The filesystem provider
     /// writes the bytes itself, so it has no such store.
     kept_instead: Option<KeptInstead>,
+    roots: RootPlaces,
     _sandbox: Option<tempfile::TempDir>,
+}
+
+/// Cloud root paths of a provider under contract.
+struct RootPlaces {
+    /// The root that the provider works in.
+    root: String,
+    /// Another folder.
+    other: String,
+    /// A root path with no folder, for a backend where a root is a
+    /// folder that can be missing.
+    missing: Option<String>,
+    /// `root` written another way, for a backend where a folder has
+    /// more than one spelling.
+    another_spelling: Option<String>,
+}
+
+impl RootPlaces {
+    /// The places of a backend with no folder for its root.
+    fn without_folders() -> Self {
+        Self {
+            root: "/Vapor".to_string(),
+            other: "/Other".to_string(),
+            missing: None,
+            another_spelling: None,
+        }
+    }
+
+    /// The places of a filesystem provider whose root is `cloud`, in
+    /// `sandbox`.
+    fn on_disk(sandbox: &std::path::Path, cloud: &std::path::Path) -> Self {
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        #[cfg(unix)]
+        let another_spelling = {
+            let link = sandbox.join("link");
+            std::os::unix::fs::symlink(sandbox, &link).expect("a link to the sandbox");
+            Some(text(&link.join("cloud")))
+        };
+        #[cfg(not(unix))]
+        let another_spelling = None;
+        Self {
+            root: text(cloud),
+            other: text(&sandbox.join("other")),
+            missing: Some(text(&sandbox.join("gone").join("cloud"))),
+            another_spelling,
+        }
+    }
 }
 
 /// A fault of a store: what it holds after the next upload.
@@ -66,6 +113,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         stores_op_ids: true,
         has_ids: false,
         kept_instead: None,
+        roots: RootPlaces::on_disk(sandbox.path(), &cloud),
         _sandbox: Some(sandbox),
     });
 
@@ -86,6 +134,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         stores_op_ids: true,
         has_ids: false,
         kept_instead: None,
+        roots: RootPlaces::on_disk(sandbox.path(), &cloud),
         _sandbox: Some(sandbox),
     });
 
@@ -96,6 +145,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(object_store),
         stores_op_ids: false,
         has_ids: false,
+        roots: RootPlaces::without_folders(),
         _sandbox: None,
     });
 
@@ -106,6 +156,7 @@ fn providers_under_test() -> Vec<ProviderUnderTest> {
         provider: Box::new(id_store),
         stores_op_ids: true,
         has_ids: true,
+        roots: RootPlaces::without_folders(),
         _sandbox: None,
     });
 
@@ -970,6 +1021,56 @@ fn contract_object_ids_are_for_every_object_or_for_none_and_stay_with_a_moved_ob
 }
 
 #[test]
+fn contract_a_take_never_makes_a_root_and_two_spellings_of_one_are_one_place() {
+    for under_test in providers_under_test() {
+        let name = under_test.name;
+        let provider = under_test.provider.as_ref();
+        let roots = &under_test.roots;
+        let same = |left: &str, right: &str| {
+            provider
+                .same_cloud_place(left, right)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+        };
+        assert!(same(&roots.root, &roots.root), "{name}");
+        assert!(same(&roots.root, &format!("{}/", roots.root)), "{name}");
+        assert!(!same(&roots.root, &roots.other), "{name}");
+        if let Some(another) = &roots.another_spelling {
+            assert!(same(&roots.root, another), "{name}");
+        }
+        if let Some(missing) = &roots.missing {
+            assert!(!same(&roots.root, missing), "{name}");
+            // A second take finds no folder either: the first one made
+            // none.
+            for _ in 0..2 {
+                let error = provider
+                    .take_cloud_root(missing)
+                    .expect_err("no folder to take");
+                assert_eq!(error.kind, ProviderErrorKind::NotFound, "{name}");
+            }
+        }
+
+        // A take of the root that is there: the provider works in it.
+        provider
+            .take_cloud_root(&roots.root)
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let scratch = tempfile::TempDir::new().expect("scratch");
+        upload(
+            provider,
+            scratch.path(),
+            "taken.txt",
+            b"taken",
+            RemotePrecondition::None,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let path = RemotePath::new("taken.txt").expect("path");
+        assert!(
+            provider.stat(&path).expect("stat").is_some(),
+            "{name}: an upload after the take lands in the root"
+        );
+    }
+}
+
+#[test]
 fn contract_scope_rejects_traversal_shapes_at_the_type_boundary() {
     // RemotePath is the shared scope-safety gate: no provider can even
     // be asked to touch a traversal path.
@@ -1050,6 +1151,9 @@ impl Provider for MockObjectStoreProvider {
     }
 
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
 
@@ -1379,6 +1483,9 @@ impl Provider for MockIdStoreProvider {
     }
 
     fn ensure_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn take_cloud_root(&self, _cloud_root: &str) -> Result<(), ProviderError> {
         Ok(())
     }
 

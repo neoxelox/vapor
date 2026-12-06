@@ -177,38 +177,32 @@ enum Taken {
 }
 
 /// Has the provider take the folder at `cloud_root` as the root that it
-/// works in, and checks that the folder it took carries `identity`.
-/// `ensure_cloud_root` makes a folder that is missing, so a root that
-/// went away after the last read is made again by it, empty. The read
-/// after it tells such a folder from the adopted one, which then never
-/// counts as the root. The adopted folder can come back between the
-/// two, next to the one that was made: the provider then takes the
-/// root once more, and finds the folder that the read found. That take
-/// can make a folder too, so a read follows it as well. A root with no
-/// identity is known by its place alone, and is only ensured.
+/// works in, and checks that the folder it took carries `identity`. The
+/// take makes no folder: a root that went away after the last read is
+/// missing for it too. A root with no identity is known by its place
+/// alone, and is only taken.
 fn take_the_root(
     provider: &dyn Provider,
     cloud_root: &str,
     identity: &str,
 ) -> Result<Taken, vapor_providers::ProviderError> {
-    provider.ensure_cloud_root(cloud_root)?;
+    let gone = |error: &vapor_providers::ProviderError| {
+        error.kind == vapor_shared::ProviderErrorKind::NotFound
+    };
+    match provider.take_cloud_root(cloud_root) {
+        Err(error) if gone(&error) => return Ok(Taken::Another(None)),
+        taken => taken?,
+    }
     if identity.is_empty() {
         return Ok(Taken::Yes);
     }
-    let another = || match provider.root_identity(cloud_root) {
-        Ok(Some(found)) if found == identity => Ok(None),
-        Ok(found) => Ok(Some(Taken::Another(found))),
-        // The folder that was ensured a moment ago is gone again.
-        Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
-            Ok(Some(Taken::Another(None)))
-        }
+    match provider.root_identity(cloud_root) {
+        Ok(Some(found)) if found == identity => Ok(Taken::Yes),
+        Ok(found) => Ok(Taken::Another(found)),
+        // The folder that was taken a moment ago is gone again.
+        Err(error) if gone(&error) => Ok(Taken::Another(None)),
         Err(error) => Err(error),
-    };
-    if let Some(another) = another()? {
-        return Ok(another);
     }
-    provider.ensure_cloud_root(cloud_root)?;
-    Ok(another()?.unwrap_or(Taken::Yes))
 }
 
 /// What a runtime does on its own while it is built.
@@ -384,9 +378,17 @@ fn probe_cloud_root(
         },
         Err(outcome) => outcome,
     };
-    let Some(adopted) = adopted else {
+    let Some(mut adopted) = adopted else {
         return first_contact();
     };
+    if let Some(adopted_at) = adopted.adopted_at.as_deref().filter(|_| adopted.elsewhere) {
+        match provider.same_cloud_place(adopted_at, cloud_root) {
+            // Another spelling of the adopted root: no place that the
+            // user set, and no folder to make there.
+            Ok(same) => adopted.elsewhere = !same,
+            Err(error) => return unreachable(error),
+        }
+    }
     let probe = match provider.root_identity(cloud_root) {
         Err(error)
             if matches!(
@@ -413,9 +415,9 @@ fn probe_cloud_root(
         RootStatus::Ready => {
             match take_the_root(provider.as_ref(), cloud_root, &adopted.identity) {
                 Ok(Taken::Yes) => CloudRootOutcome::Ready { adopted: None },
-                // The root went away between the read and the take, and
-                // the take made a folder in its place: an empty folder
-                // that is not the adopted one, and never counts as it.
+                // The root went away between the read and the take.
+                Ok(Taken::Another(None)) => CloudRootOutcome::Missing,
+                // Another folder took its place in that moment.
                 Ok(Taken::Another(found)) => CloudRootOutcome::Replaced { found },
                 Err(error) => unreachable(error),
             }
@@ -8470,6 +8472,7 @@ mod tests {
         tick_thread: Mutex<Option<std::thread::ThreadId>>,
         on_the_tick_thread: std::sync::atomic::AtomicUsize,
         ensures: std::sync::atomic::AtomicUsize,
+        takes: std::sync::atomic::AtomicUsize,
         root_listings: std::sync::atomic::AtomicUsize,
         /// A folder to remove once, right after a read of the identity
         /// of the root, once this many other reads went by: a user who
@@ -8589,6 +8592,15 @@ mod tests {
                 .ensures
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.root_calls.store_answers()?;
+            self.gate()?;
+            self.root_calls.enter();
+            self.root_calls
+                .takes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.take_cloud_root(dir)
         }
         fn root_identity(
             &self,
@@ -8786,6 +8798,9 @@ mod tests {
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
         }
         fn root_identity(
             &self,
@@ -10092,6 +10107,7 @@ mod tests {
                 Some(AdoptedCloudRoot {
                     identity: identity.to_string(),
                     elsewhere,
+                    adopted_at: None,
                     creation_recorded,
                 }),
                 true,
@@ -11521,81 +11537,64 @@ mod tests {
     }
 
     #[test]
-    fn a_cloud_root_removed_between_its_read_and_its_take_never_counts_as_adopted() {
-        // Before the first take, and before the take after its read.
-        for reads_before in [0, 1] {
-            use crate::root_identity::{DECISION_KIND, RootSide};
-            let (mut fixture, calls, _) =
-                BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
-            fixture.tick(6_000);
-            let kept = fixture.watch_root.join("kept.txt");
-            std::fs::write(&kept, b"kept").expect("seed");
-            fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
-            fixture.converge(12);
-            let adopted = crate::root_identity::recorded_identity(
-                fixture.runtime.state_db(),
-                RootSide::Cloud,
-            )
-            .expect("read")
-            .expect("adopted");
+    fn a_cloud_root_removed_between_its_read_and_its_take_is_not_made_again() {
+        use crate::root_identity::{MISSING_DECISION_KIND, RootSide};
+        let (mut fixture, calls, _) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        let adopted =
+            crate::root_identity::recorded_identity(fixture.runtime.state_db(), RootSide::Cloud)
+                .expect("read")
+                .expect("adopted");
 
-            // The next start: its provider holds no root yet, so the first
-            // check reads the identity and then takes the root, reads it,
-            // and takes it once more. The user deletes the folder after the
-            // read before a take, and that take makes a folder in its place,
-            // empty.
-            let removal = calls.clone();
-            let cloud_root = fixture.cloud_root.clone();
-            *removal.remove_after_a_read.lock().expect("removal") =
-                Some((reads_before, cloud_root.clone()));
-            let ensures_before = RootCalls::count(&calls.ensures);
-            let mut fixture = fixture.restarted(move |provider| {
-                Box::new(SwitchedProvider {
-                    inner: provider,
-                    signed_out: Arc::default(),
-                    downloads_fail: Arc::default(),
-                    cloud_full: Arc::default(),
-                    offline: Arc::default(),
-                    listings_held: Arc::default(),
-                    root_calls: removal,
-                })
-            });
-            assert!(RootCalls::count(&calls.ensures) > ensures_before);
-            assert!(
-                cloud_root.is_dir(),
-                "the take made a folder where the root was"
-            );
-            // The start holds at once: the folder never counted as the root,
-            // not even until the next check.
-            assert!(
-                !fixture.runtime.cloud_root_ready && fixture.runtime.root_holds.any().is_some(),
-                "the start took the folder that it made for the adopted root"
-            );
-            for _ in 0..5 {
-                fixture.tick(6_000);
-            }
-            assert!(
-                fixture
-                    .open_root_question(DECISION_KIND, RootSide::Cloud)
-                    .is_some(),
-                "the folder that was made is not the adopted one: the profile asks"
-            );
-            assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
-            assert_eq!(
-                crate::root_identity::recorded_identity(
-                    fixture.runtime.state_db(),
-                    RootSide::Cloud
-                )
+        // The next start: its provider holds no root yet, so the first
+        // check reads the identity and then takes the root. The user
+        // deletes the folder between the two.
+        let removal = calls.clone();
+        let cloud_root = fixture.cloud_root.clone();
+        *removal.remove_after_a_read.lock().expect("removal") = Some((0, cloud_root.clone()));
+        let mut fixture = fixture.restarted(move |provider| {
+            Box::new(SwitchedProvider {
+                inner: provider,
+                signed_out: Arc::default(),
+                downloads_fail: Arc::default(),
+                cloud_full: Arc::default(),
+                offline: Arc::default(),
+                listings_held: Arc::default(),
+                root_calls: removal,
+            })
+        });
+        assert!(RootCalls::count(&calls.takes) > 0);
+        assert!(
+            !cloud_root.exists(),
+            "the take made a folder where the root was"
+        );
+        assert!(
+            !fixture.runtime.cloud_root_ready && fixture.runtime.root_holds.any().is_some(),
+            "the start took a root that is gone"
+        );
+        assert!(
+            fixture.tick_until(6_000, |fixture| fixture
+                .open_root_question(MISSING_DECISION_KIND, RootSide::Cloud)
+                .is_some()),
+            "the adopted root is missing: the profile waits and asks"
+        );
+        assert!(!cloud_root.exists());
+        assert_eq!(fixture.runtime.app().snapshot().run_state, RunState::Error);
+        assert_eq!(
+            crate::root_identity::recorded_identity(fixture.runtime.state_db(), RootSide::Cloud)
                 .expect("read")
                 .as_deref(),
-                Some(adopted.as_str())
-            );
-            assert_eq!(
-                std::fs::read(&kept).expect("nothing is removed on this device"),
-                b"kept"
-            );
-            assert!(!cloud_root.join("kept.txt").exists());
-        }
+            Some(adopted.as_str())
+        );
+        assert_eq!(
+            std::fs::read(&kept).expect("nothing is removed on this device"),
+            b"kept"
+        );
     }
 
     #[test]
@@ -11603,9 +11602,9 @@ mod tests {
         let (mut fixture, calls, _) =
             BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
         let check = |fixture: &mut BidirectionalFixture| {
-            let before = RootCalls::count(&calls.ensures);
+            let before = RootCalls::count(&calls.takes);
             fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
-            RootCalls::count(&calls.ensures) - before
+            RootCalls::count(&calls.takes) - before
         };
         // The start took the root: the checks after it only read.
         fixture.tick(6_000);
@@ -11647,14 +11646,15 @@ mod tests {
             })
         });
         assert_eq!(
-            RootCalls::count(&restarted_calls.ensures),
-            2,
-            "the start of a profile takes the root, and takes it once more after the read that found it"
+            RootCalls::count(&restarted_calls.takes),
+            1,
+            "the start of a profile takes the root"
         );
+        assert_eq!(RootCalls::count(&restarted_calls.ensures), 0);
         fixture.tick(6_000);
-        let before = RootCalls::count(&restarted_calls.ensures);
+        let before = RootCalls::count(&restarted_calls.takes);
         fixture.tick(constants::engine::ROOT_CHECK_INTERVAL_SECONDS * 1_000);
-        assert_eq!(RootCalls::count(&restarted_calls.ensures), before);
+        assert_eq!(RootCalls::count(&restarted_calls.takes), before);
     }
 
     #[test]
@@ -16322,6 +16322,9 @@ mod tests {
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
             self.inner.ensure_cloud_root(dir)
         }
+        fn take_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
+            self.inner.take_cloud_root(dir)
+        }
         fn root_identity(
             &self,
             dir: &str,
@@ -20636,11 +20639,11 @@ mod tests {
         fixture
             .runtime
             .mark_cloud_root_unavailable("a transfer found no root", timestamp_ms(fixture.now_ms));
-        let ensures = RootCalls::count(&calls.ensures);
+        let takes = RootCalls::count(&calls.takes);
         calls.release();
         assert!(fixture.tick_until(1_000, |fixture| fixture.runtime.cloud_root_ready));
         assert!(
-            RootCalls::count(&calls.ensures) > ensures,
+            RootCalls::count(&calls.takes) > takes,
             "the check that read the root before the news brought it back untaken"
         );
         assert!(fixture.runtime.cloud_root_taken);

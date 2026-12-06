@@ -190,6 +190,10 @@ pub struct AdoptedCloudRoot {
     /// another path, or another provider. The user set it. A root that
     /// is missing there is not the adopted root gone away.
     pub elsewhere: bool,
+    /// The path of the adopted root, when it is a path of the same
+    /// provider: only the provider can say whether another spelling
+    /// of it names the same folder.
+    pub adopted_at: Option<String>,
     /// The profile recorded a short time ago that it makes a folder at
     /// that place: a place that the user set and that held none, or the
     /// answer `recreate`.
@@ -205,8 +209,15 @@ pub fn adopted_cloud_root(
     let Some(identity) = recorded_identity(state_db, RootSide::Cloud)? else {
         return Ok(None);
     };
-    let elsewhere = recorded_place(state_db, RootSide::Cloud)?
-        .is_some_and(|place| !is_cloud_place(&place, provider, cloud_root));
+    let place = recorded_place(state_db, RootSide::Cloud)?;
+    let elsewhere = place
+        .as_deref()
+        .is_some_and(|place| !is_cloud_place(place, provider, cloud_root));
+    let adopted_at = place
+        .as_deref()
+        .and_then(|place| place.split_once('\n'))
+        .filter(|(recorded_provider, _)| *recorded_provider == provider)
+        .map(|(_, recorded_root)| recorded_root.to_string());
     // The record is for the attempt that it was written for. A folder
     // that is at the place long after it is one that somebody else
     // made, and it asks. A clock that went back makes the record old.
@@ -222,6 +233,7 @@ pub fn adopted_cloud_root(
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
+        adopted_at,
         creation_recorded,
     }))
 }
@@ -1636,6 +1648,7 @@ mod tests {
                 Some(AdoptedCloudRoot {
                     identity: "abc".into(),
                     elsewhere: false,
+                    adopted_at: None,
                     creation_recorded: false,
                 })
             );
@@ -1653,10 +1666,17 @@ mod tests {
         assert!(here("/cloud/Vapor/"), "a slash at the end is the same path");
         assert!(!here("/cloud/Other"));
         assert!(!here("/cloud/vapor"), "a provider can hold both spellings");
-        assert!(
-            adopted(&state_db, "gdrive", "/cloud/Vapor")
+        assert_eq!(
+            adopted(&state_db, "filesystem", "/cloud/vapor")
                 .expect("adopted")
-                .elsewhere,
+                .adopted_at
+                .as_deref(),
+            Some("/cloud/Vapor"),
+            "the provider can say whether the two name one folder"
+        );
+        let other_provider = adopted(&state_db, "gdrive", "/cloud/Vapor").expect("adopted");
+        assert!(
+            other_provider.elsewhere && other_provider.adopted_at.is_none(),
             "the same path of another provider is another place"
         );
 
@@ -1742,6 +1762,7 @@ mod tests {
             Some(AdoptedCloudRoot {
                 identity: "xyz".into(),
                 elsewhere: false,
+                adopted_at: Some("/cloud/Other".into()),
                 creation_recorded: false,
             })
         );

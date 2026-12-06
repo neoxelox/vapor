@@ -694,6 +694,8 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S151 | an edit of a synced file that another device puts in the cloud with the same bytes, while this device still sends it, ends with one file on both sides: no conflict copy, no warning, and nothing sent a second time |
 | S152 | a save in a folder next to one where a tool rewrites 300 files twice a second reaches the cloud in seconds, and does not wait for the scan that the storm put off |
 | S153 | a `pull-only` first sync onto a local folder that holds the same files counts no mirror revert in `vapor status`; a touch of a file (the same bytes at a new time) that the mirror puts back counts none; an edit that the mirror puts back counts one |
+| S159 | a missing cloud root that the user writes another way (through a link to the folder above it) is the adopted root: the profile waits behind a `root-missing` question and makes no folder, the device keeps every file, and the folder that is put back lifts the hold |
+| S163 | with Google Drive, a take of the path of a cloud folder that went away, as the daemon takes the root that it adopted, finds no folder and makes none; the profile waits behind a `root-missing` question with every file on the device, and the folder that is put back is taken again and lifts the hold |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

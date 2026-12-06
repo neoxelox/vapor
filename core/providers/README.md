@@ -39,6 +39,14 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   it lists the folder before the request, and moves an entry that came
   in after that listing into a new folder of the same name, out of the
   trash with the same request.
+- Both take an adopted cloud root without making it
+  (`take_cloud_root`), so a root that the user removed is never made
+  again by a check that read it a moment before. `ensure_cloud_root`
+  makes a missing root, for a first contact and the answer
+  `recreate`. The filesystem provider also says whether two paths
+  name one folder (`same_cloud_place`: a link, other capitals on a
+  volume that folds case), and follows a cloud root whose name gets
+  other capitals while it runs.
 - `SuspendedProvider` refuses every call. It is not selectable from
   configuration; the daemon gives it to a profile that cannot run, so
   nothing that profile queued can read as done.
@@ -57,10 +65,11 @@ Every provider maps its failures onto the shared taxonomy in
 ## Testing
 
 - Unit tests per module, including error mapping and the OAuth flow.
-- `tests/provider_contract.rs` runs one contract suite against three
+- `tests/provider_contract.rs` runs one contract suite against four
   fixtures: the filesystem provider, the same provider on a filesystem
   without xattr support (the side-file mode of FAT and network mounts),
-  and an in-memory object-store mock (no op-id tags, no changes feed).
+  an in-memory object-store mock (no op-id tags, no changes feed), and
+  an in-memory mock that gives every object an id.
   A provider must implement what it advertises and error loudly on what
   it does not.
 - Google Drive is tested offline through the injectable `HttpTransport`
