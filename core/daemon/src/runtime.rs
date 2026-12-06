@@ -6069,6 +6069,18 @@ impl DaemonRuntime {
             }
             other => return Err(format!("no applier for choice {other:?}")),
         };
+        // The answer names the cloud side to bring down. The index row
+        // of the path stays, and with no file here it would read as a
+        // removal made on this device: the download carries the answer.
+        if choice != OPTION_PREFER_LOCAL {
+            self.state_db
+                .enqueue_intents_coalesced_with(
+                    &[(path.clone(), PendingIntentKind::Download, now)],
+                    crate::safeguards::IntentSource::Fresh,
+                    crate::state_db::Approval::NamedPath,
+                )
+                .map_err(|error| error.to_string())?;
+        }
         // The reconcile that follows materializes the winning side, and
         // the work that failed at the clash is tried now, not at the
         // end of its backoff.
@@ -20973,6 +20985,80 @@ mod tests {
         assert!(fixture.cloud_root.join("third.txt").is_file());
         assert!(marker_reads_here() > 0, "the first look read the marker");
         assert!(!fixture.runtime.first_local_check_pending);
+    }
+
+    #[test]
+    fn a_cloud_file_that_a_path_answer_keeps_comes_down_over_the_row_of_the_last_sync() {
+        // The file synced. Then this device made it a folder, and the
+        // cloud copy was touched: the same bytes with a new time. The
+        // answer keeps the cloud side, and the index row of the file
+        // stays. With no file here, that row must not read as a removal
+        // made on this device.
+        use crate::type_mismatch::{OPTION_KEEP_BOTH, OPTION_PREFER_CLOUD};
+        for choice in [OPTION_PREFER_CLOUD, OPTION_KEEP_BOTH] {
+            let mut fixture = BidirectionalFixture::new();
+            fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+                "default",
+                fixture._temp.path().join("trash/default"),
+                crate::trash::TrashSettings::default(),
+                Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+            ));
+            fixture.tick(6_000);
+            let notes = fixture.write_local("notes", b"synced");
+            fixture.converge(12);
+            let cloud = fixture.cloud_root.join("notes");
+            assert_eq!(std::fs::read(&cloud).expect("synced"), b"synced");
+
+            std::fs::remove_file(&notes).expect("the file goes");
+            std::fs::create_dir_all(&notes).expect("a folder takes its name");
+            std::fs::write(notes.join("inner.txt"), b"inner").expect("a file in it");
+            std::fs::File::options()
+                .write(true)
+                .open(&cloud)
+                .expect("open")
+                .set_modified(SystemTime::now() + Duration::from_secs(60))
+                .expect("touch");
+            let asked = fixture
+                .runtime
+                .state_db_mut()
+                .create_decision(
+                    crate::type_mismatch::DECISION_KIND,
+                    crate::state_db::DecisionScope::Path,
+                    Some(&notes),
+                    "notes is a folder here and a file in the cloud",
+                    &[
+                        crate::state_db::DecisionOption {
+                            key: OPTION_PREFER_CLOUD.to_string(),
+                            label: "Keep the cloud side".to_string(),
+                        },
+                        crate::state_db::DecisionOption {
+                            key: OPTION_KEEP_BOTH.to_string(),
+                            label: "Keep both".to_string(),
+                        },
+                    ],
+                    &serde_json::json!({ "local": "directory", "cloud": "file" }),
+                    timestamp_ms(fixture.now_ms),
+                )
+                .expect("question");
+            fixture
+                .runtime
+                .state_db_mut()
+                .resolve_decision(asked, choice, timestamp_ms(fixture.now_ms))
+                .expect("answer about the path");
+
+            fixture.converge(20);
+
+            assert_eq!(
+                std::fs::read(&cloud).ok().as_deref(),
+                Some(&b"synced"[..]),
+                "{choice}: the cloud side stays in the cloud"
+            );
+            assert_eq!(
+                std::fs::read(&notes).ok().as_deref(),
+                Some(&b"synced"[..]),
+                "{choice}: the cloud side comes down"
+            );
+        }
     }
 
     #[cfg(unix)]
