@@ -160,7 +160,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "mirror": { "reverts": 0, "deletes": 0 },
       "suspended": false, "signInRequired": false, "ignoredPaths": 214,
       "otherVolumeFolderCount": 1, "otherVolumeFolders": ["/Users/sam/Vapor/Backup"],
-      "waitingForWriter": { "local": 1, "cloud": 0 }
+      "waitingForWriter": { "local": 1, "cloud": 0 },
+      "requests": [
+        { "kind": "list", "sent": 24, "rateLimited": 0, "failed": 0 },
+        { "kind": "upload", "sent": 400, "rateLimited": 1, "failed": 0 }
+      ]
     }
   ]
 }
@@ -252,6 +256,16 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   changes feed (paused, `Suspended`, or a root away). The top-level count is the
   sum of the profiles. A provider whose feed reports only finished
   versions counts no `cloud` file.
+- `requests` counts the requests that the provider of the profile sent
+  to its cloud since the daemon started, one row for each kind with a
+  request: `list`, `get`, `download`, `upload`, `create`, `update`,
+  `delete`, `changes`, `other` (`constants::request_kind`). `sent`
+  counts every request, `rateLimited` those that the cloud refused for
+  its rate limit or its quota, and `failed` the other failures and the
+  requests with no answer. A request that is sent again after a refresh
+  of the sign-in counts twice. The list is absent for a provider whose
+  calls are no requests (a cloud folder on a disk). Status reads the
+  counts from memory.
 - The daemon-wide `provider` is the configured provider of the profile
   whose state is reported, and `throttle` comes from a profile that is
   running, never from a suspended one's stand-in.

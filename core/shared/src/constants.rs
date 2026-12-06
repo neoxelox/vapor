@@ -455,6 +455,29 @@ pub mod provider {
     pub const EXPIRED_SIGN_IN_PAGE_SECONDS: u64 = 24 * 60 * 60;
 }
 
+/// What a request of a provider to its cloud did (`requests[].kind` in
+/// the row of a profile in status).
+pub mod request_kind {
+    /// A list of the objects of a folder, or of the objects that match
+    /// a query.
+    pub const LIST: &str = "list";
+    /// A read of the metadata of one object.
+    pub const GET: &str = "get";
+    /// A read of the bytes of a file.
+    pub const DOWNLOAD: &str = "download";
+    /// A write of the bytes of a file, or a part of one.
+    pub const UPLOAD: &str = "upload";
+    /// A new object with no bytes: a folder, or a copy.
+    pub const CREATE: &str = "create";
+    /// A change of the metadata of an object: a name, a place, the
+    /// trash.
+    pub const UPDATE: &str = "update";
+    pub const DELETE: &str = "delete";
+    /// A read of the changes feed.
+    pub const CHANGES: &str = "changes";
+    pub const OTHER: &str = "other";
+}
+
 pub mod profile {
     /// Keys of each object in the top-level `profiles` array.
     /// A profile inherits any unset override-capable field from the

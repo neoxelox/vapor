@@ -101,6 +101,36 @@ def status():
     return {p["id"]: {"run": p["run"]["state"], "queued": p["queued"], "failed": p["failed"], "decisions": p["decisions"]} for p in s.get("profiles", [])}
 
 
+def requests():
+    """The requests that each profile sent to Drive since its daemon
+    started: {profile: {kind: (sent, rate-limited, failed)}}."""
+    s = vt.vapor_json("status") or {}
+    return {p["id"]: {q["kind"]: (q.get("sent", 0), q.get("rateLimited", 0), q.get("failed", 0)) for q in p.get("requests", [])}
+            for p in s.get("profiles", [])}
+
+
+def requests_since(before, files):
+    """One line for each profile: its requests since `before`, in all and
+    for each of `files` files, by kind, with the answers that were a rate
+    limit or another failure."""
+    lines = []
+    for pid, kinds in sorted(requests().items()):
+        sent = limited = failed = 0
+        rows = []
+        for kind, now in sorted(kinds.items()):
+            then = before.get(pid, {}).get(kind, (0, 0, 0))
+            d = [n - t for n, t in zip(now, then)]
+            if d[0]:
+                rows.append(f"{kind} {d[0]} ({d[0] / files:.2f}/file)")
+            sent, limited, failed = sent + d[0], limited + d[1], failed + d[2]
+        lines.append(f"requests of {pid}: {sent} ({sent / files:.2f}/file), {limited} rate-limited, {failed} failed; " + ", ".join(rows))
+    return lines
+
+
+def load():
+    return "load " + " ".join(f"{x:.1f}" for x in os.getloadavg())
+
+
 class Ctx:
     def __init__(self, cid, title):
         self.id, self.title, self.fails, self.infos = cid, title, [], []
@@ -116,12 +146,15 @@ class Ctx:
 
 def d_first(ctx):
     sub = "t-first"
+    before = requests()
     for i in range(30):
         w(os.path.join(A, sub, f"note_{i:02d}.md"), f"# note {i}\n" + "text\n" * 50)
     w(os.path.join(A, sub, "blob-20mb.bin"), os.urandom(1 << 20) * 20)
     t = wait_equal(sub, 900)
     ctx.expect(t is not None, f"31 files (20 MiB in one) reach the other device ({diff(sub)})")
-    ctx.info(f"A -> Drive -> B: {t and round(t)} s for 31 files, 20 MiB")
+    ctx.info(f"A -> Drive -> B: {t and round(t)} s for 31 files, 20 MiB; {load()}")
+    for line in requests_since(before, 31):
+        ctx.info(line)
 
 
 def d_latency(ctx):
@@ -210,43 +243,63 @@ def d_conflict(ctx):
     ctx.info(f"files after a conflict: {sorted(ta)}; {round(time.time() - t0)} s with the wait for quiet")
 
 
-def wait_burst(sub, sender="default", timeout=1800):
-    """Waits until both folders hold the same files under `sub`. Also
-    says when the queue of the sending profile was last seen to go
-    empty before that: about when the uploads were done, so the upload
-    and the download can be told apart. Returns (upload seconds or
-    None, end-to-end seconds or None)."""
-    t0, uploaded, had_work = time.time(), None, False
+def wait_burst(sub, sender="default", receiver="second", timeout=1800):
+    """Waits until both folders hold the same files under `sub`, and
+    marks the way there in seconds from the call: `uploaded`, when the
+    queue of the sender was last seen to go empty; `seen`, when the
+    receiver first had work or a file; `downloaded`, when the queue of
+    the receiver was last seen to go empty; `end`, when both folders
+    were equal. A mark that did not come is None."""
+    t0 = time.time()
+    marks = dict.fromkeys(("uploaded", "seen", "downloaded", "end"))
+    sent, got = False, False
     while time.time() - t0 < timeout:
-        queued = status().get(sender, {}).get("queued", 0)
-        if queued > 0:
-            had_work, uploaded = True, None
-        elif had_work and uploaded is None:
-            uploaded = time.time() - t0
+        st = status()
+        now = time.time() - t0
+        if st.get(sender, {}).get("queued", 0) > 0:
+            sent, marks["uploaded"] = True, None
+        elif sent and marks["uploaded"] is None:
+            marks["uploaded"] = now
         ta, tb = tree(A, sub), tree(B, sub)
+        if st.get(receiver, {}).get("queued", 0) > 0:
+            got, marks["downloaded"] = True, None
+        elif got and marks["downloaded"] is None:
+            marks["downloaded"] = now
+        if marks["seen"] is None and (got or tb):
+            marks["seen"] = now
         if ta and ta == tb:
-            return uploaded, time.time() - t0
+            marks["end"] = now
+            return marks
         time.sleep(1.0)
-    return uploaded, None
+    return marks
 
 
 def d_burst(ctx):
     sub = "t-burst"
-    t0 = time.time()
+    before = requests()
+    ctx.info(f"start: {load()}")
     for i in range(400):
         w(os.path.join(A, sub, f"pkg{i % 20:02d}", f"mod_{i:03d}.js"), f"export const v{i} = {i};\n" * 30)
-    up, t = wait_burst(sub)
+    m = wait_burst(sub)
+    t = m["end"]
     ctx.expect(t is not None, f"400 small files reach the other device ({diff(sub)})")
-    ctx.info(f"400 files, A -> Drive -> B: {t and round(t)} s ({t and round(400 / t, 1)} files/s end to end); "
-             f"the queue of the sending profile was empty after {up and round(up)} s ({up and round(400 / up, 1)} uploads/s)")
+    at = {k: v and round(v) for k, v in m.items()}
+    ctx.info(f"400 files, A -> Drive -> B: {at['end']} s ({t and round(400 / t, 1)} files/s end to end); "
+             f"the queue of the sender was empty after {at['uploaded']} s ({m['uploaded'] and round(400 / m['uploaded'], 1)} uploads/s); "
+             f"the receiver had its first change after {at['seen']} s and an empty queue after {at['downloaded']} s; {load()}")
+    for line in requests_since(before, 400):
+        ctx.info(line)
     st = status()
     ctx.info(f"status after the burst: {st}")
+    before = requests()
     shutil.rmtree(os.path.join(A, sub))
     t0 = time.time()
     while time.time() - t0 < 900 and os.path.exists(os.path.join(B, sub)) and tree(B, sub):
         time.sleep(2)
     ctx.expect(not tree(B, sub), f"the deletion reaches the other device ({len(tree(B, sub))} files left there)")
-    ctx.info(f"deletion of 400 files, A -> Drive -> B: {round(time.time() - t0)} s")
+    ctx.info(f"deletion of 400 files, A -> Drive -> B: {round(time.time() - t0)} s; {load()}")
+    for line in requests_since(before, 400):
+        ctx.info(line)
 
 
 def d_git(ctx):

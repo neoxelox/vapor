@@ -405,6 +405,26 @@ pub struct ProfileStatus {
     /// Files of this profile that wait for their writer.
     #[serde(default)]
     pub waiting_for_writer: WriterWait,
+    /// The requests that the provider of this profile sent to its
+    /// cloud since the daemon started, by kind: only the kinds with a
+    /// request. Empty for a provider whose calls are no requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestCount>,
+}
+
+/// The requests of one kind (`constants::request_kind`) that the
+/// provider of a profile sent, with the answers that were a rate limit
+/// of the cloud or another failure. `sent` counts all of them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestCount {
+    pub kind: String,
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub rate_limited: u64,
+    #[serde(default)]
+    pub failed: u64,
 }
 
 /// A resource ceiling and how much of it is in use.

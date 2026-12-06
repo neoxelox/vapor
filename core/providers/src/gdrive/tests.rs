@@ -3489,6 +3489,102 @@ fn rate_limits_classify_with_retry_after() {
 }
 
 #[test]
+fn each_request_to_drive_counts_once_by_its_kind_and_its_answer() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        429,
+        r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"#,
+    );
+    provider
+        .enumerate(&RemotePath::root())
+        .expect_err("a rate limit");
+    // A sign-in that Drive refuses once: the refresh goes to Google's
+    // sign-in, not to Drive, and the request is sent again.
+    transport.push_response(401, "");
+    transport.push_response(200, r#"{"access_token":"ya29.fresh","expires_in":3600}"#);
+    transport.push_response(200, r#"{"files":[]}"#);
+    provider.enumerate(&RemotePath::root()).expect("enumerate");
+    transport.push_response(500, "");
+    provider
+        .enumerate(&RemotePath::root())
+        .expect_err("a server error");
+    assert_eq!(transport.recorded_requests().len(), 6);
+    assert_eq!(
+        provider.request_counts(),
+        [RequestCount {
+            kind: RequestKind::List,
+            sent: 5,
+            rate_limited: 1,
+            failed: 2,
+        }]
+    );
+}
+
+#[test]
+fn a_request_to_drive_is_counted_by_what_it_does() {
+    let file = format!("{API_BASE}/files/id-1");
+    for (method, url, kind) in [
+        (
+            "GET",
+            format!("{API_BASE}/files?q=x&pageSize=1000"),
+            RequestKind::List,
+        ),
+        ("GET", format!("{file}?fields=id"), RequestKind::Get),
+        ("GET", format!("{file}?alt=media"), RequestKind::Download),
+        (
+            "GET",
+            format!("{file}/revisions/r1?alt=media"),
+            RequestKind::Download,
+        ),
+        (
+            "POST",
+            format!("{UPLOAD_BASE}/files?uploadType=multipart"),
+            RequestKind::Upload,
+        ),
+        (
+            "PUT",
+            format!("{UPLOAD_BASE}/files?uploadType=resumable&upload_id=u"),
+            RequestKind::Upload,
+        ),
+        (
+            "POST",
+            format!("{API_BASE}/files?fields=id"),
+            RequestKind::Create,
+        ),
+        (
+            "PATCH",
+            format!("{file}?addParents=a&removeParents=b"),
+            RequestKind::Update,
+        ),
+        ("DELETE", file.clone(), RequestKind::Delete),
+        (
+            "GET",
+            format!("{API_BASE}/changes?pageToken=7"),
+            RequestKind::Changes,
+        ),
+        (
+            "GET",
+            format!("{API_BASE}/changes/startPageToken"),
+            RequestKind::Changes,
+        ),
+        (
+            "GET",
+            format!("{file}/revisions?pageSize=1000"),
+            RequestKind::Other,
+        ),
+        // A name with "alt=media" in it is a query value, not the flag.
+        (
+            "GET",
+            format!("{API_BASE}/files?q=name%3D%27alt=media%27"),
+            RequestKind::List,
+        ),
+    ] {
+        assert_eq!(request_kind(method, &url), kind, "{method} {url}");
+    }
+}
+
+#[test]
 fn a_401_forces_one_refresh_and_retries() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = ensured_provider(transport.clone());
