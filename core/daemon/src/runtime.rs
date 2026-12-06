@@ -750,6 +750,14 @@ pub struct DaemonRuntime {
     /// could not read the sign-in. While the profile waits for a
     /// sign-in, the run reason gives it: the store comes first.
     store_unavailable: Option<String>,
+    /// The path of the local root as the configuration gives it, before
+    /// its links are resolved. A check resolves it again: a link can get
+    /// another target, and a folder other capitals.
+    configured_local_root: Option<PathBuf>,
+    /// The last check found that the configured path leads to this
+    /// other folder, or to the same folder under another spelling. The
+    /// profile syncs nothing; the daemon composes it again on that path.
+    local_root_elsewhere: Option<PathBuf>,
     /// A worker that reads, makes, or adopts the local root, and what
     /// for. Every read and write of the marker's content runs there.
     local_root_call: Option<(
@@ -790,6 +798,22 @@ pub struct DaemonRuntime {
     /// `false`, no work is leased and the remote feed is not polled;
     /// ingest keeps capturing intent state durably.
     cloud_root_ready: bool,
+    /// The ids of the folders on the way to the cloud root, the root
+    /// last, that the daemon judges this profile by: what the last run
+    /// recorded, until the provider found the root here.
+    known_cloud_ancestry: Vec<String>,
+    /// The last run recorded that chain for this place.
+    came_up_with_cloud_ancestry: bool,
+    /// The provider found another chain of folders in this tick. The
+    /// daemon judges it after the tick, and holds the profile when its
+    /// cloud folder and the one of a neighbour hold each other, so the
+    /// tick leases no work.
+    cloud_ancestry_unjudged: bool,
+    /// Set by the daemon while a profile before this one, on the same
+    /// local folder, looks for its cloud folder for the first time: the
+    /// two cannot be judged until both chains are known. The reason
+    /// for the status. No work is leased meanwhile.
+    neighbour_wait: Option<String>,
     /// Whether the last tick could poll the changes feed of the
     /// provider: what the feed holds back is current only while it is
     /// read.
@@ -1088,6 +1112,8 @@ impl DaemonRuntime {
             && self.cloud_root_ready
             && self.root_holds.any().is_none()
             && !self.first_local_check_pending
+            && self.local_root_elsewhere.is_none()
+            && self.neighbour_wait.is_none()
             && self.one_way_hold.is_none()
             && !self.sign_in_hold
     }
@@ -1176,6 +1202,8 @@ impl DaemonRuntime {
         now: SystemTime,
         throttle_inputs: ThrottleInputs,
     ) -> Result<RuntimeTickReport, DaemonRuntimeError> {
+        // The daemon judged the chain of the tick before.
+        self.cloud_ancestry_unjudged = false;
         self.apply_pending_control_requests(now)?;
         self.sample_throttle_inputs(now, throttle_inputs);
         self.queue_whole_scope_scan_when_due(now)?;
@@ -1195,6 +1223,7 @@ impl DaemonRuntime {
             self.release_one_way_hold_if_acknowledged(now)?;
         }
 
+        self.note_cloud_ancestry(now)?;
         let (stabilized_events, suppressed_local_echoes) = self.stabilize_events(now);
 
         // Pause semantics ("stops admitting new work"): ingest, debounce,
@@ -1207,6 +1236,9 @@ impl DaemonRuntime {
             || self.root_holds.any().is_some()
             || self.cloud_root_in_question
             || self.first_local_check_pending
+            || self.local_root_elsewhere.is_some()
+            || self.cloud_ancestry_unjudged
+            || self.neighbour_wait.is_some()
             || self.one_way_hold.is_some()
             || self.sign_in_hold
             // The ignore files of the tree are not read yet: a name
@@ -2278,6 +2310,7 @@ impl DaemonRuntime {
                 crate::root_identity::RootStatus::Unreachable(_) => {}
             }
         }
+        let configured_local_root = sync_scope.local_root.clone();
         sync_scope.local_root = sync_scope
             .local_root
             .take()
@@ -2302,6 +2335,11 @@ impl DaemonRuntime {
         let first_cloud_probe_pending =
             startup == Startup::DaemonProfile && sync_scope.local_root.is_some();
         let provider_name = app.provider().name();
+        let known_cloud_ancestry = crate::root_identity::recorded_cloud_ancestry(
+            &state_db,
+            provider_name,
+            sync_scope.cloud_root.as_str(),
+        )?;
         let probe = |state_db: &DurableStateDb| -> Result<CloudRootOutcome, StateDbError> {
             Ok(probe_cloud_root(
                 app.provider_handle(),
@@ -2536,6 +2574,8 @@ impl DaemonRuntime {
             cloud_root_seen_missing: cloud_missing,
             cloud_root_error: None,
             store_unavailable: None,
+            configured_local_root,
+            local_root_elsewhere: None,
             local_root_call: None,
             local_answer_taken: None,
             disk_look_call: None,
@@ -2549,6 +2589,10 @@ impl DaemonRuntime {
             profile_id: DEFAULT_PROFILE_ID.to_string(),
             timeline_default_entries: None,
             cloud_root_ready,
+            came_up_with_cloud_ancestry: !known_cloud_ancestry.is_empty(),
+            known_cloud_ancestry,
+            cloud_ancestry_unjudged: false,
+            neighbour_wait: None,
             changes_feed_read: false,
             local_root_changed: false,
             seen_rules_generation: 0,
@@ -2626,6 +2670,13 @@ impl DaemonRuntime {
         self.root_holds
             .of(crate::root_identity::RootSide::Local)
             .is_some_and(|hold| hold.missing)
+    }
+
+    /// The folder that the configured path of the local root leads to
+    /// now, when it is not the watched one: the profile waits to be
+    /// composed again on that path.
+    pub(crate) fn local_root_elsewhere(&self) -> Option<&Path> {
+        self.local_root_elsewhere.as_deref()
     }
 
     /// Whether the folder at the local root changed since the last
@@ -4004,6 +4055,10 @@ impl DaemonRuntime {
             self.app.set_run_state(RunState::Error, reason);
             return;
         }
+        if let Some(reason) = &self.neighbour_wait {
+            self.app.set_run_state(RunState::Starting, reason.clone());
+            return;
+        }
         if let Some((message, _)) = &self.cloud_full {
             // Downloads and deletions go on; the state says what waits.
             self.app
@@ -4568,7 +4623,28 @@ impl DaemonRuntime {
                 );
             }
             match self.harvest_local_look() {
+                Some((
+                    LocalRootJob::Check,
+                    crate::root_identity::LocalRootLook::Elsewhere(path),
+                )) => {
+                    if self.local_root_elsewhere.as_ref() != Some(&path) {
+                        logging::info(
+                            "The path of the local root leads to another folder, or to its folder under another spelling; holding the profile until it is composed on that path",
+                            &[
+                                ("watched", local_root.display().to_string()),
+                                ("now", path.display().to_string()),
+                            ],
+                        );
+                    }
+                    self.local_root_elsewhere = Some(path);
+                }
                 Some((LocalRootJob::Check, look)) => {
+                    if self.local_root_elsewhere.take().is_some() {
+                        logging::info(
+                            "The path of the local root leads to the watched folder again",
+                            &[("path", local_root.display().to_string())],
+                        );
+                    }
                     let status = crate::root_identity::settle_local_look(
                         &mut self.state_db,
                         &local_root,
@@ -4780,17 +4856,35 @@ impl DaemonRuntime {
         }
     }
 
-    /// Starts a worker that looks at the local root for `job`.
+    /// Starts a worker that looks at the local root for `job`. A check
+    /// of an adopted root first resolves the configured path again.
     fn start_local_look(&mut self, job: LocalRootJob, task: crate::root_identity::LocalRootTask) {
         let Some(root) = self.sync_scope.local_root.clone() else {
             return;
+        };
+        let configured = match task {
+            crate::root_identity::LocalRootTask::Check {
+                first_contact: false,
+            } => self.configured_local_root.clone(),
+            _ => None,
         };
         let device_id = self.device_id.clone();
         let now = self.clock.now_system();
         let call = crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "look-at-local-root",
-            move || crate::root_identity::look_at_local_root(&root, task, &device_id, now),
+            move || {
+                configured
+                    .and_then(|configured| {
+                        crate::root_identity::look_where_the_configured_path_leads(
+                            &configured,
+                            &root,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        crate::root_identity::look_at_local_root(&root, task, &device_id, now)
+                    })
+            },
         );
         self.local_root_call = Some((job, call));
     }
@@ -5985,7 +6079,9 @@ impl DaemonRuntime {
             // The answer waits: for the root that comes back, or for the
             // answer about the root, which closes it.
             if decision.scope == crate::state_db::DecisionScope::Path
-                && (self.root_holds.any().is_some() || self.first_local_check_pending)
+                && (self.root_holds.any().is_some()
+                    || self.first_local_check_pending
+                    || self.local_root_elsewhere.is_some())
             {
                 continue;
             }
@@ -7166,8 +7262,89 @@ impl DaemonRuntime {
         if self.cloud_root_ready {
             self.app.provider().root_ancestry()
         } else {
-            Vec::new()
+            self.known_cloud_ancestry.clone()
         }
+    }
+
+    /// Records the chain of folders that the provider found, when it is
+    /// another one than the chain the daemon knows, and keeps the work
+    /// of this tick back until the daemon judged it.
+    pub(crate) fn note_cloud_ancestry(
+        &mut self,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        if !self.cloud_root_ready {
+            return Ok(());
+        }
+        let found = self.app.provider().root_ancestry();
+        if found == self.known_cloud_ancestry {
+            return Ok(());
+        }
+        self.found_cloud_ancestry(found, now)?;
+        self.cloud_ancestry_unjudged = true;
+        Ok(())
+    }
+
+    /// Takes `found` as the chain of folders on the way to the cloud
+    /// root, and records it for the next run.
+    pub(crate) fn found_cloud_ancestry(
+        &mut self,
+        found: Vec<String>,
+        now: SystemTime,
+    ) -> Result<(), DaemonRuntimeError> {
+        crate::root_identity::record_cloud_ancestry(
+            &mut self.state_db,
+            self.app.provider().name(),
+            self.sync_scope.cloud_root.as_str(),
+            &found,
+            now,
+        )?;
+        logging::info(
+            "Recorded the folders on the way to the cloud root",
+            &[("folders", found.len().to_string())],
+        );
+        self.known_cloud_ancestry = found;
+        Ok(())
+    }
+
+    /// Whether this run came up with the chain of folders that the run
+    /// before recorded for its cloud root.
+    pub(crate) fn came_up_with_cloud_ancestry(&self) -> bool {
+        self.came_up_with_cloud_ancestry
+    }
+
+    /// Whether the first check of the cloud root of this run is on its
+    /// way: no answer yet, no error, and no sign-in to wait for. A
+    /// profile in any other state does not find its chain by itself
+    /// soon, and nobody waits for it.
+    pub(crate) fn looks_for_its_cloud_root(&self) -> bool {
+        self.first_cloud_probe_pending && self.cloud_root_error.is_none() && !self.sign_in_hold
+    }
+
+    /// Keeps the work of this profile back while `reason` is set: a
+    /// profile before it, on the same local folder, looks for its cloud
+    /// folder for the first time.
+    pub(crate) fn wait_for_neighbour(&mut self, reason: Option<String>) {
+        if self.neighbour_wait == reason {
+            return;
+        }
+        match &reason {
+            Some(reason) => logging::info(
+                "Waiting for another profile on the same local folder to find its cloud folder",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("reason", reason.clone()),
+                ],
+            ),
+            None => logging::info(
+                "No other profile on the same local folder is looking for its cloud folder now",
+                &[("profile_id", self.profile_id.clone())],
+            ),
+        }
+        self.neighbour_wait = reason;
+        self.restore_run_state_after_root_recovery(
+            "the cloud folders of the profiles on this local folder are known",
+        );
     }
 
     /// Forces this runtime into the blocking `Error` run state with a

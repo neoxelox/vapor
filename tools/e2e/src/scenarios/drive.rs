@@ -181,6 +181,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(cloud_folder_moved_holds_the_profile(ctx)),
         },
         Scenario {
+            id: "S160",
+            name: "drive-nested-profile-held-before-it-runs",
+            proves: "with Google Drive, of two profiles on one local folder whose cloud folders are one inside the other, the later one is held; after a restart it is held again before it looks at its cloud folder, and a file written while the daemon was stopped reaches the cloud folder of the first profile and never the one of the second",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(nested_profile_held_before_it_runs(ctx)),
+        },
+        Scenario {
             id: "S163",
             name: "drive-take-of-a-missing-root-makes-no-folder",
             proves: "with Google Drive, a take of the path of a cloud folder that went away, as the daemon takes the root that it adopted, finds no folder and makes none; the profile waits behind a root-missing question with every file on the device, and the folder that is put back is taken again and lifts the hold",
@@ -1347,6 +1355,130 @@ fn cloud_folder_moved_holds_the_profile(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn nested_profile_held_before_it_runs(ctx: &mut Ctx) -> Result<(), Failure> {
+    let primary = ctx.primary.clone();
+    let (home, cloud) = ctx.drive_home(&primary)?;
+    let outer = home.cloud.to_string_lossy().into_owned();
+    let inner = format!("{outer}/inner");
+    let profiles = serde_json::json!([
+        {
+            "id": "outer",
+            "provider": constants::provider::GDRIVE,
+            "localRoot": home.local.to_string_lossy(),
+            "cloudRoot": outer,
+        },
+        {
+            "id": "inner",
+            "provider": constants::provider::GDRIVE,
+            "localRoot": home.local.to_string_lossy(),
+            "cloudRoot": inner,
+        },
+    ]);
+    let cli = ctx.cli_for(&home);
+    cli.config_set("profiles", &profiles.to_string())?;
+    cli.config_set(
+        "resourceLimits",
+        &format!(
+            "{{\"concurrentTransfers\": {}}}",
+            crate::scenario::SANDBOX_CONCURRENT_TRANSFERS
+        ),
+    )?;
+    let sign_in = ctx.drive()?.sign_in()?;
+    for profile in ["outer", "inner"] {
+        ctx.drive_sign_in_as(&home, Some(profile), &sign_in.document())?;
+    }
+    let outer_db = crate::db::StateDb::at(&home.profile_state_db("outer"));
+    let held = || {
+        cli.status().is_some_and(|status| {
+            let run_of = |id: &str| {
+                status
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == id)
+                    .map(|profile| (profile.run.state.clone(), profile.run.reason.clone()))
+            };
+            run_of("outer").is_some_and(|(state, _)| state == constants::run_state::RUNNING)
+                && run_of("inner").is_some_and(|(state, reason)| {
+                    state == constants::run_state::ERROR && reason.contains("profile `outer`")
+                })
+        })
+    };
+    // A start of the daemon makes the cloud folder of the second profile
+    // inside the one of the first, and the ids of the folders on the
+    // way show it.
+    let daemon = ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    let started = Instant::now();
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the later profile to be held for the cloud folder of the first one",
+        held,
+    )?;
+    measured(ctx, "start to the hold of the later profile", started);
+    write_file(&home.local.join("before.txt"), document("before"))?;
+    wait_for_the_cloud(TO_THE_CLOUD, "before.txt in the first cloud folder", || {
+        Ok(cloud.read("before.txt")?.as_deref() == Some(document("before").as_slice()))
+    })?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the queue of the first profile to drain",
+        || outer_db.queue_drained(),
+    )?;
+
+    // A restart, with a file written while the daemon was stopped. The
+    // later profile is held from what it recorded, before it looks at
+    // its cloud folder: the take of a cloud folder logs that it is
+    // ready, and no such line names the cloud folder of the later
+    // profile after the restart.
+    ctx.stop_daemon(daemon)?;
+    write_file(&home.local.join("while-off.txt"), document("while off"))?;
+    let log = home.daemon_log();
+    let inner_ready = format!("cloud_root={inner}");
+    let inner_takes = || {
+        fs::read_to_string(&log).map_or(0, |text| {
+            text.lines()
+                .filter(|line| {
+                    line.contains("Google Drive sync root is ready")
+                        && line
+                            .split_whitespace()
+                            .any(|field| field == inner_ready.as_str())
+                })
+                .count()
+        })
+    };
+    let takes_before = inner_takes();
+    ensure!(
+        takes_before > 0,
+        "the first start did not take the cloud folder of the later profile"
+    );
+    ctx.start_daemon_in(&home, ctx.paths.daemon_kind, false)?;
+    ctx.wait_until(STARTUP, "the later profile to be held again", held)?;
+    wait_for_the_cloud(
+        FROM_THE_CLOUD,
+        "while-off.txt in the first cloud folder",
+        || Ok(cloud.read("while-off.txt")?.as_deref() == Some(document("while off").as_slice())),
+    )?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the queue of the first profile to drain",
+        || outer_db.queue_drained(),
+    )?;
+    ensure!(
+        inner_takes() == takes_before,
+        "the held profile took its cloud folder after the restart"
+    );
+    let inner_side = ctx
+        .drive()?
+        .cloud_side(&inner, &ctx.sandbox.root.join("inner-side"))?;
+    for name in ["before.txt", "while-off.txt"] {
+        ensure!(
+            inner_side.entry(name)?.is_none(),
+            "{name} reached the cloud folder of the held profile"
+        );
+    }
+    ctx.allow_warning("Holding a profile whose cloud folder holds, or is inside");
     Ok(())
 }
 

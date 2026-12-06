@@ -181,6 +181,57 @@ fn is_cloud_place(place: &str, provider: &str, cloud_root: &str) -> bool {
         })
 }
 
+/// The ids of the folders on the way to the cloud root, the root last,
+/// as the provider last found them for `cloud_root` of `provider`.
+/// Empty with no record, and with a record for another place.
+pub fn recorded_cloud_ancestry(
+    state_db: &DurableStateDb,
+    provider: &str,
+    cloud_root: &str,
+) -> Result<Vec<String>, StateDbError> {
+    let Some(entry) = state_db.state(constants::state::CLOUD_ROOT_ANCESTRY_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let mut parts = entry.value.splitn(3, '\n');
+    let (Some(recorded_provider), Some(recorded_root), Some(ids)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(Vec::new());
+    };
+    if !is_cloud_place(
+        &cloud_place(recorded_provider, recorded_root),
+        provider,
+        cloud_root,
+    ) {
+        return Ok(Vec::new());
+    }
+    Ok(ids.lines().map(str::to_string).collect())
+}
+
+/// Records the ids of [`recorded_cloud_ancestry`]. No id drops the
+/// record.
+pub fn record_cloud_ancestry(
+    state_db: &mut DurableStateDb,
+    provider: &str,
+    cloud_root: &str,
+    ancestry: &[String],
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    if ancestry.is_empty() {
+        return state_db
+            .delete_state(constants::state::CLOUD_ROOT_ANCESTRY_KEY)
+            .map(|_| ());
+    }
+    let mut value = cloud_place(provider, cloud_root);
+    for id in ancestry {
+        value.push('\n');
+        value.push_str(id);
+    }
+    state_db
+        .set_state(constants::state::CLOUD_ROOT_ANCESTRY_KEY, &value, now)
+        .map(|_| ())
+}
+
 /// What a profile recorded about the cloud root that it adopted, set
 /// against the cloud root that the configuration names now.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -455,6 +506,31 @@ pub enum LocalRootLook {
     Adopted(Result<MarkerSeen, String>),
     /// The folder could not be made.
     CannotMake(String),
+    /// The path of the root in the configuration leads to this other
+    /// path now: a link that got another target, or the folder under
+    /// other capitals on a volume that folds case. No marker was read.
+    Elsewhere(PathBuf),
+}
+
+/// Where the path of the local root in the configuration leads, when
+/// that is not the folder that the runtime watches. The runtime
+/// resolves the path one time, when the profile is composed, and a
+/// watch does not follow a link that gets another target or a folder
+/// that gets other capitals. `Missing` when the path leads to no folder
+/// (a link whose target went). `None` when it leads to the watched
+/// folder, or cannot be resolved for another reason: the look at the
+/// watched folder decides then.
+pub fn look_where_the_configured_path_leads(
+    configured: &Path,
+    watched: &Path,
+) -> Option<LocalRootLook> {
+    match vapor_shared::paths::canonicalize(configured) {
+        Ok(resolved) if resolved == watched => None,
+        Ok(resolved) if resolved.is_dir() => Some(LocalRootLook::Elsewhere(resolved)),
+        Ok(_) => Some(LocalRootLook::Missing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(LocalRootLook::Missing),
+        Err(_) => None,
+    }
 }
 
 /// Reads, makes, and adopts the local root, on a worker: every read and
@@ -609,6 +685,12 @@ pub fn settle_local_look(
             Ok(RootStatus::Missing)
         }
         (_, LocalRootLook::Missing) => Ok(RootStatus::Missing),
+        // The runtime composes the profile again on that path; until
+        // then the folder it watches is in doubt.
+        (_, LocalRootLook::Elsewhere(path)) => Ok(RootStatus::Unreachable(format!(
+            "the path of the local root leads to {} now",
+            path.display()
+        ))),
         (None, LocalRootLook::Adopted(adopted)) => {
             let identity = adopted_identity(root, &adopted);
             state_db.in_one_write(|state_db| {

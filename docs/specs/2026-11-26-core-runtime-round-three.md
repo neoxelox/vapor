@@ -255,6 +255,10 @@ Choices of this build that wait for the owner, as open points 8 to
 9. **Which profile of a pair is held, and when.** Built: the later one
    in the order of the file, after the tick in which both roots are
    known. The later profile can run for one tick before that.
+   Built since (2026-12-06): each profile records the chain of folders
+   on the way to its cloud folder, and the record holds the later
+   profile before its first tick after a restart. At a first contact
+   the later profile waits until the chain of the earlier one is known.
 10. **A new cloud folder path asks before the folder is made.** Built:
     a profile that adopted a cloud folder reads another path that does
     not exist as a root that is missing, and asks (the former
