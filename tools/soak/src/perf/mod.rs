@@ -58,6 +58,12 @@ pub struct Figure {
     /// spec says otherwise.
     pub value: f64,
     pub samples: Vec<f64>,
+    /// What each sample is made of, in the order of the samples, where
+    /// the case keeps it: for `remote-apply-growth`, the seconds of the
+    /// four quarters of each batch. A ratio alone does not say which of
+    /// its two sides moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Vec<f64>>,
 }
 
 /// One pass over the suite.
@@ -85,7 +91,19 @@ impl Round {
             id: id.to_string(),
             value,
             samples,
+            parts: Vec::new(),
         });
+    }
+
+    /// Keeps what each sample of the figure `id` is made of, next to it.
+    pub fn parts(&mut self, id: &str, parts: Vec<Vec<f64>>) -> Result<(), Failure> {
+        let figure = self
+            .figures
+            .iter_mut()
+            .find(|figure| figure.id == id)
+            .ok_or_else(|| Failure::new(format!("{id}: no figure to keep the parts of")))?;
+        figure.parts = parts;
+        Ok(())
     }
 
     /// Records the median of `samples` as the figure `id`, and a note

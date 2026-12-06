@@ -390,85 +390,133 @@ to get a runner of the class.
 
 | Figure | What it measures | Runs | Rounds | Median | Worst | Margin | Budget |
 |---|---|---|---|---|---|---|---|
-| `new-file-up` | a new small file, this device to the cloud folder | 5 | 15 | 1.41 s | 1.58 s | 0.40 s | at most 1.98 s |
-| `edit-up` | an edit of a small file, this device to the cloud folder | 5 | 15 | 1.44 s | 1.54 s | 0.39 s | at most 1.93 s |
-| `file-5mb-up` | a new 5 MB file, this device to the cloud folder | 5 | 15 | 1.32 s | 1.42 s | 0.35 s | at most 1.77 s |
-| `rename-up` | a rename, this device to the cloud folder | 5 | 15 | 1.47 s | 1.53 s | 0.38 s | at most 1.91 s |
-| `delete-up` | a deletion, this device to the cloud folder | 5 | 15 | 1.49 s | 1.54 s | 0.39 s | at most 1.93 s |
-| `queued-p95` | a change on this device to its row in the durable queue, 95th percentile | 5 | 15 | 1.64 s | 1.71 s | 0.43 s | at most 2.00 s (the target) |
-| `in-use-new-file-up` | a new small file with a user at the device, to the cloud folder | 5 | 15 | 1.45 s | 1.56 s | 0.39 s | at most 1.96 s |
-| `catch-up-stop` | 40 changes on both sides while the daemon was stopped, from its start | 5 | 15 | 2.34 s | 2.39 s | 0.60 s | at most 2.99 s |
-| `restart-running` | a killed daemon answers as running again, from its start | 5 | 15 | 0.14 s | 0.19 s | 0.25 s | at most 0.44 s |
-| `restart-first-sync` | a change on each side while the daemon was dead, from its start | 5 | 15 | 1.54 s | 1.59 s | 0.40 s | at most 1.99 s |
-| `question-cpu` | CPU of a daemon with two open questions and nothing to sync, average | 5 | 15 | 0.18 % | 0.23 % | 0.50 % | at most 0.73 % |
-| `question-rss-growth` | growth of its resident memory over that window | 5 | 15 | 0.02 MiB | 0.02 MiB | 8.00 MiB | at most 8.02 MiB |
-| `busy-neighbour-first` | the first save next to a folder where a storm of writes just began | 5 | 14 | 25.5 s | 25.9 s | 6.47 s | at most 32.3 s |
-| `busy-neighbour-save` | one later save next to that folder, while the storm goes on | 5 | 14 | 1.49 s | 1.60 s | 0.40 s | at most 2.00 s |
-| `burst-first` | the first file of a burst of 1 500 in the cloud folder | 5 | 14 | 2.08 s | 2.22 s | 0.56 s | at most 2.78 s |
-| `burst-last` | the last file of a burst of 1 500 in the cloud folder | 5 | 14 | 3.10 s | 3.77 s | 1.06 s | at most 4.83 s |
-| `small-files-rate` | 6 000 files of 100 bytes to the cloud folder | 5 | 14 | 902 files/s | 585 files/s | 176 files/s | at least 409 files/s (noisy) |
-| `storm-drained` | the queue is empty after that burst of 6 000 | 5 | 14 | 6.65 s | 10.3 s | 4.43 s | at most 14.7 s (noisy) |
-| `large-file-up` | one 256 MiB file, this device to the cloud folder | 5 | 14 | 77.5 MiB/s | 61.2 MiB/s | 13.6 MiB/s | at least 47.6 MiB/s |
-| `small-files-ratio` | small-files-rate against the rate at which the host creates small files, taken next to it | 1 | 3 | 0.09 x | 0.08 x | 0.03 x | at least 0.06 x |
-| `storm-drained-ratio` | storm-drained against the time the host takes to create 6 000 small files, taken next to it | 1 | 3 | 11.3 x | 11.8 x | 5.01 x | at most 16.9 x |
-| `replay-begins` | the first file of 10 000 queued moves after a kill, from the start | 2 | 6 | 0.70 s | 1.48 s | 0.83 s | at most 2.31 s (noisy) |
-| `replay-95` | 9 500 of those 10 000 files are in the cloud folder, from the start | 2 | 6 | 11.6 s | 12.8 s | 4.17 s | at most 17.0 s |
-| `sync-10k` | all 10 000 files are in the cloud folder, from the start | 2 | 6 | 12.1 s | 13.5 s | 4.33 s | at most 17.8 s |
-| `sync-10k-rss` | resident memory of the daemon during that sync, maximum | 2 | 6 | 38.8 MiB | 39.8 MiB | 9.96 MiB | at most 49.8 MiB |
-| `idle-10k-cpu-avg` | CPU of an idle daemon that holds 10 000 files, average | 1 | 3 | 0.17 % | 0.17 % | 0.50 % | at most 0.67 % |
-| `idle-10k-cpu-p95` | CPU of an idle daemon that holds 10 000 files, 95th percentile | 1 | 3 | 0.31 % | 0.32 % | 0.50 % | at most 0.82 % |
-| `idle-10k-disk-p95` | disk reads and writes of an idle daemon that holds 10 000 files, 95th percentile | 1 | 3 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
-| `idle-suspended` | share of an idle window in `Suspended`, on the inputs of the host | 1 | 3 | 0.00 % | 0.00 % | 0.50 % | at most 0.50 % |
+| `new-file-up` | a new small file, this device to the cloud folder | 7 | 21 | 1.46 s | 1.58 s | 0.40 s | at most 1.98 s |
+| `new-file-down` | a new small file, the cloud folder to this device | 2 | 6 | 1.99 s | 2.11 s | 0.53 s | at most 2.64 s |
+| `edit-up` | an edit of a small file, this device to the cloud folder | 7 | 21 | 1.43 s | 1.54 s | 0.39 s | at most 1.93 s |
+| `edit-down` | an edit of a small file, the cloud folder to this device | 2 | 6 | 2.03 s | 2.11 s | 0.53 s | at most 2.63 s |
+| `file-5mb-up` | a new 5 MB file, this device to the cloud folder | 7 | 21 | 1.33 s | 1.42 s | 0.35 s | at most 1.77 s |
+| `file-5mb-down` | a new 5 MB file, the cloud folder to this device | 2 | 6 | 2.03 s | 2.05 s | 0.51 s | at most 2.57 s |
+| `rename-up` | a rename, this device to the cloud folder | 7 | 21 | 1.46 s | 1.54 s | 0.38 s | at most 1.92 s |
+| `rename-down` | a rename, the cloud folder to this device | 2 | 6 | 8.74 s | 8.85 s | 2.21 s | at most 11.1 s |
+| `delete-up` | a deletion, this device to the cloud folder | 7 | 21 | 1.46 s | 1.54 s | 0.39 s | at most 1.93 s |
+| `delete-down` | a deletion, the cloud folder to this device | 2 | 6 | 8.81 s | 8.90 s | 2.23 s | at most 11.1 s |
+| `queued-p95` | a change on this device to its row in the durable queue, 95th percentile | 7 | 21 | 1.63 s | 1.71 s | 0.43 s | at most 2.00 s (the target) |
+| `in-use-new-file-up` | a new small file with a user at the device, to the cloud folder | 7 | 21 | 1.45 s | 1.57 s | 0.39 s | at most 1.96 s |
+| `in-use-new-file-down` | a new small file with a user at the device, from the cloud folder | 2 | 6 | 1.99 s | 2.08 s | 0.52 s | at most 2.60 s |
+| `catch-up-pause` | 40 changes on both sides during a pause, from the resume | 2 | 6 | 1.43 s | 1.58 s | 0.40 s | at most 1.98 s |
+| `catch-up-stop` | 40 changes on both sides while the daemon was stopped, from its start | 7 | 21 | 2.34 s | 2.39 s | 0.60 s | at most 2.99 s |
+| `restart-running` | a killed daemon answers as running again, from its start | 7 | 21 | 0.14 s | 0.19 s | 0.25 s | at most 0.44 s |
+| `restart-first-sync` | a change on each side while the daemon was dead, from its start | 7 | 21 | 1.54 s | 1.60 s | 0.40 s | at most 2.00 s |
+| `question-cpu` | CPU of a daemon with two open questions and nothing to sync, average | 7 | 21 | 0.19 % | 0.23 % | 0.50 % | at most 0.73 % |
+| `question-rss-growth` | growth of its resident memory over that window | 7 | 21 | 0.02 MiB | 0.05 MiB | 8.00 MiB | at most 8.05 MiB |
+| `busy-neighbour-first` | the first save next to a folder where a storm of writes just began | 2 | 6 | 1.58 s | 1.66 s | 0.42 s | at most 2.08 s |
+| `busy-neighbour-save` | one later save next to that folder, while the storm goes on | 7 | 20 | 1.49 s | 1.60 s | 0.40 s | at most 2.00 s |
+| `burst-first` | the first file of a burst of 1 500 in the cloud folder | 7 | 20 | 2.10 s | 2.27 s | 0.57 s | at most 2.84 s |
+| `burst-last` | the last file of a burst of 1 500 in the cloud folder | 7 | 20 | 3.15 s | 3.95 s | 1.24 s | at most 5.19 s |
+| `small-files-rate` | 6 000 files of 100 bytes to the cloud folder | 7 | 20 | 822 files/s | 585 files/s | 176 files/s | at least 409 files/s (noisy) |
+| `storm-drained` | the queue is empty after that burst of 6 000 | 7 | 20 | 7.30 s | 10.3 s | 4.43 s | at most 14.7 s (noisy) |
+| `large-file-up` | one 256 MiB file, this device to the cloud folder | 7 | 20 | 76.5 MiB/s | 61.2 MiB/s | 13.6 MiB/s | at least 47.6 MiB/s |
+| `large-file-down` | one 256 MiB file, the cloud folder to this device | 2 | 6 | 90.8 MiB/s | 73.8 MiB/s | 14.9 MiB/s | at least 58.9 MiB/s |
+| `small-files-ratio` | small-files-rate against the rate at which the host creates small files, taken next to it | 3 | 9 | 0.10 x | 0.08 x | 0.03 x | at least 0.06 x |
+| `storm-drained-ratio` | storm-drained against the time the host takes to create 6 000 small files, taken next to it | 3 | 9 | 9.68 x | 11.8 x | 5.01 x | at most 16.9 x |
+| `large-file-down-ratio` | large-file-down against the write rate of the host's disk, taken next to it | 2 | 6 | 0.10 x | 0.06 x | 0.02 x | at least 0.04 x (noisy) |
+| `replay-begins` | the first file of 10 000 queued moves after a kill, from the start | 4 | 12 | 1.27 s | 1.49 s | 0.84 s | at most 2.33 s (noisy) |
+| `replay-95` | 9 500 of those 10 000 files are in the cloud folder, from the start | 4 | 12 | 12.0 s | 14.9 s | 6.18 s | at most 21.0 s |
+| `sync-10k` | all 10 000 files are in the cloud folder, from the start | 4 | 12 | 12.5 s | 15.6 s | 6.39 s | at most 22.0 s |
+| `sync-10k-rss` | resident memory of the daemon during that sync, maximum | 4 | 12 | 38.7 MiB | 39.9 MiB | 9.98 MiB | at most 49.9 MiB |
+| `idle-10k-cpu-avg` | CPU of an idle daemon that holds 10 000 files, average | 3 | 9 | 0.17 % | 0.20 % | 0.50 % | at most 0.70 % |
+| `idle-10k-cpu-p95` | CPU of an idle daemon that holds 10 000 files, 95th percentile | 3 | 9 | 0.33 % | 0.42 % | 0.50 % | at most 0.92 % |
+| `idle-10k-disk-p95` | disk reads and writes of an idle daemon that holds 10 000 files, 95th percentile | 3 | 9 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
+| `idle-suspended` | share of an idle window in `Suspended`, on the inputs of the host | 3 | 9 | 0.00 % | 0.00 % | 0.50 % | at most 0.50 % |
+| `remote-apply-8k` | 8 000 new files of the cloud folder are on this device | 2 | 6 | 13.3 s | 15.5 s | 6.05 s | at most 21.5 s |
 | `remote-apply-growth` | time of the last quarter of that batch against its second quarter | 2 | 6 | 0.95 x | 1.38 x | 0.55 x | at most 1.93 x (noisy) |
-| `adapter-upload` | one small upload through the provider | 5 | 15 | 1.31 ms | 2.15 ms | 1.38 ms | at most 3.53 ms (noisy) |
-| `adapter-overhead` | that upload against a plain durable write of the same bytes | 5 | 15 | 1.17 x | 1.47 x | 0.42 x | at most 1.89 x |
-| `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 2 | 6 | 3.73 % | 4.14 % | 1.04 % | at most 5.18 % |
-| `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 2 | 6 | 0.24 % | 0.26 % | 0.50 % | at most 0.76 % |
-| `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 2 | 6 | 0.63 % | 0.80 % | 0.50 % | at most 1.30 % |
-| `quiet-disk-p95` | disk reads and writes of the daemon in the quiet phases, 95th percentile | 2 | 6 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
-| `host-timer-delay` | how late a 20 ms sleep of the tool ends, 95th percentile | 5 | 15 | 153 ms | 154 ms | 38.5 ms | at most 193 ms (host control) |
-| `host-fsync` | a 4 KiB write with a flush to the drive, median | 5 | 15 | 2.97 ms | 3.26 ms | 1.00 ms | at most 4.26 ms (host control) |
-| `host-disk-write` | a 128 MiB write with a flush to the drive, median | 1 | 3 | 727 MiB/s | 568 MiB/s | 183 MiB/s | at least 385 MiB/s (host control) |
-| `host-file-create` | 1 000 files of 100 bytes written in one folder, then one flush of the drive, median | 1 | 3 | 7227 files/s | 4341 files/s | 1664 files/s | at least 2677 files/s (host control) |
+| `adapter-upload` | one small upload through the provider | 7 | 21 | 1.33 ms | 2.15 ms | 1.38 ms | at most 3.53 ms (noisy) |
+| `adapter-overhead` | that upload against a plain durable write of the same bytes | 7 | 21 | 1.25 x | 1.47 x | 0.42 x | at most 1.89 x |
+| `supervisor-restart` | a daemon killed under the supervisor of an install answers as running again | 2 | 6 | 7.65 s | 7.82 s | 1.95 s | at most 9.77 s |
+| `cell-cpu-p95` | CPU of the daemon across the soak cell, 95th percentile | 4 | 12 | 3.73 % | 4.14 % | 1.04 % | at most 5.18 % |
+| `quiet-cpu-avg` | CPU of the daemon in the quiet phases of the soak cell, average | 4 | 12 | 0.23 % | 0.29 % | 0.50 % | at most 0.79 % |
+| `quiet-cpu-p95` | CPU of the daemon in the quiet phases, 95th percentile | 4 | 12 | 0.59 % | 1.08 % | 0.70 % | at most 1.77 % (noisy) |
+| `quiet-disk-p95` | disk reads and writes of the daemon in the quiet phases, 95th percentile | 4 | 12 | 0.00 KiB/s | 0.00 KiB/s | 16.0 KiB/s | at most 16.0 KiB/s |
+| `host-timer-delay` | how late a 20 ms sleep of the tool ends, 95th percentile | 7 | 21 | 153 ms | 154 ms | 38.6 ms | at most 193 ms (host control) |
+| `host-fsync` | a 4 KiB write with a flush to the drive, median | 7 | 21 | 3.03 ms | 3.47 ms | 1.00 ms | at most 4.47 ms (host control) |
+| `host-disk-write` | a 128 MiB write with a flush to the drive, median | 3 | 9 | 943 MiB/s | 568 MiB/s | 194 MiB/s | at least 375 MiB/s (host control) |
+| `host-file-create` | 1 000 files of 100 bytes written in one folder, then one flush of the drive, median | 3 | 9 | 6884 files/s | 4341 files/s | 1664 files/s | at least 2677 files/s (host control) |
 
 The runs that the figures come from:
 
 | Run | Date | Commit | Rounds | What is left out |
 |---|---|---|---|---|
-| [46298965804](https://github.com/neoxelox/vapor/actions/runs/46298965804) | 2026-11-29 | `cc5064a` | 3 | Nine figures: the suite measured eight of them in another way then (the placement of a large file in the cloud folder, one sample for the replay, three sizes for the scaling), and a rename from the cloud folder works another way since this run. The four figures of the soak cell and the three idle figures left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. The bulk group failed in round 2, so its figures have two rounds. |
-| [46305861176](https://github.com/neoxelox/vapor/actions/runs/46305861176) | 2026-11-29 | `9a21517` | 3 | `rename-down`, for the reason above. The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
-| [46314548513](https://github.com/neoxelox/vapor/actions/runs/46314548513) | 2026-11-29 | `ebbd1d7` | 3 | The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved. |
-| [46386631597](https://github.com/neoxelox/vapor/actions/runs/46386631597) | 2026-11-30 | `126b6fa` | 3 | The idle figures: this run read an idle window of 90 seconds. The ten figures that the feed of the cloud folder moved left the file later. |
-| [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved, and `supervisor-restart`, left the file later. |
+| [46298965804](https://github.com/neoxelox/vapor/actions/runs/46298965804) | 2026-11-29 | `cc5064a` | 3 | Nine figures: the suite measured eight of them in another way then (the placement of a large file in the cloud folder, one sample for the replay, three sizes for the scaling), and a rename from the cloud folder works another way since this run. The four figures of the soak cell and the three idle figures left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved, and `busy-neighbour-first`. The bulk group failed in round 2, so its figures have two rounds. |
+| [46305861176](https://github.com/neoxelox/vapor/actions/runs/46305861176) | 2026-11-29 | `9a21517` | 3 | `rename-down`, for the reason above. The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved, and `busy-neighbour-first`. |
+| [46314548513](https://github.com/neoxelox/vapor/actions/runs/46314548513) | 2026-11-29 | `ebbd1d7` | 3 | The figures of `ten-thousand`, `remote-apply`, and the soak cell, and the idle figures, left the file later, when their cases changed, and so did the ten figures that the feed of the cloud folder moved, and `busy-neighbour-first`. |
+| [46386631597](https://github.com/neoxelox/vapor/actions/runs/46386631597) | 2026-11-30 | `126b6fa` | 3 | The idle figures: this run read an idle window of 90 seconds. The ten figures that the feed of the cloud folder moved, and `busy-neighbour-first`, left the file later. |
+| [47513924146](https://github.com/neoxelox/vapor/actions/runs/47513924146) | 2026-12-05 | `e546d61` | 3 | The ten figures that the feed of the cloud folder moved, `supervisor-restart`, and `busy-neighbour-first` left the file later. |
+| [47690682516](https://github.com/neoxelox/vapor/actions/runs/47690682516) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
+| [47690691855](https://github.com/neoxelox/vapor/actions/runs/47690691855) | 2026-12-06 | `7a1e506` | 3 | `remote-apply-growth`, for the reason below. |
 
-The figures with one run in the column "Runs" are new in the last run:
-the four idle figures of the ten-minute window, two of the ratio
-figures, and the two probes of the disk.
+The twelve figures with two runs in the column "Runs", all but
+`remote-apply-growth`, rest on the two runs of 2026-12-06. Each one
+moved since the runs before, and its old rounds left the file:
 
-Eleven figures have no budget at the moment. For ten of them: since
-2026-12-05 the changes feed of a cloud folder on a disk reports a file when it stays the
-same, so each change in the cloud folder reaches this device about
-one second later. Measured on a Mac before and after that change, one
-round each: about 1 s more for `new-file-down`, `edit-down`,
-`file-5mb-down`, `rename-down`, `delete-down`, `in-use-new-file-down`,
-and `catch-up-pause`, 1.9 s more for `remote-apply-8k`, and for
-`large-file-down` a rate of about 92 MiB/s instead of 104 to 151
-(256 MiB in the same time plus one second), and its ratio with it. No
-other figure moved by more than its noise. Their rounds left the file
-from every run. They gate nothing until a measuring run on a runner of
-the class gives them budgets again, after the next change to when a
-deletion in the cloud folder reaches this device, which moves some of
-them again (`docs/tasks/core.md`).
+- Ten moved when the changes feed of a cloud folder on a disk began
+  to report a file when it stays the same, on 2026-12-05: each change
+  in the cloud folder reaches this device about one second later.
+  `new-file-down`, `edit-down`, `file-5mb-down`, and
+  `in-use-new-file-down` read about 2.0 s, where they read 0.9 to
+  1.0 s. The others are `catch-up-pause`, `rename-down`,
+  `delete-down`, `remote-apply-8k`, `large-file-down`, and
+  `large-file-down-ratio`.
+- `supervisor-restart` reads 7.5 to 7.8 s, where it read 27.1 s.
+  Since 2026-12-05 the supervisor of an install looks again soon after
+  it restarts the daemon, so a daemon that crashes again is seen then
+  and not at the next tick, 30 s later.
+- `busy-neighbour-first` reads 1.50 to 1.66 s, where it read 25.2 to
+  25.9 s. Since 2026-12-06 a storm of writes is compacted in its own
+  folder, so the first save next to it does not wait for the storm.
 
-The eleventh is `supervisor-restart`. Since 2026-12-05 the supervisor
-of an install looks again soon after it restarts the daemon, so a
-daemon that crashes again is seen then and not at the next tick, 30 s
-later.
-The figure measured the old behaviour (27.1 s). Its rounds left the
-file, and it gates nothing until a measuring run gives it a budget
-again.
+`delete-down` reads 8.0 to 9.2 s in its 42 samples, where it read
+about 1.0 s before 2026-12-05. A deletion in the cloud folder waits
+three times more than it did:
 
-Five figures are noisy: their budget is over 1.8 times their median,
+1. The feed reports the removal when the path stayed the same for
+   1 s, the quiet window of a file that was written in one go. The
+   other figures from the cloud folder gained the same second.
+2. The removal on this device waits until the cloud removed nothing
+   for 3 s (`CLOUD_REMOVAL_SETTLE_SECONDS`). A cloud folder that is
+   removed with its files loses them one by one, and until the last
+   one is gone, a missing file does not tell the removal of a sync
+   root from the deletion of one file.
+3. The planning after that wait also gives the other half of a rename
+   3 s (`MOVE_SETTLE_DELAY_SECONDS`), because the poller of the feed
+   expects more changes at that moment: the debug log of three removals
+   in an e2e manual sandbox shows this wait in each one, with no
+   download queued.
+
+The third wait comes after the second one already gave the cloud 3 s,
+and its fix is open work (`docs/tasks/core.md`). `delete-down` and
+`rename-down` are measured again after it.
+
+`rename-down` measures the slow way of a rename in the cloud folder in
+most samples: 38 of its 42 samples read 8.2 to 9.2 s, and 4 read 1.9
+to 2.1 s. In the slow way the old name goes to the trash as a cloud
+deletion, with the waits of `delete-down`, and the new name comes down
+as a new file. In the fast way the daemon renames the file on this
+device. Which way a start of the daemon takes is open work
+(`docs/tasks/core.md`). When every start takes the fast way,
+`rename-down` is measured again.
+
+`remote-apply-growth` is left out of the two runs of 2026-12-06, and
+its budget rests on the two runs before them. Its six new rounds read
+1.28 to 1.67, where the six before read 0.83 to 1.38. The whole batch
+took 13.3 s at the median of the new rounds, where it took 12.2 s:
+about the one second of the feed. The reports of these runs keep the
+time of a batch and the ratio, not the time of each quarter, so they
+do not say if the second quarter got faster or the last one slower.
+The new rounds pass under the old budget. A report now keeps the
+seconds of the four quarters of each batch next to the ratio (`parts`
+of `remote-apply-growth`).
+
+Seven figures are noisy: their budget is over 1.8 times their median,
 or for a rate a time for one unit over 1.8 times the median one.
 A figure that got two times as bad is at the edge of such a budget or
 inside it. The last column says how much worse than its median a
@@ -477,33 +525,45 @@ case after 180 seconds.
 
 | Figure | Median | Budget | Caught when worse than the median by |
 |---|---|---|---|
-| `small-files-rate` | 902 files/s | at least 409 files/s | 2.2 times |
-| `storm-drained` | 6.65 s | at most 14.7 s | 2.2 times |
-| `replay-begins` | 0.70 s | at most 2.31 s | 3.3 times |
+| `small-files-rate` | 822 files/s | at least 409 files/s | 2.0 times |
+| `storm-drained` | 7.30 s | at most 14.7 s | 2.0 times |
+| `large-file-down-ratio` | 0.10 x | at least 0.04 x | 2.5 times |
+| `replay-begins` | 1.27 s | at most 2.33 s | 1.8 times |
 | `remote-apply-growth` | 0.95 x | at most 1.93 x | 2.0 times |
-| `adapter-upload` | 1.31 ms | at most 3.53 ms | 2.7 times |
+| `adapter-upload` | 1.33 ms | at most 3.53 ms | 2.7 times |
+| `quiet-cpu-p95` | 0.59 % | at most 1.77 % | 3.0 times |
 
-- `small-files-rate` and `storm-drained` moved by up to 1.8 times
+- `small-files-rate` and `storm-drained` moved by up to 1.7 times
   between rounds on one runner while the timer and the flush stayed
   flat. The probe of small files did not track the burst, and the two
-  ratios of the burst moved as much as their figures. The probe of the
-  disk did track the large download in the last run: the slow round
-  had half the download rate and half the write rate, so
-  `large-file-down-ratio` moved by a third where its figure moved by
-  nearly two times. The ratio budgets rest on one run.
-- `replay-begins` read 1.3 to 1.5 s in two rounds of one run and
-  0.65 to 0.72 s in the other four rounds, with the controls in range.
-  The cause is not known. `replay-95` and `sync-10k` gate the replay
-  as a whole and are not noisy.
+  ratios of the burst moved as much as their figures.
+- The probe of the disk tracked the large download in the run of
+  2026-12-05: its slow round had half the download rate and half the
+  write rate. It did not track it in run 47690682516: the probe read
+  828, 1175, and 595 MiB/s while the download read 89, 74, and
+  80 MiB/s, so `large-file-down-ratio` moved by nearly two times where
+  its figure moved by a sixth. `large-file-down-ratio` rests on the
+  two runs of 2026-12-06, and `small-files-ratio` and
+  `storm-drained-ratio` rest on three runs.
+- `replay-begins` read 1.2 to 1.5 s in seven rounds and 0.65 to
+  0.72 s in the other five, with the controls in range. All three
+  rounds of one run read the high value. The cause is not known.
+  `replay-95` and `sync-10k` gate the replay as a whole and are not
+  noisy.
 - `remote-apply-growth` sets the last quarter of a batch against its
   second quarter, each about three seconds. One round read 1.38 where
   the others read 0.8 to 1.1: a stall of about one second in one
   quarter moves it that far. `remote-apply-8k` gates the batch as a
   whole.
 - `adapter-upload` is one upload of about a millisecond. Its rounds
-  read 0.8 to 1.6 ms in the first four runs and 1.7 to 2.1 ms in the
-  last one. `adapter-overhead` sets the same upload against a plain
-  durable write of the same bytes on the same disk, and is not noisy.
+  read 0.8 to 1.7 ms in the first four runs, 1.7 to 2.1 ms in the
+  fifth, and 1.0 to 2.0 ms in the two runs of 2026-12-06.
+  `adapter-overhead` sets the same upload against a plain durable
+  write of the same bytes on the same disk, and is not noisy.
+- `quiet-cpu-p95` read 1.08, 0.43, and 0.66 % in the three rounds of
+  run 47690691855. Its neighbours in that run moved less:
+  `quiet-cpu-avg` read 0.21 to 0.29 %, and `cell-cpu-p95` 3.4 to
+  4.1 %. Its other nine rounds read 0.38 to 0.80 %.
 
 ### To measure budgets again
 

@@ -743,6 +743,9 @@ pub fn remote_apply(bench: &mut Bench, round: &mut Round) -> Result<(), Failure>
     let (local, cloud) = (bench.local(), bench.cloud());
     let mut seconds = Vec::new();
     let mut growth = Vec::new();
+    // The seconds of each quarter of each batch; the first one holds
+    // the wait before the first file.
+    let mut quarters = Vec::new();
     for sample in 0..HEAVY_SAMPLES {
         let folder = format!("apply-{sample}");
         let staged = bench.staging(&folder);
@@ -785,10 +788,17 @@ pub fn remote_apply(bench: &mut Bench, round: &mut Round) -> Result<(), Failure>
         }
         seconds.push(all);
         growth.push((all - three_quarters) / (half - quarter));
+        quarters.push(vec![
+            quarter,
+            half - quarter,
+            three_quarters - half,
+            all - three_quarters,
+        ]);
         bench.settle(Duration::from_secs(300))?;
     }
     round.median("remote-apply-8k", seconds)?;
     round.median("remote-apply-growth", growth)?;
+    round.parts("remote-apply-growth", quarters)?;
     bench.same_trees()
 }
 

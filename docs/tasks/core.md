@@ -27,6 +27,28 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
+- [ ] E-145 A file that is removed in a cloud folder on a disk reaches
+      this device about 3 s later than its waits need. The removal
+      waits until the cloud removed nothing for 3 s
+      (`CLOUD_REMOVAL_SETTLE_SECONDS`). Its next planning then also
+      gives the other half of a rename 3 s (`MOVE_SETTLE_DELAY_SECONDS`):
+      a hold counts no try, so that planning is still the first one,
+      and the poller of the feed expects more changes at that moment.
+      Before the hold came in, a removal was planned right after the
+      page that reported it and did not pay that wait. The figures:
+      `delete-down` of the perf gate read about 1.0 s in the runs of
+      2026-11-30 and 2026-12-05, and 8.0 to 9.2 s in the 42 samples of
+      the two runs of 2026-12-06, where the feed and the hold explain
+      5.0 s. How it was found, 2026-12-06: three removals in an e2e
+      manual sandbox with the debug log took 7.5 to 8.4 s. Each log
+      shows the removal queued about 1 s after the watcher event, then
+      `Intent deferred during planning` with the reason `a queued
+      download may be this file renamed in the cloud` and
+      `delay_ms=3000` about 3.3 s later, with no download queued, and
+      the file in the trash of this device 3 s after that. The slow
+      way of a rename in the cloud folder pays the same two waits.
+      After the fix, measure `delete-down` and `rename-down` again
+      (`docs/performance/acceptance-budgets-and-benchmark-harness.md`).
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -728,24 +750,6 @@ runners. What remains before Linux ships a surface:
       release after 2026-11-29 runs `./scripts/release.sh` with the
       leg for real. The gate stops at its start when the sign-in of
       the test account is missing or over.
-- [ ] PT-8 Eleven figures of the perf gate have no budget: `new-file-down`,
-      `edit-down`, `file-5mb-down`, `rename-down`, `delete-down`,
-      `in-use-new-file-down`, `catch-up-pause`, `remote-apply-8k`,
-      `large-file-down`, `large-file-down-ratio`, and
-      `supervisor-restart`. Since 2026-12-05 the changes feed of a
-      cloud folder on a disk reports a file when it stays the same, so
-      each change in the cloud folder reaches this device about one
-      second later, and the supervisor looks again soon after it
-      restarts the daemon. Their old rounds left
-      `tools/soak/src/perf/budgets.json`. Measure them with three
-      rounds on `main`, on a runner of the class `github-macos-arm64`
-      (3 CPUs), after the change to when a deletion in the cloud folder
-      is applied, which moves `delete-down` and its neighbours again.
-      That change is in since 2026-12-05: a deletion that the cloud
-      made waits until the cloud removed nothing for three seconds, so
-      the measurement can run.
-      Then adopt the run and run the gate once. The procedure is in
-      `docs/performance/acceptance-budgets-and-benchmark-harness.md`.
 
 ## Backlog
 
