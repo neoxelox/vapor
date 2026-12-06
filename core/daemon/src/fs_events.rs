@@ -1036,19 +1036,14 @@ mod tests {
     }
 
     /// Runs the rebuild that is due on a worker thread, where a panic
-    /// is caught as it is in the daemon, and waits for its end. Bounded
-    /// by count: the loop ends as soon as the worker delivers.
+    /// is caught as it is in the daemon, and waits for its end.
     fn drive_rebuild_on_a_worker(path_filter: &SharedEventPathFilter) {
         let mode = crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
-        for _ in 0..10_000_000 {
+        crate::test_wait::until("the rebuild", || {
             path_filter.drive_rebuild(&mode);
             let in_flight = path_filter.rebuild.lock().expect("rebuild").is_some();
-            if !in_flight && !path_filter.reload_requested.load(Ordering::Acquire) {
-                return;
-            }
-            std::thread::yield_now();
-        }
-        panic!("the rebuild never finished");
+            !in_flight && !path_filter.reload_requested.load(Ordering::Acquire)
+        });
     }
 
     #[test]

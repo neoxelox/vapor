@@ -2676,11 +2676,8 @@ mod tests {
         let reads_before = crate::local_hash::content_reads_on_this_thread();
         let mode = ProviderCallMode::Threaded { waker: None };
         let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
-        // Bounded by iteration count: the loop ends as soon as the
-        // threads deliver.
-        let mut done = false;
-        for _ in 0..1_000_000 {
-            done = walker
+        crate::test_wait::until("the end of the walk", || {
+            walker
                 .process(
                     fixture.provider.clone(),
                     &mode,
@@ -2690,14 +2687,9 @@ mod tests {
                     ts(0),
                     &|| true,
                 )
-                .expect("walk step");
-            if done {
-                break;
-            }
-            std::thread::yield_now();
-        }
+                .expect("walk step")
+        });
 
-        assert!(done);
         assert!(!identical_aside.exists(), "identical bytes are dropped");
         assert!(!edit_aside.exists(), "the edit left the temp name");
         assert!(
@@ -3053,16 +3045,10 @@ mod tests {
 
         // The root is compared, and the walk waits for its first
         // folder. Four listings are on their way, and no fifth one.
-        // Bounded by iteration count: the loop ends as soon as the
-        // threads are at the gate.
-        for _ in 0..1_000_000 {
+        crate::test_wait::until("four listings at the gate", || {
             assert!(!step(&mut walker, &mut fixture));
-            if gated.waiting.load(Ordering::SeqCst) == 4 {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(gated.waiting.load(Ordering::SeqCst), 4);
+            gated.waiting.load(Ordering::SeqCst) == 4
+        });
         assert!(walker.waits_for_a_listing());
         for _ in 0..3 {
             assert!(!step(&mut walker, &mut fixture));
@@ -3077,15 +3063,7 @@ mod tests {
         // the walk, as a walk that asks for one listing at a time does.
         *gated.open.lock().expect("gate") = true;
         gated.opened.notify_all();
-        let mut done = false;
-        for _ in 0..1_000_000 {
-            done = step(&mut walker, &mut fixture);
-            if done {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(done);
+        crate::test_wait::until("the end of the walk", || step(&mut walker, &mut fixture));
         assert!(!walker.waits_for_a_listing());
         assert_eq!(walker.stats().directories_compared, 7);
         assert_eq!(gated.started.load(Ordering::SeqCst), 7);

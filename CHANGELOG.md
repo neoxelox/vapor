@@ -117,6 +117,7 @@ in its pull request and in the documents under `docs/`.
 - The soak fails a run when a file that both sides had synced comes back after its removal, and it lists in the report each file that comes back for a reason that keeps data.
 - The release pipeline packages each platform under its own protected environment. Actions are pinned and allowlisted, and `main` is protected by a ruleset.
 - The pre-commit hook runs lint and Tier 1.
+- A test that waits for work on another thread fails only after 60 seconds, so a slow runner no longer fails it.
 - Tier VM (`./scripts/vm.sh`) installs the packaged app in a macOS virtual machine and acts on it as a user does, with screenshots of each scenario. The controls in the windows of the Mac app have accessibility identifiers, which the tier finds them by.
 - A manual Tier VM guest can run next to the app scenarios (`--guest --second`) and can have the Internet to test a real cloud provider (`--guest --internet`). `tools/vm/workloads/` holds the workloads of a heavy-user session.
 - An agent can run a project as one coordinator thread with one worker thread for each stage (the `vapor-coordinate` skill, in T3 Code). The adversarial review of a pull request runs on a model family other than the one that wrote the change.

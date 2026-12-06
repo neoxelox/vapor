@@ -595,18 +595,13 @@ fn no_work_is_leased_while_the_probe_that_a_report_started_is_on_its_way() {
         }
         profile.tick(1);
     }
-    // Bounded by the count: the loop ends when the probe waits.
-    for _ in 0..1_000_000 {
+    crate::test_wait::until("the probe that the report of the page started", || {
         if profile.drive.waited_at_the_gate.load(Ordering::SeqCst) {
-            break;
+            return true;
         }
         profile.tick(0);
-        std::thread::yield_now();
-    }
-    assert!(
-        profile.drive.waited_at_the_gate.load(Ordering::SeqCst),
-        "the report of the page started a probe"
-    );
+        false
+    });
 
     // The download of the new file would go to the moved folder.
     profile.run_for(30);
@@ -617,13 +612,12 @@ fn no_work_is_leased_while_the_probe_that_a_report_started_is_on_its_way() {
     );
 
     profile.drive.open_the_gate();
-    for _ in 0..1_000_000 {
+    crate::test_wait::until("the hold of the root by the probe", || {
         if profile.holds_the_cloud_root() {
-            break;
+            return true;
         }
         profile.tick(0);
-        std::thread::yield_now();
-    }
-    assert!(profile.holds_the_cloud_root(), "the probe holds the root");
+        false
+    });
     assert_eq!(profile.drive.book().unknown, Vec::<String>::new());
 }

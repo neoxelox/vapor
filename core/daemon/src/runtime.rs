@@ -13185,16 +13185,15 @@ mod tests {
             .runtime
             .schedule_startup_reconcile(timestamp_ms(fixture.now_ms))
             .expect("schedule");
-        // Bounded by iteration count: the walk starts when the threads
-        // that it waits for have answered.
-        for _ in 0..100_000 {
+        // The walk starts when the threads that it waits for have
+        // answered.
+        crate::test_wait::until("the start of the walk", || {
             if fixture.runtime.running_reconcile_intent_id.is_some() {
-                break;
+                return true;
             }
             fixture.tick(250);
-            std::thread::yield_now();
-        }
-        assert!(fixture.runtime.running_reconcile_intent_id.is_some());
+            false
+        });
 
         // The cloud does not answer the listing, and the slice of the
         // walk ends. The walk used none of it on this thread, so it is
@@ -13249,16 +13248,11 @@ mod tests {
         assert!(let_go, "the permit is free for a tick between two slices");
 
         hold.set(false);
-        for _ in 0..100_000 {
+        crate::test_wait::until("the end of the walk", || {
             fixture.tick(250);
-            if fixture.runtime.reconcile_walker.is_none()
+            fixture.runtime.reconcile_walker.is_none()
                 && fixture.runtime.running_reconcile_intent_id.is_none()
-            {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(fixture.runtime.reconcile_walker.is_none(), "the walk ended");
+        });
     }
 
     #[test]
@@ -15045,9 +15039,7 @@ mod tests {
         ));
         runtime.provider_call_mode =
             crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
-        // Bounded by iteration count: the loop ends as soon as the cloud
-        // file has the name.
-        for _ in 0..1_000_000 {
+        crate::test_wait::until("the name for the cloud file", || {
             clock.advance(Duration::from_millis(250));
             clock.advance_system(Duration::from_millis(250));
             runtime
@@ -15057,11 +15049,8 @@ mod tests {
                 runtime.decision_retries.is_empty(),
                 "a move on a worker is no failed try"
             );
-            if local.is_file() {
-                break;
-            }
-            std::thread::yield_now();
-        }
+            local.is_file()
+        });
         assert_eq!(
             std::fs::read(&local).expect("the cloud file took the name"),
             b"the cloud file"
@@ -17242,28 +17231,21 @@ mod tests {
             fixture.record_local_event(&root.join(path), FsEventKind::Created, fixture.now_ms);
         }
 
-        // Bounded by iteration count: the loop ends as soon as the
-        // worker delivers the rules.
-        for _ in 0..1_000_000 {
+        crate::test_wait::until("the rules from the worker", || {
             let report = fixture.tick(6_000);
             if filter.rules_ready() {
-                break;
+                return true;
             }
             assert_eq!(report.leased_intents, 0, "{report:?}");
             assert_eq!(report.durable_enqueues, 0, "{report:?}");
             assert!(!report.remote_poll.polled, "{report:?}");
-            std::thread::yield_now();
-        }
-        assert!(filter.rules_ready());
+            false
+        });
 
-        for _ in 0..1_000_000 {
+        crate::test_wait::until("the upload of the plain file", || {
             fixture.tick(6_000);
-            if fixture.cloud_root.join("plain.txt").is_file() {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(fixture.cloud_root.join("plain.txt").is_file());
+            fixture.cloud_root.join("plain.txt").is_file()
+        });
         assert!(!fixture.cloud_root.join("secret.txt").exists());
     }
 

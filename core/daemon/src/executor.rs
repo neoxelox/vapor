@@ -8175,9 +8175,7 @@ mod tests {
 
     impl Fixture {
         /// Drives the executor over its worker threads until nothing is
-        /// active (the test turned them on). Bounded by iteration
-        /// count, not wall time: the loop ends as soon as the workers
-        /// deliver, and only a genuine deadlock could exhaust it.
+        /// active (the test turned them on).
         fn run_on_worker_threads(&mut self) -> StagedExecutorReport {
             self.run_on_worker_threads_until(|fixture| {
                 fixture.executor.snapshot().active_total == 0
@@ -8185,14 +8183,13 @@ mod tests {
         }
 
         /// Drives the executor over its worker threads until `done`
-        /// says so, asked after each advance. Bounded as
-        /// [`Self::run_on_worker_threads`] is.
+        /// says so, asked after each advance.
         fn run_on_worker_threads_until(
             &mut self,
             done: impl Fn(&Self) -> bool,
         ) -> StagedExecutorReport {
             let mut total = StagedExecutorReport::default();
-            for _ in 0..1_000_000 {
+            crate::test_wait::until("the state that the test waits for", || {
                 let hash_algorithm = self.app.provider().content_hash_algorithm();
                 let mut env = ExecutionEnv {
                     local_root: Some(&self.local_root),
@@ -8221,12 +8218,9 @@ mod tests {
                 total.completed += report.completed;
                 total.failed += report.failed;
                 total.conflict_paths.extend(report.conflict_paths);
-                if done(self) {
-                    return total;
-                }
-                std::thread::yield_now();
-            }
-            panic!("the workers did not get to the state that the test waits for");
+                done(self)
+            });
+            total
         }
 
         /// The conflict copies of `name` in the local root.
@@ -10872,9 +10866,7 @@ mod tests {
     #[test]
     fn worker_thread_pool_completes_uploads_off_the_tick_thread() {
         // Production mode: provider jobs run on worker threads and the
-        // advance loop harvests their outcomes. Bounded by iteration
-        // count, not wall time: the loop ends as soon as the worker
-        // delivers, and only a genuine deadlock could exhaust it.
+        // advance loop harvests their outcomes.
         let mut fixture = Fixture::new();
         fixture.executor.enable_worker_threads(None);
         let local_file = fixture.local_root.join("threaded.txt");
