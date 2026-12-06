@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SOURCE_SCRIPT="$ROOT_DIR/scripts/version.sh"
+# shellcheck source=scripts/tests/cases.sh
+source "$ROOT_DIR/scripts/tests/cases.sh"
 
 # These tests build isolated fixture repos via `git init`. When the test runs
 # inside a parent `git` operation (e.g. the project's pre-commit hook), git
@@ -679,25 +681,6 @@ TESTS=(
   test_tag_refuses_a_tree_that_the_gate_did_not_test
 )
 
-# The cases share nothing but TEST_ROOT, so they run side by side: each
-# one starts tens of processes, and a process starts slowly on Windows.
-# The run waits for every case and prints the failures in the order of
-# the list, so two runs print the same text.
 printf '[version-test] running version script checks\n'
-pids=()
-for test in "${TESTS[@]}"; do
-  ( "$test" ) > "$TEST_ROOT/$test.log" 2>&1 &
-  pids+=("$!")
-done
-failed=false
-for index in "${!TESTS[@]}"; do
-  if ! wait "${pids[$index]}"; then
-    failed=true
-    printf '[version-test] %s failed:\n' "${TESTS[$index]}" >&2
-    cat "$TEST_ROOT/${TESTS[$index]}.log" >&2
-  fi
-done
-if [[ "$failed" == true ]]; then
-  exit 1
-fi
+run_cases version-test "$TEST_ROOT" "${TESTS[@]}"
 printf '[version-test] all checks passed\n'
