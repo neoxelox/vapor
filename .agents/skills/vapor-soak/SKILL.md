@@ -119,7 +119,8 @@ sequence, and the daemon log window, so it can be replayed.
 
 Quote the report's summary: phases, cycles, operations, faults,
 storms, health maximums, and the SLO checks; on Google Drive also its
-`drive` section, the requests of the driver and of the daemon.
+`drive` section, the requests of the driver and of the daemon, and
+the `drive_requests` of each phase.
 Count the storms that hit
 (a rewrite pass while a transfer of the folder ran) apart from those
 that missed: a run whose storms all missed proves nothing about a

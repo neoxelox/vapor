@@ -362,7 +362,9 @@ folder through the provider crate, as the e2e harness does.
   and the driver counts those lines in the log and in its rotated
   files. A refresh of the access token is not counted. When rotation
   may have dropped a file, `daemon_requests_complete` is false and the
-  count is a lower bound.
+  count is a lower bound. Each phase of the report holds its own
+  requests too (`drive_requests`: the driver's, the daemon's, and both
+  in a minute of the phase).
 
 The oracle reads the cloud folder after each phase with requests of
 its own, one for each folder, and with none of the rules of the

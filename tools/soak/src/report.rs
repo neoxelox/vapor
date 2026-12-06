@@ -44,6 +44,20 @@ pub struct PhaseRecord {
     pub faults: Vec<String>,
     /// Daemon warnings the driver did not expect, unique, capped.
     pub unexpected_warnings: Vec<String>,
+    /// On Google Drive, the requests that the phase sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_requests: Option<PhaseRequests>,
+}
+
+/// The requests of one phase on Google Drive.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PhaseRequests {
+    /// The driver's: the other device and the oracle of the phase.
+    pub driver: u64,
+    /// The daemon's, from its debug log.
+    pub daemon: u64,
+    /// Both together, in a minute of the phase.
+    pub per_minute: f64,
 }
 
 /// One storm: a folder of files rewritten pass after pass, so that the

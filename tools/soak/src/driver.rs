@@ -28,8 +28,8 @@ use crate::health::HealthMonitor;
 use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
 use crate::reaper::Reaped;
 use crate::report::{
-    DriveRecord, FaultRecord, PhaseRecord, Report, RunState, SloChecks, Status, StormRecord,
-    StormSummary, unix_now, write_text,
+    DriveRecord, FaultRecord, PhaseRecord, PhaseRequests, Report, RunState, SloChecks, Status,
+    StormRecord, StormSummary, unix_now, write_text,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
@@ -943,6 +943,7 @@ impl Driver {
 
         let ops = self.ops_for(kind);
         let ops_done_before = self.ops_done;
+        let requests_before = self.requests_so_far()?;
         match kind {
             PhaseKind::Seed => {
                 let seeding = self.cfg.load.seeding();
@@ -1097,12 +1098,26 @@ impl Driver {
             self.model.settle_removals(&local_tree);
         }
 
+        let seconds = started.elapsed().as_secs_f64();
+        let drive_requests = match (requests_before, self.requests_so_far()?) {
+            (Some((driver_before, daemon_before)), Some((driver, daemon))) => {
+                let driver = driver.saturating_sub(driver_before);
+                let daemon = daemon.saturating_sub(daemon_before);
+                Some(PhaseRequests {
+                    driver,
+                    daemon,
+                    per_minute: (driver + daemon) as f64 / (seconds / 60.0).max(1.0 / 60.0),
+                })
+            }
+            _ => None,
+        };
         let record = PhaseRecord {
             index,
             name: kind.name().to_string(),
             ops: (self.ops_done - ops_done_before) as usize,
-            seconds: started.elapsed().as_secs_f64(),
+            seconds,
             converge_seconds,
+            drive_requests,
             violations: violations.clone(),
             came_back,
             faults: faults_this_phase,
@@ -1366,6 +1381,16 @@ impl Driver {
             std::thread::sleep(Duration::from_millis(500));
         }
         Ok(())
+    }
+
+    /// On Google Drive, the requests of the driver and of the daemon so
+    /// far.
+    fn requests_so_far(&self) -> Result<Option<(u64, u64)>, Failure> {
+        let Some(drive) = &self.drive else {
+            return Ok(None);
+        };
+        let (daemon, _) = crate::drive::daemon_requests(&self.home.daemon_log())?;
+        Ok(Some((drive.requests(), daemon)))
     }
 
     /// Removes every file under `roots` that holds a secret of the
