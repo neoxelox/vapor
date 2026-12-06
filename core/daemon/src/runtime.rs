@@ -1450,7 +1450,6 @@ impl DaemonRuntime {
                 .recorder
                 .as_ref()
                 .is_some_and(|recorder| recorder.with_state(|maps| maps.pending_event_count() > 0));
-        let remote_changes_pending = self.remote_poller.more_changes_expected();
         // A provider with no feed has nothing that reports a removal.
         let cloud_removals_settle_in = self
             .app
@@ -1476,7 +1475,6 @@ impl DaemonRuntime {
                 trash: self.trash.as_ref(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
-                remote_changes_pending,
                 cloud_removals_settle_in,
                 started_at,
                 path_filter: self.path_filter.as_deref(),
@@ -1822,7 +1820,6 @@ impl DaemonRuntime {
                 trash: self.trash.as_ref(),
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
-                remote_changes_pending,
                 cloud_removals_settle_in,
                 started_at,
                 path_filter: self.path_filter.as_deref(),
@@ -11525,6 +11522,126 @@ mod tests {
             assert!(!fixture.watch_root.join(name).exists(), "{name} is removed");
         }
         assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    #[test]
+    fn a_poll_out_on_its_thread_adds_no_wait_to_a_removal_that_the_cloud_made() {
+        // The gate of this provider holds a poll open on its thread.
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        let names = synced_files(&mut fixture, 1);
+        let file = fixture.watch_root.join(&names[0]);
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+
+        // From here each poll is out on its thread, as in the daemon,
+        // and the gate keeps it there.
+        fixture.runtime.enable_transfer_workers(None);
+        owed.poll_gate.hold();
+        let polls_before = owed.poll_gate.passes();
+        let no_wait_but_the_quiet = |fixture: &BidirectionalFixture| {
+            if let Some(waiting) = queued_deletion(fixture, &names[0]) {
+                assert_eq!(waiting.tries(), 0, "{:?}", waiting.last_error);
+            }
+        };
+        for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS + 1) * 4 {
+            fixture.tick(250);
+            no_wait_but_the_quiet(&fixture);
+        }
+        assert!(owed.poll_gate.passes() > polls_before, "a poll is out");
+
+        // The quiet handed over all that the cloud did with the file:
+        // nothing in a later answer can be the other half of a rename.
+        crate::test_wait::until("the removal here", || {
+            fixture.tick(250);
+            no_wait_but_the_quiet(&fixture);
+            !file.exists()
+        });
+        owed.poll_gate.release();
+    }
+
+    #[test]
+    fn a_rename_in_the_cloud_whose_new_name_comes_in_a_later_batch_is_one_move_here() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        let names = synced_files(&mut fixture, 1);
+        let old = fixture.cloud_root.join(&names[0]);
+        let new = fixture.cloud_root.join("renamed.txt");
+        std::fs::rename(&old, &new).expect("renamed in the cloud");
+
+        // The watcher of the cloud folder reports the old name, and the
+        // new name one second later in a batch of its own.
+        fixture.feed.emit_removed(old, timestamp_ms(fixture.now_ms));
+        tick_until_a_removal_is_queued(&mut fixture);
+        let mut moves = 0;
+        for _ in 0..4 {
+            moves += fixture.tick(250).moves;
+        }
+        fixture.feed.emit_created(new, timestamp_ms(fixture.now_ms));
+        for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS + 6) * 4 {
+            moves += fixture.tick(250).moves;
+        }
+
+        assert_eq!(moves, 1, "the file moved here, with no transfer");
+        assert!(!fixture.watch_root.join(&names[0]).exists());
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("renamed.txt")).expect("the new name"),
+            names[0].as_bytes()
+        );
+        assert!(fixture.runtime.trash().expect("trash").list().is_empty());
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
+    }
+
+    #[test]
+    fn a_rename_whose_new_name_comes_after_the_longest_wait_loses_nothing() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        let names = synced_files(&mut fixture, 36);
+        let old = fixture.watch_root.join(&names[0]);
+        let new = fixture.cloud_root.join("renamed.txt");
+        std::fs::rename(fixture.cloud_root.join(&names[0]), &new).expect("renamed in the cloud");
+
+        // The feed reports the old name, and the cloud goes on removing
+        // a file each two seconds, for longer than the longest wait.
+        fixture.feed.emit_removed(
+            fixture.cloud_root.join(&names[0]),
+            timestamp_ms(fixture.now_ms),
+        );
+        tick_until_a_removal_is_queued(&mut fixture);
+        for name in &names[1..] {
+            tick_for(&mut fixture, 2);
+            if !old.exists() {
+                break;
+            }
+            remove_in_the_cloud(&fixture, name);
+        }
+        assert!(
+            !old.exists(),
+            "the longest wait ended, and the old name went"
+        );
+
+        // The new name comes only now.
+        fixture.feed.emit_created(new, timestamp_ms(fixture.now_ms));
+        tick_for(&mut fixture, 12);
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("renamed.txt")).expect("the new name came"),
+            names[0].as_bytes()
+        );
+        let trashed = fixture.runtime.trash().expect("trash").list();
+        let kept = trashed
+            .iter()
+            .find(|entry| entry.original_path == old)
+            .expect("the old name is in the trash");
+        assert_eq!(kept.size_bytes, names[0].len() as u64);
     }
 
     #[test]

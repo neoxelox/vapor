@@ -358,10 +358,6 @@ pub struct ExecutionEnv<'a> {
     /// (events inside their quiet window). The create half of a rename
     /// may be among them, so a deletion waits for it.
     pub local_changes_pending: bool,
-    /// Changes from the cloud that the feed has not handed over yet (a
-    /// poll in flight, a page that was full). The create half of a
-    /// rename made in the cloud may be among them.
-    pub remote_changes_pending: bool,
     /// How long a deletion that the cloud made waits before it is
     /// looked at again, because the cloud may still be removing (the
     /// changes feed reported a removal a moment ago, or an answer of
@@ -5344,18 +5340,18 @@ fn plan_intent(
             }
             // A synced file the cloud removed may be the other half of
             // a cloud-side rename; the download's move detection needs
-            // the local file still here. The removal waits while the
-            // create may still come: on its first planning while the
-            // feed has more to hand over, and on every planning while a
-            // download that could be the new name is queued.
+            // the local file still here. The wait for a quiet cloud
+            // above ends when the feed has handed over what the cloud
+            // did until then, so a create that came with the removal is
+            // a queued download by now: the removal waits while one
+            // could be the new name.
             if env.sync_mode == vapor_shared::SyncMode::TwoWay
                 && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
                 && let Ok(Some(_)) = state_db.sync_index(&intent.path)
                 && fs::symlink_metadata(&intent.path).is_ok()
-                && ((intent.tries() == 0 && env.remote_changes_pending)
-                    || env
-                        .move_hints
-                        .download_could_be_a_move(state_db, &intent.path))
+                && env
+                    .move_hints
+                    .download_could_be_a_move(state_db, &intent.path)
             {
                 return PlanOutcome::Defer {
                     delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
@@ -9384,7 +9380,6 @@ mod tests {
                 trash: self.trash.as_ref(),
                 device_room: None,
                 local_changes_pending: self.local_changes_pending,
-                remote_changes_pending: false,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 started_at: timestamp_ms(0),
                 path_filter: None,
@@ -9481,7 +9476,6 @@ mod tests {
                     trash: None,
                     device_room: None,
                     local_changes_pending: false,
-                    remote_changes_pending: false,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     started_at: timestamp_ms(0),
                     path_filter: None,
@@ -13964,7 +13958,6 @@ mod tests {
             trash: None,
             device_room: None,
             local_changes_pending: false,
-            remote_changes_pending: false,
             cloud_removals_settle_in: None,
             started_at: timestamp_ms(0),
             path_filter: None,

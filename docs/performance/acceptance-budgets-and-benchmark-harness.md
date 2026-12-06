@@ -500,9 +500,13 @@ three waits that it did not have:
    in an e2e manual sandbox shows this wait in each one, with no
    download queued.
 
-The third wait comes after the second one already gave the cloud 3 s,
-and its fix is open work (`docs/tasks/core.md`). `delete-down` and
-`rename-down` are measured again after it.
+The third wait came after the second one had already given the cloud
+3 s. A deletion that the cloud made now waits for the other half of a
+rename only while a queued download could be the new name, so it no
+longer pays the third wait, and neither does the slow way of
+`rename-down`. The budgets of both figures still hold that wait: a
+budget is an upper limit, and it stays until a measuring run on the
+class adopts the figures again.
 
 `rename-down` measures the slow way of a rename in the cloud folder in
 most samples: 38 of its 42 samples read 8.2 to 9.2 s, and 4 read 1.9

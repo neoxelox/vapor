@@ -239,13 +239,6 @@ impl RemotePoller {
         self.awaiting_cursor
     }
 
-    /// Whether the feed has changes it has not handed over yet: a poll
-    /// is in flight, or more pages follow the last one and the next one
-    /// is asked for at once.
-    pub fn more_changes_expected(&self) -> bool {
-        self.in_flight.is_some() || self.more_pages
-    }
-
     /// The poll that is out on its thread, for a runtime that ends. Its
     /// answer is not taken: the feed hands the same changes over again.
     pub(crate) fn take_poll_in_flight(&mut self) -> Option<EarlierPoll> {
