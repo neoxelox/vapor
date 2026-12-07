@@ -5,13 +5,17 @@ B to profile `second`. A case writes in one folder and waits until the
 other folder holds the same bytes.
 
   drive_tests.py list
-  drive_tests.py run [--only id,id]
+  drive_tests.py run [--only id,id] [--drain minutes]
+
+`--drain` waits at the end until no profile has work queued, or for
+that many minutes, and prints each change of the queues.
 """
 import argparse
 import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -101,6 +105,44 @@ def status():
     return {p["id"]: {"run": p["run"]["state"], "queued": p["queued"], "failed": p["failed"], "decisions": p["decisions"]} for p in s.get("profiles", [])}
 
 
+def queued(profile):
+    """The work queued for `profile`, read from its state database with
+    no write: kind, state, path under the home folder, tries, waits,
+    the last error, how long ago it was queued, and in how many seconds
+    it may run. None when the database cannot be read."""
+    name = "vapor.sqlite" if profile == "default" else f"profiles/{profile}/vapor.sqlite"
+    try:
+        con = sqlite3.connect(f"file:{vt.VDIR}/state/{name}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute(
+                "SELECT kind, state, path_text, attempt_count, wait_count, last_error, enqueued_at_ms,"
+                " available_at_ms FROM queue_intents ORDER BY id LIMIT 20").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    now = int(time.time() * 1000)
+    return [f"{kind} {state} {os.path.relpath(path, HOME)} tries={tries} waits={waits} "
+            f"queued {(now - since) // 1000} s ago, may run in {max(0, (at - now) // 1000)} s, last error {error!r}"
+            for kind, state, path, tries, waits, error, since, at in rows]
+
+
+def drain(minutes):
+    """Waits until no profile has work queued, or for `minutes`, and
+    prints the queues at each change."""
+    t0, seen = time.time(), None
+    while time.time() - t0 < minutes * 60:
+        st = status()
+        now = {pid: queued(pid) for pid, p in st.items() if p["queued"]}
+        if now != seen:
+            print(f"queues after {round(time.time() - t0)} s: {json.dumps(now)}", flush=True)
+            seen = now
+        if not now:
+            return
+        time.sleep(5)
+    print(f"queues not empty after {minutes} min", flush=True)
+
+
 def requests():
     """The requests that each profile sent to Drive since its daemon
     started: {profile: {kind: (sent, rate-limited, failed)}}."""
@@ -112,7 +154,7 @@ def requests():
 def requests_since(before, files):
     """One line for each profile: its requests since `before`, in all and
     for each of `files` files, by kind, with the answers that were a rate
-    limit or another failure."""
+    limit or another failure, in all and next to their kind."""
     lines = []
     for pid, kinds in sorted(requests().items()):
         sent = limited = failed = 0
@@ -121,7 +163,8 @@ def requests_since(before, files):
             then = before.get(pid, {}).get(kind, (0, 0, 0))
             d = [n - t for n, t in zip(now, then)]
             if d[0]:
-                rows.append(f"{kind} {d[0]} ({d[0] / files:.2f}/file)")
+                answers = "".join(f", {n} {what}" for n, what in ((d[1], "rate-limited"), (d[2], "failed")) if n)
+                rows.append(f"{kind} {d[0]} ({d[0] / files:.2f}/file{answers})")
             sent, limited, failed = sent + d[0], limited + d[1], failed + d[2]
         lines.append(f"requests of {pid}: {sent} ({sent / files:.2f}/file), {limited} rate-limited, {failed} failed; " + ", ".join(rows))
     return lines
@@ -291,6 +334,7 @@ def d_burst(ctx):
         ctx.info(line)
     st = status()
     ctx.info(f"status after the burst: {st}")
+    ctx.info(f"queue of the receiver after the burst: {queued('second')}")
     before = requests()
     shutil.rmtree(os.path.join(A, sub))
     t0 = time.time()
@@ -341,6 +385,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["list", "run"])
     ap.add_argument("--only", default="")
+    ap.add_argument("--drain", type=float, default=0)
     a = ap.parse_args()
     cs = cases()
     if a.cmd == "list":
@@ -366,6 +411,8 @@ def main():
         for i in ctx.infos:
             print(f"     i {i}", flush=True)
     print("status:", json.dumps(status()))
+    if a.drain:
+        drain(a.drain)
     print("log:", json.dumps(vt.logscan(start_ms), ensure_ascii=False)[:3500])
 
 

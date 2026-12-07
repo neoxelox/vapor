@@ -8,6 +8,7 @@ use vapor_shared::{RunState, StatusSnapshot, ThrottleState};
 
 use crate::clock::{SharedClock, SystemClock};
 use crate::event_intents::BoundedEventIntentMaps;
+use crate::lane_pace::{LanePace, LaneWidth};
 use crate::reconcile::{ReconcileCompletion, ReconcileController, ReconcilePause};
 use crate::retry::{RetryDecision, RetryFailureKind};
 use crate::scheduler::KeyedSupersedingScheduler;
@@ -16,7 +17,8 @@ use crate::state_db::{
 };
 use crate::throttle::{ThrottleCaps, ThrottleController, ThrottleDecision, ThrottleInputs};
 use crate::workgate::{
-    ThrottleWorkgate, WorkClass, WorkPermit, WorkPermitDenied, WorkgateSnapshot,
+    ThrottleWorkgate, WorkClass, WorkPermit, WorkPermitDenied, WorkPermitDeniedReason,
+    WorkgateSnapshot,
 };
 
 pub mod build_info {
@@ -37,6 +39,7 @@ pub(crate) mod follow_ups;
 pub mod fs_events;
 pub mod ipc_server;
 pub mod ipc_service;
+pub mod lane_pace;
 pub(crate) mod local_hash;
 pub mod logging;
 pub mod metrics;
@@ -100,6 +103,74 @@ pub struct DaemonApp {
     /// The last poll permission that was logged, so the line is
     /// written when the answer changes and not on every tick.
     logged_poll_permission: std::cell::Cell<Option<bool>>,
+    /// The lanes of small work of this profile, where the provider
+    /// paces them by the rate-limit answers of its account. The
+    /// workgate's lanes bound every profile together; these bound the
+    /// share of this profile.
+    paced_lanes: Option<PacedLanes>,
+    clock: SharedClock,
+}
+
+/// What a profile with paced lanes holds and has done.
+#[derive(Debug, Default)]
+struct PacedLanes {
+    pace: LanePace,
+    /// The places of each paced lane that the profile holds, in the
+    /// order of [`paced_lane`].
+    held: [usize; 3],
+    /// The jobs that sent requests and ended since the last
+    /// observation.
+    ended: usize,
+    /// The width after the last halving, until the runtime logs it.
+    narrowed: Option<LaneWidth>,
+}
+
+impl PacedLanes {
+    fn of(provider: &dyn Provider) -> Option<Self> {
+        provider
+            .capabilities()
+            .paced_small_lanes
+            .then(Self::default)
+    }
+
+    fn places_left(&self, class: WorkClass, caps: ThrottleCaps) -> Option<usize> {
+        let index = paced_lane(class)?;
+        let slots = match class {
+            WorkClass::SmallProbe => caps.planner_workers,
+            WorkClass::SmallUpload => caps.upload_concurrency,
+            _ => caps.download_concurrency,
+        };
+        Some(
+            self.pace
+                .extra_places(slots)
+                .saturating_sub(self.held[index]),
+        )
+    }
+}
+
+/// The lanes whose width a provider paces: the probes that plan small
+/// work and the small transfers in each direction. Each sends requests;
+/// the hash of a small file sends none.
+fn paced_lane(class: WorkClass) -> Option<usize> {
+    match class {
+        WorkClass::SmallProbe => Some(0),
+        WorkClass::SmallUpload => Some(1),
+        WorkClass::SmallDownload => Some(2),
+        _ => None,
+    }
+}
+
+/// A job of this class sends requests to the cloud.
+fn sends_requests(class: WorkClass) -> bool {
+    matches!(
+        class,
+        WorkClass::Planner
+            | WorkClass::SmallProbe
+            | WorkClass::Upload
+            | WorkClass::SmallUpload
+            | WorkClass::Download
+            | WorkClass::SmallDownload
+    )
 }
 
 impl Default for DaemonApp {
@@ -148,6 +219,7 @@ impl DaemonApp {
         workgate: Arc<Mutex<ThrottleWorkgate>>,
     ) -> Self {
         logging::info("Initialized daemon app state", &[]);
+        let paced_lanes = PacedLanes::of(provider.as_ref());
         Self {
             snapshot: StatusSnapshot::default(),
             provider: Arc::from(provider),
@@ -156,10 +228,12 @@ impl DaemonApp {
             retry_slowdown_until: None,
             resource_cpu_ceiling_percent: None,
             concurrent_transfers: None,
-            reconcile_controller: ReconcileController::with_clock(clock),
+            reconcile_controller: ReconcileController::with_clock(clock.clone()),
             workgate,
             cpu_regulator: crate::throttle::CpuRegulator::default(),
             logged_poll_permission: std::cell::Cell::new(None),
+            paced_lanes,
+            clock,
         }
     }
 
@@ -227,6 +301,7 @@ impl DaemonApp {
 
     #[cfg(test)]
     pub(crate) fn replace_provider_for_testing(&mut self, provider: Box<dyn Provider>) {
+        self.paced_lanes = PacedLanes::of(provider.as_ref());
         self.provider = Arc::from(provider);
     }
 
@@ -348,11 +423,60 @@ impl DaemonApp {
 
     pub fn try_acquire_work(&mut self, class: WorkClass) -> Result<WorkPermit, WorkPermitDenied> {
         self.refresh_workgate_caps(SystemTime::now());
-        self.lock_workgate().try_acquire(class)
+        if let Some(paced) = &self.paced_lanes
+            && paced.places_left(class, self.workgate_snapshot().caps) == Some(0)
+        {
+            return Err(WorkPermitDenied {
+                class,
+                reason: WorkPermitDeniedReason::SmallTransferLaneFull,
+                throttle_state: self.snapshot.throttle_state,
+            });
+        }
+        let permit = self.lock_workgate().try_acquire(class)?;
+        if let Some(paced) = &mut self.paced_lanes
+            && let Some(index) = paced_lane(class)
+        {
+            paced.held[index] += 1;
+        }
+        Ok(permit)
     }
 
     pub fn release_work(&mut self, permit: WorkPermit) -> bool {
-        self.lock_workgate().release(permit)
+        let released = self.lock_workgate().release(permit);
+        if released && let Some(paced) = &mut self.paced_lanes {
+            if let Some(index) = paced_lane(permit.class) {
+                paced.held[index] = paced.held[index].saturating_sub(1);
+            }
+            if sends_requests(permit.class) {
+                paced.ended += 1;
+            }
+        }
+        released
+    }
+
+    /// The places of the lane of small probes that this profile may
+    /// take now.
+    pub fn available_small_probes(&self) -> usize {
+        let workgate = self.workgate_snapshot();
+        let shared = workgate.available_small_probes();
+        match &self.paced_lanes {
+            Some(paced) => paced
+                .places_left(WorkClass::SmallProbe, workgate.caps)
+                .unwrap_or(0)
+                .min(shared),
+            None => shared,
+        }
+    }
+
+    /// The width of the lanes of small work in effect, where the
+    /// provider paces them.
+    pub fn small_lane_width(&self) -> Option<LaneWidth> {
+        self.paced_lanes.as_ref().map(|paced| paced.pace.width())
+    }
+
+    /// The width after a halving of the lanes, once.
+    pub fn take_lane_narrowing(&mut self) -> Option<LaneWidth> {
+        self.paced_lanes.as_mut()?.narrowed.take()
     }
 
     pub fn release_ready_deferred_reconciles(
@@ -640,9 +764,23 @@ impl DaemonApp {
             } else {
                 vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT
             };
-        let mut workgate = self.lock_workgate();
-        workgate.reconfigure(self.snapshot.throttle_state, throttle_caps);
-        workgate.set_small_transfers_per_slot(small_transfers_per_slot);
+        {
+            let mut workgate = self.lock_workgate();
+            workgate.reconfigure(self.snapshot.throttle_state, throttle_caps);
+            workgate.set_small_transfers_per_slot(small_transfers_per_slot);
+        }
+        // The slots of the throttle state, and not those of a slowdown
+        // or of the CPU regulator: those narrow the lanes for a time
+        // through the caps, and the pace keeps what it learned.
+        let slots = self.base_throttle_caps().upload_concurrency;
+        let answers = self.provider.rate_limit_answers();
+        let at = self.clock.now();
+        if let Some(paced) = &mut self.paced_lanes {
+            let ended = std::mem::take(&mut paced.ended);
+            if let Some(width) = paced.pace.observe(at, slots, answers, ended) {
+                paced.narrowed = Some(width);
+            }
+        }
     }
 }
 

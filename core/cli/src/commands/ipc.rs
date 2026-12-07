@@ -933,6 +933,27 @@ mod tests {
     }
 
     #[test]
+    fn the_json_shape_of_the_small_lanes_of_a_profile_is_stable() {
+        let profile = vapor_ipc::ProfileStatus {
+            id: "default".to_string(),
+            small_lanes: Some(vapor_ipc::SmallLanes {
+                width: 12,
+                floor: 4,
+                cap: 24,
+            }),
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let value = serde_json::to_value(&profile).expect("json");
+        assert_eq!(
+            value["smallLanes"],
+            serde_json::json!({ "width": 12, "floor": 4, "cap": 24 })
+        );
+        // A provider that does not pace its lanes shows none.
+        let none = serde_json::to_value(vapor_ipc::ProfileStatus::default()).expect("json");
+        assert!(none.get("smallLanes").is_none());
+    }
+
+    #[test]
     fn status_names_the_files_still_written_and_the_folders_on_another_disk() {
         let status = StatusResponse {
             schema_version: 5,

@@ -29,6 +29,7 @@
 //! metadata `md5Checksum` (the engine's hash stage follows
 //! [`HashAlgorithm::Md5`] for this provider).
 
+mod account;
 mod deletions;
 pub mod oauth;
 mod twins;
@@ -139,6 +140,18 @@ enum EndedPlace {
     Taken,
     /// The object left this path, and the path names no object now.
     Left(String),
+}
+
+/// Where a walk of a lookup starts ([`GoogleDriveProvider::look_up`]).
+#[derive(Clone, Copy)]
+enum WalkFrom {
+    /// The root. A removal, and the look before one, list each folder
+    /// of the path at that moment: a folder confirmed a moment ago can
+    /// have moved since.
+    Root,
+    /// The deepest folder on the way that a request confirmed within
+    /// this time, or the root when there is none.
+    Confirmed(Duration),
 }
 
 /// What a lookup of a path found.
@@ -318,6 +331,8 @@ struct TokenManager {
     refreshing: Mutex<()>,
     /// The requests sent to Drive, by the provider and its sessions.
     requests: RequestCounter,
+    /// The rate-limit answers of the account of the sign-in.
+    account: account::AccountAnswers,
 }
 
 impl TokenManager {
@@ -691,6 +706,20 @@ struct GdFileList {
     files: Vec<GdFile>,
     #[serde(default, rename = "nextPageToken")]
     next_page_token: Option<String>,
+}
+
+/// Who the sign-in is for: the user of `about`, read for the key of
+/// its account and nothing else.
+#[derive(Debug, Deserialize)]
+struct GdAbout {
+    #[serde(default)]
+    user: Option<GdAboutUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GdAboutUser {
+    #[serde(default, rename = "permissionId")]
+    permission_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1968,6 +1997,7 @@ impl GoogleDriveProvider {
                 rejected_refresh_token: Mutex::new(None),
                 refreshing: Mutex::new(()),
                 requests: RequestCounter::default(),
+                account: account::AccountAnswers::default(),
             }),
             root_id: Mutex::new(None),
             root_chain: Mutex::new(RootChain::default()),
@@ -2992,6 +3022,16 @@ impl GoogleDriveProvider {
         }
     }
 
+    /// Notes that the object `id` is at `path`, and binds the path to
+    /// nothing: a feed entry of the object finds where it was, and a
+    /// look reads the name.
+    fn keep_the_place_of(&self, path: &str, id: &str) {
+        self.path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), path.to_string());
+    }
+
     /// Whether the cache binds `path` to the file `id`.
     fn path_is_bound_to(&self, path: &str, id: &str) -> bool {
         self.id_by_path
@@ -3121,6 +3161,15 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(path);
+        // The echo of a file that this device made, at the place that
+        // its create gave it. The check of the create reads the name in
+        // its folder, and binds the path then: the object gets its
+        // place, and until the check a look reads the name as it does
+        // for a path that nothing holds.
+        if !bound && self.is_an_unchecked_create(file) {
+            self.keep_the_place_of(path, &file.id);
+            return Binding::ThePath;
+        }
         // The path is bound to another object, or to none: one lookup
         // says which object the name stands for.
         match self.find_child(parent_id, &file.name) {
@@ -3172,7 +3221,10 @@ impl GoogleDriveProvider {
                 let Ok(folder) = RemotePath::new(folder_path) else {
                     return Ok(true);
                 };
-                Ok(self.resolve_folder_id(&folder)?.as_deref() == Some(folder_id))
+                Ok(self
+                    .resolve_folder_id(&folder, WalkFrom::Confirmed(FOLDER_ID_TRUST))?
+                    .as_deref()
+                    == Some(folder_id))
             }
         }
     }
@@ -3422,14 +3474,18 @@ impl GoogleDriveProvider {
     }
 
     /// The id of the folder at `path`: the trusted one, or the one a
-    /// lookup finds, which is then trusted. `None` when there is no
-    /// folder there, or only one that is not where the path says yet
-    /// ([`Found::joined`]).
-    fn resolve_folder_id(&self, path: &RemotePath) -> Result<Option<String>, ProviderError> {
+    /// lookup finds from where `from` says, which is then trusted.
+    /// `None` when there is no folder there, or only one that is not
+    /// where the path says yet ([`Found::joined`]).
+    fn resolve_folder_id(
+        &self,
+        path: &RemotePath,
+        from: WalkFrom,
+    ) -> Result<Option<String>, ProviderError> {
         if let Some(id) = self.trusted_folder_id(path.as_str()) {
             return Ok(Some(id));
         }
-        let found = self.look_up(path, false)?;
+        let found = self.look_up(path, false, from)?;
         if found.joined {
             return Ok(None);
         }
@@ -3530,6 +3586,33 @@ impl GoogleDriveProvider {
         Ok(parent_id)
     }
 
+    /// Reads which account the sign-in is for, so that the providers of
+    /// one account in this process share its rate-limit answers. One
+    /// request, the first time a check of the root reaches this point.
+    /// When it fails the provider counts its own answers, and the next
+    /// check of the root reads again.
+    fn learn_the_account(&self) {
+        if self.tokens.account.knows_its_account() {
+            return;
+        }
+        let url = format!("{API_BASE}/about?fields=user(permissionId)");
+        match self.api_json::<GdAbout>("GET", url, None) {
+            Ok(about) => {
+                if let Some(account) = about
+                    .user
+                    .and_then(|user| user.permission_id)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.tokens.account.join(&account);
+                }
+            }
+            Err(error) => logging::debug(
+                "Could not read the account of the Google Drive sign-in; the profile counts its own rate-limit answers until the next check of the cloud root",
+                &[("error_kind", format!("{:?}", error.kind))],
+            ),
+        }
+    }
+
     fn find_child(&self, parent_id: &str, name: &str) -> Result<Option<GdFile>, ProviderError> {
         let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
         Ok(the_one_the_name_stands_for(list.files, name))
@@ -3547,13 +3630,14 @@ impl GoogleDriveProvider {
         path: &RemotePath,
         file: &GdFile,
         root_id: &str,
+        from: WalkFrom,
     ) -> Result<Option<String>, ProviderError> {
         let leaf = path.as_str().rsplit('/').next().unwrap_or("");
         if file.name != leaf {
             return Ok(None);
         }
         let expected_parent = match path.parent() {
-            Some(parent) if !parent.is_root() => match self.resolve_folder_id(&parent)? {
+            Some(parent) if !parent.is_root() => match self.resolve_folder_id(&parent, from)? {
                 Some(parent_id) => parent_id,
                 None => return Ok(None),
             },
@@ -3604,16 +3688,25 @@ impl GoogleDriveProvider {
         })
     }
 
-    /// Resolves a remote path to a Drive file, walking (and caching)
-    /// each segment under the ensured root.
+    /// Resolves a remote path to a Drive file for a read, with a walk
+    /// (that caches each segment) from a folder confirmed within
+    /// [`FOLDER_ID_TRUST`].
     fn resolve(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
-        Ok(self.look_up(path, false)?.file)
+        Ok(self
+            .look_up(path, false, WalkFrom::Confirmed(FOLDER_ID_TRUST))?
+            .file)
     }
 
     /// [`Self::resolve`] for a write: one through an object that is
-    /// not where its path says yet waits ([`Found::joined`]).
-    fn resolve_to_write(&self, path: &RemotePath) -> Result<Option<GdFile>, ProviderError> {
-        let found = self.look_up(path, false)?;
+    /// not where its path says yet waits ([`Found::joined`]). A write
+    /// walks from a folder confirmed within [`FOLDER_WRITE_TRUST`], and
+    /// a removal from the root ([`WalkFrom::Root`]).
+    fn resolve_to_write(
+        &self,
+        path: &RemotePath,
+        from: WalkFrom,
+    ) -> Result<Option<GdFile>, ProviderError> {
+        let found = self.look_up(path, false, from)?;
         if found.joined {
             return Err(twins::a_write_waits_for_the_merge());
         }
@@ -3774,7 +3867,17 @@ impl GoogleDriveProvider {
     /// The lookup behind [`Self::resolve`]. A listing asks for the
     /// folders that join the folder too, and those take the walk from
     /// the root: the folders above a folder say which ones join it.
-    fn look_up(&self, path: &RemotePath, for_a_listing: bool) -> Result<Found, ProviderError> {
+    ///
+    /// A path whose id the cache holds costs one read of the id. A walk
+    /// lists one name in each folder, from where `from` says, and
+    /// confirms each folder on the way that it finds where its path
+    /// says ([`Self::trust_folder`]).
+    fn look_up(
+        &self,
+        path: &RemotePath,
+        for_a_listing: bool,
+        from: WalkFrom,
+    ) -> Result<Found, ProviderError> {
         let root_id = self.require_root_id()?;
         if path.is_root() {
             return Ok(Found {
@@ -3800,7 +3903,9 @@ impl GoogleDriveProvider {
             let url = format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}");
             match self.api_json::<GdFile>("GET", url, None) {
                 Ok(file) if !file.trashed => {
-                    if let Some(holder) = self.folder_of_a_cached_hit(path, &file, &root_id)? {
+                    if let Some(holder) =
+                        self.folder_of_a_cached_hit(path, &file, &root_id, from)?
+                    {
                         let folders = path
                             .parent()
                             .filter(|parent| !parent.is_root())
@@ -3840,18 +3945,42 @@ impl GoogleDriveProvider {
             }
         }
 
-        let mut parent_id = root_id;
+        let segments: Vec<&str> = path.as_str().split('/').collect();
+        // While this device owes the check of a new folder of a name on
+        // the way, the name can stand for a folder that another device
+        // made first, and a walk reads which one from the folder above
+        // it ([`Self::own_folders_that_join`]). No folder joins a folder
+        // above the first such name, so the walk can start at a folder
+        // confirmed there.
+        let first_owed = segments
+            .iter()
+            .position(|name| self.owes_the_check_of_a_folder_named(name))
+            .unwrap_or(segments.len());
+        let (start, mut parent_id) = match from {
+            WalkFrom::Confirmed(trust) => self.confirmed_start(&segments, first_owed, trust),
+            WalkFrom::Root => None,
+        }
+        .unwrap_or((0, root_id));
         // The folders of this device that join the folder at `walked`.
         let mut joining = Vec::new();
         let mut joined = false;
-        let mut walked = String::new();
+        // Whether no name from the start to here owed a folder check
+        // when the walk read it: a folder found then stays confirmed
+        // for later looks.
+        let mut confirms = true;
+        let mut walked = segments[..start].join("/");
+        // The folder that the walk starts in is resolved too: a
+        // request confirmed it.
         let mut folders = Vec::new();
-        let segments: Vec<&str> = path.as_str().split('/').collect();
-        for (index, segment) in segments.iter().enumerate() {
+        if start > 0 {
+            folders.push((walked.clone(), parent_id.clone()));
+        }
+        for (index, segment) in segments.iter().enumerate().skip(start) {
             if !walked.is_empty() {
                 walked.push('/');
             }
             walked.push_str(segment);
+            confirms = confirms && !self.owes_the_check_of_a_folder_named(segment);
             let found = match self.find_child(&parent_id, segment)? {
                 Some(file) => Some(file),
                 None if joining.is_empty() => None,
@@ -3878,9 +4007,14 @@ impl GoogleDriveProvider {
                 });
             };
             // What a read finds in a folder that joins is not where its
-            // path says, and no cache holds it.
+            // path says: no cache holds it, and nothing confirms it. The
+            // check of a folder that another thread makes while the walk
+            // runs can join one.
             if !joined {
                 self.cache_mapping(&walked, &file.id);
+                if confirms && index < segments.len() - 1 && file.mime_type == FOLDER_MIME {
+                    self.trust_folder(&walked);
+                }
             }
             joining = self.own_folders_that_join(&file, &joining);
             if index == segments.len() - 1 {
@@ -3904,6 +4038,27 @@ impl GoogleDriveProvider {
             missing: None,
             folders: Vec::new(),
         })
+    }
+
+    /// Where a walk of `names` starts: the index of the first name that
+    /// it lists, and the folder that it lists in, the deepest one on the
+    /// way that a request confirmed within `trust` and that is not below
+    /// the name at `first_owed`. Above that name no folder joins one on
+    /// the way, so a walk from the root reads the same folders: a
+    /// confirmed one is where its path says for that time. `None`, for a
+    /// walk from the root, when no such folder is confirmed.
+    fn confirmed_start(
+        &self,
+        names: &[&str],
+        first_owed: usize,
+        trust: Duration,
+    ) -> Option<(usize, String)> {
+        (1..names.len().min(first_owed + 1))
+            .rev()
+            .find_map(|depth| {
+                self.folder_id_confirmed_within(&names[..depth].join("/"), trust)
+                    .map(|id| (depth, id))
+            })
     }
 
     /// Resolves the parent folder id for `path`, creating intermediate
@@ -4212,6 +4367,12 @@ impl GoogleDriveProvider {
     /// Best-effort path for a changed file id: cache first, then a
     /// parent-chain walk toward the ensured root.
     fn path_for_changed_file(&self, file: &GdFile) -> ChangedPath {
+        // An object that this device made can get another name or
+        // another place before the feed gives it at all. Its first
+        // entry is a move from the place that its create gave it.
+        if let Some((parent_id, name)) = self.place_of_a_create_in_the_feed(&file.id) {
+            self.keep_the_place_of_a_create(&file.id, &parent_id, &name);
+        }
         // Zero-request reject for a file already resolved to be outside the
         // sync root, until its TTL lapses (in case it moved into scope).
         if self.is_known_out_of_scope(file) && !self.parent_is_known_inside(file) {
@@ -4473,10 +4634,15 @@ impl Provider for GoogleDriveProvider {
     ) -> Result<(), ProviderError> {
         self.no_merge_is_under_way_at(from.as_str())?;
         self.no_merge_is_under_way_at(to.as_str())?;
-        let file = self.resolve_to_write(from)?.ok_or_else(|| {
-            ProviderError::not_found(format!("move source {from} does not exist"))
-        })?;
-        if self.resolve_to_write(to)?.is_some() {
+        let file = self
+            .resolve_to_write(from, WalkFrom::Confirmed(FOLDER_WRITE_TRUST))?
+            .ok_or_else(|| {
+                ProviderError::not_found(format!("move source {from} does not exist"))
+            })?;
+        if self
+            .resolve_to_write(to, WalkFrom::Confirmed(FOLDER_WRITE_TRUST))?
+            .is_some()
+        {
             return Err(ProviderError::precondition_failed(format!(
                 "move destination {to} already exists"
             )));
@@ -4534,11 +4700,16 @@ impl Provider for GoogleDriveProvider {
             parent_id = folder.id;
         }
         self.remember_root_chain(walk, chain);
+        self.learn_the_account();
         Ok(Some(parent_id))
     }
 
     fn request_counts(&self) -> Vec<RequestCount> {
         self.tokens.requests.counts()
+    }
+
+    fn rate_limit_answers(&self) -> u64 {
+        self.tokens.account.count()
     }
 
     fn root_ancestry(&self) -> Vec<String> {
@@ -4560,7 +4731,7 @@ impl Provider for GoogleDriveProvider {
         directory: &RemotePath,
     ) -> Result<crate::RemoteListing, ProviderError> {
         let mut unsyncable = Vec::new();
-        let found = self.look_up(directory, true)?;
+        let found = self.look_up(directory, true, WalkFrom::Confirmed(FOLDER_ID_TRUST))?;
         let Some(folder) = found.file else {
             return Err(ProviderError::not_found(format!(
                 "remote directory {directory} does not exist"
@@ -4719,7 +4890,7 @@ impl Provider for GoogleDriveProvider {
     fn look_for_removal(&self, path: &RemotePath) -> Result<RemovalLook, ProviderError> {
         // A restore uses the look of its own probe only.
         self.take_hidden_path(path);
-        let found = self.look_up(path, false)?;
+        let found = self.look_up(path, false, WalkFrom::Root)?;
         if let Some(file) = &found.file {
             return Ok(if is_google_native_non_folder(&file.mime_type) {
                 RemovalLook::Absent
@@ -4859,7 +5030,11 @@ impl Provider for GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .note_upload(&request.op_id);
         self.no_merge_is_under_way_at(request.remote_path.as_str())?;
-        let found = self.look_up(&request.remote_path, false)?;
+        let found = self.look_up(
+            &request.remote_path,
+            false,
+            WalkFrom::Confirmed(FOLDER_WRITE_TRUST),
+        )?;
         if found.joined {
             return Err(twins::a_write_waits_for_the_merge());
         }
@@ -4998,7 +5173,11 @@ impl Provider for GoogleDriveProvider {
         &self,
         request: DownloadRequest,
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
-        let found = self.look_up(&request.remote_path, false)?;
+        let found = self.look_up(
+            &request.remote_path,
+            false,
+            WalkFrom::Confirmed(FOLDER_ID_TRUST),
+        )?;
         let file = found.file.ok_or_else(|| {
             ProviderError::not_found(format!(
                 "remote file {} does not exist",
@@ -5040,9 +5219,12 @@ impl Provider for GoogleDriveProvider {
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError> {
         self.no_merge_is_under_way_at(path.as_str())?;
-        let file = self.resolve_to_write(path)?.ok_or_else(|| {
-            ProviderError::not_found(format!("remote file {path} was already gone"))
-        })?;
+        // A removal acts on what the path names at this moment.
+        let file = self
+            .resolve_to_write(path, WalkFrom::Root)?
+            .ok_or_else(|| {
+                ProviderError::not_found(format!("remote file {path} was already gone"))
+            })?;
         if seen.is_some_and(|seen| !is_the_object_seen(&Self::entry_from_file(path, &file), seen)) {
             // The lookup found another object under the name, or other
             // content in it. Nothing is taken out.
@@ -5986,9 +6168,32 @@ fn execute_authed_with(
         }
         let response = result.map_err(|error| {
             tokens.requests.record(kind, RequestAnswer::Failed);
+            logging::info(
+                "Google Drive did not answer a request",
+                &[
+                    ("kind", kind.wire_name().to_string()),
+                    ("method", method.to_string()),
+                    ("class", error.class.clone()),
+                ],
+            );
             error.provider_error("Drive API unreachable")
         })?;
-        tokens.requests.record(kind, request_answer(&response));
+        let answer = request_answer(method, &response);
+        tokens.requests.record(kind, answer);
+        match answer {
+            RequestAnswer::Done => {}
+            RequestAnswer::RateLimited => tokens.account.record(),
+            // A rate limit is counted, and the lanes slow down for it:
+            // a line for each one would fill the log in a burst.
+            RequestAnswer::Failed => logging::info(
+                "Google Drive answered a request with a failure",
+                &[
+                    ("kind", kind.wire_name().to_string()),
+                    ("method", method.to_string()),
+                    ("status", response.status.to_string()),
+                ],
+            ),
+        }
         if response.status == 401 && attempt == 0 {
             attempt += 1;
             tokens.refresh_after_rejection(&token)?;
@@ -6026,8 +6231,9 @@ fn request_kind(method: &str, url: &str) -> RequestKind {
 }
 
 /// How Drive answered a request, for its count.
-fn request_answer(response: &HttpResponse) -> RequestAnswer {
-    if response.status < 400 {
+fn request_answer(method: &str, response: &HttpResponse) -> RequestAnswer {
+    // Drive answers the end of an upload session with 499.
+    if response.status < 400 || (method == "DELETE" && response.status == 499) {
         return RequestAnswer::Done;
     }
     match classify_api_failure(response).kind {

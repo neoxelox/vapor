@@ -36,6 +36,7 @@ Reference implementations:
 | `root_ancestry()` | The identities of the folders on the way to the cloud root, the root last, as the last `root_identity`, `ensure_cloud_root`, or `take_cloud_root` found them. The call reads memory only. The daemon compares them between two profiles that share a local folder: when the root of one is in the list of the other, the two cloud folders are one folder or one is inside the other, and the later profile is held. A backend whose root is a path on a disk returns none: its paths say where it is. |
 | `files_waiting_for_writer()` | The files of the cloud root that the feed holds back at this moment because they still change, each for longer than the longest quiet window of the engine (`MAX_DEBOUNCE_WINDOW_MILLIS`). `vapor status` counts them next to the files of this device: such a file has no queue row, and one whose writer never pauses never comes down. The engine leaves out the paths that it would not sync, and asks only while it polls the feed. It calls this on its tick thread, so it reads memory only and takes no lock that a read of a file is made under; a list that the feed stores at the end of each poll is as old as that poll, which is fine. The filesystem provider lists the files that its feed lets settle. The default lists none, which is right for a backend whose feed reports only a version that its writer finished. |
 | `request_counts()` | The requests that the provider sent to its cloud since it was made, by kind (`constants::request_kind`), with how many of them the cloud refused for its rate limit or its quota and how many failed otherwise. `vapor status --json` shows them in the row of the profile. It is read on the tick thread, so it reads memory only: count with atomics where the request is sent. The Google Drive provider counts in the one path that sends its authenticated requests; a refresh of the sign-in goes to Google's sign-in and is no request to Drive. The default counts none, which is right for a backend whose calls are no requests to a cloud. |
+| `rate_limit_answers()` | The answers of the account that refused a request for its rate limit or its quota, since the daemon started, from every provider of the process that signs in to that account. The engine reads it on the tick thread for the lanes of `paced_small_lanes`, so it reads memory only. The count never goes down. Two profiles on one account share one count, because the cloud counts the requests of the account and not of the profile. The Google Drive provider reads the account of the sign-in (`about.permissionId`) one time, at a check of the cloud root on a worker, and keeps it in memory only: never in a log, a status, or a report. Until it knows the account, and when that read fails, the provider counts its own answers, and it reads the account again at the next check of the root. The default counts none. |
 | `set_deleted_retention()` | For a backend with no trash of its own that keeps one for Vapor. The engine passes the `trash` settings of the user at the start of a profile and when they change: how long a deleted file stays, or `None` for a deletion that is for good. The filesystem provider keeps a deleted file under `.vapor/cloud-trash/<UTC day>/<path>` in the cloud root and never replaces a file there: a file whose place under the day is taken keeps its path under a folder of its own in that day (`~<time>-<n>`). A trash that cannot be made fails the deletion, and the file stays. `.vapor` is an internal name, so no listing and no feed shows the trash. The default does nothing: it is for a backend with a trash of its own. |
 | `purge_trash()` | For a backend that keeps a trash for Vapor. The engine calls it on a worker for each profile with a runtime, at the start and each `trash::PURGE_INTERVAL_SECONDS`, also for a paused profile, and the backend removes what is past the retention that `set_deleted_retention` gave. It answers how many days went. The filesystem provider removes each day folder that is past the retention, except a day that holds the file of an open follow-up record (§`delete()`), one day at a time under the lock of its deletions, and only while the marker of the folder at the path of the root holds the identity that it took the root with. The engine asks only while the cloud root is taken. For a disk profile with no runtime the daemon calls `vapor_providers::filesystem::purge_trash_of_stored` with the identity of the adopted cloud root and the records that the state database holds. The provider crate purges only in a folder whose marker holds that identity, and reads its own records: the daemon never does. The default purges nothing. |
 | `take_trash_gifts()` | For a backend whose trash gives room to an upload. An upload that does not fit takes room from that trash before it writes (`data-flow.md` §Room in a cloud folder on a disk), and the backend notes each take: how many days and bytes went, and whether the room came. The engine reads the notes on the tick thread, so the call reads memory only, and the engine logs each one and puts it in the timeline. The default notes nothing. |
@@ -125,7 +126,17 @@ these flags (`ProviderCapabilities`):
   a lane of their own: five for each transfer slot of the throttle
   state, in each direction. A backend that pays for each transfer on
   its own, with a request that counts against a rate limit, leaves it
-  off; its small transfers take the slots like any other.
+  off; its small transfers take the slots like any other, unless it
+  sets the next flag.
+- `paced_small_lanes`: each request counts against a rate limit of the
+  account that the provider signs in to, and the backend counts the
+  rate-limit answers of that account (`rate_limit_answers`). The engine
+  then runs small transfers, and the probes that plan them, in lanes
+  whose width follows those answers: the slots of the throttle state
+  at the start, one place wider for each job that ends while the
+  account has no rate-limit answer, half as wide at one. The lane of
+  a provider that shares a commit bounds it. Google Drive sets it
+  (`data-flow.md` §User resource budgets, Small transfers).
 - `changes_feed_reports_the_root`: the feed reports each change that
   can move the cloud root. That is the root or a folder above it gone,
   in the trash, renamed, or moved, and an object that takes the name
@@ -375,7 +386,25 @@ things do not map. Each one is skipped and reported, never forced:
   time. A folder id found in the cache is confirmed with Drive before
   an upload goes into it when the last confirmation is older than 5
   seconds, so a folder that was trashed or moved out does not take the
-  file.
+  file. A look for a path starts at the deepest folder on the way that
+  a request confirmed. A read, a listing, and the id of a folder take
+  one confirmed within 60 seconds, and a write one within 5 seconds.
+  The window is for each folder, from the request that found it. A
+  folder that a walk found from a confirmed folder is as good as that
+  folder was: a path can rest on reads of the folders above it that
+  are older than the window, one window for each level. An entry of
+  the feed for a folder (another name, another place, the trash) ends
+  the trust of that folder and of each folder under it at once. While
+  this device owes the check of a new folder, its name can stand for a
+  folder that another device made first: a look lists that name in the
+  folder above it, so it starts no deeper than that folder, and it
+  confirms no folder at or under that name. Within
+  the 5 seconds of a write, a `push-only` upload, which sends no
+  precondition, can write over a file in a folder that moved away.
+  The mirror then brings the cloud to the state of this device all the
+  same. A deletion in the cloud and the look before a removal on this
+  device walk from the root, because a confirmed folder can have moved
+  since.
 - A name with `/`: the file stays in the cloud only.
 - A deletion made in the cloud while the daemon was not running is
   found by the startup reconcile, not by the feed. Keeping the Drive

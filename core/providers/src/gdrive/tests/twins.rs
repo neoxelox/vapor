@@ -1760,7 +1760,7 @@ fn the_name_stands_for_the_object_that_drive_made_first() {
 }
 
 /// A time that Drive gives an object, `seconds_ago` before now.
-fn made_ago(seconds_ago: u64) -> String {
+pub(super) fn made_ago(seconds_ago: u64) -> String {
     let at = SystemTime::now() - Duration::from_secs(seconds_ago);
     let entry = folder_entry_made("id", "name", "parent", at);
     let stamp = entry
@@ -2133,14 +2133,15 @@ fn two_devices_that_make_one_new_folder_end_with_one_folder_and_each_file_one_ti
         b"new",
         "dev-x-op3",
         "xn",
+        // The look at the name confirms the folder for the upload that
+        // goes into it.
         &[
             listed(&[folder("fy", "docs", ROOT, "token-y", &FIRST)]),
             nothing_listed(),
-            // The folder is confirmed before the upload goes into it.
-            listed(&[folder("fy", "docs", ROOT, "token-y", &FIRST)]),
         ],
     );
     let sent = requests_from(&transport, before);
+    assert_eq!(sent.len(), 3, "two lists and the create");
     let body = String::from_utf8_lossy(&sent.last().expect("the create").body).to_string();
     assert!(body.contains(r#""parents":["fy"]"#), "{body}");
 

@@ -187,6 +187,9 @@ impl HttpTransport for DriveStandIn {
         let mut book = self.book();
         let body = match (request.method, endpoint) {
             ("GET", "changes/startPageToken") => r#"{"startPageToken":"page-0"}"#.to_string(),
+            ("GET", "about") => {
+                r#"{"user":{"permissionId":"account-of-the-root-checks"}}"#.to_string()
+            }
             ("GET", "changes") => {
                 book.polls += 1;
                 if let Some(status) = book.feed_statuses.pop_front() {

@@ -88,6 +88,21 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   The look then answers `Absent`, and the other `x` stays in the trash
   of Drive. The file that goes on this device holds the content that
   the person removed.
+- Google Drive finds the object of a path one name at a time, with a
+  list in each folder. A folder that a request confirmed stands for
+  60 seconds for a read and 5 seconds for a write, until the feed
+  reports that it or a folder above it changed, and a look starts at
+  the deepest such folder on its way: a new file next to one that an
+  upload sent a moment ago costs one list. While this device owes the
+  check of a new folder of a name on the way, the look lists that name
+  in the folder above it, because the name can stand for a folder that
+  another device made first: it starts no deeper than that folder, and
+  confirms no folder at or under the name. A path whose id the
+  provider knows costs one read of that id. The entry of the feed for
+  a file that this device made costs no list while the check of its
+  create is owed: that check reads the name and binds the path. A
+  deletion in the cloud and the look before a removal on this device
+  walk from the root.
 - Both take an adopted cloud root without making it
   (`take_cloud_root`), so a root that the user removed is never made
   again by a check that read it a moment before. A take holds only a
@@ -221,4 +236,9 @@ Policy: `docs/architecture/testing-strategy.md`.
 
 Provider modules use the structured logger from `vapor-shared`; lines
 land in `<vapor_dir>/logs/vapord.log` and never contain tokens or auth
-headers.
+headers. Google Drive writes one INFO line for each request that
+failed or got no answer, with the kind of the request, its method, and
+its status, or the class of the failure when no answer came (the kind
+of the `ureq` error). The line holds no part of the address, which
+names the files of a user, and no text of the error. A rate limit is
+counted and gets no line.

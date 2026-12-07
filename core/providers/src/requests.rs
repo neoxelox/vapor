@@ -87,11 +87,12 @@ impl RequestCounter {
         self.sent[index].fetch_add(1, Ordering::Relaxed);
         match answer {
             RequestAnswer::Done => {}
+            // Release: a read that sees the answer sees its request.
             RequestAnswer::RateLimited => {
-                self.rate_limited[index].fetch_add(1, Ordering::Relaxed);
+                self.rate_limited[index].fetch_add(1, Ordering::Release);
             }
             RequestAnswer::Failed => {
-                self.failed[index].fetch_add(1, Ordering::Relaxed);
+                self.failed[index].fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -102,10 +103,11 @@ impl RequestCounter {
             .into_iter()
             .filter_map(|kind| {
                 let index = kind.index();
-                // The answers first: a request counts as sent before
-                // its answer does.
-                let rate_limited = self.rate_limited[index].load(Ordering::Relaxed);
-                let failed = self.failed[index].load(Ordering::Relaxed);
+                // The answers first, with Acquire: a request counts as
+                // sent before its answer does, so `sent` is then at
+                // least the answers that were read.
+                let rate_limited = self.rate_limited[index].load(Ordering::Acquire);
+                let failed = self.failed[index].load(Ordering::Acquire);
                 let sent = self.sent[index].load(Ordering::Relaxed);
                 (sent > 0).then_some(RequestCount {
                     kind,

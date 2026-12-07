@@ -1411,6 +1411,7 @@ impl Provider for MockObjectStoreProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            paced_small_lanes: false,
             changes_feed_reports_the_root: false,
         }
     }
@@ -1764,6 +1765,7 @@ impl Provider for MockIdStoreProvider {
             supports_server_side_move: true,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            paced_small_lanes: false,
             changes_feed_reports_the_root: false,
         }
     }

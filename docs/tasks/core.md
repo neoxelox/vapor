@@ -255,28 +255,6 @@ a task costs a user.
       choice then is verification, or a narrower scope with what it
       costs. The task stays open: it gates general availability of the
       Drive provider.
-- [ ] P-9 Small files move through Google Drive at about 2 a second.
-      400 files of 1 KB took 214 s from one device to the other (the
-      upload, the changes poll, and the download together), and 31
-      files with one of 20 MiB took 110 s. On `80c842a` the 400 files
-      took 301 s (1.3 a second), their removal 286 s, and the 31
-      files 64 s. One save took 9 s to 12 s from device to device. On
-      the build of 2026-11-24 the 400 files took 208 s (1.9 a second),
-      their removal 82 s, the 31 files 32 s, and one save 5 s to
-      11 s. The later runs of that day timed the upload apart:
-      the 400 files took 154 s with a quiet host and 181 s with a soak
-      on it, and the queue of the sending device was empty after 63 s
-      and 73 s (about 6 uploads a second). So more than half of the
-      way is the changes poll and the downloads of the other device.
-      Measure those two apart, then
-      raise what runs in parallel within the rate limits of the API.
-      The engine has a lane for small transfers since 2026-11-24, five
-      for each transfer slot, and Google Drive leaves it off
-      (`small_transfers_share_a_commit`): each of its transfers is a
-      request that counts against the rate limit, so the width for
-      Drive has to come from a measurement with the account.
-      Found with the dedicated test account in a Mac guest,
-      2026-11-22.
 
 ## Platform layer
 
