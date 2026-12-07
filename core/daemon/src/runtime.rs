@@ -6982,7 +6982,8 @@ impl DaemonRuntime {
             Ok(metadata) if metadata.is_dir() => {
                 if !crate::executor::holds_nothing_of_the_user(&path) {
                     return Ok(Some(format!(
-                        "moved {removed} named items to the trash of the cloud; the folder stays: it holds something on this device"
+                        "{}; the folder stays: it holds something on this device",
+                        crate::cloud_only_files::moved_to_the_trash(removed)
                     )));
                 }
                 (true, false)
@@ -6990,7 +6991,8 @@ impl DaemonRuntime {
             Ok(metadata) if metadata.is_file() => (false, true),
             Ok(_) => {
                 return Ok(Some(format!(
-                    "moved {removed} named items to the trash of the cloud; the folder stays: a link or a special file has its name on this device"
+                    "{}; the folder stays: a link or a special file has its name on this device",
+                    crate::cloud_only_files::moved_to_the_trash(removed)
                 )));
             }
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
@@ -7022,7 +7024,8 @@ impl DaemonRuntime {
             ""
         };
         Ok(Some(format!(
-            "moved {removed} named items to the trash of the cloud; the folder goes when the cloud folder holds nothing more{file_here}"
+            "{}; the folder goes when the cloud folder holds nothing more{file_here}",
+            crate::cloud_only_files::moved_to_the_trash(removed)
         )))
     }
 
@@ -7037,7 +7040,7 @@ impl DaemonRuntime {
         decision: &crate::state_db::DecisionRecord,
         now: SystemTime,
     ) -> Result<String, String> {
-        let kept = "kept: the folder and the files that do not sync stay in the cloud";
+        let kept = "kept: the folder stays in the cloud with all that it holds";
         let Some(path) = decision.path.as_deref().filter(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
         }) else {
@@ -7113,12 +7116,13 @@ impl DaemonRuntime {
             (0, true) => MovedOut::All(removal.removed.len()),
             (changed, refused_none) => {
                 let mut summary = format!(
-                    "moved {} named items to the trash of the cloud; the folder stays",
-                    removal.removed.len()
+                    "{}; the folder stays",
+                    crate::cloud_only_files::moved_to_the_trash(removal.removed.len())
                 );
                 if changed > 0 {
+                    let stay = if changed == 1 { "stays" } else { "stay" };
                     summary.push_str(&format!(
-                        "; {changed} changed after the question and stay, with a new question"
+                        "; {changed} changed after the question and {stay}, with a new question"
                     ));
                 }
                 if !refused_none {

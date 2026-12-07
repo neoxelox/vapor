@@ -305,6 +305,16 @@ The review of those notes gave these (coordinator, 2026-12-07):
 - The grace before a second `type-mismatch` question clamps its time
   to the epoch: on Unix a time before the epoch is valid, and the
   state database refuses it.
+- The review of the swap gave five more rules (coordinator,
+  2026-12-07). After `remove`, the one-question rule holds until the
+  deletion of the folder that the answer queued has ended; `keep`
+  still asks at once. A link or a special file at the path gets a
+  third text: it stays, the folder stays in the cloud while the name
+  is taken here, and `remove` moves only the named files. The text of
+  a swap says "your file" for the file on this device. The texts and
+  the summaries of this kind agree with the count: one item, it
+  stays; many, they stay. The test of a file on the way runs on every
+  OS, and only its part with a link is for Unix.
 
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the

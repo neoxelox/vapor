@@ -48,6 +48,9 @@ struct CloudBook {
     /// Another device writes the file at the second path just before
     /// the cloud removes the object at the first one.
     before_delete: Option<(String, String)>,
+    /// The next deletion that a daemon asks for never reaches the
+    /// cloud: its answer is a failure that a retry can end.
+    next_delete_fails: bool,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
     /// The most entries that a page of the feed holds; all of them
@@ -473,6 +476,9 @@ impl Provider for IdProvider {
         op_id: &str,
         seen: Option<&vapor_providers::RemoteEntry>,
     ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+        if std::mem::take(&mut self.cloud.book().next_delete_fails) {
+            return Err(ProviderError::transient("the cloud did not answer"));
+        }
         let comes_first = {
             let mut book = self.cloud.book();
             match &book.before_delete {
@@ -4873,7 +4879,7 @@ fn a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not
         question.question.contains("You replaced the folder")
             && question
                 .question
-                .contains("Vapor then asks whether the file or the folder stays.")
+                .contains("Vapor then asks whether your file or the folder stays.")
             && !question.question.contains("back on this device"),
         "{}",
         question.question
@@ -4926,10 +4932,70 @@ fn a_remove_answer_lets_a_file_that_took_the_name_of_a_folder_take_its_place_in_
     let summary = applied(&timeline, question.id);
     assert!(
         summary.ends_with(
-            "the folder goes when the cloud folder holds nothing more, and the file on this device takes its place"
+            ") moved 1 named item to the trash of the cloud; the folder goes when the cloud folder holds nothing more, and the file on this device takes its place"
         ),
         "{summary}"
     );
+}
+
+/// The deletion that a `remove` answer queued has to wait, and a walk
+/// of the path runs first. The cloud folder is still there, and the
+/// answer already said what goes: the walk asks nothing.
+#[cfg(unix)]
+#[test]
+fn a_walk_before_the_deletion_that_a_remove_answer_queued_asks_nothing() {
+    let (mut device, odd, _timeline, question) =
+        a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync();
+    let top = device.local("Top");
+    device.cloud.book().next_delete_fails = true;
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(question.id, "remove", now)
+        .expect("answer");
+    for _ in 0..3 {
+        device.tick(100);
+    }
+    assert!(!odd.exists(), "the answer is applied");
+
+    let now = timestamp_ms(device.now_ms);
+    let running = device.running();
+    running.runtime.walks_with_holder_pass.insert(top.clone());
+    running
+        .runtime
+        .state_db_mut()
+        .enqueue_intents_coalesced(
+            &[(top.clone(), PendingIntentKind::ReconcileSubtree, now)],
+            crate::safeguards::IntentSource::Fresh,
+        )
+        .expect("queue the walk");
+    let queued = |device: &Device| {
+        device
+            .runtime()
+            .state_db()
+            .queued_kinds_at(&top)
+            .expect("queue")
+    };
+    for _ in 0..5 {
+        if !queued(&device).contains(&PendingIntentKind::ReconcileSubtree) {
+            break;
+        }
+        device.tick(100);
+    }
+    let kinds = queued(&device);
+    assert_eq!(kinds, vec![PendingIntentKind::Delete], "the walk ran first");
+    assert!(device.cloud.root.join("Top").is_dir());
+    let open = open_questions(&device);
+    assert!(open.is_empty(), "{open:?}");
+
+    device.converge();
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+        b"a file now"
+    );
+    assert!(open_questions(&device).is_empty());
 }
 
 #[cfg(unix)]
@@ -4958,7 +5024,9 @@ fn a_keep_answer_asks_at_once_whether_the_file_that_took_the_name_of_a_folder_or
     assert_eq!(open[0].path.as_deref(), Some(device.local("Top").as_path()));
     let summary = applied(&timeline, question.id);
     assert!(
-        summary.ends_with("Vapor asks whether the file on this device or the folder stays"),
+        summary.ends_with(
+            ") kept: the folder stays in the cloud with all that it holds; Vapor asks whether the file on this device or the folder stays"
+        ),
         "{summary}"
     );
 }

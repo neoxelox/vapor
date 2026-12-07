@@ -11883,18 +11883,14 @@ mod tests {
         assert!(dir.is_dir(), "the folder is back here");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_kept_cloud_folder_is_not_made_where_a_file_or_a_link_has_a_name_on_its_way() {
+    fn a_kept_cloud_folder_is_not_made_where_a_file_has_a_name_on_its_way() {
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let outside = tempfile::TempDir::new().expect("temp dir");
         let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
         let file = root.join("plans");
         std::fs::write(&file, b"a file now").expect("file");
-        let link = root.join("linked");
-        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
 
-        for path in [&file, &file.join("inner"), &link, &link.join("inner")] {
+        for path in [&file, &file.join("inner")] {
             assert_eq!(
                 make_kept_folder_again(Some(&root), path),
                 Ok(()),
@@ -11902,19 +11898,37 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(&file).expect("untouched"), b"a file now");
+
+        let gone = root.join("gone").join("inner");
+        assert_eq!(make_kept_folder_again(Some(&root), &gone), Ok(()));
+        assert!(
+            gone.is_dir(),
+            "a folder with nothing at its path comes back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_cloud_folder_is_not_made_where_a_link_has_a_name_on_its_way() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let outside = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let link = root.join("linked");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
+
+        for path in [&link, &link.join("inner")] {
+            assert_eq!(
+                make_kept_folder_again(Some(&root), path),
+                Ok(()),
+                "{path:?}"
+            );
+        }
         assert!(link.is_symlink());
         assert!(
             std::fs::read_dir(outside.path())
                 .expect("outside")
                 .next()
                 .is_none()
-        );
-
-        let gone = root.join("gone/inner");
-        assert_eq!(make_kept_folder_again(Some(&root), &gone), Ok(()));
-        assert!(
-            gone.is_dir(),
-            "a folder with nothing at its path comes back"
         );
     }
 

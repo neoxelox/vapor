@@ -1698,8 +1698,14 @@ say which reading is right. The rules:
   each answer does to it. After `remove`, the folder goes from the
   cloud when it holds nothing more, and the file goes up in its place.
   After `keep`, a walk of the path at once asks the `type-mismatch`
-  question. While the question is open, or its answer is not applied
-  yet, no `type-mismatch` question opens at that path. Such an
+  question. A link or a special file that took the name stays too:
+  the question says so, and after either answer the folder stays in
+  the cloud while that name is taken here. While the question is
+  open, or its answer is not applied yet, no `type-mismatch` question
+  opens at that path. After `remove`, that holds until the deletion
+  of the folder that the answer queued has ended. An earlier `remove`
+  answer at a path also holds the question while a later deletion
+  waits there. Such an
   object can be a folder (a name that cannot be a sync path): the
   question and its options call it a folder that goes with all that
   it holds, never a file. Only the folder itself is compared: a change

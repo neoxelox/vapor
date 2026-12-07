@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 use vapor_providers::{RemotePath, UnlistedObject};
 
+use crate::event_intents::PendingIntentKind;
 use crate::state_db::{DecisionOption, DecisionScope, DurableStateDb, StateDbError};
 
 pub use vapor_shared::constants::decision::{
@@ -112,22 +113,44 @@ pub fn create(
     objects: &[UnlistedObject],
     now: SystemTime,
 ) -> Result<i64, StateDbError> {
-    let a_file_here =
-        std::fs::symlink_metadata(local_path).is_ok_and(|metadata| metadata.is_file());
+    let here = Here::at(local_path);
     state_db.create_decision(
         DECISION_KIND,
         DecisionScope::Path,
         Some(local_path),
-        &question(local_path, objects, a_file_here),
-        &options(objects),
+        &question(local_path, objects, here),
+        &options(objects, here),
         &evidence(remote_path, objects),
         now,
     )
 }
 
+/// What holds the path of the folder on this device when the question
+/// is asked. The question says what each answer does to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Here {
+    /// Nothing, or the folder, which is back here empty.
+    TheFolder,
+    /// A file of the user took the name of the folder.
+    YourFile,
+    /// A link or a special file took the name of the folder.
+    SomethingElse,
+}
+
+impl Here {
+    /// What holds `local_path` now.
+    pub fn at(local_path: &Path) -> Self {
+        match std::fs::symlink_metadata(local_path) {
+            Ok(metadata) if metadata.is_file() => Self::YourFile,
+            Ok(metadata) if !metadata.is_dir() => Self::SomethingElse,
+            _ => Self::TheFolder,
+        }
+    }
+}
+
 /// The question names each object as a file or a folder: an answer
 /// removes only what it names, under the word that fits it.
-pub fn question(local_path: &Path, objects: &[UnlistedObject], a_file_here: bool) -> String {
+pub fn question(local_path: &Path, objects: &[UnlistedObject], here: Here) -> String {
     let mut names = objects
         .iter()
         .take(NAMES_IN_THE_QUESTION)
@@ -147,30 +170,51 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject], a_file_here: bool
         ));
     }
     let folders = objects.iter().filter(|object| object.folder).count();
-    let with_all = match folders {
-        0 => "",
-        1 => " The folder among them goes with all that it holds.",
+    let one = objects.len() == 1;
+    let with_all = match (folders, one) {
+        (0, _) => "",
+        (1, true) => " That folder goes with all that it holds.",
+        (1, false) => " The folder among them goes with all that it holds.",
         _ => " Each folder among them goes with all that it holds.",
     };
+    let (they_stay, them) = if one {
+        ("It stays", "it")
+    } else {
+        ("They stay", "them")
+    };
     let what = counted(objects.len() - folders, folders);
-    if a_file_here {
-        return format!(
-            "You replaced the folder {} with a file on this device. In the cloud the folder holds \
-             {what} that Vapor does not sync: {names}. They stay in the cloud with the folder, and \
-             the file stays on this device. Choose remove to move them to the trash of the cloud. \
-             The folder then leaves the cloud when it holds nothing more, and the file takes its \
-             place there. Choose keep to keep the folder and them in the cloud. Vapor then asks \
-             whether the file or the folder stays.{with_all}",
-            local_path.display(),
-        );
+    let path = local_path.display();
+    match here {
+        Here::TheFolder => format!(
+            "You removed the folder {path} on this device. In the cloud it holds {what} that Vapor \
+             does not sync: {names}. {they_stay} in the cloud with the folder, and the folder is \
+             back on this device, empty. Choose remove to move {them} to the trash of the cloud \
+             and remove the folder, or keep to keep {them}.{with_all}"
+        ),
+        Here::YourFile => format!(
+            "You replaced the folder {path} with a file on this device. In the cloud the folder \
+             holds {what} that Vapor does not sync: {names}. {they_stay} in the cloud with the \
+             folder, and your file stays on this device. Choose remove to move {them} to the trash \
+             of the cloud. The folder then leaves the cloud when it holds nothing more, and your \
+             file takes its place there. Choose keep to keep {them} and the folder in the cloud. \
+             Vapor then asks whether your file or the folder stays.{with_all}"
+        ),
+        Here::SomethingElse => format!(
+            "You removed the folder {path} on this device, and a link or a special file has its \
+             name there now. In the cloud the folder holds {what} that Vapor does not sync: \
+             {names}. {they_stay} in the cloud with the folder, and the link or special file stays \
+             on this device. Choose remove to move {them} to the trash of the cloud. The folder \
+             stays in the cloud while its name is taken on this device. Choose keep to keep \
+             {them}.{with_all}"
+        ),
     }
-    format!(
-        "You removed the folder {} on this device. In the cloud it holds {what} that Vapor does \
-         not sync: {names}. They stay in the cloud with the folder, and the folder is back on this \
-         device, empty. Choose remove to move them to the trash of the cloud and remove the \
-         folder, or keep to keep them.{with_all}",
-        local_path.display(),
-    )
+}
+
+/// The start of the summary of a `remove` answer: "moved 1 named item
+/// to the trash of the cloud", or the count of several.
+pub fn moved_to_the_trash(count: usize) -> String {
+    let items = if count == 1 { "item" } else { "items" };
+    format!("moved {count} named {items} to the trash of the cloud")
 }
 
 /// "a file", "3 files", "a folder", "2 files and a folder".
@@ -190,7 +234,7 @@ fn counted(files: usize, folders: usize) -> String {
     }
 }
 
-pub fn options(objects: &[UnlistedObject]) -> [DecisionOption; 2] {
+pub fn options(objects: &[UnlistedObject], here: Here) -> [DecisionOption; 2] {
     let folders = objects.iter().filter(|object| object.folder).count();
     let what = match (objects.len() - folders, folders) {
         (1, 0) => "this file",
@@ -202,7 +246,10 @@ pub fn options(objects: &[UnlistedObject]) -> [DecisionOption; 2] {
     [
         DecisionOption {
             key: OPTION_REMOVE.to_string(),
-            label: format!("Move {what} to the trash of the cloud, and remove the folder"),
+            label: match here {
+                Here::SomethingElse => format!("Move {what} to the trash of the cloud"),
+                _ => format!("Move {what} to the trash of the cloud, and remove the folder"),
+            },
         },
         DecisionOption {
             key: OPTION_KEEP.to_string(),
@@ -237,17 +284,25 @@ pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::
 }
 
 /// Whether the question about the folder `local_path` waits for an
-/// answer, or its answer is not applied yet.
+/// answer, or its answer is not applied yet. A `remove` answer holds
+/// until the deletion of the folder that it queued ended: until then
+/// the cloud folder can still be there.
 pub fn is_in_question(state_db: &DurableStateDb, local_path: &Path) -> Result<bool, StateDbError> {
-    Ok(state_db
-        .open_decision(DECISION_KIND, Some(local_path))?
-        .is_some()
-        || state_db
-            .resolved_unapplied_decisions()?
-            .iter()
-            .any(|decision| {
-                decision.kind == DECISION_KIND && decision.path.as_deref() == Some(local_path)
-            }))
+    let decisions = state_db.decisions_at(DECISION_KIND, local_path)?;
+    if decisions
+        .iter()
+        .any(|decision| decision.applied_at.is_none())
+    {
+        return Ok(true);
+    }
+    let removed = decisions
+        .iter()
+        .max_by_key(|decision| decision.id)
+        .is_some_and(|decision| decision.choice.as_deref() == Some(OPTION_REMOVE));
+    Ok(removed
+        && state_db
+            .queued_kinds_at(local_path)?
+            .contains(&PendingIntentKind::Delete))
 }
 
 /// Reads back what [`evidence`] wrote. `None` for evidence that does
@@ -357,19 +412,24 @@ mod tests {
         let many = (0..12)
             .map(|n| object(&format!("id-{n}"), &format!("Doc {n}"), 0))
             .collect::<Vec<_>>();
-        let text = question(Path::new("/home/ana/Plans"), &many, false);
+        let text = question(Path::new("/home/ana/Plans"), &many, Here::TheFolder);
         assert!(text.contains("/home/ana/Plans"), "{text}");
         assert!(text.contains("12 files"), "{text}");
+        assert!(text.contains("They stay in the cloud"), "{text}");
+        assert!(text.contains("to move them to"), "{text}");
         assert!(
             text.contains("\"Doc 9\" and 2 more (the evidence of this question in `vapor decisions list --json` names each one)"),
             "{text}"
         );
         assert!(!text.contains("Doc 10"), "{text}");
-        let one = question(Path::new("/home/ana/Plans"), &many[..1], false);
+        let one = question(Path::new("/home/ana/Plans"), &many[..1], Here::TheFolder);
         assert!(one.contains("holds a file that"), "{one}");
+        assert!(one.contains("It stays in the cloud"), "{one}");
+        assert!(one.contains("to move it to"), "{one}");
+        assert!(one.contains("or keep to keep it."), "{one}");
         assert!(!one.contains("folder among"), "{one}");
         assert_eq!(
-            options(&many[..1])[0].label,
+            options(&many[..1], Here::TheFolder)[0].label,
             "Move this file to the trash of the cloud, and remove the folder"
         );
     }
@@ -377,14 +437,14 @@ mod tests {
     #[test]
     fn the_question_names_a_folder_as_a_folder_that_goes_with_all_it_holds() {
         let both = [object("id-1", "Budget", 0), a_folder("id-2", "a\\b")];
-        let text = question(Path::new("/home/ana/Plans"), &both, false);
+        let text = question(Path::new("/home/ana/Plans"), &both, Here::TheFolder);
         assert!(text.contains("holds a file and a folder that"), "{text}");
         assert!(text.contains("\"Budget\", the folder \"a\\b\""), "{text}");
         assert!(
             text.contains("The folder among them goes with all that it holds."),
             "{text}"
         );
-        let [remove, keep] = options(&both);
+        let [remove, keep] = options(&both, Here::TheFolder);
         assert_eq!(
             remove.label,
             "Move these files and folders to the trash of the cloud, and remove the folder"
@@ -394,16 +454,73 @@ mod tests {
             "Keep the folder and these files and folders in the cloud"
         );
 
-        let one = question(Path::new("/home/ana/Plans"), &both[1..], false);
+        let one = question(Path::new("/home/ana/Plans"), &both[1..], Here::TheFolder);
         assert!(one.contains("holds a folder that"), "{one}");
+        assert!(
+            one.contains("That folder goes with all that it holds."),
+            "{one}"
+        );
         assert!(
             !one.contains("file"),
             "no folder goes under the word file: {one}"
         );
-        let [remove, _] = options(&both[1..]);
+        let [remove, _] = options(&both[1..], Here::TheFolder);
         assert_eq!(
             remove.label,
             "Move this folder with all it holds to the trash of the cloud, and remove the folder"
         );
+    }
+
+    #[test]
+    fn the_question_says_what_happens_to_what_took_the_name_of_the_folder_here() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let file = temp.path().join("Plans");
+        std::fs::write(&file, b"a file now").expect("file");
+        assert_eq!(Here::at(&file), Here::YourFile);
+        assert_eq!(Here::at(temp.path()), Here::TheFolder);
+        assert_eq!(Here::at(&temp.path().join("gone")), Here::TheFolder);
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("Linked");
+            std::os::unix::fs::symlink(temp.path(), &link).expect("link");
+            assert_eq!(Here::at(&link), Here::SomethingElse);
+        }
+
+        let path = Path::new("/home/ana/Plans");
+        let objects = [object("id-1", "Budget", 0)];
+        let swap = question(path, &objects, Here::YourFile);
+        assert!(swap.contains("with a file on this device"), "{swap}");
+        assert!(
+            swap.contains("and your file stays on this device"),
+            "{swap}"
+        );
+        assert!(
+            swap.contains("and your file takes its place there"),
+            "{swap}"
+        );
+        assert!(
+            swap.contains("Vapor then asks whether your file or the folder stays."),
+            "{swap}"
+        );
+        assert!(!swap.contains("back on this device"), "{swap}");
+
+        let taken = question(path, &objects, Here::SomethingElse);
+        assert!(
+            taken.contains("a link or a special file has its name there now"),
+            "{taken}"
+        );
+        assert!(
+            taken.contains("It stays in the cloud with the folder, and the link or special file stays on this device."),
+            "{taken}"
+        );
+        assert!(
+            taken.contains("The folder stays in the cloud while its name is taken on this device."),
+            "{taken}"
+        );
+        assert!(!taken.contains("back on this device"), "{taken}");
+        assert!(!taken.contains("takes its place"), "{taken}");
+        let [remove, keep] = options(&objects, Here::SomethingElse);
+        assert_eq!(remove.label, "Move this file to the trash of the cloud");
+        assert_eq!(keep.label, "Keep the folder and this file in the cloud");
     }
 }

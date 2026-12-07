@@ -3672,6 +3672,19 @@ impl DurableStateDb {
         Ok(paths)
     }
 
+    /// Every decision of `kind` at `path`, open first, newest first
+    /// within each group.
+    pub fn decisions_at(
+        &self,
+        kind: &str,
+        path: &Path,
+    ) -> Result<Vec<DecisionRecord>, StateDbError> {
+        self.decisions_where(
+            "d.kind = ? AND d.path_text = ?",
+            params![kind, path_to_text(path)?],
+        )
+    }
+
     /// Decisions the user answered that the daemon has not acted on.
     pub fn resolved_unapplied_decisions(&self) -> Result<Vec<DecisionRecord>, StateDbError> {
         self.decisions_where("resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL", [])
