@@ -129,10 +129,9 @@ Status: open. The first runs of the latency suite found these, by
 what a user loses:
 
 - Waits: `core.md` P-37 (a rename made in a cloud folder on a disk,
-  4 s for some starts of the daemon).
-- Figures that gate nothing yet: `core.md` PT-8 (ten figures that a
-  change to the feed of a cloud folder moved, and the restart under
-  the supervisor).
+  4 s for some starts of the daemon) and E-145 (a removal made in a
+  cloud folder on a disk, 3 s more than its waits need, found
+  2026-12-06).
 
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
