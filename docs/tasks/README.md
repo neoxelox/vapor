@@ -142,9 +142,8 @@ and did not build, by what a user loses:
 - A name that both sides changed and that can still end as two
   folders: P-56 in the backlog (the `filesystem` provider, for a
   rename made while the daemon is stopped).
-- Renames that still cost more than one step: `core.md` P-21 (a
-  folder that this device made, until a scan), P-15 and P-16 (the
-  file-by-file path that stays).
+- Renames that still cost more than one step: `core.md` P-15 and
+  P-16 (the file-by-file path that stays).
 - The rest: `core.md` E-50, E-52.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
@@ -169,10 +168,6 @@ build, by what a user loses:
 - A folder that is renamed on this device while a file in it
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).
-- A move that the cloud is owed takes the object at its old cloud
-  path with no look at its id: `core.md` E-140 (a cloud that put
-  another folder at that path gets that folder moved). The same look
-  lets a folder that came after the last scan pair before the next one.
 
 ### Wave 9: macOS app UX
 

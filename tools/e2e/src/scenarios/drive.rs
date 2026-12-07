@@ -97,9 +97,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "drive-folder-renamed-in-the-cloud",
             proves: "with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
             needs: NEEDS_UNIX,
-            expect: Expect::KnownGap(
-                "E-140: a folder that this device made, or that the changes feed brought, has no id in the index until a scan saw it on both sides, so a cloud rename of it goes file by file: the folder here is a new one, and the old folder, left with only files that the OS wrote, goes to the local trash with them",
-            ),
+            expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_renamed_in_the_cloud(ctx)),
         },
         Scenario {
@@ -201,10 +199,18 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S167",
             name: "drive-folder-moved-here-and-renamed-in-the-cloud",
-            proves: "with Google Drive, a synced folder that a scan saw on both sides, and that this device moves into another folder while the cloud gives it another name, both while Vapor is paused, ends as the same cloud folder moved to the place of this device: the folder and each file in it keep their ids and their content, and no second folder is left in the cloud; a folder sent up after the scan, moved and renamed the same way, goes file by file and keeps each file; nothing goes to the trash of this device",
+            proves: "with Google Drive, a folder that this device sent up has its id in the index with no scan; when this device moves it into another folder while the cloud gives it another name, both while Vapor is paused, it ends as the same cloud folder moved to the place of this device: the folder and each file in it keep their ids and their content, no second folder is left in the cloud, and nothing goes to the trash of this device",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_moved_here_and_renamed_in_the_cloud(ctx)),
+        },
+        Scenario {
+            id: "S180",
+            name: "drive-folder-from-the-cloud-renamed-in-the-cloud",
+            proves: "with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
+            needs: NEEDS_UNIX,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_from_the_cloud_renamed_in_the_cloud(ctx)),
         },
     ]
 }
@@ -1006,47 +1012,25 @@ fn folder_moved_here_and_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failu
     };
 
     // The pairing compares the id of the cloud folder with the id that
-    // the index holds for the folder, and the index holds one only
-    // after a scan saw the folder on both sides. A folder that this
-    // device sent up has none until then, and goes file by file.
-    ctx.cli().reconcile()?;
-    let db = ctx.db_for(&home);
-    wait::wait_until(
-        TO_THE_CLOUD,
-        "a scan that gives the index the id of the folder",
-        || {
-            db.scalar_i64(&format!(
-                "SELECT COUNT(*) FROM sync_folders WHERE remote_id = '{}'",
-                id.replace('\'', "''")
-            )) == Some(1)
-        },
-    )?;
-    // A second folder, sent up after the scan, has no id in the index.
-    let notes = ["notes/n1.txt", "notes/n2.txt"];
-    for note in notes {
-        write_file(&home.local.join(note), document(note))?;
-    }
-    ctx.settle(TO_THE_CLOUD)?;
-    let mut before = crate::cloud::CloudListing::default();
-    wait_for_the_cloud(
-        TO_THE_CLOUD,
-        "every file of the second folder in the cloud",
-        || {
-            before = cloud.listing()?;
-            Ok(notes.iter().all(|note| before.files.contains_key(*note)))
-        },
-    )?;
-    ctx.settle(TO_THE_CLOUD)?;
+    // the index holds for the folder. The uploads that made the folder
+    // gave the index that id, with no scan.
+    let in_the_index = ctx.db_for(&home).scalar_i64(&format!(
+        "SELECT COUNT(*) FROM sync_folders WHERE remote_id = '{}'",
+        id.replace('\'', "''")
+    ));
+    ensure!(
+        in_the_index == Some(1),
+        "the index holds no id for the folder that this device sent up"
+    );
+    let before = sent;
 
     // Vapor is paused, so both changes are in its hands before it syncs
     // either: the move of this device in its queue, the rename of the
     // cloud in the changes feed.
     ctx.cli().pause()?;
     cloud.rename("photos", "pictures")?;
-    cloud.rename("notes", "memos")?;
     fs::create_dir(home.local.join("albums"))?;
     fs::rename(home.local.join("photos"), home.local.join("albums/pics"))?;
-    fs::rename(home.local.join("notes"), home.local.join("albums/notes"))?;
     let local = home.local.clone();
     wait::hold_for(
         Duration::from_secs(10),
@@ -1100,20 +1084,60 @@ fn folder_moved_here_and_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failu
         !home.local.join("pictures").exists() && !home.local.join("photos").exists(),
         "this device holds the folder under an old name too"
     );
-    // The second folder goes file by file, and each file stays.
-    for note in notes {
-        let here = home.local.join("albums").join(note);
-        ensure!(
-            file_holds(&here, &document(note)),
-            "{} on this device does not hold what {note} held",
-            here.display()
-        );
-    }
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
     );
     Ok(())
+}
+
+fn folder_from_the_cloud_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failure> {
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // The scan of the start is over: what follows comes from the feed.
+    ctx.settle(FROM_THE_CLOUD)?;
+    let before = home.local.join("inbox");
+    let after = home.local.join("inbox-2026");
+    cloud.write("inbox/one.txt", &document("one"))?;
+    cloud.write("inbox/two.txt", &document("two"))?;
+    ctx.wait_until(FROM_THE_CLOUD, "the two cloud files on this device", || {
+        file_holds(&before.join("one.txt"), &document("one"))
+            && file_holds(&before.join("two.txt"), &document("two"))
+    })?;
+    ctx.settle(FROM_THE_CLOUD)?;
+    // A file that an ignore rule keeps out of sync. It has to move
+    // with its folder.
+    write_file(&before.join(".DS_Store"), b"written by the OS")?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_inode = inode_of(&before)?;
+    let file_inode = inode_of(&before.join("one.txt"))?;
+
+    let started = Instant::now();
+    cloud.rename("inbox", "inbox-2026")?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the folder under its new name on this device, and its old name gone",
+        || after.join("two.txt").exists() && !before.exists(),
+    )?;
+    measured(ctx, "a cloud rename of a folder", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    ensure!(
+        inode_of(&after)? == folder_inode,
+        "the folder under the new name is another folder: this device worked file by file"
+    );
+    ensure!(
+        inode_of(&after.join("one.txt"))? == file_inode,
+        "a file of the renamed folder is another file: it was fetched again"
+    );
+    ensure!(
+        file_holds(&after.join(".DS_Store"), b"written by the OS"),
+        "the ignored file did not move with its folder"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a rename of a folder left something in the trash of this device"
+    );
+    ensure_one_rename_on_this_device(&home)
 }
 
 fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {

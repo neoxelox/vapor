@@ -1565,6 +1565,117 @@ fn a_folder_that_a_request_confirmed_is_not_looked_up_again_until_the_feed_repor
     assert_eq!(provider.ensure_parent_id(&sibling).expect("third"), "id-b2");
 }
 
+/// The folders that a transfer names, as `path=id`.
+fn folders_of(outcome: &TransferOutcome) -> Vec<String> {
+    outcome
+        .folder_ids
+        .iter()
+        .map(|(path, id)| format!("{path}={id}"))
+        .collect()
+}
+
+#[test]
+fn an_upload_names_the_folders_that_it_found_or_made_on_its_way() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let upload = |name: &str| {
+        let source = scratch.path().join("payload");
+        std::fs::write(&source, name.as_bytes()).expect("seed");
+        let mut session = provider
+            .begin_upload(UploadRequest {
+                planned_hash: planned_hash(&source),
+                local_source: source,
+                remote_path: RemotePath::new(name).expect("path"),
+                op_id: "dev-op1".to_string(),
+                precondition: RemotePrecondition::Absent,
+            })
+            .expect("session");
+        match session.step(u64::MAX).expect("step") {
+            TransferStep::Completed(outcome) => outcome,
+            other => panic!("a small upload completes in one step, got {other:?}"),
+        }
+    };
+    let none = r#"{"files":[]}"#;
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+
+    // The lookup of the file finds no folder `a`, and the upload makes
+    // both folders.
+    transport.push_response(200, none);
+    transport.push_response(200, none);
+    transport.push_response(200, r#"{"id":"id-a"}"#);
+    transport.push_response(200, none);
+    transport.push_response(200, r#"{"id":"id-b"}"#);
+    transport.push_response(200, r#"{"id":"one","md5Checksum":"m1"}"#);
+    assert_eq!(folders_of(&upload("a/b/one.txt")), ["a=id-a", "a/b=id-b"]);
+
+    // The next upload goes into the folder that the first one resolved
+    // a moment ago, and names that folder only.
+    transport.push_response(200, folder("id-a", "a"));
+    transport.push_response(200, folder("id-b", "b"));
+    transport.push_response(200, none);
+    transport.push_response(200, r#"{"id":"two","md5Checksum":"m2"}"#);
+    assert_eq!(folders_of(&upload("a/b/two.txt")), ["a/b=id-b"]);
+
+    // A file in the root has no folder to name.
+    transport.push_response(200, none);
+    transport.push_response(200, r#"{"id":"three","md5Checksum":"m3"}"#);
+    assert!(upload("three.txt").folder_ids.is_empty());
+}
+
+#[test]
+fn a_download_names_the_folders_that_its_lookup_resolved() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let download = || {
+        let mut session = provider
+            .begin_download(DownloadRequest {
+                remote_path: RemotePath::new("a/b/one.txt").expect("path"),
+                destination: scratch.path().join("one.txt"),
+            })
+            .expect("session");
+        match session.step(u64::MAX).expect("step") {
+            TransferStep::Completed(outcome) => outcome,
+            other => panic!("a small download completes in one step, got {other:?}"),
+        }
+    };
+    let folder = |id: &str, name: &str, parent: &str| {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"]}}"#
+        )
+    };
+    let file = format!(
+        r#"{{"id":"one","name":"one.txt","mimeType":"text/plain","size":"3","md5Checksum":"{}","parents":["id-b"]}}"#,
+        md5_hex_of_bytes(b"abc")
+    );
+
+    // A walk from the root names every folder on the way.
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, folder("id-a", "a", "root-folder")),
+    );
+    transport.push_response(
+        200,
+        format!(r#"{{"files":[{}]}}"#, folder("id-b", "b", "id-a")),
+    );
+    transport.push_response(200, format!(r#"{{"files":[{file}]}}"#));
+    transport.push_response(206, "abc");
+    assert_eq!(folders_of(&download()), ["a=id-a", "a/b=id-b"]);
+
+    // A hit of the cache confirms the folder that holds the file, and
+    // names that folder only.
+    transport.push_response(200, file.clone());
+    transport.push_response(200, folder("id-b", "b", "id-a"));
+    transport.push_response(200, folder("id-a", "a", "root-folder"));
+    transport.push_response(206, "abc");
+    assert_eq!(folders_of(&download()), ["a/b=id-b"]);
+}
+
 /// The transfer reports what the object holds, and the engine compares
 /// that with the hash it planned to send. A provider that failed the
 /// transfer here would leave the engine with an object it knows

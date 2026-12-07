@@ -42,9 +42,11 @@ Full checklist with acceptance criteria:
   lookup failed.
 - **Object ids.** A backend with ids reports the id of an object on a
   listed entry, on a change, and on the outcome of a transfer: an
-  opaque text that stays with the object under a new name. An id for
-  every object or for none; a backend without ids reports none. The
-  engine stores the ids and hands them back through
+  opaque text that stays with the object under a new name. The
+  outcome of a transfer also names the folders above the object that
+  it used, each with its id (`folder_ids`), from the top down and
+  with no root. An id for every object or for none; a backend without
+  ids reports none. The engine stores the ids and hands them back through
   `restore_remote_ids` before the first poll (tick thread, memory
   only), so the feed can name the old path of an object after a stop
   of the daemon. A path that comes back is a hint: confirm it with a

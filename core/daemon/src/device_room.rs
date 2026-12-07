@@ -1264,6 +1264,7 @@ mod tests {
                         content_hash: String::new(),
                         remote_modified_at: None,
                         remote_id: None,
+                        folder_ids: Vec::new(),
                     }));
                 }
                 let moved = max_bytes.min(self.0);

@@ -347,13 +347,14 @@ file is kept and not sent.
 - A rename in the cloud to a name that an ignore rule hides, or from
   one, is not applied as a rename. It is a removal or a new entry, as
   before.
-- A folder that came to this device after its last scan (one that
-  this device made in the cloud, or one that the changes feed brought)
-  gets its id in the index at the next scan that lists it on both
-  sides. A cloud move that gives an id pairs only with the same id in
-  the index (coordinator, 2026-12-06), so until that scan a rename of
-  the folder in the cloud is applied file by file, by the ids of its
-  files (`docs/tasks/core.md` P-21, E-140).
+- A cloud move that gives an id pairs only with the same id in the
+  index (coordinator, 2026-12-06). Since 2026-12-07 a folder gets its
+  id at the first transfer into it, made here or brought by the
+  changes feed. A folder whose rows the index held before it had an
+  id (one synced before that change), and a folder that the cloud
+  move of a file made on its way, get it at the next scan that lists
+  them on both sides. Until then a rename of such a folder in the
+  cloud is applied file by file, by the ids of its files.
 - A folder that is renamed on this device still went to the cloud
   file by file when this was built. The decisions are about a rename
   in the cloud. The other direction was built on 2026-11-29, with the

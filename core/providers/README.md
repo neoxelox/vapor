@@ -29,7 +29,8 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   check from there. The copy of a replaced version is a transfer that
   the engine runs under its slots and its bandwidth ceilings
   (`take_owed_transfer`). It
-  reports the Drive id of each object, and a file or a folder that got
+  reports the Drive id of each object, also of the folders that a
+  transfer found or made on its way, and a file or a folder that got
   another name or place as one move with both paths; the engine stores
   the ids and hands them back at a start (`restore_remote_ids`), so
   the feed names the old path of an object after a restart too.

@@ -9634,6 +9634,7 @@ mod tests {
                     content_hash: String::new(),
                     remote_modified_at: None,
                     remote_id: None,
+                    folder_ids: Vec::new(),
                 },
             ))
         }

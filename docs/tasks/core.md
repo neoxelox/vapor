@@ -186,37 +186,6 @@ this device changed). What that change found and did not build:
       on a volume that folds case, because the old path still names
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
-- [ ] E-140 A move that the cloud is owed moves the object that is at
-      `cloud_at`, with no compare of its id. A cloud that replaced the
-      entry at that path before the move runs gets the other entry
-      moved, and the files of this device can then read as removed in
-      the cloud. An example: this device renames `Photos` to `Pics`,
-      and before the move runs, the cloud removes `Photos` and makes
-      another folder `Photos`. The move takes that folder to `Pics`.
-      The close is a look at the id on a worker before the move, or a
-      precondition on `move_object`, with a provider review. Found by
-      the review of the pairing of a folder that both sides renamed,
-      2026-12-06. Read from the code; no run showed it.
-      The same look lifts a limit of the pairing. A cloud rename pairs
-      only when the index holds the id of the entry to compare, and
-      the index holds the id of a folder only after a scan saw the
-      folder on both sides. A folder that came to this device after
-      its last scan, made here or brought by the changes feed, goes
-      file by file until then: the folder on this device is a new one,
-      an old folder left with only the files that the OS wrote
-      (`.DS_Store`) goes to the local trash with them, and the folder
-      ends as two folders when this device moved it too. With no such rule, a
-      folder that the cloud made again at the old path and renamed
-      took the files of this device to the trash (a runtime test
-      shows it). The look lists the cloud folder on a worker before an
-      owed folder move, and compares the id of the folder, or, when
-      the index has no id for the folder, the ids of its files with
-      the index rows. Proof: S167 with its `vapor reconcile` step
-      removed fails before and passes after, and S102 passes with no
-      known-gap marker. S102 is a known gap of this task until then:
-      the first change that makes it pass removes the marker, also a
-      change that puts the id of a folder into the index when an
-      upload makes the folder.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -358,14 +327,6 @@ a task costs a user.
       pair. The perf gate holds the figure as `rename-down`, with a
       wide budget that spans both ways; after the fix, measure its
       budget again.
-- [ ] P-21 Give a folder that this device makes in the cloud its id in
-      the index at once. The index gets the id of a file when its
-      transfer ends, and the id of a folder when a scan compares the
-      folder on both sides: at the next start at the latest. Until
-      then the provider holds the id in memory only. A stop of the
-      daemon in that time loses it, and a rename of that folder made
-      while the daemon is stopped is applied file by file, by the ids
-      of its files, with no transfer.
 - [ ] P-25 Two devices that make the same new cloud root folder in
       Google Drive at the same moment make it twice. A first contact
       looks for the folder and then creates it, and Drive lets two
@@ -996,9 +957,31 @@ is not counted as open work (`README.md`).
       leaves the name empty. Found by the review of the pull request
       that keeps a name from being empty while both versions are
       kept, 2026-12-06.
+- [ ] E-153 A folder that the cloud removed can stay on this device
+      with one file of Vapor in it. On a volume with no extended
+      attributes, a download keeps the tag of a file in a side file
+      next to it, `<name>.vapor-meta.json`. When another program moves
+      the file, the side file stays behind. When the cloud then
+      removes the folder, the folder stays on this device with only
+      that side file in it: a removal on this device keeps a folder
+      that holds a file with no index row. The removal reads a folder
+      in the order of its volume, so the side file of a synced file
+      that comes before the file keeps the folder too, and the folder
+      stays empty when the file goes with its side file. The fix: the
+      device gets the rule that a cloud folder has, and a side file of
+      Vapor is no content of the user: it goes with its file or with
+      its folder. On Windows, extended attributes on NTFS remove the
+      cause. Found by a read of the side files that a cloud folder
+      keeps, 2026-12-07.
 - [ ] E-154 A local root that could hold no marker is known by its
       path alone, so another folder at that path syncs as the same
       folder. It takes an identity when its folder can hold a marker,
       and starts from an empty index. A root that can never hold a
       marker needs an identity that needs no write. Found by the
       review of the empty identity of a root, 2026-12-07.
+- [ ] E-156 A move of a cloud folder names the folder by its path.
+      Another folder that takes the path between the check and the
+      move is the one that moves. A move by the id of the folder
+      closes this, and that is a change of the `Provider` trait. Found
+      by the review of the pull request that checks the id before an
+      owed cloud move, 2026-12-07.

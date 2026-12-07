@@ -39,6 +39,10 @@ struct CloudBook {
     moves: Vec<(String, String)>,
     /// A cloud that has no id for its objects, as a folder on a disk.
     without_ids: bool,
+    /// Transfers that name no folder above their object: the index has
+    /// no id for a folder that this device sent up then, as for one
+    /// that a move made on its way, until a scan compares the folder.
+    transfers_name_no_folders: bool,
     /// How the next move that a daemon asks for goes wrong.
     next_move: Option<MoveFault>,
 }
@@ -271,7 +275,8 @@ impl IdProvider {
     }
 }
 
-/// A transfer that reports the id of its object when it ends.
+/// A transfer that reports the id of its object, and of each folder
+/// above it, when it ends.
 struct IdSession {
     inner: Box<dyn TransferSession>,
     cloud: IdCloud,
@@ -285,6 +290,15 @@ impl TransferSession for IdSession {
                 let mut book = self.cloud.book();
                 if !book.without_ids {
                     outcome.remote_id = Some(book.id_of(&self.path));
+                    let mut folder = RemotePath::new(self.path.as_str())
+                        .expect("path")
+                        .parent()
+                        .filter(|_| !book.transfers_name_no_folders);
+                    while let Some(above) = folder.filter(|above| !above.is_root()) {
+                        let id = book.id_of(above.as_str());
+                        outcome.folder_ids.insert(0, (above.clone(), id));
+                        folder = above.parent();
+                    }
                 }
                 TransferStep::Completed(outcome)
             }
@@ -1122,6 +1136,43 @@ fn a_rename_that_the_feed_no_longer_holds_is_paired_by_id_in_the_scan_of_the_sta
 }
 
 #[test]
+fn a_folder_that_this_device_sent_up_is_paired_by_its_id_with_no_scan_between() {
+    // The upload that makes a folder gives the index the id of the
+    // folder. While no daemon runs, the cloud renames the folder, and
+    // the feed loses its history: the scan of the start pairs the
+    // folder by its id, and renames it here with all that it holds.
+    let mut device = Device::new(SyncMode::TwoWay);
+    for (name, body) in PHOTOS {
+        let path = device.local(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        std::fs::write(&path, body).expect("seed");
+    }
+    device.start();
+    device.converge();
+    std::fs::write(device.local("Photos/.DS_Store"), b"the view").expect("ignored file");
+    device.stop();
+    let before = device.cloud.traffic();
+
+    device.cloud.rename_with_no_feed_entry("Photos", "Pictures");
+    device.cloud.lose_the_feed_history();
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec![
+            "Pictures/.DS_Store",
+            "Pictures/2026/b.jpg",
+            "Pictures/a.jpg",
+            "report.txt",
+        ]
+    );
+    assert_eq!(device.cloud.traffic(), before, "no request for the rename");
+    assert!(device.trash_is_empty());
+    assert!(!device.local("Photos").exists());
+}
+
+#[test]
 fn the_ids_of_one_cloud_root_never_reach_the_provider_of_another_folder() {
     let mut device = device_with_photos(SyncMode::TwoWay);
     let ids_of_the_first_root: Vec<String> = device.cloud.book().ids.values().cloned().collect();
@@ -1908,35 +1959,36 @@ fn a_folder_that_the_cloud_made_again_at_the_old_name_and_renamed_takes_no_file_
     // `Photos`: the move that this device owes waits for the changes
     // feed. The cloud then makes a new `Photos` and renames it to
     // `Taxes`. The feed names the old path. The id says that the folder
-    // is another one when a scan gave the index the id of the folder;
-    // a folder that the daemon sent up has none, and nothing pairs.
-    for compared in [true, false] {
-        let device = if compared {
+    // is another one: the index has the id of the folder from a scan,
+    // or from the upload that made the folder.
+    for scanned in [true, false] {
+        let device = if scanned {
             Device::synced(SyncMode::TwoWay, PHOTOS)
         } else {
             Device::new(SyncMode::TwoWay)
         };
-        the_cloud_made_the_folder_again_and_renamed_it(device, compared);
+        the_cloud_made_the_folder_again_and_renamed_it(device, scanned);
     }
 }
 
-fn the_cloud_made_the_folder_again_and_renamed_it(mut device: Device, compared: bool) {
+fn the_cloud_made_the_folder_again_and_renamed_it(mut device: Device, scanned: bool) {
     device.start();
     device.converge();
-    if !compared {
+    if !scanned {
         for (name, body) in PHOTOS {
             let path = device.local(name);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
             std::fs::write(path, body).expect("file");
         }
         device.converge();
-        assert!(
+        assert_eq!(
             device
                 .runtime()
                 .state_db()
                 .synced_folder_id(&device.local("Photos"))
-                .expect("read")
-                .is_none()
+                .expect("read"),
+            device.cloud.book().ids.get("Photos").cloned(),
+            "the upload that made the folder gave the index its id"
         );
     }
     let before = device.cloud.traffic();
@@ -1951,13 +2003,13 @@ fn the_cloud_made_the_folder_again_and_renamed_it(mut device: Device, compared: 
 
     assert!(
         device.trash_is_empty(),
-        "no file of this device went to the trash (folder id: {compared})"
+        "no file of this device went to the trash (scanned: {scanned})"
     );
     assert!(
         !device.cloud.traffic().3[before.3.len()..]
             .iter()
             .any(|(from, _)| from == "Taxes"),
-        "the new folder stays where the cloud put it (folder id: {compared})"
+        "the new folder stays where the cloud put it (scanned: {scanned})"
     );
     let files = vec![
         "Pics/2026/b.jpg",
@@ -1965,16 +2017,8 @@ fn the_cloud_made_the_folder_again_and_renamed_it(mut device: Device, compared: 
         "Taxes/tax.pdf",
         "report.txt",
     ];
-    assert_eq!(
-        files_under(&device.cloud.root),
-        files,
-        "folder id: {compared}"
-    );
-    assert_eq!(
-        files_under(&device.watch_root),
-        files,
-        "folder id: {compared}"
-    );
+    assert_eq!(files_under(&device.cloud.root), files, "scanned: {scanned}");
+    assert_eq!(files_under(&device.watch_root), files, "scanned: {scanned}");
     assert_eq!(
         std::fs::read(device.local("Pics/a.jpg")).expect("a file of this device"),
         b"the first photo"
@@ -2285,11 +2329,13 @@ fn a_change_of_capitals_that_waited_for_the_feed_and_was_undone_leaves_the_next_
 
 #[test]
 fn a_file_moved_out_of_a_folder_that_has_no_id_in_the_index_is_still_one_move() {
-    // No scan compared `Inbox` while both sides held it, so the index
-    // holds an id for its file and none for the folder. While no daemon
-    // runs, both sides move the file out of the folder, each to another
-    // place, and remove the folder. The feed loses its history.
+    // No scan compared `Inbox` while both sides held it, and its upload
+    // named no folder, so the index holds an id for its file and none
+    // for the folder. While no daemon runs, both sides move the file
+    // out of the folder, each to another place, and remove the folder.
+    // The feed loses its history.
     let mut device = Device::new(SyncMode::TwoWay);
+    device.cloud.book().transfers_name_no_folders = true;
     std::fs::create_dir(device.local("Inbox")).expect("folder");
     std::fs::write(device.local("Inbox/report.txt"), b"quarterly numbers").expect("file");
     device.start();
@@ -3187,8 +3233,9 @@ fn a_folder_with_no_id_in_the_index_is_one_move_too() {
 
     // A cloud with ids, where the index holds the ids of the files and
     // none for the folder: no scan listed the folder since this device
-    // made it in the cloud.
+    // made it in the cloud, and the uploads named no folder.
     let mut device = Device::new(SyncMode::TwoWay);
+    device.cloud.book().transfers_name_no_folders = true;
     for (name, body) in PHOTOS {
         let path = device.local(name);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("folders");
@@ -3788,6 +3835,57 @@ fn a_folder_that_the_cloud_removed_before_the_move_is_sent_keeps_its_files() {
         );
         assert_eq!(device.runtime().conflict_count(), 0, "{case}");
     }
+}
+
+#[test]
+fn a_folder_that_the_cloud_made_again_under_the_old_name_is_not_moved_for_this_device() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // Another device removes the folder and makes another one under its
+    // name in the moment that this device renames it. The feed has not
+    // said so yet.
+    std::fs::remove_dir_all(device.cloud.root.join("Photos")).expect("cloud folder");
+    device.cloud.book().forget("Photos");
+    std::fs::create_dir_all(device.cloud.root.join("Photos")).expect("another folder");
+    std::fs::write(
+        device.cloud.root.join("Photos/c.jpg"),
+        b"a photo of the other device",
+    )
+    .expect("its file");
+    std::fs::rename(device.local("Photos"), device.local("Pics")).expect("local rename");
+    device.converge();
+
+    // The folder of the other device stays where it is, and the files
+    // of this device go up under their new name, one by one.
+    let (uploads, _, deletes, moves) = traffic_since(&device, &before);
+    assert_eq!((uploads, deletes, moves), (2, 0, Vec::new()));
+    assert!(device.trash_is_empty());
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .name_carries()
+            .expect("read")
+            .is_empty()
+    );
+    device.scan();
+    let files: Vec<String> = assert_both_sides_agree(&device)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(
+        files,
+        vec![
+            "Photos/c.jpg",
+            "Pics/2026/b.jpg",
+            "Pics/a.jpg",
+            "report.txt"
+        ]
+    );
+    assert_eq!(device.runtime().conflict_count(), 0);
 }
 
 #[test]

@@ -42,7 +42,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::event_intents::PendingIntentKind;
 use crate::local_hash::{DisplacedFileCheck, LocalFileHash, LocalHashes, TouchedFileCheck};
 use crate::provider_jobs::{
-    HiddenObject, JobContext, LocalWorkError, ProbeHash, ProbeRequest, ProbeResult,
+    HiddenObject, JobContext, LocalWorkError, MoveSource, ProbeHash, ProbeRequest, ProbeResult,
     ProviderJobKind, ProviderJobOutcome, TransferDirection, TransferPhase,
 };
 use crate::retry::RetryFailureKind;
@@ -1498,6 +1498,7 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
+                    let source = what_the_index_holds_for(state_db, env, &respelling)?;
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
@@ -1509,6 +1510,7 @@ impl StagedExecutor {
                             to: to.clone(),
                             op_id: op_id.clone(),
                             cloud_root_if_missing: env.cloud_root.map(str::to_string),
+                            source,
                         },
                     );
                     return Ok(Some(ActiveExecution {
@@ -2669,6 +2671,13 @@ impl StagedExecutor {
                             now,
                         );
                         record_remote_id(state_db, &plan.local_path, outcome.remote_id.as_deref());
+                        record_folder_ids(
+                            state_db,
+                            env.local_root,
+                            &plan.local_path,
+                            &outcome.folder_ids,
+                            now,
+                        );
                         self.resolve_failure(
                             app,
                             state_db,
@@ -2692,6 +2701,13 @@ impl StagedExecutor {
                         now,
                     );
                     record_remote_id(state_db, &plan.local_path, outcome.remote_id.as_deref());
+                    record_folder_ids(
+                        state_db,
+                        env.local_root,
+                        &plan.local_path,
+                        &outcome.folder_ids,
+                        now,
+                    );
                     if plan.reverts_the_cloud {
                         report.mirror_reverts += 1;
                     }
@@ -2964,6 +2980,13 @@ impl StagedExecutor {
                                 state_db,
                                 &plan.local_path,
                                 outcome.remote_id.as_deref(),
+                            );
+                            record_folder_ids(
+                                state_db,
+                                env.local_root,
+                                &plan.local_path,
+                                &outcome.folder_ids,
+                                now,
                             );
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
@@ -3722,6 +3745,10 @@ impl StagedExecutor {
                     op_id: plan.op_id.clone(),
                     // A source that is gone only means a plain upload.
                     cloud_root_if_missing: None,
+                    source: source
+                        .remote_id
+                        .clone()
+                        .map_or(MoveSource::NoId, MoveSource::Id),
                 },
             );
             return Ok(Some(ActiveExecution {
@@ -4851,6 +4878,50 @@ fn cloud_place_is_about_to_move(
                     && !intent.path.starts_with(&carry.new)
             })
         })
+}
+
+/// What the sync index holds for the cloud object that `respelling`
+/// moves: the id of the file or the folder, or, for a folder that has
+/// no id there, the ids of its first files at their cloud paths. A file
+/// that this device holds under another name than its cloud name has
+/// no cloud path under its own name, so it is left out.
+fn what_the_index_holds_for(
+    state_db: &DurableStateDb,
+    env: &ExecutionEnv<'_>,
+    respelling: &Respelling,
+) -> Result<MoveSource, StateDbError> {
+    let rows_at = &respelling.old;
+    if let Some(row) = state_db.sync_index(rows_at)? {
+        return Ok(row.remote_id.map_or(MoveSource::NoId, MoveSource::Id));
+    }
+    if let Some(id) = state_db.synced_folder_id(rows_at)? {
+        return Ok(MoveSource::Id(id));
+    }
+    let cloud_at = respelling.owed_from.as_deref().unwrap_or(rows_at);
+    let mut files: Vec<(RemotePath, String)> = Vec::new();
+    for row in state_db
+        .sync_index_first_rows_under(rows_at, constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES)?
+    {
+        if state_db.alias_remote_for_local(&row.path)?.is_some() {
+            continue;
+        }
+        let Some(id) = row.remote_id else {
+            continue;
+        };
+        let path = row
+            .path
+            .strip_prefix(rows_at)
+            .ok()
+            .and_then(|under| RemotePath::from_local(env.local_root?, &cloud_at.join(under)));
+        if let Some(path) = path {
+            files.push((path, id));
+        }
+    }
+    Ok(if files.is_empty() {
+        MoveSource::NoId
+    } else {
+        MoveSource::Files(files)
+    })
 }
 
 /// Whether the folder of a move that only this device made is still
@@ -7828,6 +7899,47 @@ fn record_remote_id(state_db: &mut DurableStateDb, local_path: &Path, remote_id:
             "Could not record the id of a cloud object in the sync index",
             &[("error", error.to_string())],
         );
+    }
+}
+
+/// Records the id of each folder that the transfer of `transferred`
+/// went through, for a folder that the index knows nothing of: no id,
+/// and no row under it but the one of the transferred file. That is the
+/// first transfer into the folder, so the folder holds what the rows
+/// under it say. A folder that has rows and no id keeps them to compare
+/// with, and gets its id from the next scan that sees it on both sides.
+fn record_folder_ids(
+    state_db: &mut DurableStateDb,
+    local_root: Option<&Path>,
+    transferred: &Path,
+    folders: &[(RemotePath, String)],
+    now: SystemTime,
+) {
+    let Some(local_root) = local_root else {
+        return;
+    };
+    for (folder, id) in folders {
+        let local = folder.to_local(local_root);
+        if local == transferred || !transferred.starts_with(&local) {
+            continue;
+        }
+        let recorded = state_db.synced_folder_id(&local).and_then(|known| {
+            if known.is_some()
+                || state_db
+                    .sync_index_first_rows_under(&local, 2)?
+                    .iter()
+                    .any(|row| row.path != transferred)
+            {
+                return Ok(());
+            }
+            state_db.record_synced_folder(&local, id, now)
+        });
+        if let Err(error) = recorded {
+            crate::logging::warning(
+                "Could not record the id of a cloud folder in the sync index",
+                &[("error", error.to_string())],
+            );
+        }
     }
 }
 
@@ -14437,6 +14549,7 @@ mod tests {
                     content_hash: String::new(),
                     remote_modified_at: None,
                     remote_id: None,
+                    folder_ids: Vec::new(),
                 },
             ))
         }
@@ -17323,6 +17436,10 @@ mod tests {
         moves: Vec<(String, String)>,
         /// The path of each `stat`, in order.
         stats: Vec<String>,
+        /// The id that `stat` reports for the object at a cloud path:
+        /// a backend that knows its objects by id. A path with no id
+        /// here reports none.
+        ids: std::collections::BTreeMap<String, String>,
     }
 
     impl Held {
@@ -17406,9 +17523,12 @@ mod tests {
             &self,
             path: &RemotePath,
         ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
-            let answer = self.inner.stat(path);
+            let mut answer = self.inner.stat(path);
             let mut state = self.held.state.lock().expect("held");
             state.stats.push(path.as_str().to_string());
+            if let Ok(Some(entry)) = &mut answer {
+                entry.id = state.ids.get(path.as_str()).cloned();
+            }
             let hold_answers = state.hold_answers;
             drop(state);
             if hold_answers {
@@ -17424,10 +17544,25 @@ mod tests {
             request: UploadRequest,
         ) -> Result<Box<dyn TransferSession>, ProviderError> {
             self.held.wait_while_held();
-            if self.held.state.lock().expect("held").refuse_uploads {
-                return Err(ProviderError::transient("the cloud took no upload"));
-            }
-            self.inner.begin_upload(request)
+            let folder_ids = {
+                let state = self.held.state.lock().expect("held");
+                if state.refuse_uploads {
+                    return Err(ProviderError::transient("the cloud took no upload"));
+                }
+                let mut folders = Vec::new();
+                let mut folder = request.remote_path.parent();
+                while let Some(above) = folder.filter(|above| !above.is_root()) {
+                    if let Some(id) = state.ids.get(above.as_str()) {
+                        folders.insert(0, (above.clone(), id.clone()));
+                    }
+                    folder = above.parent();
+                }
+                folders
+            };
+            Ok(Box::new(NamingSession {
+                inner: self.inner.begin_upload(request)?,
+                folder_ids,
+            }))
         }
         fn begin_download(
             &self,
@@ -17485,6 +17620,34 @@ mod tests {
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
             self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    /// A transfer of a [`HoldingProvider`] that names the folders that
+    /// have an id there ([`HeldState::ids`]), as a backend with ids does.
+    struct NamingSession {
+        inner: Box<dyn TransferSession>,
+        folder_ids: Vec<(RemotePath, String)>,
+    }
+
+    impl TransferSession for NamingSession {
+        fn step(&mut self, max_bytes: u64) -> Result<vapor_providers::TransferStep, ProviderError> {
+            Ok(match self.inner.step(max_bytes)? {
+                vapor_providers::TransferStep::Completed(mut outcome) => {
+                    outcome.folder_ids = self.folder_ids.clone();
+                    vapor_providers::TransferStep::Completed(outcome)
+                }
+                step => step,
+            })
+        }
+        fn step_bytes(&self) -> u64 {
+            self.inner.step_bytes()
+        }
+        fn remaining_bytes(&self) -> Option<u64> {
+            self.inner.remaining_bytes()
+        }
+        fn abort(&mut self) {
+            self.inner.abort();
         }
     }
 
@@ -18317,6 +18480,298 @@ mod tests {
         );
     }
 
+    /// Gives each of the `files` synced files of
+    /// [`fixture_with_a_synced_folder_and_held_work`] an id, the same in
+    /// the index and in the cloud: `id-f00`, `id-f01`, and on.
+    fn give_the_synced_files_ids(fixture: &mut Fixture, held: &Held, files: usize) {
+        let mut state = held.state.lock().expect("held");
+        for number in 0..files {
+            let name = format!("Photos/f{number:02}.txt");
+            let id = format!("id-f{number:02}");
+            fixture
+                .state_db
+                .set_sync_index_remote_id(&fixture.local_root.join(&name), &id)
+                .expect("record the id");
+            state.ids.insert(name, id);
+        }
+    }
+
+    #[test]
+    fn a_transfer_gives_the_index_the_id_of_a_folder_only_where_it_knows_nothing_of_it() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.release();
+        let root = fixture.local_root.clone();
+        let folder = |path: &str, id: &str| (RemotePath::new(path).expect("path"), id.to_string());
+        let id_of = |fixture: &Fixture, path: &str| {
+            fixture
+                .state_db
+                .synced_folder_id(&root.join(path))
+                .expect("read")
+        };
+
+        // A folder that holds the rows of other files: they can be the
+        // files of a folder that the cloud replaced since.
+        let new_file = root.join("Photos/new.txt");
+        record_folder_ids(
+            &mut fixture.state_db,
+            Some(&root),
+            &new_file,
+            &[folder("Photos", "id-other")],
+            timestamp_ms(0),
+        );
+        assert_eq!(id_of(&fixture, "Photos"), None);
+
+        // The first transfer into new folders: the row of its own file
+        // is the only one under them.
+        let deep = root.join("New/Deep/one.txt");
+        fixture
+            .state_db
+            .set_sync_index(&deep, "hash", 3, None, None, "op-mine", timestamp_ms(0))
+            .expect("the row of the transfer");
+        record_folder_ids(
+            &mut fixture.state_db,
+            Some(&root),
+            &deep,
+            &[folder("New", "id-new"), folder("New/Deep", "id-deep")],
+            timestamp_ms(0),
+        );
+        assert_eq!(id_of(&fixture, "New").as_deref(), Some("id-new"));
+        assert_eq!(id_of(&fixture, "New/Deep").as_deref(), Some("id-deep"));
+
+        // An id that the index holds stays, and a folder that is not
+        // above the file of the transfer gets nothing.
+        record_folder_ids(
+            &mut fixture.state_db,
+            Some(&root),
+            &deep,
+            &[
+                folder("New", "id-another"),
+                folder("Elsewhere", "id-elsewhere"),
+            ],
+            timestamp_ms(0),
+        );
+        assert_eq!(id_of(&fixture, "New").as_deref(), Some("id-new"));
+        assert_eq!(id_of(&fixture, "Elsewhere"), None);
+    }
+
+    #[test]
+    fn an_owed_folder_move_moves_the_cloud_folder_whose_files_the_index_holds() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        give_the_synced_files_ids(&mut fixture, &held, 2);
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        )
+        .expect("local rename");
+
+        start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture.run_on_worker_threads();
+
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "Pics".to_string())]
+        );
+    }
+
+    #[test]
+    fn an_owed_folder_move_leaves_alone_another_cloud_object_under_the_old_name() {
+        // The cloud removed the folder and made another one under its
+        // name. The index knows the folder by its own id, or by the ids
+        // of its files, and one file that is another object is enough.
+        for folder_id in [true, false] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+            held.release();
+            give_the_synced_files_ids(&mut fixture, &held, 2);
+            let photos = fixture.local_root.join("Photos");
+            {
+                let mut state = held.state.lock().expect("held");
+                if folder_id {
+                    state
+                        .ids
+                        .insert("Photos".to_string(), "id-another".to_string());
+                } else {
+                    state
+                        .ids
+                        .insert("Photos/f01.txt".to_string(), "id-another".to_string());
+                }
+            }
+            if folder_id {
+                fixture
+                    .state_db
+                    .record_synced_folder(&photos, "id-photos", timestamp_ms(0))
+                    .expect("record the folder");
+            }
+            std::fs::rename(&photos, fixture.local_root.join("Pics")).expect("local rename");
+
+            start_the_move_of_the_renamed_folder(&mut fixture);
+            fixture.run_on_worker_threads();
+
+            assert!(held.moves().is_empty(), "{:?}", held.moves());
+            assert!(fixture.cloud_root.join("Photos/f01.txt").exists());
+            // The files go one by one: the rows stay where the index
+            // had them, and nothing is owed as one move any more.
+            assert!(fixture.state_db.name_carries().expect("read").is_empty());
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index(&photos.join("f00.txt"))
+                    .expect("read")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_into_a_folder_that_the_cloud_made_again_leaves_the_index_its_folder_id() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        give_the_synced_files_ids(&mut fixture, &held, 2);
+        let photos = fixture.local_root.join("Photos");
+        fixture
+            .state_db
+            .record_synced_folder(&photos, "id-photos", timestamp_ms(0))
+            .expect("record the folder");
+        // The cloud removed the folder and made another one under its
+        // name, which a new file of this device goes up into.
+        held.state
+            .lock()
+            .expect("held")
+            .ids
+            .insert("Photos".to_string(), "id-another".to_string());
+        let new_file = photos.join("new.txt");
+        std::fs::write(&new_file, b"a new note").expect("a new file");
+        let upload = fixture.enqueue_and_lease(&new_file, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads();
+        assert!(fixture.cloud_root.join("Photos/new.txt").exists());
+        assert_eq!(
+            fixture
+                .state_db
+                .synced_folder_id(&photos)
+                .expect("read")
+                .as_deref(),
+            Some("id-photos"),
+            "the index keeps the id of the folder that its rows are the files of"
+        );
+
+        // A rename of the folder here moves no cloud folder: the files
+        // go one by one.
+        std::fs::rename(&photos, fixture.local_root.join("Pics")).expect("local rename");
+        start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture.run_on_worker_threads();
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+    }
+
+    #[test]
+    fn an_owed_folder_move_needs_ids_in_the_index_where_the_cloud_has_ids() {
+        // The rows of the folder hold no id, and the cloud knows its
+        // objects by id: nothing says that the folder there is the one
+        // that this device synced.
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+        held.release();
+        held.state
+            .lock()
+            .expect("held")
+            .ids
+            .insert("Photos".to_string(), "id-photos".to_string());
+        std::fs::rename(
+            fixture.local_root.join("Photos"),
+            fixture.local_root.join("Pics"),
+        )
+        .expect("local rename");
+
+        start_the_move_of_the_renamed_folder(&mut fixture);
+        fixture.run_on_worker_threads();
+
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+    }
+
+    #[test]
+    fn an_owed_folder_move_leaves_out_the_files_that_this_device_holds_under_another_name() {
+        // The cloud holds each file under a name in other capitals, so
+        // a look under the name of this device finds another object or
+        // none. The other files tell the folder; with none left, the
+        // index holds no id for the move, and only a cloud folder with
+        // no id moves.
+        for (aliased, folder_id, moves) in [
+            (vec![1], false, true),
+            (vec![0, 1], false, true),
+            (vec![0, 1], true, false),
+        ] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+            held.release();
+            give_the_synced_files_ids(&mut fixture, &held, 2);
+            for number in &aliased {
+                let (local, cloud) = (
+                    format!("Photos/f{number:02}.txt"),
+                    format!("Photos/F{number:02}.txt"),
+                );
+                fixture
+                    .state_db
+                    .record_name_alias(
+                        &cloud,
+                        &fixture.local_root.join(&local),
+                        "hash",
+                        timestamp_ms(0),
+                    )
+                    .expect("record the alias");
+                let mut state = held.state.lock().expect("held");
+                let id = state.ids.remove(&local).expect("an id");
+                state.ids.insert(cloud, id);
+            }
+            if folder_id {
+                held.state
+                    .lock()
+                    .expect("held")
+                    .ids
+                    .insert("Photos".to_string(), "id-photos".to_string());
+            }
+            std::fs::rename(
+                fixture.local_root.join("Photos"),
+                fixture.local_root.join("Pics"),
+            )
+            .expect("local rename");
+
+            start_the_move_of_the_renamed_folder(&mut fixture);
+            fixture.run_on_worker_threads();
+
+            let expected = if moves {
+                vec![("Photos".to_string(), "Pics".to_string())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(held.moves(), expected, "aliased {aliased:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_file_is_uploaded_when_another_object_has_its_old_name() {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(1);
+        held.release();
+        give_the_synced_files_ids(&mut fixture, &held, 1);
+        held.state
+            .lock()
+            .expect("held")
+            .ids
+            .insert("Photos/f00.txt".to_string(), "id-another".to_string());
+        let new = fixture.local_root.join("Photos/g00.txt");
+        std::fs::rename(fixture.local_root.join("Photos/f00.txt"), &new).expect("local rename");
+
+        let upload = fixture.enqueue_and_lease(&new, PendingIntentKind::Upload);
+        start(&mut fixture, upload);
+        fixture.run_on_worker_threads();
+
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert_eq!(
+            std::fs::read(fixture.cloud_root.join("Photos/g00.txt")).expect("the new name"),
+            b"file number 0"
+        );
+        assert!(fixture.cloud_root.join("Photos/f00.txt").exists());
+    }
+
     /// The fixture of [`fixture_with_a_synced_folder_and_held_work`]
     /// with one file, renamed on this device from `Photos/f00.txt` to
     /// `Photos/g00.txt`, and a provider that removes by id.
@@ -18455,6 +18910,8 @@ mod tests {
             .expect("enqueue the deletion");
         fixture.run_on_worker_threads();
         assert_eq!(held.moves().len(), 1);
+        // The move looked at its object first.
+        let looks_of_the_move = held.stats().len();
         while let Some(next) = fixture
             .state_db
             .lease_next_ready(fixture_now() + Duration::from_secs(60))
@@ -18466,7 +18923,7 @@ mod tests {
 
         // The deletion had nothing left to remove, and asked nothing.
         assert!(
-            !held.stats().contains(&"Photos/f00.txt".to_string()),
+            !held.stats()[looks_of_the_move..].contains(&"Photos/f00.txt".to_string()),
             "{:?}",
             held.stats()
         );
