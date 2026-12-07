@@ -29,7 +29,7 @@ version = "0.2.0-alpha.3"
 serde = { version = "=1.0.228", features = ["derive"] }
 # `float_roundtrip`: a number is read to the nearest float, so a
 # document written back after an edit reads back the same.
-serde_json = { version = "=1.0.145", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 tempfile = "=3.27.0"
 notify = "=8.2.0"
 md-5 = "=0.10.6"
