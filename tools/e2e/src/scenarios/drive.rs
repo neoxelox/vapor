@@ -205,6 +205,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_moved_here_and_renamed_in_the_cloud(ctx)),
         },
         Scenario {
+            id: "S175",
+            name: "drive-folder-moved-in-arrives-whole",
+            proves: "with Google Drive, a folder that another device made and filled outside the synced folder before this daemon first started, and then moves in, reaches this device with every file and subfolder in it",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(folder_moved_in_arrives_whole(ctx)),
+        },
+        Scenario {
             id: "S180",
             name: "drive-folder-from-the-cloud-renamed-in-the-cloud",
             proves: "with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
@@ -1721,6 +1729,58 @@ fn take_of_a_missing_root_makes_no_folder(ctx: &mut Ctx) -> Result<(), Failure> 
     ctx.allow_warning("Cloud root became unavailable");
     ctx.allow_warning("Sync root is missing");
     ctx.allow_warning("cloud root");
+    Ok(())
+}
+
+fn folder_moved_in_arrives_whole(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FILES: [(&str, &str); 3] = [
+        ("Trip/a.txt", "a"),
+        ("Trip/b.txt", "b"),
+        ("Trip/Day1/c.txt", "c"),
+    ];
+    let (home, _) = drive_profile(ctx)?;
+    let drive = ctx.drive()?;
+    let synced = home
+        .cloud
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| Failure::new("the cloud folder of the scenario has no name"))?;
+    // The other device works in the folder of the run, which holds the
+    // synced folder and a folder next to it.
+    let run_folder = drive.cloud_side(
+        &format!("/{}", drive.folder()),
+        &ctx.sandbox.root.join("run-folder-side"),
+    )?;
+    let outside = format!("{synced}-outside");
+    // Made before the first start of the daemon: its feed starts after
+    // these entries, so it never saw the folder outside. The folder is
+    // young when it moves in.
+    for (path, label) in FILES {
+        run_folder.write(&format!("{outside}/{path}"), &document(label))?;
+    }
+
+    let sign_in = drive.sign_in()?;
+    ctx.drive_sign_in(&home, &sign_in.document())?;
+    start(ctx, &home)?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    let started = Instant::now();
+    run_folder.rename(&format!("{outside}/Trip"), &format!("{synced}/Trip"))?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "every file of the folder that moved in, on this device",
+        || {
+            FILES
+                .iter()
+                .all(|(path, label)| file_holds(&home.local.join(path), &document(label)))
+        },
+    )?;
+    measured(ctx, "a folder moved in from outside", started);
+    ctx.settle(FROM_THE_CLOUD)?;
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a folder that moved in left something in the trash of this device"
+    );
     Ok(())
 }
 

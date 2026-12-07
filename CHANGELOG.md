@@ -127,6 +127,7 @@ in its pull request and in the documents under `docs/`.
 - A file that another device changed in the moment this device deleted it no longer stays in the trash of the cloud when the connection drops or Vapor stops in that moment: the next check puts it back, as a copy next to the name when a newer file has it. A stop of Vapor now waits up to 4 seconds for such deletions.
 - A folder that the cloud removed no longer stays on this device, empty, when a download into it was cut by a crash or still ran at that moment.
 - Google Drive: a folder that gets another name in the cloud is one rename on this device also when it came to this device after the last full scan, sent from it or brought to it. A folder synced before this version waits for the next full scan. A rename made on this device no longer moves another object that took the old name in the cloud.
+- Google Drive: a folder that another device makes, or that moves into the synced folder, reaches this device also when the feed names none of its files. A folder that moves costs a listing of that folder, not of everything next to it, and two long scans no longer start again in turn. A large folder removed at once on this device now leaves the cloud too, not only its files.
 
 ### Docs
 

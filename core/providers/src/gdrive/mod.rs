@@ -695,14 +695,6 @@ const FILE_FIELDS: &str = file_fields!();
 /// listing and the feed do not ask for it.
 const FILE_FIELDS_WITH_THE_VERSION: &str = concat!(file_fields!(), ",headRevisionId");
 
-/// How old a folder that the feed reports, and that this provider never
-/// saw, may be to count as a new one. A new folder comes with an entry
-/// for each of its files. An older one was made somewhere else or at
-/// another time: it moved into the synced folder from outside, it came
-/// back from the trash, or it was last seen before this daemon
-/// started. The feed has one entry for it and none for its files.
-const NEW_FOLDER_AGE: Duration = Duration::from_secs(120);
-
 /// One stored version of a file's content.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 struct GdRevision {
@@ -1836,6 +1828,19 @@ pub struct GoogleDriveProvider {
     /// File-id → path cache for changes mapping, filled the same way.
     /// A call that holds both maps locks this one first.
     path_by_id: Mutex<BTreeMap<String, String>>,
+    /// The folders that the engine has, each with its place there:
+    /// this device made or moved it, a feed entry gave it to the
+    /// engine, or the index had it at the start. Only the entry of such
+    /// a folder, at that place, is an echo. A listing proves nothing: a
+    /// walk can list a folder for one name in it and compare no other.
+    engine_has: Mutex<BTreeMap<String, String>>,
+    /// The last read of the feed that gave a page: the cursor that it
+    /// read from, the folders that it put in `engine_has`, and the twin
+    /// walks that it gave. The engine saves each cursor that it takes a
+    /// page for, so a read from that cursor again means that the engine
+    /// did not take the page: those records prove nothing, and those
+    /// walks are owed again.
+    last_read: Mutex<Option<LastRead>>,
     /// File ids the changes feed has resolved to be outside the sync root,
     /// with the time they were last confirmed so the entry can expire.
     out_of_scope: Mutex<BTreeMap<String, OutOfScope>>,
@@ -1917,6 +1922,8 @@ impl GoogleDriveProvider {
             root_walks: AtomicU64::new(0),
             id_by_path: Mutex::new(BTreeMap::new()),
             path_by_id: Mutex::new(BTreeMap::new()),
+            engine_has: Mutex::new(BTreeMap::new()),
+            last_read: Mutex::new(None),
             reported_duplicates: Mutex::new(std::collections::BTreeSet::new()),
             folder_confirmed_at: Mutex::new(BTreeMap::new()),
             trashed_by_request: Mutex::new(BTreeMap::new()),
@@ -2443,7 +2450,7 @@ impl GoogleDriveProvider {
     /// object: what requests of this run found, and what the engine
     /// handed back at the start.
     fn forget_the_objects_it_knows(&self) {
-        for cache in [&self.id_by_path, &self.path_by_id] {
+        for cache in [&self.id_by_path, &self.path_by_id, &self.engine_has] {
             cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2891,18 +2898,47 @@ impl GoogleDriveProvider {
         // again: a binding left there would stand for an object that
         // is gone from it, and a new file under that name would read
         // as a second file of one name.
-        if let Some(old) = had.filter(|old| old != path)
-            && id_by_path.get(&old).is_some_and(|bound| bound == id)
+        let moved = had.filter(|old| old != path);
+        if let Some(old) = &moved
+            && id_by_path.get(old).is_some_and(|bound| bound == id)
         {
-            id_by_path.remove(&old);
+            id_by_path.remove(old);
         }
+        // Another object that holds the old place now can have its own
+        // objects cached under it, and the cache cannot tell them from
+        // the ones that went along with this object.
+        let old_is_taken = moved
+            .as_ref()
+            .is_some_and(|old| id_by_path.contains_key(old));
         // The object that the path stood for lost it for good: when
         // this one leaves the path too, the path is not its place again.
-        if let Some(before) = id_by_path.insert(path.to_string(), id.to_string())
-            && before != id
-            && path_by_id.get(&before).is_some_and(|known| known == path)
-        {
-            path_by_id.remove(&before);
+        let lost = id_by_path
+            .insert(path.to_string(), id.to_string())
+            .filter(|before| {
+                before != id && path_by_id.get(before).is_some_and(|known| known == path)
+            });
+        if let Some(before) = &lost {
+            path_by_id.remove(before);
+        }
+        drop(id_by_path);
+        drop(path_by_id);
+        let mut engine_has = self
+            .engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(before) = &lost {
+            engine_has.remove(before);
+        }
+        let Some(old) = moved else { return };
+        // What the cache holds under the old place hangs off this
+        // object and went along with it. The engine has none of it at
+        // the new place: the object itself, and what is under it, give
+        // a walk at their next entry.
+        let below = format!("{old}/");
+        engine_has.retain(|known, place| known != id && !place.starts_with(&below));
+        drop(engine_has);
+        if !old_is_taken {
+            self.reroot_under(&old, path);
         }
     }
 
@@ -2918,10 +2954,89 @@ impl GoogleDriveProvider {
     /// Forgets where the file `id` lives, and leaves the path it had to
     /// the file that path is bound to.
     fn forget_file(&self, id: &str) {
-        self.path_by_id
+        for map in [&self.path_by_id, &self.engine_has] {
+            map.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(id);
+        }
+    }
+
+    /// Records that the engine has the folder `id` at `path`, when the
+    /// cache holds that place for it. Each record is a place of the
+    /// cache: every change of the cache that moves or drops an id moves
+    /// or drops its record too, so the records never outnumber the
+    /// cache. Says whether it set the record.
+    fn note_the_engine_has(&self, path: &str, id: &str) -> bool {
+        let places = self
+            .path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !places.get(id).is_some_and(|place| place == path) {
+            return false;
+        }
+        self.engine_has
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id);
+            .insert(id.to_string(), path.to_string());
+        true
+    }
+
+    /// Before a read of the feed from `cursor`: when the last read was
+    /// from the same cursor, the engine did not take its page. Drops the
+    /// records that the read set, and gives back the twin walks that it
+    /// gave, which are owed again.
+    fn forget_a_page_the_engine_did_not_take(&self, cursor: &str) -> Vec<RemoteChange> {
+        let Some(read) = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .filter(|read| read.from == cursor)
+        else {
+            return Vec::new();
+        };
+        let mut engine_has = self
+            .engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in &read.recorded {
+            engine_has.remove(id);
+        }
+        read.twin_walks
+    }
+
+    fn remember_the_read(&self, read: Option<LastRead>) {
+        *self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = read;
+    }
+
+    /// [`Self::note_the_engine_has`] for an entry of the read under
+    /// way: a record that it sets goes with the read.
+    fn note_in_this_read(&self, path: &str, id: &str) {
+        if !self.note_the_engine_has(path, id) {
+            return;
+        }
+        if let Some(read) = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            read.recorded.push(id.to_string());
+        }
+    }
+
+    /// Whether the engine has the folder `id` at `path`. A place that a
+    /// lookup found, on its way down a path under the folder, is not
+    /// one: no walk compared the folder there.
+    fn the_engine_has(&self, id: &str, path: &str) -> bool {
+        self.engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .is_some_and(|place| place == path)
     }
 
     /// Records where a file the changes feed reported lives, and says
@@ -3043,6 +3158,10 @@ impl GoogleDriveProvider {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if path_by_id.get(&id).is_some_and(|known| known == path) {
                 path_by_id.remove(&id);
+                self.engine_has
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
             }
         }
     }
@@ -3112,13 +3231,20 @@ impl GoogleDriveProvider {
             return EndedPlace::Unknown;
         };
         path_by_id.remove(id);
-        if id_by_path.get(&path).is_some_and(|bound| bound != id) {
-            return EndedPlace::Taken;
+        let taken = id_by_path.get(&path).is_some_and(|bound| bound != id);
+        if !taken {
+            // A look can have freed the path before.
+            id_by_path.remove(&path);
         }
-        // A look can have freed the path before.
-        id_by_path.remove(&path);
         drop(id_by_path);
         drop(path_by_id);
+        self.engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id);
+        if taken {
+            return EndedPlace::Taken;
+        }
         self.distrust_folders_at(&path);
         EndedPlace::Left(path)
     }
@@ -3136,6 +3262,11 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         path_by_id.retain(|id, path| id_by_path.get(path).is_some_and(|bound| bound == id));
+        drop(id_by_path);
+        self.engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, place| path_by_id.get(id) == Some(place));
     }
 
     /// Forgets every file and folder the cache holds under `path`. A
@@ -3149,10 +3280,11 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|known, _| !known.starts_with(&below));
-        self.path_by_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|_, known| !known.starts_with(&below));
+        for map in [&self.path_by_id, &self.engine_has] {
+            map.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|_, known| !known.starts_with(&below));
+        }
     }
 
     /// Moves what the cache holds under the folder `from` to the same
@@ -3176,14 +3308,15 @@ impl GoogleDriveProvider {
             }
         }
         drop(id_by_path);
-        for known in self
-            .path_by_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values_mut()
-        {
-            if known.starts_with(&below) {
-                *known = moved(known);
+        for map in [&self.path_by_id, &self.engine_has] {
+            for known in map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values_mut()
+            {
+                if known.starts_with(&below) {
+                    *known = moved(known);
+                }
             }
         }
     }
@@ -3770,11 +3903,20 @@ impl GoogleDriveProvider {
                 folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
-            parent_id = match self.find_child(&parent_id, segment)? {
-                Some(existing) => existing.id,
-                None => self.create_folder_for_an_upload(&parent_id, segment)?,
+            let made = match self.find_child(&parent_id, segment)? {
+                Some(existing) => {
+                    parent_id = existing.id;
+                    false
+                }
+                None => {
+                    parent_id = self.create_folder_for_an_upload(&parent_id, segment)?;
+                    true
+                }
             };
             self.cache_mapping(&walked, &parent_id);
+            if made {
+                self.note_the_engine_has(&walked, &parent_id);
+            }
             self.trust_folder(&walked);
             folders.push((walked.clone(), parent_id.clone()));
         }
@@ -4023,6 +4165,12 @@ impl GoogleDriveProvider {
                 new_path = Some(format!("{parent_path}/{}", segments.join("/")));
                 break;
             }
+            // A folder above the root: the walk up passed no root, so
+            // the object is outside, with no request.
+            if self.is_above_the_root(&current_parent, &root_id) {
+                self.mark_out_of_scope(file);
+                return ChangedPath::OutOfScope;
+            }
             let url = format!("{API_BASE}/files/{current_parent}?fields={FILE_FIELDS}");
             let parent: GdFile = match self.api_json("GET", url, None) {
                 Ok(parent) => parent,
@@ -4102,6 +4250,19 @@ impl GoogleDriveProvider {
         })
     }
 
+    /// Whether `id` is a folder on the way to the cloud root, or the
+    /// top of My Drive, as the last walk of the root path found them.
+    fn is_above_the_root(&self, id: &str, root_id: &str) -> bool {
+        id != root_id
+            && self
+                .root_chain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .folders
+                .iter()
+                .any(|folder| folder.id == id || folder.parent == id)
+    }
+
     /// Whether `file` is remembered as outside the sync root: the memory
     /// has not expired, and the file is in the folder it was judged in.
     /// A file that is in another folder now was moved, maybe into the
@@ -4141,21 +4302,6 @@ impl GoogleDriveProvider {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(parent)
-    }
-
-    /// Whether the feed showed the folder `id`, or a file in it, outside
-    /// the sync root a moment ago. Such a folder is not a new one, also
-    /// when it was made a minute ago: it was moved in, and the feed has
-    /// no entry for what it holds.
-    fn was_seen_outside(&self, id: &str) -> bool {
-        let cache = self
-            .out_of_scope
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.contains_key(id)
-            || cache
-                .values()
-                .any(|verdict| verdict.parent.as_deref() == Some(id))
     }
 
     /// Records `file` as outside the sync root, pruning expired entries
@@ -4256,6 +4402,7 @@ impl Provider for GoogleDriveProvider {
         self.cache_mapping(to.as_str(), &file.id);
         if file.mime_type == FOLDER_MIME {
             self.reroot_under(from.as_str(), to.as_str());
+            self.note_the_engine_has(to.as_str(), &file.id);
         }
         Ok(())
     }
@@ -5070,13 +5217,21 @@ impl Provider for GoogleDriveProvider {
             .path_by_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut engine_has = self
+            .engine_has
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for identity in known {
             if !identity.path.is_root() {
-                path_by_id
-                    .entry(identity.id)
+                let place = path_by_id
+                    .entry(identity.id.clone())
                     .or_insert_with(|| identity.path.as_str().to_string());
+                if identity.kind == RemoteEntryKind::Directory && place == identity.path.as_str() {
+                    engine_has.insert(identity.id, place.clone());
+                }
             }
         }
+        drop(engine_has);
         drop(path_by_id);
         if restored > 0 {
             logging::info(
@@ -5130,6 +5285,14 @@ impl Provider for GoogleDriveProvider {
         let list: GdChangeList = serde_json::from_slice(&response.body).map_err(|error| {
             ProviderError::transient(format!("unparsable changes response: {error}"))
         })?;
+        let owed_walks = self.forget_a_page_the_engine_did_not_take(cursor);
+        // Remembered from its start, so that a read that ends anywhere
+        // leaves its records and its walks to the next read.
+        self.remember_the_read(Some(LastRead {
+            from: cursor.to_string(),
+            recorded: Vec::new(),
+            twin_walks: owed_walks,
+        }));
 
         let now = SystemTime::now();
         // Set when the place of a changed file or folder could not be
@@ -5244,31 +5407,23 @@ impl Provider for GoogleDriveProvider {
                     known => known,
                 };
                 let Some(path_before) = path_before else {
-                    // A folder this provider did not know. A new one
-                    // comes with entries for its files, and costs no
-                    // request. One that is older holds files the feed
-                    // never names: the engine walks the folder that
-                    // holds it.
-                    let made_just_now = file
-                        .created_time
-                        .as_deref()
-                        .and_then(parse_rfc3339_millis)
-                        .is_some_and(|created| {
-                            now.duration_since(created)
-                                .map_or(true, |age| age <= NEW_FOLDER_AGE)
-                        });
-                    if made_just_now && !self.was_seen_outside(&file.id) {
-                        continue;
-                    }
+                    // A folder this provider did not know: made by
+                    // another device, moved in from outside, or back
+                    // from the trash. The feed may never name what it
+                    // holds, so the engine walks it. Its place is bound
+                    // here, so the entries of its files cost no request.
                     match self.path_for_changed_file(file) {
                         ChangedPath::InScope(resolved) => {
-                            if let Ok(path) = RemotePath::new(resolved.new_path) {
+                            if let Ok(path) = RemotePath::new(resolved.new_path.clone()) {
                                 changes.push(bare_change(
                                     path,
                                     RemoteChangeKind::FolderMoved,
                                     now,
                                     &file.id,
                                 ));
+                                if resolved.names_the_path {
+                                    self.note_in_this_read(&resolved.new_path, &file.id);
+                                }
                             }
                         }
                         ChangedPath::OutOfScope => {}
@@ -5276,10 +5431,28 @@ impl Provider for GoogleDriveProvider {
                     }
                     continue;
                 };
-                // The entry of a folder that is where it was (the echo
-                // of a folder this device made, a change of something
-                // else of it) says nothing new, and costs no request.
+                // The entry of a folder that is where it was says
+                // nothing new, and costs no request, when the engine
+                // has the folder there: the echo of a folder that this
+                // device made or moved, a change of something else of
+                // it. A place that the cache learned another way (a
+                // lookup of a path under the folder) gets the walk:
+                // the folder can hold files that no entry names.
                 if self.path_from_the_cache(file).as_deref() == Some(path_before.as_str()) {
+                    if self.the_engine_has(&file.id, &path_before) {
+                        logging::debug(
+                            "Skipping the Drive entry of a folder that the engine has at its place",
+                            &[("path", path_before)],
+                        );
+                    } else if let Ok(path) = RemotePath::new(path_before.clone()) {
+                        changes.push(bare_change(
+                            path,
+                            RemoteChangeKind::FolderMoved,
+                            now,
+                            &file.id,
+                        ));
+                        self.note_in_this_read(&path_before, &file.id);
+                    }
                     continue;
                 }
                 // The folder got another name or another place. What
@@ -5312,6 +5485,7 @@ impl Provider for GoogleDriveProvider {
                     )
                 {
                     self.reroot_under(&path_before, &resolved.new_path);
+                    self.note_in_this_read(&resolved.new_path, &file.id);
                     changes.push(bare_change(
                         to,
                         RemoteChangeKind::Moved {
@@ -5371,17 +5545,23 @@ impl Provider for GoogleDriveProvider {
             let moved_from = resolved
                 .old_path
                 .and_then(|old_path| RemotePath::new(old_path).ok());
-            // The walk of the folder settles what a failed request
-            // left open.
-            if resolved.binding_unknown
-                && let Ok(path) = RemotePath::new(resolved.new_path.clone())
-            {
-                changes.push(bare_change(
-                    path,
-                    RemoteChangeKind::FolderMoved,
-                    now,
-                    &file.id,
-                ));
+            // The walk of the folder that holds the file settles what a
+            // failed request left open: its listing says which object
+            // the path names.
+            if resolved.binding_unknown {
+                let folder = match resolved.new_path.rsplit_once('/') {
+                    Some((folder, _)) => RemotePath::new(folder).ok(),
+                    None => Some(RemotePath::root()),
+                };
+                if let Some(folder) = folder {
+                    let folder_id = file.parents.first().map_or("", String::as_str);
+                    changes.push(bare_change(
+                        folder,
+                        RemoteChangeKind::FolderMoved,
+                        now,
+                        folder_id,
+                    ));
+                }
             }
             let new_place = if resolved.names_the_path {
                 RemotePath::new(resolved.new_path).ok()
@@ -5446,6 +5626,8 @@ impl Provider for GoogleDriveProvider {
         // transient so the poll retries instead of wedging.
         let has_more = list.next_page_token.is_some();
         let Some(next_cursor) = list.next_page_token.or(list.new_start_page_token) else {
+            // The read stays remembered: the engine reads from this
+            // cursor again.
             return Err(ProviderError::transient(
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
             ));
@@ -5454,7 +5636,24 @@ impl Provider for GoogleDriveProvider {
         // one of two under its name left. A listing tells the engine
         // the id of the object that is there. Taken last, when the
         // page is sure to go out.
-        changes.extend(self.take_twin_walks(now));
+        let taken = self.take_twin_walks(now);
+        let mut last_read = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let read = last_read.get_or_insert_with(|| LastRead {
+            from: cursor.to_string(),
+            recorded: Vec::new(),
+            twin_walks: Vec::new(),
+        });
+        read.twin_walks.extend(taken);
+        changes.extend(read.twin_walks.iter().cloned());
+        // A page that does not move the cursor gives the engine nothing
+        // to save, so a read from it again is no sign of a lost page.
+        if next_cursor == cursor {
+            *last_read = None;
+        }
+        drop(last_read);
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,
@@ -5462,6 +5661,14 @@ impl Provider for GoogleDriveProvider {
             has_more,
         }))
     }
+}
+
+/// A read of the feed that gave the engine a page
+/// ([`GoogleDriveProvider::last_read`]).
+struct LastRead {
+    from: String,
+    recorded: Vec<String>,
+    twin_walks: Vec<RemoteChange>,
 }
 
 /// A change of the feed that carries no state of the object: a

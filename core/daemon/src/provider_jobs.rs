@@ -483,6 +483,15 @@ pub(crate) enum ProviderCallMode {
     },
 }
 
+/// A number from one counter of the process. Of two tickets, the
+/// higher was taken later, on whatever thread: a listing asked for
+/// after a page of the changes feed landed reads the cloud after the
+/// read that gave the page.
+pub(crate) fn order_ticket() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    ORDER.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 /// One provider call polled by the tick loop until its result is in.
 pub(crate) struct ProviderCall<T> {
     state: ProviderCallState<T>,

@@ -14,6 +14,8 @@
 //! cloud provider needs when its server-side cursor lapses.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_providers::tags::OpIdTagStore;
@@ -28,12 +30,12 @@ use crate::clock::SharedClock;
 use crate::event_intents::PendingIntentKind;
 use crate::fs_events::SharedEventPathFilter;
 use crate::logging;
-use crate::provider_jobs::{ProviderCall, ProviderCallMode};
+use crate::provider_jobs::{ProviderCall, ProviderCallMode, order_ticket};
 use crate::remote_move::{CloudMove, DeviceRenames};
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableStateDb, StateDbError};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RemotePollReport {
     pub polled: bool,
     pub observed_changes: usize,
@@ -65,6 +67,15 @@ pub struct RemotePollReport {
     /// The page holds a change that can move the cloud root
     /// ([`vapor_providers::RemoteChangesPage::root_changed`]).
     pub root_changed: bool,
+    /// The folders that moved in the cloud and that this poll queued a
+    /// walk for. The walk of each starts with the holder pass
+    /// ([`crate::reconcile_walk::ReconcileWalker::with_holder_pass`]).
+    pub walks_with_holder_pass: Vec<PathBuf>,
+    /// The folder of the walk under way, when this poll asks for its
+    /// walk again, and whether that walk starts with the holder pass.
+    /// The walk under way listed the folder before the change, and the
+    /// request joins the queue row of that walk, which ends with it.
+    pub walk_under_way_again: Option<(PathBuf, bool)>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -83,6 +94,9 @@ pub(crate) struct PollEnv<'a> {
     /// one step never touches a path on another volume. `None` in a
     /// fixture with no runtime around it.
     pub volumes: Option<&'a crate::volumes::VolumeBoundary>,
+    /// The walk that runs now, when one does. A folder that it lists
+    /// later gets no walk of its own.
+    pub running_walk: Option<&'a crate::reconcile_walk::ReconcileWalker>,
 }
 
 /// A poll of a runtime that ended, still out on its thread. The
@@ -142,6 +156,11 @@ pub struct RemotePoller {
     last_activity_inst: Option<Instant>,
     /// The cadence that the poll in flight kept.
     in_flight_cadence: Option<Duration>,
+    /// The order ticket of the moment the page of the last poll landed,
+    /// 0 until it lands. Every change of the page is older than a
+    /// listing asked for after it. Each poll has its own, so the answer
+    /// of an earlier poll never marks the page of a later one.
+    page_landed: Arc<AtomicU64>,
     /// When the last page landed, and the cadence that its poll kept.
     last_page: Option<(Instant, Duration)>,
     /// The last poll failed, or the provider refused it.
@@ -203,6 +222,7 @@ impl RemotePoller {
             more_pages: false,
             last_activity_inst: None,
             in_flight_cadence: None,
+            page_landed: Arc::default(),
             last_page: None,
             last_poll_failed: false,
             cursor_origin: None,
@@ -242,6 +262,14 @@ impl RemotePoller {
     /// starts, so that each of its listings is newer than the cursor.
     pub fn awaits_cursor(&self) -> bool {
         self.awaiting_cursor
+    }
+
+    /// Whether the feed has changes it has not handed over yet: a poll
+    /// is in flight, or more pages follow the last one and the next one
+    /// is asked for at once.
+    #[cfg(test)]
+    pub(crate) fn more_changes_expected(&self) -> bool {
+        self.in_flight.is_some() || self.more_pages
     }
 
     /// The poll that is out on its thread, for a runtime that ends. Its
@@ -486,11 +514,15 @@ impl RemotePoller {
 
         let provider = app.provider_handle();
         let cursor = self.cursor.clone();
+        self.page_landed = Arc::default();
+        let page_landed = Arc::clone(&self.page_landed);
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
-            provider.poll_changes(
+            let page = provider.poll_changes(
                 cursor.as_deref(),
                 constants::engine::REMOTE_CHANGES_PAGE_MAX,
-            )
+            );
+            page_landed.store(order_ticket(), Ordering::SeqCst);
+            page
         });
         let Some(result) = call.take() else {
             self.in_flight = Some(call);
@@ -685,6 +717,10 @@ impl RemotePoller {
                 // in the length of the page.
                 let more_pages = page.has_more;
                 let mut batch = Vec::new();
+                // The folders that moved, each with the time of its
+                // change: their walks are chosen when the whole page is
+                // read.
+                let mut moved_folders: Vec<MovedFolder> = Vec::new();
                 let mut changes: std::collections::VecDeque<RemoteChange> =
                     std::mem::take(&mut page.changes).into();
                 // Where this page renamed an entry on this device.
@@ -697,6 +733,26 @@ impl RemotePoller {
                         // device looks there for work under the old
                         // path.
                         enqueue_remote_changes(state_db, &mut batch, report)?;
+                        if *entry_kind == RemoteEntryKind::Directory {
+                            // A folder that this page named before goes
+                            // with the folder that holds it: its walk is
+                            // of the place that the cloud gives it at the
+                            // end of the page, whatever this device makes
+                            // of the move.
+                            follow_the_move(
+                                &mut moved_folders,
+                                &from.to_local(local_root),
+                                &change.path.to_local(local_root),
+                                change.id.as_deref(),
+                            );
+                            if let Some(filter) = path_filter {
+                                let before = moved_folders.len();
+                                moved_folders.retain(|moved| {
+                                    !filter.should_ignore_kind(&moved.folder, true)
+                                });
+                                report.ignored_changes += before - moved_folders.len();
+                            }
+                        }
                         // One object under another name or in another
                         // place. A move that is not settled here is
                         // worked as the changes it stands for.
@@ -718,10 +774,16 @@ impl RemotePoller {
                         Some((alias, _)) => alias,
                         None => change.path.to_local(local_root),
                     };
-                    if path_filter
-                        .map(|filter| filter.should_ignore(&local_target))
-                        .unwrap_or(false)
-                    {
+                    // A folder that moved names a folder, also when this
+                    // device does not have it yet.
+                    let hidden = path_filter.is_some_and(|filter| {
+                        if change.kind == RemoteChangeKind::FolderMoved {
+                            filter.should_ignore_kind(&local_target, true)
+                        } else {
+                            filter.should_ignore(&local_target)
+                        }
+                    });
+                    if hidden {
                         // A name that does not sync leaves with a root
                         // that is removed, as every other name does.
                         cloud_removed |= change.kind == RemoteChangeKind::Removed;
@@ -846,28 +908,16 @@ impl RemotePoller {
                         RemoteChangeKind::FolderMoved => {
                             // One entry stands for every file under the
                             // folder, and none of them has an entry of
-                            // its own. The walk of the folder that holds
-                            // this path finds what the change did: a
-                            // folder under a new name that the index
-                            // knows by its id, a name with another
-                            // spelling, files under a new path, files
-                            // that left.
-                            //
-                            // The root as the path: the provider could
-                            // not read where a change is, and the walk
-                            // of everything finds it.
-                            let holder = if change.path.is_root() {
-                                Some(local_target.clone())
-                            } else {
-                                local_target.parent().map(Path::to_path_buf)
-                            };
-                            if let Some(holder) = holder {
-                                batch.push((
-                                    holder,
-                                    PendingIntentKind::ReconcileSubtree,
-                                    event_time,
-                                ));
-                            }
+                            // its own. The walk of the folder finds what
+                            // the change did: a folder under a new name
+                            // that the index knows by its id, a name
+                            // with another spelling, files under a new
+                            // path, files that left.
+                            moved_folders.push(MovedFolder {
+                                folder: local_target,
+                                event_time,
+                                id: change.id.clone(),
+                            });
                         }
                         RemoteChangeKind::Removed => {
                             if remote_echoes.matches_delete(change.path.as_str(), now) {
@@ -932,6 +982,44 @@ impl RemotePoller {
                         }
                     }
                 }
+                // A page with no ticket of its own takes one now, later
+                // than its landing: fewer listings count as newer than
+                // the page.
+                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
+                    0 => order_ticket(),
+                    ticket => ticket,
+                };
+                for (folder, event_time, holder_pass) in folders_to_walk(
+                    state_db,
+                    env.running_walk,
+                    local_root,
+                    moved_folders,
+                    (now, landed),
+                )? {
+                    // A walk is due at once, also when the clock of
+                    // the change is ahead of this device.
+                    batch.push((
+                        folder.clone(),
+                        PendingIntentKind::ReconcileSubtree,
+                        event_time.min(now),
+                    ));
+                    // The root has no folder above it to compare.
+                    let holder_pass = holder_pass && folder != local_root;
+                    if env
+                        .running_walk
+                        .is_some_and(|walk| walk.subtree_root() == folder)
+                    {
+                        let earlier = report
+                            .walk_under_way_again
+                            .take()
+                            .is_some_and(|(_, holder_pass)| holder_pass);
+                        report.walk_under_way_again =
+                            Some((folder.clone(), holder_pass || earlier));
+                    }
+                    if holder_pass {
+                        report.walks_with_holder_pass.push(folder);
+                    }
+                }
                 enqueue_remote_changes(state_db, &mut batch, report)?;
                 // The intents and the cursor are written in one
                 // transaction of the tick: both are saved, or neither.
@@ -971,6 +1059,120 @@ impl RemotePoller {
 
         Ok(())
     }
+}
+
+/// A folder that the feed reported with no place before: the walk of
+/// it finds what the change did.
+struct MovedFolder {
+    folder: PathBuf,
+    event_time: SystemTime,
+    /// The id that the provider has for the folder.
+    id: Option<String>,
+}
+
+/// Moves each folder of `moved` that is at or under `from` to the same
+/// place under `to`. `id` is the id of the folder that moved. A folder
+/// at `from` with another id is another folder that has the name now,
+/// and it stays. With no id on one side, the path stands for the
+/// folder: a provider that gives no ids has one object at a path.
+fn follow_the_move(moved: &mut [MovedFolder], from: &Path, to: &Path, id: Option<&str>) {
+    for entry in moved {
+        let Ok(rest) = entry.folder.strip_prefix(from) else {
+            continue;
+        };
+        if !rest.as_os_str().is_empty() {
+            entry.folder = to.join(rest);
+        } else if entry
+            .id
+            .as_deref()
+            .zip(id)
+            .is_none_or(|(own, moved)| own == moved)
+        {
+            entry.folder = to.to_path_buf();
+        }
+    }
+}
+
+/// The folders of a page that moved in the cloud and get a walk, each
+/// with whether its walk starts with the holder pass. One walk lists
+/// each folder at most one time. A folder gets none when a walk lists
+/// it already: the walk of a folder above it that this page asks for,
+/// that waits in the queue and is due, that was taken from the queue
+/// and has not started, or that is under way and has still to list
+/// it. A walk that paused between two slices goes on from its place:
+/// what it listed before the folder was there, it does not list again.
+/// A second spelling of a name in one folder gets no walk of its own:
+/// the holder pass of the first compares the name in each spelling.
+/// The root as the path (the provider could not read where a change
+/// is) asks for the walk of everything, which covers the rest. `times`
+/// is the time of the tick and the order ticket of the landing of the
+/// page.
+fn folders_to_walk(
+    state_db: &DurableStateDb,
+    running_walk: Option<&crate::reconcile_walk::ReconcileWalker>,
+    local_root: &Path,
+    mut moved: Vec<MovedFolder>,
+    (now, landed): (SystemTime, u64),
+) -> Result<Vec<(PathBuf, SystemTime, bool)>, StateDbError> {
+    // A folder above comes first.
+    moved.sort_by_key(|moved| moved.folder.components().count());
+    let folded = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(crate::name_collision::fold)
+    };
+    let under_way = running_walk.map(|walk| walk.subtree_root());
+    let mut walks: Vec<(PathBuf, SystemTime, bool)> = Vec::new();
+    for MovedFolder {
+        folder,
+        event_time,
+        id,
+    } in moved
+    {
+        if walks
+            .iter()
+            .any(|(walked, _, _)| folder.starts_with(walked))
+        {
+            continue;
+        }
+        if let Some((_, _, holder_pass)) = walks.iter_mut().find(|(walked, _, _)| {
+            folder.parent() == walked.parent() && folded(&folder) == folded(walked)
+        }) {
+            *holder_pass = true;
+            continue;
+        }
+        let queued_walk_lists_it = state_db
+            .due_walks_above(&folder, local_root, now)?
+            .iter()
+            .any(|above| Some(above.as_path()) != under_way);
+        if queued_walk_lists_it || running_walk.is_some_and(|walk| walk.will_list(&folder, landed))
+        {
+            continue;
+        }
+        let holder_pass = needs_holder_pass(state_db, &folder, id.as_deref())?;
+        walks.push((folder, event_time, holder_pass));
+    }
+    Ok(walks)
+}
+
+/// Whether the name of a folder that moved in the cloud can pair with
+/// another entry in the folder that holds it: this device knows the
+/// folder by its id at another place, or has the name in another
+/// spelling there. A provider that gives no id leaves it open. With no
+/// such entry, the holder pass would only list the folder that holds
+/// it one more time.
+fn needs_holder_pass(
+    state_db: &DurableStateDb,
+    folder: &Path,
+    id: Option<&str>,
+) -> Result<bool, StateDbError> {
+    let Some(id) = id else {
+        return Ok(true);
+    };
+    let known_elsewhere = state_db
+        .path_of_remote_id(id)?
+        .is_some_and(|(known_at, _)| known_at != folder);
+    Ok(known_elsewhere || crate::name_collision::colliding_local_path(folder).is_some())
 }
 
 /// Puts the changes of a page that were read so far into the queue,
@@ -1369,6 +1571,7 @@ mod tests {
                         path_filter: self.path_filter.as_deref(),
                         sync_mode: self.sync_mode,
                         volumes: None,
+                        running_walk: None,
                     },
                     &clock,
                     now,
@@ -1605,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_moved_in_the_cloud_asks_for_a_walk_of_the_folder_that_holds_it() {
+    fn a_folder_that_moved_in_the_cloud_asks_for_one_walk_of_the_folder() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let local_root = temp.path().join("local");
         std::fs::create_dir_all(local_root.join("work/Reports")).expect("local tree");
@@ -1620,7 +1823,8 @@ mod tests {
             id: None,
         };
         // The folder got another spelling, then moved to the top. Then
-        // the provider could not read where a change is.
+        // another device made a tree of folders. Then the provider
+        // could not read where a change is.
         let place_unknown = vapor_providers::RemoteChange {
             path: vapor_providers::RemotePath::root(),
             ..moved("x")
@@ -1629,7 +1833,15 @@ mod tests {
             pages: std::sync::Mutex::new(vec![
                 Ok(vec![moved("work/Reports"), moved("work/reports")]),
                 Ok(vec![moved("work/reports"), moved("reports")]),
-                Ok(vec![place_unknown]),
+                Ok(vec![
+                    moved("tree/a/b"),
+                    moved("tree"),
+                    moved("tree/a"),
+                    moved("tree/c"),
+                ]),
+                Ok(vec![moved("work/one"), moved("queued/two")]),
+                Ok(vec![moved("reports/three"), moved("work/four")]),
+                Ok(vec![place_unknown, moved("work/five")]),
             ]),
             watched: true,
         };
@@ -1640,7 +1852,9 @@ mod tests {
         let mut poller = RemotePoller::new("default");
         let mut echoes = SelfWriteCache::new();
         let mut local_echoes = SelfWriteCache::new();
-        let mut poll = |state_db: &mut DurableStateDb, now: SystemTime| {
+        let mut poll = |state_db: &mut DurableStateDb,
+                        running_walk: Option<&crate::reconcile_walk::ReconcileWalker>,
+                        now: SystemTime| {
             clock.advance(Duration::from_secs(61));
             let shared: SharedClock = clock.clone();
             poller
@@ -1655,6 +1869,7 @@ mod tests {
                         path_filter: None,
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
+                        running_walk,
                     },
                     &shared,
                     now,
@@ -1662,41 +1877,92 @@ mod tests {
                 )
                 .expect("poll")
         };
-        poll(&mut state_db, ts(0)); // baseline
+        let walks_due = |state_db: &mut DurableStateDb, now: SystemTime| {
+            let mut walks = Vec::new();
+            while let Some(intent) = state_db.lease_next_ready(now).expect("lease") {
+                assert_eq!(intent.kind, PendingIntentKind::ReconcileSubtree);
+                walks.push(intent.path.clone());
+                state_db.complete_leased(intent.id).expect("the walk ran");
+            }
+            walks.sort();
+            walks
+        };
+        poll(&mut state_db, None, ts(0)); // baseline
 
-        // Two entries for one folder, one walk: the folder that holds
-        // both spellings.
-        let report = poll(&mut state_db, ts(20));
+        // Two entries for one folder, one walk: the folder, whose walk
+        // compares its name in each spelling in the folder that holds
+        // it first.
+        let report = poll(&mut state_db, None, ts(20));
         assert_eq!(report.observed_changes, 2);
-        let mut walks = Vec::new();
-        while let Some(intent) = state_db.lease_next_ready(ts(30)).expect("lease") {
-            assert_eq!(intent.kind, PendingIntentKind::ReconcileSubtree);
-            walks.push(intent.path.clone());
-            state_db.complete_leased(intent.id).expect("the walk ran");
-        }
-        assert_eq!(walks, vec![local_root.join("work")]);
+        assert_eq!(
+            report.walks_with_holder_pass,
+            vec![local_root.join("work/Reports")]
+        );
+        assert_eq!(
+            walks_due(&mut state_db, ts(30)),
+            vec![local_root.join("work/Reports")]
+        );
 
-        // A move to another folder walks the folder it left and the one
-        // it is in now.
-        poll(&mut state_db, ts(40));
-        let mut walks = Vec::new();
-        while let Some(intent) = state_db.lease_next_ready(ts(50)).expect("lease") {
-            assert_eq!(intent.kind, PendingIntentKind::ReconcileSubtree);
-            walks.push(intent.path.clone());
-            state_db.complete_leased(intent.id).expect("the walk ran");
-        }
-        walks.sort();
-        assert_eq!(walks, vec![local_root.clone(), local_root.join("work")]);
+        // A move to another folder walks the folder at the place it
+        // left and at the place it is now.
+        poll(&mut state_db, None, ts(40));
+        assert_eq!(
+            walks_due(&mut state_db, ts(50)),
+            vec![local_root.join("reports"), local_root.join("work/reports")]
+        );
+
+        // A tree of new folders: the walk of the top lists each one.
+        let report = poll(&mut state_db, None, ts(60));
+        assert_eq!(report.walks_with_holder_pass, vec![local_root.join("tree")]);
+        assert_eq!(
+            walks_due(&mut state_db, ts(70)),
+            vec![local_root.join("tree")]
+        );
+
+        // A walk above that waits in the queue and is due lists the
+        // folder: no second walk. A walk that is not due yet does not
+        // count, since a poll can come first.
+        state_db
+            .enqueue_intent(
+                &local_root.join("work"),
+                PendingIntentKind::ReconcileSubtree,
+                ts(80),
+            )
+            .expect("queue the walk of work");
+        state_db
+            .enqueue_intent(
+                &local_root.join("queued"),
+                PendingIntentKind::ReconcileSubtree,
+                ts(200),
+            )
+            .expect("queue a later walk");
+        let report = poll(&mut state_db, None, ts(80));
+        assert_eq!(
+            report.walks_with_holder_pass,
+            vec![local_root.join("queued/two")]
+        );
+
+        // The walk under way lists a folder that it has still to list.
+        // The walk of `work` still waits in the queue.
+        let under_way = crate::reconcile_walk::ReconcileWalker::new(
+            &local_root,
+            &local_root.join("reports"),
+            None,
+        );
+        let report = poll(&mut state_db, Some(&under_way), ts(90));
+        assert!(
+            report.walks_with_holder_pass.is_empty(),
+            "{:?}",
+            report.walks_with_holder_pass
+        );
 
         // The root as the path asks for the walk of everything, and not
-        // of the folder that holds the root.
-        poll(&mut state_db, ts(60));
-        let intent = state_db
-            .lease_next_ready(ts(70))
-            .expect("lease")
-            .expect("a walk");
-        assert_eq!(intent.kind, PendingIntentKind::ReconcileSubtree);
-        assert_eq!(intent.path, local_root);
+        // of the folder that holds the root. It lists the rest.
+        let report = poll(&mut state_db, None, ts(100));
+        assert!(report.walks_with_holder_pass.is_empty());
+        let walks = walks_due(&mut state_db, ts(300));
+        assert!(walks.contains(&local_root), "{walks:?}");
+        assert!(!walks.contains(&local_root.join("work/five")), "{walks:?}");
     }
 
     fn quiet() -> Duration {
@@ -1904,6 +2170,7 @@ mod tests {
                         path_filter: None,
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
+                        running_walk: None,
                     },
                     &shared,
                     now,
@@ -1968,6 +2235,7 @@ mod tests {
                         path_filter: None,
                         sync_mode: SyncMode::TwoWay,
                         volumes: None,
+                        running_walk: None,
                     },
                     &shared,
                     now,

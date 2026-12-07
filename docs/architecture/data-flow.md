@@ -5,7 +5,7 @@
 1. The platform fs-watch source emits path metadata (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux). inotify refuses a watch on a folder that the user may not read. The watcher leaves that folder out, watches the rest of the tree, and adds the watch when a change of permissions makes the folder readable. Until then the scans look at the folder, and they tell the user that they cannot read it. One limit stays: a tree that arrives later (a move, an archive that a tool unpacks) with such a folder in it gets no watch for the folders that come after that folder, and only the scans compare them.
 2. Daemon callback canonicalizes the watch root once at startup, then for each event performs only lexical path normalization, watch-root prefix check, and ignore-rule filtering before pushing the record onto a bounded incoming-events queue. Per-component symlink resolution is deliberately NOT done in the callback. Paired renames split into a delete for the source path and a create for the destination so both sides stay actionable. When the callback observes a change to an ignore file, it flags the shared path filter for a rebuild. The rebuild runs on a worker, the runtime swaps the new rules in between ticks, and a whole-scope reconcile follows, so a rule change applies without a daemon restart and to the files that already exist. A change to the rule keys of `vapor.json` takes the same path. Events dropped at the bounded-queue boundary are counted and repaired by a deferred whole-scope reconcile scheduled on the next drain.
 3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick, where it ALSO performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler.
-4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A storm is compacted in the folder that holds it. A few changes next to a burst can take the folder above it over a threshold first; the compaction then goes down, one level at a time, to the folder whose window holds more than half of what tripped, until no folder under it does. The changes next to the burst stay events of their own. A compaction takes its burst with it: the detector forgets the windows of the folder right under the watch root that holds it and of every folder under that one, so one save in a folder next to it does not compact their common parent, and no window counts an event that the window above it lost. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder. A change is one event of the watcher: each event of the paths the compaction took, and each one the folder took in after.
+4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A storm is compacted in the folder that holds it. A few changes next to a burst can take the folder above it over a threshold first; the compaction then goes down, one level at a time, to the folder whose window holds more than half of what tripped, until no folder under it does. The changes next to the burst stay events of their own. A compaction takes its burst with it: the detector forgets the windows of the folder right under the watch root that holds it and of every folder under that one, so one save in a folder next to it does not compact their common parent, and no window counts an event that the window above it lost. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. When the compacted folder is no longer a folder here and the index has rows under it, the walk also compares it by its name in the folder that holds it, as the walk of a folder that the cloud names does: the removal of the folder follows the index, and the cloud keeps no empty folder. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder. A change is one event of the watcher: each event of the paths the compaction took, and each one the folder took in after.
 5. A 250ms debounce/coalesce tick emits stabilized events after per-path quiet windows (shorter for key configs, longer for lockfiles). A file whose type has no class waits one second when its writes came in one go (a copy, a save): how a file was written says more about whether it is complete than its name does. Only a file whose writes are spread over more than a second, which is what a file that still grows looks like, waits the longer 4 seconds.
 6. A keyed latest-wins scheduler keeps one intent per path, supersedes stale actions, and requeues dirty paths after in-flight work finishes.
 7. A throttle controller evaluates 1s power, thermal, load, disk, network, and activity samples to select `Idle`, `Light`, `Throttled`, or `Suspended`.
@@ -99,25 +99,68 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    under a folder whose path another object holds now keeps no place,
    and a feed that starts again ends every place that a look kept.
    A file of a renamed folder reads at the old place until the folder
-   moves. When no one
+   moves, or until a lookup finds the folder at its new place (below).
+   When no one
    place in the synced folder names the folder afterwards (it left the
    synced folder, or another folder has the name it got), the provider
    sends a `FolderMoved` change with each path of the folder, and the
-   engine walks the folder that holds that path. The walk finds what
-   the change did: a folder under a new name that the index knows by
-   its id, files under a new path, files that left. It is a walk of
-   everything under that folder. An entry for a folder that is
-   where it was says nothing and costs no request. When the provider
-   cannot read where a changed file or folder is (the cloud did not
-   answer), it sends the change with the root as its path, and the
-   engine walks everything: the feed does not report that entry again.
-   A folder the provider never saw is judged by its age. One that
-   was made in the last two minutes is a new folder: its files come
-   with entries of their own, and it costs no request. An older one
-   moved into the synced folder from outside, came back from the
-   trash, or was last seen before this daemon started: the feed has
-   this one entry for it, so the provider sends the same change and
-   the engine walks the folder that holds it.
+   engine walks the folder at that path with what is under it. The
+   walk finds what the change did: a folder under a new name that the
+   index knows by its id, files under a new path, files that left.
+   When the path can be another name of a folder that the index knows
+   (the index has the id of the change at another path, this device
+   has the name in another spelling, the page has a second spelling of
+   it, or the change has no id), the walk first lists the folder that
+   holds the path, one level. There it compares only the names that
+   fold to the name of the path. It enters no other name, compares
+   none, and forgets the row of none, so a name that the feed did not
+   report is never read as removed. A deletion that it finds for the
+   path follows the index, as in a whole walk. That mark is in memory:
+   after a restart the walk goes without the first level, and the scan
+   at start compares it. An entry for a folder that is where it was
+   says nothing and costs no request when the engine has the folder
+   there: this device made or moved it, an entry gave it to the
+   engine, or the index had it at the start. An entry gives the folder
+   to the engine only when the engine takes its page. A read from the
+   same cursor again means that it did not: the provider forgets what
+   that page gave, and the walks of that page are owed again. Every other such entry
+   gets the walk, because a lookup, or a listing for another name in
+   the folder above, can learn the place of a folder before its entry
+   comes. What the cache holds under a folder that a lookup found at a
+   new place goes along with it, so the entry of a file in it names
+   the file where it is now, with no request. When another object
+   holds the old place by then, nothing goes along: the cache cannot
+   tell its objects from the ones of the folder. When the provider cannot read
+   where a changed file or folder is (the cloud did not answer), it
+   sends the change with the root as its path, and the engine walks
+   everything: the feed does not report that entry again.
+   A folder that the provider never saw gets the same change: another
+   device made it, it moved into the synced folder from outside, it
+   came back from the trash, or it was last seen before this daemon
+   started. The feed may have no entry for what it holds. The provider
+   keeps its place, so the entries of its files need no request to
+   find their folder, and the echo of a folder that this device made
+   says nothing. An object in a folder above the cloud root is outside,
+   with no request.
+   A folder that a later entry of the same page moves goes with that
+   move: its walk is of the place that the cloud gives it at the end
+   of the page, whatever this device makes of the move. A folder that
+   goes to a name that an ignore rule hides gets no walk.
+   With two folders of one name in one folder, the walk of a folder in
+   the second one can follow a move of the first one when the provider
+   trusted the old path or a request failed: its compare waits for the
+   next whole-scope walk, and nothing is removed.
+   A signal costs at most one listing of each folder. A folder gets no
+   walk of its own when a walk lists it already: a walk from the queue
+   above it that is due or under way, or the walk in memory, which
+   still has the folder to list or asked for its listing after the
+   page landed. A listing asked for before can read the cloud before
+   the change. A signal for the folder of the walk under way, which
+   listed the folder before the change, walks that folder once more
+   when the walk ends. Two signals for one name in one holder are one
+   walk. A walk from the feed is due at once and starts in every
+   throttle state but `Suspended`; its listings run on workers at the
+   caps of the state, never on the tick thread.
    A watcher event is read at the next poll and is classified by what
    the folder holds then. An event of an object that is gone by then
    becomes a removal. Only a removal event carries the time of the
@@ -1452,7 +1495,7 @@ The record of a file waits for the record of the folder that holds it: a merge t
 
 - The maps of the provider bind the path to the other object at once, and forget the id that left.
 - The changes feed reports the own object in the trash. The request that put it there wrote the `vaporTwin` property in the same step, so the entry carries it. An object in the trash with that property is no removal of its path, on this device and on every other one, also after a restart with the old id restored: the provider drops the binding and asks for a walk.
-- The engine learns the id of the object at a path from a listing. The provider reports the path for a walk of the folder that holds it (`FolderMoved`), one change for each folder, when the removals of a burst are done.
+- The engine learns the id of the object at a path from a listing. The provider reports the path for a walk of the folder that holds it (`FolderMoved`), one change for each folder, when the removals of a burst are done. A poll that keeps the cursor of the feed keeps no memory of these walks: when the tick that reads it fails before it queues them, the compare waits for the next whole-scope walk, at most 24 hours later and at each start, and nothing is removed.
 
 An object that carries the property and is not in the trash (a person took it back out by hand) is an object like any other: it is listed, and it syncs. When a person removes it later, the feed entry still carries the property and does not say who removed it. The provider reports the path for a walk, and the walk finds no object under the name: the deletion goes on from there, by the evidence of the sync index.
 
@@ -1685,6 +1728,9 @@ The place holds only while no other walk runs, because the profile has
 one walk at a time. So every other scan of the profile waits until the
 scan that stopped goes on and ends, and the daemon log says so one time
 ("Scans wait for a scan that stopped to go on from its place").
+A walk that ends its slice with folders left to list holds its place
+the same way: another scan waits until it ends, so two long walks do
+not take turns and start again from their roots.
 Transfers and the rest of the work do not wait. The place is dropped
 when the walk can no longer be trusted: a root that came back or was
 attached again, and an answer about a root, start a scan that reads the

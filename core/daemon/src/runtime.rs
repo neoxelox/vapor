@@ -39,6 +39,11 @@ pub const DEFAULT_PROFILE_ID: &str = constants::profile::DEFAULT_PROFILE_ID;
 /// a structurally broken database fails fast after this many attempts.
 const MAX_CONSECUTIVE_TICK_ERRORS: u32 = 5;
 
+/// How many folders that moved in the cloud the runtime keeps marked for
+/// a holder pass. The mark only pairs a moved name sooner, so a bound
+/// keeps a storm of moves from growing memory with no loss of data.
+const HOLDER_PASSES_KEPT: usize = 4_096;
+
 /// Why nothing moves before the first ignore rules are in.
 const IGNORE_RULES_NOT_READ: &str =
     "reading the ignore files of the folder; no work starts before the rules are in";
@@ -744,6 +749,11 @@ pub struct DaemonRuntime {
     /// other scan of the profile waits until it ends: a scan that starts
     /// in between would take the place of its walk.
     scan_that_stopped: Option<ScanThatStopped>,
+    /// The queue row of the walk in memory. Between two slices of that
+    /// walk, another walk waits behind it: one that started in between
+    /// would take the place of the walk, which would start again from
+    /// its root.
+    walk_intent_id: Option<i64>,
     state_db: DurableStateDb,
     recorder: Option<Arc<BoundedFsEventRecorder>>,
     debounce: DebounceLoop,
@@ -985,6 +995,16 @@ pub struct DaemonRuntime {
     /// Survives slice pauses so a large tree converges across slices
     /// instead of restarting from scratch (strict mirror).
     reconcile_walker: Option<crate::reconcile_walk::ReconcileWalker>,
+    /// The folders that moved in the cloud whose walk starts with the
+    /// holder pass. In memory only: after a restart, the walk of such a
+    /// folder goes without it, and the scan at start compares the folder
+    /// that holds it.
+    walks_with_holder_pass: std::collections::BTreeSet<PathBuf>,
+    /// The folder of the walk in memory, when a poll asked for its walk
+    /// after the walk listed it, and whether that walk starts with the
+    /// holder pass. The request joined the queue row of the walk, which
+    /// ends with it, so the folder is walked once more after it.
+    walk_once_more: Option<(PathBuf, bool)>,
     /// A whole-scope reconcile was asked for while a whole-scope walk
     /// was under way. That walk passed some folders before the request,
     /// so one more runs after it.
@@ -1425,11 +1445,26 @@ impl DaemonRuntime {
                     path_filter: self.path_filter.as_deref(),
                     sync_mode: self.sync_scope.sync_mode,
                     volumes: self.volumes.as_ref(),
+                    running_walk: self.reconcile_walker.as_ref(),
                 },
                 &self.clock,
                 now,
                 &self.provider_call_mode,
             )?;
+            for folder in std::mem::take(&mut report.remote_poll.walks_with_holder_pass) {
+                // Past the bound, a walk goes without its holder pass,
+                // which only pairs the name of the folder sooner.
+                if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
+                    self.walks_with_holder_pass.insert(folder);
+                }
+            }
+            if let Some((folder, holder_pass)) = report.remote_poll.walk_under_way_again.take() {
+                let earlier = self
+                    .walk_once_more
+                    .take()
+                    .is_some_and(|(_, holder_pass)| holder_pass);
+                self.walk_once_more = Some((folder, holder_pass || earlier));
+            }
             report.mirror_reverts += report.remote_poll.mirror_reverts;
             report.mirror_deletes += report.remote_poll.mirror_deletes;
             report.moves += report.remote_poll.renamed_on_device;
@@ -1723,9 +1758,30 @@ impl DaemonRuntime {
                                 .as_mut()
                                 .map(|walker| walker.take_set_aside_dirs_listed())
                                 .unwrap_or_default();
+                            let once_more = self
+                                .walk_once_more
+                                .take()
+                                .filter(|(folder, _)| *folder == completed_root);
                             self.forget_the_walk();
                             self.state_db.complete_leased(reconcile_intent_id)?;
                             self.running_reconcile_intent_id = None;
+                            self.walks_with_holder_pass
+                                .retain(|folder| !folder.starts_with(&completed_root));
+                            if let Some((folder, holder_pass)) = once_more {
+                                if holder_pass
+                                    && self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT
+                                {
+                                    self.walks_with_holder_pass.insert(folder.clone());
+                                }
+                                self.state_db.enqueue_intents_coalesced(
+                                    &[(folder.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                                    crate::safeguards::IntentSource::Fresh,
+                                )?;
+                                logging::info(
+                                    "The cloud named a folder again while its walk was under way; walking it once more",
+                                    &[("folder", folder.display().to_string())],
+                                );
+                            }
                             let seen = std::mem::take(&mut self.unsyncable_seen_by_walk);
                             self.settle_other_volume_folders(&completed_root);
                             // The walk of a folder that was set aside
@@ -2698,6 +2754,7 @@ impl DaemonRuntime {
             other_volume_folders: None,
             cloud_dirs_set_aside: std::collections::BTreeSet::new(),
             scan_that_stopped: None,
+            walk_intent_id: None,
             sync_scope,
             state_db,
             recorder,
@@ -2791,6 +2848,8 @@ impl DaemonRuntime {
             cloud_root_in_question: false,
             sign_in_hold: false,
             reconcile_walker: None,
+            walks_with_holder_pass: std::collections::BTreeSet::new(),
+            walk_once_more: None,
             whole_scope_rescan_wanted: false,
             folders_waiting_for_rules: Vec::new(),
             walks_waiting_for_rules: Vec::new(),
@@ -7551,14 +7610,17 @@ impl DaemonRuntime {
                         report.requeued_intents += 1;
                         continue;
                     }
-                    if let Some(due) = self.wait_behind_the_scan_that_stopped(intent.id, now)? {
+                    let behind = match self.wait_behind_the_scan_that_stopped(intent.id, now)? {
+                        Some(due) => Some((due, "waiting for a scan that stopped to go on")),
+                        None => self
+                            .wait_behind_the_walk_in_memory(intent.id, now)?
+                            .map(|due| (due, "waiting for the walk under way")),
+                    };
+                    if let Some((due, reason)) = behind {
                         self.requeue_runtime_intent(
                             intent.id,
                             due,
-                            intent
-                                .last_error
-                                .as_deref()
-                                .unwrap_or("waiting for a scan that stopped to go on"),
+                            intent.last_error.as_deref().unwrap_or(reason),
                         )?;
                         report.requeued_intents += 1;
                         continue;
@@ -7736,10 +7798,23 @@ impl DaemonRuntime {
             if let Some(volumes) = &self.volumes {
                 walker = walker.with_volumes(volumes.clone());
             }
+            // A folder that this device synced and no longer has is
+            // compared by its name in the folder that holds it: a walk
+            // into it removes what it held and leaves the folder.
+            let synced_folder_gone_here = running_root != scope_root
+                && !std::fs::symlink_metadata(&running_root)
+                    .is_ok_and(|metadata| metadata.is_dir())
+                && self
+                    .state_db
+                    .sync_index_has_unhidden_rows_under(&running_root)?;
+            if synced_folder_gone_here || self.walks_with_holder_pass.contains(&running_root) {
+                walker = walker.with_holder_pass();
+            }
             if running_root == scope_root && !self.cloud_dirs_set_aside.is_empty() {
                 walker = walker.with_cloud_dirs_set_aside(self.cloud_dirs_set_aside.clone());
             }
             self.reconcile_walker = Some(walker);
+            self.walk_intent_id = self.running_reconcile_intent_id;
         }
         // Bound the chunk by a wall-clock slice so a slow provider's
         // enumerate cannot hold the tick thread for the whole directory
@@ -8160,6 +8235,33 @@ impl DaemonRuntime {
     fn forget_the_walk(&mut self) {
         self.reconcile_walker = None;
         self.scan_that_stopped = None;
+        self.walk_intent_id = None;
+        self.walk_once_more = None;
+    }
+
+    /// When another walk may start while the walk in memory waits
+    /// between two slices: after that walk is due, read from its queue
+    /// row each time. `None` with no walk in memory, and for the row of
+    /// that walk itself.
+    fn wait_behind_the_walk_in_memory(
+        &mut self,
+        intent_id: i64,
+        now: SystemTime,
+    ) -> Result<Option<SystemTime>, DaemonRuntimeError> {
+        let Some(walk_id) = self.walk_intent_id else {
+            return Ok(None);
+        };
+        if walk_id == intent_id {
+            return Ok(None);
+        }
+        let Some(record) = self.state_db.intent_record(walk_id)? else {
+            // The row went with its walk: nothing holds the place.
+            self.forget_the_walk();
+            return Ok(None);
+        };
+        Ok(Some(
+            record.available_at.max(now) + blocked_intent_requeue_delay(),
+        ))
     }
 
     fn requeue_runtime_intent(

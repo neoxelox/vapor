@@ -187,6 +187,28 @@ this device changed). What that change found and did not build:
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
 
+### Found by the removal of a large folder in one burst (2026-12-07)
+
+A synced folder that is removed at once on this device is compared in
+the folder that holds it, so its removal follows the index
+(`docs/architecture/data-flow.md`, step 4 of Local to remote). That
+change found this state, which a whole walk reaches too:
+
+- [ ] E-150 Ask the question of a file against a folder when a file
+      took the name of a synced folder on this device and the cloud
+      folder holds an entry with no index row. Today the walk makes
+      the swap with no question (`FileHereOverSyncedFolder`,
+      `swap_made_by_one_side` in `reconcile_walk.rs`). The delete of
+      the cloud folder keeps the entry and waits for it to leave. The
+      download that brings the entry back fails on the file at the
+      path ("File exists") and tries again. Nothing is lost, but the
+      sync does not come to rest and asks nothing. The rule is set
+      already: when both sides changed, a file against a folder asks
+      (owner, 2026-11-25). The swap with no question holds only while
+      the cloud folder is as the index saw it: each entry has a row
+      and equals it. Found 2026-12-07 by a runtime test, with a whole
+      walk and with the walk of a storm.
+
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
 The release installer of `0.2.0-alpha.3` (`d18a288`), installed in a
@@ -254,19 +276,6 @@ a task costs a user.
       proxy that needs a sign-in other than a user and a password in
       its address, and a script that names the proxy (PAC), are not
       followed.
-- [ ] P-14 A young folder that is moved into the synced folder of
-      Google Drive can still wait for the next scan of everything.
-      Drive has one entry for a folder that moved and none for what it
-      holds. The provider takes a folder that it never saw and that
-      was made in the last two minutes for a new one, whose files come
-      with entries of their own, unless the feed showed that folder
-      or a file in it outside the synced folder a moment before. Two
-      cases are left: a folder that was made and filled while no
-      daemon polled, and a young folder that holds only folders at its
-      top. An older folder gets its walk. Checked with the test
-      account on 2026-11-24: a folder that left and came back, and a
-      young folder that got a file outside and was moved back, each
-      held all its files on both devices within seconds.
 - [ ] P-15 Where a device still works a cloud rename file by file, it
       can put the files in the trash and download them again. A folder
       or a file that gets another name in Google Drive is one rename
@@ -292,18 +301,6 @@ a task costs a user.
       work under the old path, and the rename was refused ("work is
       queued under the old path"). 20 files were renamed one by one,
       and 9 went through the trash and were fetched again.
-- [ ] P-16 A folder signal costs a walk of everything under the folder
-      that holds the path. A folder that gets another name in Google
-      Drive is one rename since 2026-11-25 and costs no walk. The
-      signal (`FolderMoved`) stays for a folder that left the synced
-      folder, for one that moved in from outside, for one whose new
-      name another folder has, and for a rename that the device could
-      not make in one step. Its walk enters every folder under the one
-      that holds the path: one request for each folder of the tree. A
-      move between two folders asks for two walks, also when one of
-      them holds the other. A walk that pairs one level of names, and
-      then enters only the folder that moved, would cost a few
-      requests. Found by the review of the change, 2026-11-24.
 - [ ] P-37 A file that gets another name in a cloud folder on a disk
       reaches this device in one of two ways, and mostly in the same
       way for one start of the daemon. The perf gate on 2026-11-29,
@@ -913,22 +910,16 @@ is not counted as open work (`README.md`).
       folder above each object in the cache, so that a place holds
       only while its chain does, or forget the cache under a path when
       a new object takes it. Found by the review of the cloud folder
-      rename, 2026-12-06. The review of the kept place found three
-      more cases of the same kind, 2026-12-07. A place that a look
-      kept, that another object then took, and that this object left
+      rename, 2026-12-06. The review of the kept place found more
+      cases of the same kind, 2026-12-07. A place that a look kept,
+      that another object then took, and that this object left
       again, is the place of the first object again: two objects
       have one place, and the second move from it goes file by file,
-      because the index holds another id there. A look or a listing
-      that finds a folder under its new name before its entry gives
-      the cache the new place, and the entry of the folder is then
-      silent: no move reaches the engine, and what the cache holds
-      under the old path stays there, the places that the look kept
-      and the paths that no look touched. The folder goes file by
-      file through the walk or the reconcile. A look keeps the place
-      of an object in a folder that the cache does not know. When the
-      cache forgot that folder first (the same look found it in the
-      trash, or its entry came first while another object held its
-      path), no entry ends the place.
+      because the index holds another id there. A look keeps the
+      place of an object in a folder that the cache does not know.
+      When the cache forgot that folder first (the same look found it
+      in the trash, or its entry came first while another object held
+      its path), no entry ends the place.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with
@@ -985,3 +976,17 @@ is not counted as open work (`README.md`).
       closes this, and that is a change of the `Provider` trait. Found
       by the review of the pull request that checks the id before an
       owed cloud move, 2026-12-07.
+- [ ] E-157 Two folders of one name in one folder of Google Drive
+      leave two compares to the next whole-scope walk. Nothing is
+      removed in either case.
+      - When the provider trusted the old path, or a request failed,
+        the walk of a new folder in the second folder can follow a
+        rename of the first one in the same page. That walk lists a
+        place in the renamed folder.
+      - When the first folder leaves the name, the second one takes
+        the name and gets no walk: no entry of the feed names it.
+
+      A fix needs the provider to say which object a walk is under,
+      or to look at the old path before it sends a move. Found by the
+      review of the pull request that walks the folder that the cloud
+      names, 2026-12-07.

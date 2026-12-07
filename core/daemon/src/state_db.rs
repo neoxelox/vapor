@@ -3774,6 +3774,45 @@ impl DurableStateDb {
         Ok(count as usize)
     }
 
+    /// The folders above `folder`, up to `scope_root`, whose walk is
+    /// due at `now` or taken from the queue. The caller leaves out the
+    /// walk that runs: it can have passed the folder.
+    pub fn due_walks_above(
+        &self,
+        folder: &Path,
+        scope_root: &Path,
+        now: SystemTime,
+    ) -> Result<Vec<PathBuf>, StateDbError> {
+        let now_ms = system_time_to_millis(now)?;
+        let mut found = Vec::new();
+        for above in folder.ancestors().skip(1) {
+            if !above.starts_with(scope_root) {
+                break;
+            }
+            let queued = self
+                .connection
+                .query_row(
+                    "SELECT 1 FROM queue_intents
+                     WHERE path_text = ? AND kind = ?
+                       AND (state = ? AND available_at_ms <= ? OR state = ?)
+                     LIMIT 1",
+                    params![
+                        path_to_text(above)?,
+                        intent_kind_label(PendingIntentKind::ReconcileSubtree),
+                        STATE_PENDING,
+                        now_ms,
+                        STATE_LEASED
+                    ],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if queued.is_some() {
+                found.push(above.to_path_buf());
+            }
+        }
+        Ok(found)
+    }
+
     /// Whether the queue still holds intent `id` in a working state.
     /// An in-flight intent checks this before an irreversible step, so
     /// a row dropped meanwhile (a root recovery) is honoured.

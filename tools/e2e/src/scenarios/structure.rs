@@ -220,6 +220,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: tree_removal_and_type_flip,
         },
         Scenario {
+            id: "S176",
+            name: "storm-tree-removal-removes-the-folder",
+            proves: "a synced folder of 400 files in 20 folders that is removed at once on this device, so that the burst is compacted into a scan of the folder, leaves the cloud with the folder too, and a later scan of everything does not bring it back",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: storm_tree_removal_removes_the_folder,
+        },
+        Scenario {
             id: "S36",
             name: "directory-trees",
             proves: "nested directories flow up when created locally and down when created in the cloud; an emptied directory's files are removed",
@@ -365,6 +373,48 @@ fn tree_removal_and_type_flip(ctx: &mut Ctx) -> Result<(), Failure> {
         "the cloud file 'tree' carries the wrong content"
     );
     ctx.settle(Duration::from_secs(40))?;
+    Ok(())
+}
+
+fn storm_tree_removal_removes_the_folder(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    // The tree is in place before the start, so the scan at start
+    // syncs it and no burst of new files comes first.
+    for folder in 0..20 {
+        for file in 0..20 {
+            write_file(
+                &home.local.join(format!("Top/f{folder:02}/n{file:02}.txt")),
+                format!("{folder} {file}\n"),
+            )?;
+        }
+    }
+    write_file(&home.local.join("next-to.txt"), "stays\n")?;
+    start_primary(ctx)?;
+    ctx.wait_exists(&home.cloud.join("Top/f19/n19.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    fs::remove_dir_all(home.local.join("Top"))?;
+    ctx.wait_absent(&home.cloud.join("Top/f19/n19.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&home.cloud.join("Top/f00/n00.txt"), CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        crate::logs::contains(
+            &home.daemon_log(),
+            "Compacted pending paths into a subtree reconcile intent"
+        ),
+        "the removal did not go through a storm; the scenario proves nothing on this host"
+    );
+    let kept_in_the_cloud = home.cloud.join("Top").exists();
+
+    // A scan of everything does not bring the folder back.
+    ctx.cli().reconcile()?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let back_here = home.local.join("Top").exists();
+    let kept_after_the_scan = home.cloud.join("Top").exists();
+    ensure!(
+        !kept_in_the_cloud && !back_here && !kept_after_the_scan,
+        "after the removal the cloud keeps 'Top': {kept_in_the_cloud}; after a scan of everything 'Top' is back on this device: {back_here}, and in the cloud: {kept_after_the_scan}"
+    );
     Ok(())
 }
 

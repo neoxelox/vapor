@@ -45,6 +45,11 @@ struct CloudBook {
     transfers_name_no_folders: bool,
     /// How the next move that a daemon asks for goes wrong.
     next_move: Option<MoveFault>,
+    /// The listings that a daemon asked for, by folder.
+    listings: BTreeMap<String, usize>,
+    /// The most entries that a page of the feed holds; all of them
+    /// when `None`.
+    page_size: Option<usize>,
 }
 
 /// A move in the cloud whose answer is a failure.
@@ -195,9 +200,15 @@ impl IdCloud {
 
     /// Another device makes the file at `path`. The feed says so.
     fn create(&self, path: &str, body: &[u8]) {
-        let target = self.root.join(path);
-        std::fs::write(&target, body).expect("cloud file");
-        let metadata = std::fs::metadata(&target).expect("new file");
+        std::fs::write(self.root.join(path), body).expect("cloud file");
+        self.announce_file(path);
+    }
+
+    /// A feed entry for the file at `path` as it is. Google Drive sends
+    /// one for each file of a folder that got another name, with no
+    /// write to the file.
+    fn announce_file(&self, path: &str) {
+        let metadata = std::fs::metadata(self.root.join(path)).expect("cloud file");
         let mut book = self.book();
         let id = (!book.without_ids).then(|| book.id_of(path));
         book.feed.push(RemoteChange {
@@ -219,6 +230,45 @@ impl IdCloud {
         std::fs::rename(self.root.join(from), &target).expect("cloud rename");
         carry_the_tag(&self.root.join(from), Some(&target));
         self.book().rekey(from, to);
+    }
+
+    /// Another device makes the folders at `paths`, in that order, and
+    /// puts `files` in them. The feed has an entry for each, as Google
+    /// Drive has: a folder that the provider of the daemon never saw
+    /// names no place that it had before.
+    fn make_tree(&self, paths: &[String], files: &[(String, &[u8])]) {
+        for path in paths {
+            std::fs::create_dir_all(self.root.join(path)).expect("cloud folder");
+            self.announce_folder(path);
+            for (file, body) in files {
+                if Path::new(file).parent() == Some(Path::new(path)) {
+                    self.create(file, body);
+                }
+            }
+        }
+    }
+
+    /// The feed entry of a folder at `path`, as Google Drive reports a
+    /// folder: the provider of the daemon makes it the entry of a
+    /// folder it never saw, or drops it.
+    fn announce_folder(&self, path: &str) {
+        let mut book = self.book();
+        let id = (!book.without_ids).then(|| book.id_of(path));
+        book.feed.push(RemoteChange {
+            path: RemotePath::new(path).expect("path"),
+            kind: RemoteChangeKind::FolderMoved,
+            observed_at: SystemTime::UNIX_EPOCH,
+            op_id: None,
+            content_hash: None,
+            size_bytes: None,
+            modified_at: None,
+            id,
+        });
+    }
+
+    /// The listings a daemon asked for, by folder, since the last call.
+    fn take_listings(&self) -> BTreeMap<String, usize> {
+        std::mem::take(&mut self.book().listings)
     }
 
     /// The feed loses what it held: the cursor of a daemon expires.
@@ -263,6 +313,10 @@ struct IdProvider {
     inner: FilesystemProvider,
     cloud: IdCloud,
     restored: Arc<Mutex<Vec<RemoteIdentity>>>,
+    /// The folders whose place this provider knows, by id, as Google
+    /// Drive keeps them: what a listing showed, and what the feed
+    /// reported. A daemon that starts knows none.
+    bound: Mutex<BTreeMap<String, String>>,
 }
 
 impl IdProvider {
@@ -343,12 +397,27 @@ impl Provider for IdProvider {
         self.inner.adopt_root(dir, device_id)
     }
     fn enumerate(&self, directory: &RemotePath) -> Result<Vec<RemoteEntry>, ProviderError> {
-        Ok(self
+        *self
+            .cloud
+            .book()
+            .listings
+            .entry(directory.as_str().to_string())
+            .or_default() += 1;
+        let listed: Vec<RemoteEntry> = self
             .inner
             .enumerate(directory)?
             .into_iter()
             .map(|entry| self.with_id(entry))
-            .collect())
+            .collect();
+        let mut bound = self.bound.lock().expect("bound");
+        for entry in &listed {
+            if entry.kind == RemoteEntryKind::Directory
+                && let Some(id) = &entry.id
+            {
+                bound.insert(id.clone(), entry.path.as_str().to_string());
+            }
+        }
+        Ok(listed)
     }
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError> {
         Ok(self.inner.stat(path)?.map(|entry| self.with_id(entry)))
@@ -447,11 +516,31 @@ impl Provider for IdProvider {
         let Some(seen) = seen else {
             return Ok(ChangesPoll::CursorExpired);
         };
+        let end = book
+            .page_size
+            .map_or(book.feed.len(), |size| (seen + size).min(book.feed.len()));
+        // A folder that is where this provider knows it to be says
+        // nothing new. One that it never saw there is bound now.
+        let mut bound = self.bound.lock().expect("bound");
+        let changes = book.feed[seen..end]
+            .iter()
+            .filter(|change| {
+                change.kind != RemoteChangeKind::FolderMoved
+                    || !self.cloud.root.join(change.path.as_str()).is_dir()
+                    || change.id.as_ref().is_none_or(|id| {
+                        bound
+                            .insert(id.clone(), change.path.as_str().to_string())
+                            .as_deref()
+                            != Some(change.path.as_str())
+                    })
+            })
+            .cloned()
+            .collect();
         Ok(ChangesPoll::Page(RemoteChangesPage {
-            changes: book.feed[seen..].to_vec(),
-            next_cursor: head(&book),
+            changes,
+            next_cursor: format!("{}:{end}", book.feed_epoch),
             root_changed: false,
-            has_more: false,
+            has_more: end < book.feed.len(),
         }))
     }
     fn restore_remote_ids(&self, known: Vec<RemoteIdentity>) {
@@ -552,6 +641,7 @@ impl Device {
                 inner,
                 cloud: self.cloud.clone(),
                 restored: restored.clone(),
+                bound: Mutex::default(),
             }),
             Arc::new(StaticMetricsSampler::default()),
             clock.clone(),
@@ -665,7 +755,8 @@ impl Device {
         for _ in 0..(1_200_000 / step_ms) {
             let report = self.tick(step_ms);
             let quiet = report.staged_executor.active_total == 0
-                && self.runtime().state_db().queue_depth().expect("depth") == 0;
+                && self.runtime().state_db().queue_depth().expect("depth") == 0
+                && !self.runtime().remote_poller.more_changes_expected();
             quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
             if quiet_ticks >= 3 {
                 return;
@@ -707,6 +798,24 @@ impl Device {
                 crate::safeguards::IntentSource::Fresh,
             )
             .expect("queue a scan");
+        self.converge();
+    }
+
+    /// A walk of `folder`, as the compaction of a storm of events in it
+    /// asks for one: the events themselves start no other work.
+    fn walk_after_a_storm(&mut self, folder: &str) {
+        let (watch_root, now) = (self.watch_root.clone(), timestamp_ms(self.now_ms));
+        let folder = self.local(folder);
+        let running = self.running();
+        running.watched = local_tree_state(&watch_root);
+        running
+            .runtime
+            .state_db_mut()
+            .enqueue_intents_coalesced(
+                &[(folder, PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue the walk");
         self.converge();
     }
 
@@ -4012,4 +4121,558 @@ fn a_new_name_that_the_cloud_cannot_hold_is_no_move_and_holds_nothing_back() {
         std::fs::read(device.cloud.root.join("Photos/new.jpg")).expect("cloud"),
         b"a new photo"
     );
+}
+
+/// A folder with what it holds, and names next to it.
+const NEXT_TO: &[(&str, &[u8])] = &[
+    ("Reports/a.txt", b"the report"),
+    ("Reports/deep/b.txt", b"a file further down"),
+    ("Other/c.txt", b"a folder next to it"),
+    ("Gone/d.txt", b"a folder that leaves the cloud"),
+    ("note.txt", b"a file next to it"),
+];
+
+#[test]
+fn the_walk_of_a_folder_that_moved_compares_no_other_name_where_it_is() {
+    let mut device = Device::synced(SyncMode::TwoWay, NEXT_TO);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+    device.cloud.take_listings();
+
+    // Next to the folder, what the feed does not name: the folder
+    // `Gone` and the file `note.txt` leave the cloud, and the folder
+    // `Other` leaves this device while no watcher sees it.
+    std::fs::remove_dir_all(device.cloud.root.join("Gone")).expect("cloud folder");
+    std::fs::remove_file(device.cloud.root.join("note.txt")).expect("cloud file");
+    std::fs::remove_dir_all(device.local("Other")).expect("local folder");
+    device.running().watched = local_tree_state(&device.watch_root);
+    // The folder `Reports` gets the name `Summary`. The provider does
+    // not know the folder, so its entry names no place before. Drive
+    // sends an entry for each file in it too, with no write.
+    device.cloud.rename_with_no_feed_entry("Reports", "Summary");
+    device.cloud.announce_folder("Summary");
+    device.cloud.announce_file("Summary/a.txt");
+    device.cloud.announce_file("Summary/deep/b.txt");
+    device.converge();
+
+    // One rename of the folder, with what it holds.
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec![
+            "Gone/d.txt",
+            "Summary/a.txt",
+            "Summary/deep/b.txt",
+            "note.txt"
+        ]
+    );
+    assert_eq!(
+        device.cloud.traffic(),
+        before,
+        "nothing sent, fetched, or removed"
+    );
+    // The walk listed the folder that holds it, the folder, and what is
+    // under the folder. It entered no other name, and decided nothing
+    // about one: each row stays.
+    assert_eq!(
+        device.cloud.take_listings(),
+        BTreeMap::from([
+            (String::new(), 1),
+            ("Summary".to_string(), 1),
+            ("Summary/deep".to_string(), 1),
+        ])
+    );
+    for kept in ["Gone/d.txt", "note.txt", "Other/c.txt"] {
+        assert!(device.has_row(kept), "the row of {kept} stays");
+    }
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["Other/c.txt", "Summary/a.txt", "Summary/deep/b.txt"],
+        "the cloud keeps what the device lost"
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_walk_that_lost_the_place_of_its_folder_in_a_restart_ends_with_one_folder() {
+    let mut device = Device::synced(SyncMode::TwoWay, NEXT_TO);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // The folder got the name `Summary` in the cloud. A poll queued
+    // its walk, and the daemon stopped before the walk ran: the walk
+    // starts again with no look at the folder that holds it.
+    device.stop();
+    device.cloud.rename_with_no_feed_entry("Reports", "Summary");
+    {
+        let mut state_db = DurableStateDb::open(device.temp.path().join("state/vapor.sqlite"))
+            .expect("open the state db");
+        state_db
+            .enqueue_intent(
+                &device.local("Summary"),
+                PendingIntentKind::ReconcileSubtree,
+                timestamp_ms(device.now_ms),
+            )
+            .expect("the walk that the poll queued");
+    }
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec![
+            "Gone/d.txt",
+            "Other/c.txt",
+            "Summary/a.txt",
+            "Summary/deep/b.txt",
+            "note.txt",
+        ]
+    );
+    assert!(!device.local("Reports").exists(), "one folder");
+    assert_eq!(
+        device.cloud.traffic(),
+        before,
+        "no file is sent or fetched again"
+    );
+    assert!(device.trash_is_empty());
+    assert!(device.has_row("Summary/deep/b.txt") && !device.has_row("Reports/a.txt"));
+}
+
+#[test]
+fn a_storm_of_new_folders_lists_each_folder_one_time() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("report.txt", b"quarterly numbers")]);
+    device.start();
+    device.converge();
+    device.cloud.take_listings();
+    // A page holds 16 entries, and the tree has 64 folders: the walk
+    // of the top runs over more than one tick, and the feed over more
+    // than one page.
+    device.cloud.book().page_size = Some(16);
+
+    // Another device makes a tree: `storm`, 21 folders in it, and two
+    // in each of those, a file in each folder at the bottom. Drive has
+    // an entry for each folder and each file.
+    let mut folders = vec!["storm".to_string()];
+    let mut files = Vec::new();
+    for top in 0..21 {
+        folders.push(format!("storm/f{top:02}"));
+        for inner in 0..2 {
+            let folder = format!("storm/f{top:02}/g{inner}");
+            files.push((format!("{folder}/x.txt"), b"x".as_slice()));
+            folders.push(folder);
+        }
+    }
+    device.cloud.make_tree(&folders, &files);
+    // A few ticks: the first pages are in, and the walk of `storm` is
+    // under way.
+    for _ in 0..2 {
+        device.tick(6_000);
+    }
+    // While it runs, the other device makes more: in a folder that the
+    // walk has listed, and in one that it has not listed yet.
+    let late = vec!["storm/f00/late".to_string(), "storm/f20/late".to_string()];
+    let late_files = vec![
+        ("storm/f00/late/y.txt".to_string(), b"y".as_slice()),
+        ("storm/f20/late/y.txt".to_string(), b"y".as_slice()),
+    ];
+    device.cloud.make_tree(&late, &late_files);
+    device.converge();
+
+    let mut expected: Vec<String> = files
+        .iter()
+        .chain(&late_files)
+        .map(|(path, _)| path.clone())
+        .chain(["report.txt".to_string()])
+        .collect();
+    expected.sort();
+    assert_eq!(files_under(&device.watch_root), expected);
+    assert_eq!(
+        device.cloud.traffic().1,
+        files.len() + late_files.len(),
+        "each file is fetched one time"
+    );
+    let listings = device.cloud.take_listings();
+    let twice: Vec<_> = listings.iter().filter(|(_, count)| **count > 1).collect();
+    assert!(twice.is_empty(), "listed more than once: {twice:?}");
+    for folder in folders.iter().chain(&late) {
+        assert_eq!(listings.get(folder), Some(&1), "{folder} is listed");
+    }
+    assert!(!listings.contains_key(""), "no walk of everything");
+}
+
+#[test]
+fn two_walks_that_each_need_more_than_a_slice_end_one_after_the_other() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("report.txt", b"quarterly numbers")]);
+    device.start();
+    device.converge();
+    device.cloud.take_listings();
+
+    // Another device makes two trees of 70 folders each, in two places:
+    // two walks, and each one lists more folders than one slice holds.
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for top in ["one", "two"] {
+        folders.push(top.to_string());
+        for inner in 0..69 {
+            let folder = format!("{top}/f{inner:02}");
+            files.push((format!("{folder}/x.txt"), b"x".as_slice()));
+            folders.push(folder);
+        }
+    }
+    device.cloud.make_tree(&folders, &files);
+    device.converge();
+
+    assert_eq!(files_under(&device.watch_root).len(), files.len() + 1);
+    // A walk that paused between two slices went on from its place: the
+    // other walk waited behind it.
+    let listings = device.cloud.take_listings();
+    let twice: Vec<_> = listings.iter().filter(|(_, count)| **count > 1).collect();
+    assert!(twice.is_empty(), "listed more than once: {twice:?}");
+    assert_eq!(listings.len(), folders.len());
+}
+
+#[test]
+fn a_folder_that_leaves_the_cloud_folder_leaves_this_device_and_nothing_next_to_it() {
+    let mut device = Device::synced(SyncMode::TwoWay, NEXT_TO);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+    device.cloud.take_listings();
+
+    // Another device moves `Reports` out of the cloud folder. The feed
+    // names the place that it left.
+    let outside = device.temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::rename(device.cloud.root.join("Reports"), outside.join("Reports")).expect("move out");
+    device.cloud.announce_folder("Reports");
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec!["Gone/d.txt", "Other/c.txt", "note.txt"]
+    );
+    assert!(!device.local("Reports").exists() && !device.trash_is_empty());
+    assert_eq!(
+        device.cloud.traffic(),
+        before,
+        "nothing sent or removed in the cloud"
+    );
+    // The walk entered the folder that left and what this device holds
+    // under it, and no other folder.
+    assert_eq!(
+        device.cloud.take_listings(),
+        BTreeMap::from([("Reports".to_string(), 1), ("Reports/deep".to_string(), 1)])
+    );
+}
+
+/// A synced folder with folders and files in it, and a file next to
+/// it.
+const TOP_TREE: &[(&str, &[u8])] = &[
+    ("Top/f0/a.txt", b"a"),
+    ("Top/f1/b.txt", b"bb"),
+    ("Top/c.txt", b"ccc"),
+    ("next.txt", b"next to it"),
+];
+
+#[test]
+fn a_synced_folder_removed_here_in_one_burst_leaves_the_cloud_too() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+
+    // The user removes `Top` at once. The burst of its events is
+    // compacted into a walk of `Top`, which is gone here.
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    device.walk_after_a_storm("Top");
+
+    assert_eq!(files_under(&device.watch_root), vec!["next.txt"]);
+    assert_eq!(files_under(&device.cloud.root), vec!["next.txt"]);
+    assert_eq!(
+        folders_under(&device.cloud.root),
+        Vec::<String>::new(),
+        "the cloud keeps no empty folder"
+    );
+    assert!(!device.has_row("Top/c.txt") && device.trash_is_empty());
+}
+
+#[test]
+fn a_synced_folder_removed_here_in_one_burst_keeps_a_cloud_file_that_the_index_never_had() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+
+    // Another device puts a file in `Top`, and the user removes `Top`
+    // here before this device hears of that file.
+    std::fs::write(device.cloud.root.join("Top/new.txt"), b"added elsewhere").expect("cloud file");
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    device.walk_after_a_storm("Top");
+
+    // What this device synced leaves the cloud. The new file stays at
+    // its place with its content, its folder stays, and both come back
+    // here; nothing goes to the trash.
+    assert_eq!(
+        files_under(&device.cloud.root),
+        vec!["Top/new.txt", "next.txt"]
+    );
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/new.txt")).expect("the new file"),
+        b"added elsewhere"
+    );
+    assert_eq!(folders_under(&device.cloud.root), vec!["Top"]);
+    assert_eq!(
+        files_under(&device.watch_root),
+        vec!["Top/new.txt", "next.txt"]
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_file_that_took_the_name_of_a_synced_folder_in_one_burst_replaces_it_in_the_cloud() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+
+    // The user removes `Top` at once and saves a file under its name.
+    // The cloud folder is as the index saw it, so one side changed: the
+    // walk of the burst makes the swap, as a whole walk does, and asks
+    // nothing.
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.walk_after_a_storm("Top");
+
+    assert_eq!(files_under(&device.watch_root), vec!["Top", "next.txt"]);
+    assert_eq!(files_under(&device.cloud.root), vec!["Top", "next.txt"]);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+        b"a file now"
+    );
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .decisions(false)
+            .expect("decisions")
+            .is_empty(),
+        "no question"
+    );
+    assert!(device.trash_is_empty());
+}
+
+/// Another device moves the folder `X`, with a file that no feed entry
+/// names, from outside the root into the cloud folder `holder`. The
+/// feed has the entry of `X`, and the entries that the test adds after
+/// it come in the same page.
+fn move_a_folder_in(device: &Device, holder: &str) {
+    let outside = device.temp.path().join("outside/X");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("x.txt"), b"moved in").expect("file");
+    let inside = format!("{holder}/X");
+    std::fs::rename(&outside, device.cloud.root.join(&inside)).expect("move in");
+    device.cloud.announce_folder(&inside);
+}
+
+#[test]
+fn a_folder_moved_in_then_its_holder_renamed_in_one_page_arrives_whole() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+
+    move_a_folder_in(&device, "A");
+    device.cloud.rename("A", "B");
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(side), vec!["B/X/x.txt", "B/a.txt"]);
+    }
+}
+
+#[test]
+fn a_folder_moved_in_then_moved_twice_with_its_holder_in_one_page_arrives_whole() {
+    let mut device = Device::synced(
+        SyncMode::TwoWay,
+        &[("A/a.txt", b"synced"), ("C/c.txt", b"other")],
+    );
+    device.start();
+    device.converge();
+
+    move_a_folder_in(&device, "A");
+    device.cloud.rename("A", "B");
+    device.cloud.rename("B", "C/B");
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(
+            files_under(side),
+            vec!["C/B/X/x.txt", "C/B/a.txt", "C/c.txt"]
+        );
+    }
+}
+
+#[test]
+fn a_folder_moved_in_arrives_whole_when_this_device_cannot_take_the_new_name_of_its_holder() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+    // A folder of this device that the daemon has not seen yet takes
+    // the name that the cloud gives `A`: the rename here is refused,
+    // and the device works file by file.
+    std::fs::create_dir(device.local("B")).expect("a folder of this device");
+    std::fs::write(device.local("B/mine.txt"), b"only on this device").expect("file");
+    let watch_root = device.watch_root.clone();
+    device.running().watched = local_tree_state(&watch_root);
+
+    move_a_folder_in(&device, "A");
+    device.cloud.rename("A", "B");
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(
+            files_under(side),
+            vec!["B/X/x.txt", "B/a.txt", "B/mine.txt"]
+        );
+    }
+}
+
+#[test]
+fn a_folder_moved_in_arrives_under_the_name_of_this_device_when_both_sides_renamed_its_holder() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+    // This device names the folder `D`, and the cloud names it `B`: the
+    // name of this device stays, and the cloud is owed the move.
+    std::fs::rename(device.local("A"), device.local("D")).expect("local rename");
+
+    move_a_folder_in(&device, "A");
+    device.cloud.rename("A", "B");
+    // The first try of the move fails, so the walk of `B/X` lists the
+    // cloud before the move is made.
+    device.cloud.book().next_move = Some(MoveFault::NotMade);
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(side), vec!["D/X/x.txt", "D/a.txt"]);
+    }
+}
+
+#[test]
+fn a_folder_moved_in_gets_no_walk_when_its_holder_takes_a_name_that_does_not_sync() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+    device.cloud.take_listings();
+
+    // `node_modules` is a folder that no default rule lets sync.
+    move_a_folder_in(&device, "A");
+    device.cloud.rename("A", "node_modules");
+    device.converge();
+
+    // The walk of the old name is all that the move costs.
+    assert_eq!(
+        device.cloud.take_listings(),
+        BTreeMap::from([("A".to_string(), 1)])
+    );
+    assert!(!device.local("node_modules").exists());
+}
+
+#[test]
+fn a_folder_that_takes_the_old_name_of_a_folder_that_moved_keeps_its_walk() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+
+    // Another device renames `A` to `B` and moves a folder in under the
+    // name `A`. The entry of the new `A` comes before the entry of the
+    // rename, in one page.
+    device.cloud.rename_with_no_feed_entry("A", "B");
+    let outside = device.temp.path().join("outside/A");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("new.txt"), b"in the new folder").expect("file");
+    std::fs::rename(&outside, device.cloud.root.join("A")).expect("move in");
+    device.cloud.announce_folder("A");
+    device.cloud.announce("A", "B");
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(side), vec!["A/new.txt", "B/a.txt"]);
+    }
+}
+
+/// A file comes into the cloud folder `A` with no feed entry of its
+/// own, the feed names `A`, and another device renames `A` to `B`, in
+/// one page. Returns the files of this device at the end.
+fn a_folder_named_then_renamed_in_one_page(without_ids: bool) -> Vec<String> {
+    let mut device = Device::synced_on(SyncMode::TwoWay, &[("A/a.txt", b"synced")], without_ids);
+    device.start();
+    device.converge();
+
+    std::fs::write(device.cloud.root.join("A/new.txt"), b"no entry").expect("file");
+    device.cloud.announce_folder("A");
+    device.cloud.rename("A", "B");
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        files_under(&device.cloud.root)
+    );
+    files_under(&device.watch_root)
+}
+
+#[test]
+fn a_walk_of_a_folder_follows_its_move_when_the_entry_has_the_id_of_the_move() {
+    assert_eq!(
+        a_folder_named_then_renamed_in_one_page(false),
+        vec!["B/a.txt", "B/new.txt"]
+    );
+}
+
+#[test]
+fn a_walk_of_a_folder_with_no_id_follows_the_move_of_its_path() {
+    assert_eq!(
+        a_folder_named_then_renamed_in_one_page(true),
+        vec!["B/a.txt", "B/new.txt"]
+    );
+}
+
+/// A folder `F` with 69 folders in it comes in the cloud, and its walk
+/// starts. After `ticks` ticks, a file comes into `F` with no feed entry
+/// of its own, and the feed names `F` again. The cloud has no ids, so
+/// the provider passes that entry on, as Google Drive does for a folder
+/// that it holds no record of. Returns the files of this device at the
+/// end.
+fn the_cloud_names_the_folder_of_the_walk_under_way(ticks: usize) -> Vec<String> {
+    let mut device = Device::synced_on(
+        SyncMode::TwoWay,
+        &[("report.txt", b"quarterly numbers")],
+        true,
+    );
+    device.start();
+    device.converge();
+    let mut folders = vec!["F".to_string()];
+    let mut files = Vec::new();
+    for inner in 0..69 {
+        let folder = format!("F/f{inner:02}");
+        files.push((format!("{folder}/x.txt"), b"x".as_slice()));
+        folders.push(folder);
+    }
+    device.cloud.make_tree(&folders, &files);
+    for _ in 0..ticks {
+        device.tick(6_000);
+    }
+    std::fs::write(device.cloud.root.join("F/late.txt"), b"late").expect("late file");
+    device.cloud.announce_folder("F");
+    device.converge();
+    files_under(&device.watch_root)
+}
+
+#[test]
+fn a_folder_that_the_cloud_names_while_its_walk_is_under_way_is_walked_again() {
+    for ticks in 1..6 {
+        let files = the_cloud_names_the_folder_of_the_walk_under_way(ticks);
+        assert!(
+            files.iter().any(|file| file == "F/late.txt"),
+            "after {ticks} ticks, {} files and no F/late.txt",
+            files.len()
+        );
+    }
 }
