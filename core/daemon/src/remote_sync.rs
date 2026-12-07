@@ -203,6 +203,36 @@ pub struct RemotePoller {
     /// read for a while hands over removals older than that wait.
     /// An entry leaves at the first page after that wait.
     removals_taken: std::collections::HashMap<PathBuf, SystemTime>,
+    /// The cloud size of each file that this run queued for download.
+    cloud_sizes: CloudSizes,
+}
+
+/// The cloud size of each file that a download was queued for, by
+/// local path, as the changes feed or a scan saw it. Memory only, at
+/// most `CLOUD_SIZES_HELD_MAX`: a deletion that the cloud made waits
+/// while a download of its size could be the new name of its file, and
+/// a download whose size is not here can be of any size.
+#[derive(Debug, Default)]
+pub struct CloudSizes(std::collections::HashMap<PathBuf, u64>);
+
+impl CloudSizes {
+    /// Records the size of the cloud file that a download for `path`
+    /// brings, or forgets it when the size is not known.
+    pub(crate) fn note(&mut self, path: &Path, size_bytes: Option<u64>) {
+        let Some(size_bytes) = size_bytes else {
+            self.0.remove(path);
+            return;
+        };
+        if self.0.len() >= constants::engine::CLOUD_SIZES_HELD_MAX && !self.0.contains_key(path) {
+            self.0.clear();
+        }
+        self.0.insert(path.to_path_buf(), size_bytes);
+    }
+
+    /// Whether the download for `path` can bring a file of `size_bytes`.
+    pub(crate) fn could_be(&self, path: &Path, size_bytes: u64) -> bool {
+        self.0.get(path).is_none_or(|known| *known == size_bytes)
+    }
 }
 
 /// The polls that failed in a row. The log gets one line when the run
@@ -278,6 +308,7 @@ impl RemotePoller {
             settle_poll_failed: false,
             in_flight_settles: false,
             removals_taken: std::collections::HashMap::new(),
+            cloud_sizes: CloudSizes::default(),
         }
     }
 
@@ -399,6 +430,18 @@ impl RemotePoller {
     /// local path, for the removals younger than the longest wait.
     pub fn removals_taken(&self) -> &std::collections::HashMap<PathBuf, SystemTime> {
         &self.removals_taken
+    }
+
+    /// The cloud sizes of the files that downloads were queued for.
+    pub fn cloud_sizes(&self) -> &CloudSizes {
+        &self.cloud_sizes
+    }
+
+    /// The sizes of the cloud files that a scan queued downloads for.
+    pub(crate) fn note_cloud_sizes(&mut self, sizes: impl IntoIterator<Item = (PathBuf, u64)>) {
+        for (path, size_bytes) in sizes {
+            self.cloud_sizes.note(&path, Some(size_bytes));
+        }
     }
 
     /// The feed is not read at this tick: the profile is paused or
@@ -965,6 +1008,7 @@ impl RemotePoller {
                                 }
                                 continue;
                             }
+                            self.cloud_sizes.note(&local_target, change.size_bytes);
                             batch.push((local_target, PendingIntentKind::Download, event_time));
                         }
                         RemoteChangeKind::FolderMoved => {
@@ -1686,6 +1730,29 @@ mod tests {
             .expect("intent");
         assert_eq!(intent.kind, PendingIntentKind::Download);
         assert_eq!(intent.path, fixture.local_root.join("fresh.txt"));
+    }
+
+    #[test]
+    fn a_download_from_the_feed_keeps_the_cloud_size_of_its_file() {
+        let mut fixture = Fixture::new();
+        fixture.poll(ts(0)); // baseline
+        std::fs::write(fixture.cloud_root.join("fresh.txt"), b"new").expect("seed remote");
+        fixture.feed.emit(
+            fixture.cloud_root.join("fresh.txt"),
+            WatchEventKind::Created,
+            ts(10),
+        );
+
+        fixture.poll(ts(20));
+
+        let fresh = fixture.local_root.join("fresh.txt");
+        let sizes = fixture.poller.cloud_sizes();
+        assert!(sizes.could_be(&fresh, 3));
+        assert!(!sizes.could_be(&fresh, 4));
+        assert!(
+            sizes.could_be(&fixture.local_root.join("other.txt"), 4),
+            "a size that nothing said can be any size"
+        );
     }
 
     #[test]

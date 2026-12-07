@@ -670,9 +670,10 @@ fn owed_moves_clash(
 
 /// Whether the entry at `candidate` is new to the index and holds what
 /// the index rows of `rows_at` describe. For a file that is its size
-/// and its modification time. For a folder it is the size and the time
-/// of the first files of those rows, each at the same place under the
-/// folder.
+/// and its modification time. For a folder it is the first files of
+/// those rows, each a file at the same place under the folder, and
+/// most of them with the size and the time of their row
+/// ([`unchanged_rows_needed`]).
 pub(crate) fn holds_what_the_index_describes(
     state_db: &DurableStateDb,
     candidate: &Path,
@@ -700,6 +701,19 @@ fn file_is_what_its_row_holds(path: &Path, row: &crate::state_db::SyncIndexEntry
     })
 }
 
+/// How many of `rows` index rows must be unchanged in a folder that is
+/// the folder of those rows: the share that the engine asks of a full
+/// set of evidence rows, rounded up.
+fn unchanged_rows_needed(rows: usize) -> usize {
+    (rows * vapor_shared::constants::engine::SAME_FOLDER_EVIDENCE_UNCHANGED)
+        .div_ceil(TWIN_EVIDENCE_ROWS)
+}
+
+/// Whether `path` is a file, with any content. A link is no file.
+fn is_a_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
 /// The folder half of [`holds_what_the_index_describes`], for a caller
 /// that has read `rows`, the first index rows under `rows_at`.
 ///
@@ -714,7 +728,7 @@ fn folder_holds_the_rows(
     let at_the_same_place = |row: &crate::state_db::SyncIndexEntry| {
         row.path
             .strip_prefix(rows_at)
-            .is_ok_and(|below| file_is_what_its_row_holds(&candidate.join(below), row))
+            .is_ok_and(|below| is_a_file(&candidate.join(below)))
     };
     if candidate == rows_at
         || !rows.first().is_some_and(at_the_same_place)
@@ -725,12 +739,16 @@ fn folder_holds_the_rows(
     {
         return Ok(false);
     }
-    Ok(holds_the_files_of_the_rows(
-        candidate,
-        rows_at,
-        rows,
-        file_is_what_its_row_holds,
-    ))
+    let mut unchanged = 0;
+    let each_is_a_file = holds_the_files_of_the_rows(candidate, rows_at, rows, |file, row| {
+        if file_is_what_its_row_holds(file, row) {
+            unchanged += 1;
+            true
+        } else {
+            is_a_file(file)
+        }
+    });
+    Ok(each_is_a_file && unchanged >= unchanged_rows_needed(rows.len()))
 }
 
 /// Whether the folder at `folder`, where the index holds its rows, can
@@ -746,12 +764,11 @@ fn folder_still_holds_its_rows(
     folder: &Path,
 ) -> Result<bool, StateDbError> {
     let rows = state_db.sync_index_first_rows_under(folder, TWIN_EVIDENCE_ROWS)?;
-    let is_a_file = |file: &Path, _: &crate::state_db::SyncIndexEntry| {
-        fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_file())
-    };
     Ok(rows.is_empty()
         || rows.iter().any(|row| {
-            holds_the_files_of_the_rows(folder, folder, std::slice::from_ref(row), is_a_file)
+            holds_the_files_of_the_rows(folder, folder, std::slice::from_ref(row), |file, _| {
+                is_a_file(file)
+            })
         }))
 }
 
@@ -764,7 +781,7 @@ fn holds_the_files_of_the_rows(
     candidate: &Path,
     rows_at: &Path,
     rows: &[crate::state_db::SyncIndexEntry],
-    is_the_file: impl Fn(&Path, &crate::state_db::SyncIndexEntry) -> bool,
+    mut is_the_file: impl FnMut(&Path, &crate::state_db::SyncIndexEntry) -> bool,
 ) -> bool {
     let mut folders_on_the_way = std::collections::BTreeSet::new();
     rows.iter().all(|row| {

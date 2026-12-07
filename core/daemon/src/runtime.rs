@@ -1555,6 +1555,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
+                cloud_sizes: self.remote_poller.cloud_sizes(),
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
@@ -1922,6 +1923,7 @@ impl DaemonRuntime {
                 local_changes_pending,
                 cloud_removals_settle_in,
                 cloud_removals_taken: self.remote_poller.removals_taken(),
+                cloud_sizes: self.remote_poller.cloud_sizes(),
                 syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
@@ -8000,7 +8002,7 @@ impl DaemonRuntime {
             .as_mut()
             .expect("walker was just ensured");
         walker.set_listings_in_flight(listings);
-        walker.process(
+        let done = walker.process(
             self.app.provider_handle(),
             &self.provider_call_mode,
             self.sync_scope.sync_mode,
@@ -8008,7 +8010,10 @@ impl DaemonRuntime {
             constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE,
             now,
             &should_continue,
-        )
+        );
+        self.remote_poller
+            .note_cloud_sizes(walker.take_download_sizes());
+        done
     }
 
     /// The identities of the folders on the way to the cloud root of

@@ -530,6 +530,10 @@ this device to its wait behind an upload (1.9 seconds in three runs),
 and the rest of a 24 MiB upload when the link is free again (5.2 to
 7.5 seconds).
 
+S171 has no samples yet. It waits for 48 MiB of uploads, twice the
+file of `LARGE_UPLOAD`, and for the moves behind them, with three times
+that budget (165 seconds), and notes the time of the wait.
+
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
 (`--only S100 --jobs 1`). A run of the whole mode takes about 2
@@ -714,6 +718,10 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S162 | a synced folder that this device moves into another folder while the cloud folder on a disk gives it another name, with both changes made while Vapor is paused: the same cloud folder moves to the place of this device (same inode, and a file in it keeps its inode, so none is sent again), no second folder is left in the cloud, and nothing goes to a trash |
 | S163 | with Google Drive, a take of the path of a cloud folder that went away, as the daemon takes the root that it adopted, finds no folder and makes none; the profile waits behind a `root-missing` question with every file on the device, and the folder that is put back is taken again and lifts the hold |
 | S167 | with Google Drive, a folder that this device sent up has its id in the index with no scan; when this device moves it into another folder while the cloud gives it another name, both while Vapor is paused, it ends as the same cloud folder moved to the place of this device: the folder and each file in it keep their ids and their content, no second folder is left in the cloud, and nothing goes to the trash of this device |
+| S168 | a synced folder that is renamed on this device while Vapor does not run, after an edit in two of the sixteen files that tell the folder by its index, is one move of the cloud folder at the next start (same inode); the two edits are sent after it, each other file is the same object as before, and nothing goes to a trash |
+| S169 | a copy of a synced folder that keeps the times of its files, with an edit in two of them, made while Vapor does not run and with the folder itself removed, is one move of the cloud folder to the name of the copy at the next start (same inode); the two edits are sent after it, and nothing goes to a trash |
+| S170 | twenty synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are twenty moves of the same cloud objects: nothing is removed from the cloud, sent again, or put in a trash |
+| S171 | with Google Drive, which has no lane of small transfers, synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are moves of the same cloud objects: each keeps its id, nothing is removed from the cloud, and nothing goes to the trash of this device |
 | S175 | with Google Drive, a folder that another device made and filled outside the synced folder before this daemon first started, and then moves in, reaches this device with every file and subfolder in it |
 | S176 | a synced folder of 400 files in 20 folders, removed at once on this device so that its burst is compacted into a scan of the folder, leaves the cloud with the folder too, and a later scan of everything does not bring it back |
 | S180 | with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash |

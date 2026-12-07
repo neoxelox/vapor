@@ -150,6 +150,17 @@ a default, not a ban.
 | D23 | `vapor service install` copies `VAPOR_SECRETS_COMMAND` from the environment of the command into the service definition (the launchd job, the systemd unit), as it does for `VAPOR_DIR`. The daemon that the service starts then uses the same secret store as `vapor auth login`. The command line is readable in that file, so the documents say that it must hold no secret. Vapor has no `vapor.json` key for the program: a hand edit of that file must not be able to start a program (owner, 2026-12-05). |
 | D24 | A cloud folder that the user deletes on the device can hold files that Vapor does not sync and that the device never showed: Google Docs, Sheets, and Slides, shortcuts, and files with `/` in the name. Vapor does not send them to the trash with the folder. The files that sync go to the trash. The folder stays in the cloud with the other files, and Vapor asks one question: remove them too? Until the user answers, the folder is back on the device, empty. The rule that Vapor never deletes a cloud object that it did not compare has no exception for these files (owner, 2026-12-05). The owner saw three options: leave it, so that the folder goes with those files and nothing asks; keep the folder and ask; keep the folder and never ask, so that it comes back each time. The owner chose the second. |
 
+### Round 7, 2026-12-06
+
+Two rules for a rename that goes file by file, or as a folder after an
+edit. The owner answered "do whatever you recommend", and the
+coordinator settled the details with the recommendations.
+
+| # | Decision |
+|---|---|
+| D29 | A folder that this device renamed after an edit in a few of its files is one move of the cloud folder. The engine tells the folder by the first 16 files that the sync index holds under it. 12 of them must be unchanged (the size and the time), and each other one must be a regular file at its place, with any content. A folder with fewer rows needs the same share, rounded up, so one to three rows need all of them. The edited files go up after the move. The owner accepts the side effect: a copy that kept the times of its files, with a few edits, whose original was removed, moves as the original. One limit stays: the changes feed of a cloud folder on a disk tells a renamed folder by its first 16 entries, and each of them must be unchanged (owner, 2026-12-06). |
+| D30 | The deletion of a synced file waits while a file of the same size waits for its transfer, because that file can be the same one under a new name: on this device an upload, from the cloud a download. The wait ends at the latest 5 minutes after the later of two moments: the deletion was queued, or the profile started to sync. The daemon keeps the cloud size of each queued download in memory, at most 4 096, and a download whose size it does not know can be of any size, so after a start a deletion waits for any download. Every other deletion goes after the short wait of before, 9 seconds at most. The wait counts no try: the status shows the deletion as pending with its reason, never as blocked (owner, 2026-12-06). D30 qualifies D1 of `2026-11-24-mass-delete-guard-removal.md`, "a deletion propagates at once". |
+
 ## Design
 
 Each decision is built as one change with its own pull request.

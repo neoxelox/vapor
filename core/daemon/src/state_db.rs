@@ -3225,13 +3225,20 @@ const ROOM_WAIT_PREFIXES: [&str; 3] = [
     constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
 ];
 
+/// The stored reasons of the waits of a deletion that end by themselves.
+const DELETION_WAIT_REASONS: [&str; 2] = [
+    constants::engine::CLOUD_REMOVAL_WAIT_REASON,
+    constants::engine::RENAME_HALF_WAIT_REASON,
+];
+
 /// Whether a stored error marks a wait that is no failure of the file:
 /// room in the cloud or on this device, a file that has to stay the
-/// same, a cloud that is still removing. Such a row is never blocked,
-/// and a requeue that is no try keeps the mark, which the status, the
-/// blocked count, and the end of the wait read.
+/// same, a cloud that is still removing, a transfer that can be the
+/// new name of the file. Such a row is never blocked, and a requeue
+/// that is no try keeps the mark, which the status, the blocked count,
+/// and the end of the wait read.
 pub(crate) fn is_wait_mark(last_error: &str) -> bool {
-    last_error == constants::engine::CLOUD_REMOVAL_WAIT_REASON
+    DELETION_WAIT_REASONS.contains(&last_error)
         || ROOM_WAIT_PREFIXES
             .iter()
             .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
@@ -3253,19 +3260,23 @@ fn without_prefix(prefix: &str) -> String {
 fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
-    // Nor is a deletion that waits for the cloud to stop removing: the
-    // wait ends by itself.
+    // Nor is a deletion that waits for the cloud to stop removing, or
+    // for a transfer of its size: each wait ends by itself.
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
         .map(|prefix| without_prefix(prefix))
+        .chain(
+            DELETION_WAIT_REASONS
+                .iter()
+                .map(|reason| format!("last_error <> '{}'", reason.replace('\'', "''"))),
+        )
         .collect();
     format!(
         "state = '{STATE_PENDING}' AND attempt_count + wait_count >= {} AND last_error IS NOT NULL
-         AND {} AND last_error <> '{}'",
+         AND {}",
         constants::state::BLOCKED_AFTER_ATTEMPTS,
         waits.join(" AND "),
-        constants::engine::CLOUD_REMOVAL_WAIT_REASON.replace('\'', "''")
     )
 }
 
@@ -5831,44 +5842,43 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_that_waits_for_the_cloud_to_stop_removing_is_not_blocked() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let mut database =
-            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
-        let path = PathBuf::from("/tmp/vapor-root/gone.txt");
-        database
-            .enqueue_intent(&path, PendingIntentKind::ApplyRemoteDelete, timestamp_ms(0))
-            .expect("enqueue");
-        let failed_at = fail_repeatedly(
-            &mut database,
-            u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS),
-        );
-        assert_eq!(database.blocked_depth().expect("blocked"), 1);
+    fn a_deletion_that_waits_for_the_cloud_or_for_a_transfer_of_its_size_is_not_blocked() {
+        for reason in [
+            constants::engine::CLOUD_REMOVAL_WAIT_REASON,
+            constants::engine::RENAME_HALF_WAIT_REASON,
+        ] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let mut database =
+                DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+            let path = PathBuf::from("/tmp/vapor-root/gone.txt");
+            database
+                .enqueue_intent(&path, PendingIntentKind::ApplyRemoteDelete, timestamp_ms(0))
+                .expect("enqueue");
+            let failed_at = fail_repeatedly(
+                &mut database,
+                u64::from(constants::state::BLOCKED_AFTER_ATTEMPTS),
+            );
+            assert_eq!(database.blocked_depth().expect("blocked"), 1);
 
-        // The next look finds the cloud removing: the wait for that has
-        // its own end, and it is no further try.
-        let due = failed_at + 100 * 3_600_000;
-        let leased = database
-            .lease_next_ready(timestamp_ms(due))
-            .expect("lease")
-            .expect("due");
-        database
-            .requeue_leased(
-                leased.id,
-                timestamp_ms(due + 3_000),
-                Some(constants::engine::CLOUD_REMOVAL_WAIT_REASON),
-            )
-            .expect("hold");
-        assert_eq!(database.blocked_depth().expect("blocked"), 0);
-        let waiting = database
-            .intent_record(leased.id)
-            .expect("read")
-            .expect("row");
-        assert_eq!(waiting.tries(), leased.tries());
-        assert_eq!(
-            waiting.last_error.as_deref(),
-            Some(constants::engine::CLOUD_REMOVAL_WAIT_REASON)
-        );
+            // The next look finds a wait that has its own end: the cloud
+            // still removes, or a transfer of the same size waits. It is
+            // no further try.
+            let due = failed_at + 100 * 3_600_000;
+            let leased = database
+                .lease_next_ready(timestamp_ms(due))
+                .expect("lease")
+                .expect("due");
+            database
+                .requeue_leased(leased.id, timestamp_ms(due + 3_000), Some(reason))
+                .expect("hold");
+            assert_eq!(database.blocked_depth().expect("blocked"), 0, "{reason}");
+            let waiting = database
+                .intent_record(leased.id)
+                .expect("read")
+                .expect("row");
+            assert_eq!(waiting.tries(), leased.tries());
+            assert_eq!(waiting.last_error.as_deref(), Some(reason));
+        }
     }
 
     #[test]
