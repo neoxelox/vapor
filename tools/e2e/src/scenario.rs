@@ -870,8 +870,16 @@ impl Ctx {
             }
             let db = StateDb::at(&home.state_db());
             if db.exists() {
-                let rows = db.rows("SELECT id, path_text, kind, state, attempt_count, last_error FROM queue_intents;");
-                out.push(format!("queue_intents ({} rows):", rows.len()));
+                let rows = db.rows(
+                    "SELECT id, path_text, kind, state, attempt_count, wait_count,
+                            (available_at_ms - CAST(strftime('%s', 'now') AS INTEGER) * 1000) / 1000,
+                            last_error
+                     FROM queue_intents;",
+                );
+                out.push(format!(
+                    "queue_intents ({} rows; id | path | kind | state | tries | waits | due in seconds | last error):",
+                    rows.len()
+                ));
                 out.extend(rows.into_iter().map(|row| format!("  {row}")));
                 let failed = db.rows("SELECT path_text, kind, last_error FROM failed_intents;");
                 if !failed.is_empty() {

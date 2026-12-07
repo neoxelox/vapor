@@ -880,6 +880,47 @@ impl DurableStateDb {
         Ok(changed > 0)
     }
 
+    /// Ends the leased intent `id` when the queue holds another intent
+    /// of the same path, kind, and cloud path: the one that an event
+    /// queued while this one was in work, since a leased intent takes
+    /// no event. That intent carries on with the higher approval and
+    /// the higher priority of the two. Returns whether `id` ended. One
+    /// transaction, so the path is never left with neither intent.
+    pub fn hand_over_leased_to_queued(&mut self, id: i64) -> Result<bool, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let queued: Option<i64> = transaction
+            .prepare_cached(
+                "SELECT queued.id FROM queue_intents AS leased
+                 JOIN queue_intents AS queued
+                   ON queued.path_text = leased.path_text
+                  AND queued.kind = leased.kind
+                  AND queued.remote_path_text IS leased.remote_path_text
+                  AND queued.state = ?2
+                 WHERE leased.id = ?1 AND leased.state = ?3
+                 ORDER BY queued.id
+                 LIMIT 1",
+            )?
+            .query_row(params![id, STATE_PENDING, STATE_LEASED], |row| row.get(0))
+            .optional()?;
+        let Some(queued) = queued else {
+            return Ok(false);
+        };
+        transaction.execute(
+            "UPDATE queue_intents
+             SET approved = MAX(approved, (SELECT approved FROM queue_intents WHERE id = ?2)),
+                 priority_rank =
+                     MIN(priority_rank, (SELECT priority_rank FROM queue_intents WHERE id = ?2))
+             WHERE id = ?1",
+            params![queued, id],
+        )?;
+        transaction.execute(
+            "DELETE FROM queue_intents WHERE id = ? AND state = ?",
+            params![id, STATE_LEASED],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Puts a leased intent back for `available_at` because the
     /// planner chose to wait (a deletion that may be half of a rename),
     /// counting the wait apart from the failed tries and recording the
