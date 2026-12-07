@@ -34,11 +34,12 @@ Full checklist with acceptance criteria:
   engine renames the same entry on the device, with everything in a
   folder. Send it only when both places are known and each path names
   that object. A feed that reports a folder which got another name or
-  place with one entry, and nothing for the files in it, and cannot
-  send `Moved`, sends `FolderMoved` for the folder's paths; the engine
-  walks the folder that holds them. `FolderMoved` with the root as its
-  path means "a change whose place could not be read": the engine walks
-  everything. Never drop a change because a lookup failed.
+  place with one entry, and nothing to count on for the files in it,
+  and cannot send `Moved`, sends `FolderMoved` for the folder's
+  paths; the engine walks the folder that holds them. `FolderMoved`
+  with the root as its path means "a change whose place could not be
+  read": the engine walks everything. Never drop a change because a
+  lookup failed.
 - **Object ids.** A backend with ids reports the id of an object on a
   listed entry, on a change, and on the outcome of a transfer: an
   opaque text that stays with the object under a new name. An id for

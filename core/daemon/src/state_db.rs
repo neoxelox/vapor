@@ -2663,16 +2663,32 @@ impl DurableStateDb {
     /// Removes the row of the file `path` with the record of its
     /// uploads, and the row of a folder at that path.
     pub fn remove_sync_index(&mut self, path: &Path) -> Result<(), StateDbError> {
+        self.remove_sync_index_rows(path, true)
+    }
+
+    /// [`Self::remove_sync_index`], with the row of a folder at `path`
+    /// kept.
+    pub fn remove_sync_index_of_file(&mut self, path: &Path) -> Result<(), StateDbError> {
+        self.remove_sync_index_rows(path, false)
+    }
+
+    fn remove_sync_index_rows(
+        &mut self,
+        path: &Path,
+        with_folder: bool,
+    ) -> Result<(), StateDbError> {
         let path_text = path_to_text(path)?;
         let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
         transaction.execute(
             "DELETE FROM sync_index WHERE path_text = ?",
             params![path_text],
         )?;
-        transaction.execute(
-            "DELETE FROM sync_folders WHERE path_text = ?",
-            params![path_text],
-        )?;
+        if with_folder {
+            transaction.execute(
+                "DELETE FROM sync_folders WHERE path_text = ?",
+                params![path_text],
+            )?;
+        }
         let record = upload_record_of(&transaction, &path_text)?;
         delete_upload_records(&transaction, record.as_slice())?;
         transaction.commit()?;

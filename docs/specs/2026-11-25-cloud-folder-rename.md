@@ -295,14 +295,65 @@ file is kept and not sent.
 - A cloud rename of a folder that this device removed brings the
   folder back under its new name, as before. The index row of the old
   path is no evidence for a deletion at the new path.
+- A folder that this device holds at the old path of a cloud rename
+  is the entry when one of the first 16 indexed files of the path at
+  least is at its place in it, with any content, or when the index
+  holds no file under the path (coordinator, 2026-12-06). This
+  replaces the rule of the same day that wanted that file unchanged.
+  With that rule, a folder whose files were all edited here while the
+  cloud renamed it ended as two folders: one with the edits, one with
+  the old versions. The path is the evidence there, and the check
+  only excludes a folder that holds nothing of the old one: a folder
+  that this device removed and made again while the cloud renamed the
+  old one. That folder keeps its name, and the cloud folder comes down
+  under its new name, as for a folder that this device removed. A
+  folder that holds one of the old files is the synced folder with
+  the other files changed or removed here, and those changes go to
+  the cloud under the new name. A new folder that holds a new file
+  with the name of an old one is the synced folder too: the new file
+  is a change of the old one, and an old file that it does not hold
+  is a removal here. A folder that this device renamed needs the
+  stronger evidence of "Priority" above: the engine picks it among the
+  entries that are new to the index.
+- That evidence has limits (coordinator, 2026-12-06). The first 16
+  indexed files often lie in the first subfolder in path order, so
+  that subfolder alone decides. When this device removes or renames
+  it while the cloud renames the folder, the device works file by
+  file: a removal can come back, or the folder can end as two, and in
+  `push-only` the folder goes up again while the old tree goes to the
+  cloud trash. A folder under which the index holds no file takes the
+  cloud's name, also one that this device made new. Nothing is lost
+  in these cases (`docs/tasks/core.md` E-148).
+- A look by path in the Google Drive provider can find the object of
+  a cached id under another name or in another place. The look frees
+  the path and walks for it again, and the provider keeps the old
+  place of the object until the feed reports the move. A probe of a
+  removal on this device can make that look before the feed entry
+  of a rename comes. When the look forgot the object, the entry had no
+  old place, and the files of the folder came down again under the
+  new name. The old place waits for an entry that moves it or ends
+  it: the entry of the object, or the one of a folder above it
+  (coordinator, 2026-12-06). An entry ends it as a removal or as a
+  move out of the synced folder. Under a folder above whose path
+  another object holds now, no entry moves the place, so the look
+  forgets it. A folder above that the cache does not know is another
+  folder: the object left the synced folder, or went into one that no
+  listing saw. While another object holds the old path, the entry is
+  no move from it, and an object whose path another object took
+  never gets that place back. The removal of a folder ends the places
+  under it. A feed that starts again (a cursor that expired) ends
+  each place that a look kept, because its entry does not come
+  (`docs/tasks/core.md` E-149).
 - A rename in the cloud to a name that an ignore rule hides, or from
   one, is not applied as a rename. It is a removal or a new entry, as
   before.
-- A folder that this device made in the cloud gets its id in the index
-  at the next scan that lists it. Until then a stop of the daemon
-  loses the id, and a rename of that folder made while the daemon is
-  stopped is applied file by file, by the ids of its files
-  (`docs/tasks/core.md` P-21).
+- A folder that came to this device after its last scan (one that
+  this device made in the cloud, or one that the changes feed brought)
+  gets its id in the index at the next scan that lists it on both
+  sides. A cloud move that gives an id pairs only with the same id in
+  the index (coordinator, 2026-12-06), so until that scan a rename of
+  the folder in the cloud is applied file by file, by the ids of its
+  files (`docs/tasks/core.md` P-21, E-140).
 - A folder that is renamed on this device still went to the cloud
   file by file when this was built. The decisions are about a rename
   in the cloud. The other direction was built on 2026-11-29, with the

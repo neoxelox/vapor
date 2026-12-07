@@ -129,6 +129,8 @@ pub(crate) struct ChangesFeed {
 #[derive(Default)]
 struct FolderPrints {
     by_path: HashMap<u64, FolderPrint>,
+    /// The number that the next folder to take a path gets.
+    next_placement: u32,
 }
 
 /// What the feed read of one folder.
@@ -142,14 +144,28 @@ struct FolderPrint {
     evidence: Option<NonZeroU64>,
     /// A hash of the node of the folder.
     node: u32,
-    /// A hash of the node of the folder that held it at that path.
+    /// A number that the folder got when it took the path. It stays
+    /// while the folder stays there, and a folder that leaves the path
+    /// and comes back gets a new one.
+    placement: u32,
+    /// For a folder right under the cloud root, a hash of the node of
+    /// the root. For any other folder, the placement of the folder
+    /// that held it at that path, or 0 when the feed had no print of
+    /// that folder.
     parent: u32,
 }
 
 impl FolderPrints {
     /// Keeps the print of the folder at `path`, with the evidence of
-    /// its `first` entries when the read covered them. A full map takes
-    /// the print of a path that it holds, and no new path.
+    /// its `first` entries when the read covered them. `parent` is the
+    /// node tag of the folder that holds it now. A full map takes the
+    /// print of a path that it holds, and no new path.
+    ///
+    /// A folder that holds the path already, in the same folder as
+    /// before, keeps its placement. A folder that takes the path gets a
+    /// new one, and so does a folder whose folder got a new one, so the
+    /// prints that stayed under the path from an earlier time, when this
+    /// folder or another one was there, are no part of its chain.
     fn note(&mut self, path: &str, node: NodeId, parent: u32, first: Option<&FirstEntries>) {
         let key = path_key(path);
         if self.by_path.len() >= constants::provider::CHANGES_FEED_FOLDER_PRINTS_MAX
@@ -157,11 +173,29 @@ impl FolderPrints {
         {
             return;
         }
+        let tag = node_tag(node);
+        let parent = match path.rsplit_once('/') {
+            None => parent,
+            Some((above, _)) => self
+                .by_path
+                .get(&path_key(above))
+                .filter(|held| held.node == parent)
+                .map_or(0, |held| held.placement),
+        };
+        let placement = match self.by_path.get(&key) {
+            Some(print) if print.node == tag && print.parent == parent => print.placement,
+            _ => {
+                // 0 is the parent of a folder whose folder had no print.
+                self.next_placement = self.next_placement.wrapping_add(1).max(1);
+                self.next_placement
+            }
+        };
         self.by_path.insert(
             key,
             FolderPrint {
                 evidence: first.map(|first| evidence_of(path, node, first)),
-                node: node_tag(node),
+                node: tag,
+                placement,
                 parent,
             },
         );
@@ -202,12 +236,13 @@ impl FolderPrints {
 
     /// Whether the folder that was at `path` is the folder with `node`
     /// and `first` entries, and each folder above that path is still
-    /// the folder that held it: its print has the node that the print
-    /// below it took for its parent. A folder that moved, left, or was
-    /// replaced breaks the chain of each print under it, which can be
-    /// true of its folder and no longer of its path. The chain ends at
-    /// the cloud root, which has no print: a folder right under the
-    /// root holds when `root` is the node that it took for its parent.
+    /// the folder that held it: its print has the placement that the
+    /// print below it took for its parent. A folder that moved, left,
+    /// or was replaced breaks the chain of each print under it, which
+    /// can be true of its folder and no longer of its path, also when
+    /// the folder comes back to the path later. The chain ends at the
+    /// cloud root, which has no print: a folder right under the root
+    /// holds when `root` is the node that it took for its parent.
     ///
     /// The evidence takes `path` in, so a print found through two paths
     /// whose keys are the same 64 bits is the print of the other path,
@@ -226,7 +261,7 @@ impl FolderPrints {
             let Some(held) = self.by_path.get(&path_key(above)) else {
                 return false;
             };
-            if held.node != below.parent {
+            if held.placement != below.parent {
                 return false;
             }
             below = held;
@@ -1829,13 +1864,14 @@ impl Batch<'_> {
         let node = fs::symlink_metadata(directory)
             .ok()
             .and_then(|metadata| node_of_metadata(&metadata));
+        // The folder is noted before the folders in it, which take its
+        // placement for their parent. A folder that cannot be read keeps
+        // its place in the chain when it is the folder of the print, and
+        // breaks it when it is another one.
+        if let (Some(remote), Some(node), Some(parent)) = (&remote, node, parent) {
+            folders.note(remote.as_str(), node, parent, None);
+        }
         let Ok(entries) = fs::read_dir(directory) else {
-            // A folder that cannot be read keeps its place in the chain
-            // when it is the folder of the print, and breaks it when it
-            // is another one.
-            if let (Some(remote), Some(node), Some(parent)) = (&remote, node, parent) {
-                folders.note(remote.as_str(), node, parent, None);
-            }
             return;
         };
         let mut first = FirstEntries::default();
@@ -4163,6 +4199,168 @@ mod tests {
         let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(6_000));
         let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(12_000));
         file_by_file_with(&[first, second].concat(), &["Zoo/lion.jpg"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_left_while_its_folder_was_away_pairs_nothing_when_that_folder_comes_back() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let away = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        folder_with_first_entries(root, "Photos");
+        std::fs::create_dir(root.join("Photos/zoo")).expect("folder");
+        std::fs::write(root.join("Photos/zoo/lion.jpg"), b"lion").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Photos");
+        listed(&feed, root, "Photos/zoo");
+        // The folder gets another name, and a folder in it leaves the
+        // cloud folder before the poll reads the tree.
+        std::fs::rename(root.join("Photos"), root.join("Pictures")).expect("rename");
+        std::fs::rename(root.join("Pictures/zoo"), away.path().join("zoo")).expect("away");
+        for path in ["Photos", "Pictures", "Pictures/zoo"] {
+            handle.emit(root.join(path), WatchEventKind::Renamed, ts(100));
+        }
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        assert_eq!(first, vec![("Pictures".to_string(), moved("Photos"), None)]);
+
+        // The folder takes its first name again.
+        std::fs::rename(root.join("Pictures"), root.join("Photos")).expect("rename back");
+        handle.emit(root.join("Pictures"), WatchEventKind::Renamed, ts(1_000));
+        handle.emit(root.join("Photos"), WatchEventKind::Renamed, ts(1_000));
+        let (back, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(1_000));
+        assert_eq!(back, vec![("Photos".to_string(), moved("Pictures"), None)]);
+
+        // The folder that left comes back under another name, and the
+        // watcher sends an event of its first path, late.
+        std::fs::rename(away.path().join("zoo"), root.join("Zoo")).expect("back");
+        handle.emit_removed(root.join("Photos/zoo"), ts(5_000));
+        handle.emit(root.join("Zoo"), WatchEventKind::Renamed, ts(5_000));
+        let (second, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+        let (third, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+        file_by_file_with(&[second, third].concat(), &["Zoo/lion.jpg"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_left_a_folder_two_levels_up_while_it_was_away_pairs_nothing_later() {
+        // A folder leaves the cloud folder, and its removal is reported.
+        // While it is away, a folder two levels under it leaves it. The
+        // folder comes back, and a listing reads it and the folder under
+        // it: the deeper folder is no part of it now.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let away = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Photos/sub/leaf")).expect("folders");
+        std::fs::write(root.join("Photos/sub/leaf/file.txt"), b"a file").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        for folder in ["Photos", "Photos/sub", "Photos/sub/leaf"] {
+            listed(&feed, root, folder);
+        }
+        std::fs::rename(root.join("Photos"), away.path().join("Photos")).expect("away");
+        handle.emit(root.join("Photos"), WatchEventKind::Renamed, ts(0));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(0));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+
+        std::fs::rename(
+            away.path().join("Photos/sub/leaf"),
+            away.path().join("leaf"),
+        )
+        .expect("out of the folder");
+        std::fs::rename(away.path().join("Photos"), root.join("Photos")).expect("back");
+        listed(&feed, root, "Photos");
+        listed(&feed, root, "Photos/sub");
+
+        // The deeper folder comes in under another name, and the watcher
+        // sends an event of its old path, late.
+        std::fs::rename(away.path().join("leaf"), root.join("Leaf")).expect("in");
+        handle.emit_removed(root.join("Photos/sub/leaf"), ts(6_000));
+        handle.emit(root.join("Leaf"), WatchEventKind::Renamed, ts(6_000));
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(6_000));
+        let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(12_000));
+        file_by_file_with(&[first, second].concat(), &["Leaf/file.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_a_tree_that_came_into_the_cloud_folder_is_one_move_at_its_next_rename() {
+        // A tree comes into the cloud folder, and no listing reads it.
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        std::fs::create_dir_all(root.join("New/sub")).expect("folders");
+        std::fs::write(root.join("New/sub/a.txt"), b"a file").expect("file");
+        handle.emit(root.join("New"), WatchEventKind::Created, ts(100));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(2_000));
+
+        std::fs::rename(root.join("New/sub"), root.join("New/renamed")).expect("rename");
+        handle.emit(root.join("New/sub"), WatchEventKind::Renamed, ts(5_000));
+        handle.emit(root.join("New/renamed"), WatchEventKind::Renamed, ts(5_000));
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+        assert_eq!(
+            changes,
+            vec![("New/renamed".to_string(), moved("New/sub"), None)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_moved_into_a_new_folder_is_one_move_at_its_next_rename() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Old")).expect("folder");
+        std::fs::write(root.join("Old/b.txt"), b"a file").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Old");
+        // A new folder, and the folder moved into it, in one poll.
+        std::fs::create_dir(root.join("Parent")).expect("folder");
+        std::fs::rename(root.join("Old"), root.join("Parent/B")).expect("move");
+        handle.emit(root.join("Parent"), WatchEventKind::Created, ts(100));
+        handle.emit(root.join("Old"), WatchEventKind::Renamed, ts(100));
+        handle.emit(root.join("Parent/B"), WatchEventKind::Renamed, ts(100));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        let (_, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(2_000));
+
+        std::fs::rename(root.join("Parent/B"), root.join("Parent/B2")).expect("rename");
+        handle.emit(root.join("Parent/B"), WatchEventKind::Renamed, ts(5_000));
+        handle.emit(root.join("Parent/B2"), WatchEventKind::Renamed, ts(5_000));
+        let (changes, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(5_000));
+        assert_eq!(
+            changes,
+            vec![("Parent/B2".to_string(), moved("Parent/B"), None)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_read_while_another_folder_took_the_place_of_its_folder_pairs_nothing() {
+        let (dir, feed, handle, tags) = feed_fixture();
+        let away = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Photos/zoo")).expect("folders");
+        std::fs::write(root.join("Photos/zoo/lion.jpg"), b"lion").expect("file");
+        handle.set_poll_time(ts(0));
+        let cursor = expect_page(feed.poll(root, &tags, None, 100).expect("baseline")).next_cursor;
+        listed(&feed, root, "Photos");
+        listed(&feed, root, "Photos/zoo");
+        // Another folder takes the place of the folder, and a listing
+        // reads a folder in it before the feed reads the events.
+        std::fs::rename(root.join("Photos"), away.path().join("Photos")).expect("away");
+        std::fs::create_dir_all(root.join("Photos/zoo")).expect("another folder");
+        std::fs::write(root.join("Photos/zoo/tiger.jpg"), b"tiger").expect("file");
+        listed(&feed, root, "Photos/zoo");
+
+        std::fs::rename(root.join("Photos/zoo"), root.join("Zoo")).expect("move out");
+        handle.emit(root.join("Photos"), WatchEventKind::Renamed, ts(100));
+        handle.emit_removed(root.join("Photos/zoo"), ts(100));
+        handle.emit(root.join("Zoo"), WatchEventKind::Renamed, ts(100));
+        let (first, cursor) = poll_at(&feed, &handle, root, &tags, &cursor, ts(100));
+        let (second, _) = poll_at(&feed, &handle, root, &tags, &cursor, ts(10_000));
+        file_by_file_with(&[first, second].concat(), &["Zoo/tiger.jpg"]);
     }
 
     #[cfg(unix)]

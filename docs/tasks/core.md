@@ -56,19 +56,6 @@ rename on the device now, where the provider has an id for it
 (`docs/specs/2026-11-25-cloud-folder-rename.md`). What that change
 found and did not build:
 
-- [ ] E-48 Pair a name that both sides changed when this device also
-      moved the entry into another folder. The engine looks for the
-      entry that this device renamed in the folder of the old path
-      only. An entry that this device moved elsewhere, while the cloud
-      gave it another name, is not paired: the device works file by
-      file, and the folder can end under both names, each with every
-      file, as before the change. A look by content at the upload gate
-      (the hash of a file under the new path is the hash of an index
-      row whose path is gone) finds the pair in any folder. The same
-      end when a scan has no feed entry for the move and compares the
-      folder of the old path before the folder that holds the entry in
-      the cloud: the old name is on neither side there, so its index
-      rows are forgotten before the id could pair the two names.
 - [ ] E-50 A leftover folder stays when its volume takes a copy for
       the trash. A folder that the cloud no longer has, and that holds
       only files an OS wrote by itself (`.DS_Store` and the like), is
@@ -144,18 +131,6 @@ this device changed). What that change found and did not build:
       memory holds 1 024 pairs and starts again when it is full. A
       second rename of the same folder to the same name in one run of
       the daemon goes file by file.
-- [ ] E-88 On a volume that folds case, a rename that both sides made
-      can pair a copy of the folder. The look for the entry that this
-      device renamed takes a folder as gone when it is stored under
-      another spelling. When this device changed the capitals of a
-      folder, edited a file in it, and holds a copy of the folder next
-      to it with the times of the files kept, and the cloud gives the
-      folder another name before a sync, the copy is the one entry
-      that holds what the index rows describe. The cloud folder then
-      goes to the name of the copy, and the real folder is sent as a
-      new one. No file is lost. Found by the review of the folder
-      move, 2026-11-29, in the pairing of a rename in the cloud. Read
-      from the code; no run showed it.
 - [ ] E-135 With Google Drive, a file that the user saves in a folder
       can go to the trash of this device, or make a second cloud
       folder, while the folder has other capitals in the cloud. The
@@ -222,6 +197,37 @@ this device changed). What that change found and did not build:
       on a volume that folds case, because the old path still names
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
+- [ ] E-140 A move that the cloud is owed moves the object that is at
+      `cloud_at`, with no compare of its id. A cloud that replaced the
+      entry at that path before the move runs gets the other entry
+      moved, and the files of this device can then read as removed in
+      the cloud. An example: this device renames `Photos` to `Pics`,
+      and before the move runs, the cloud removes `Photos` and makes
+      another folder `Photos`. The move takes that folder to `Pics`.
+      The close is a look at the id on a worker before the move, or a
+      precondition on `move_object`, with a provider review. Found by
+      the review of the pairing of a folder that both sides renamed,
+      2026-12-06. Read from the code; no run showed it.
+      The same look lifts a limit of the pairing. A cloud rename pairs
+      only when the index holds the id of the entry to compare, and
+      the index holds the id of a folder only after a scan saw the
+      folder on both sides. A folder that came to this device after
+      its last scan, made here or brought by the changes feed, goes
+      file by file until then: the folder on this device is a new one,
+      an old folder left with only the files that the OS wrote
+      (`.DS_Store`) goes to the local trash with them, and the folder
+      ends as two folders when this device moved it too. With no such rule, a
+      folder that the cloud made again at the old path and renamed
+      took the files of this device to the trash (a runtime test
+      shows it). The look lists the cloud folder on a worker before an
+      owed folder move, and compares the id of the folder, or, when
+      the index has no id for the folder, the ids of its files with
+      the index rows. Proof: S167 with its `vapor reconcile` step
+      removed fails before and passes after, and S102 passes with no
+      known-gap marker. S102 is a known gap of this task until then:
+      the first change that makes it pass removes the marker, also a
+      change that puts the id of a folder into the index when an
+      upload makes the folder.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
@@ -938,6 +944,57 @@ is not counted as open work (`README.md`).
       sets the pause again; the rule belongs to the design of the
       status of the Mac app. Found by the review of a fix to the
       sign-in reason, 2026-12-05.
+- [ ] E-139 Pair a cloud move into a new cloud folder in a `push-only`
+      scan. A `push-only` scan removes a folder that only the cloud
+      holds as a whole, and does not look into it. When the cloud moved
+      a synced folder into a new folder while no daemon ran, the scan
+      removes the new folder with what it holds, and sends the folder
+      of this device again. Nothing is lost: the provider keeps the
+      cloud copy in its trash, and this device keeps its files. The
+      cost is a second upload of each file. Idea from the review of
+      the scan that holds names for a second look, 2026-12-06.
+- [ ] E-148 Know a folder on this device by the identity that its
+      volume gives it. When the cloud renames a synced folder, the
+      folder at the old path on this device is the synced one when one
+      of its first 16 indexed files is still at its place. Those files
+      often lie in the first subfolder in path order, so a removal or
+      a rename of that subfolder here makes the device work file by
+      file: a removal can come back, or the folder can end as two. A
+      folder under which the index holds no file takes the cloud's
+      name, also one made new here. The full answer is the device and
+      the inode of the folder, kept with its index row and compared at
+      the rename. Idea from the review of the cloud folder rename,
+      2026-12-06.
+- [ ] E-149 Give no place in the Google Drive cache under a folder
+      name that another object took. The cache keeps the paths under
+      a folder by name. When the cloud renames a folder and another
+      object then takes its old name (a save of this device under
+      that name makes a new folder), an entry for a file under the
+      renamed folder reads at its old path until the walk of the
+      folder sets it right. A place that a look kept two folders or
+      more below the renamed one stays the same way: the look forgets
+      the folder between, so it cannot judge the place. Nothing is
+      lost: a download through that path finds nothing, and the entry
+      of the folder makes the engine walk it. Two ways: keep the
+      folder above each object in the cache, so that a place holds
+      only while its chain does, or forget the cache under a path when
+      a new object takes it. Found by the review of the cloud folder
+      rename, 2026-12-06. The review of the kept place found three
+      more cases of the same kind, 2026-12-07. A place that a look
+      kept, that another object then took, and that this object left
+      again, is the place of the first object again: two objects
+      have one place, and the second move from it goes file by file,
+      because the index holds another id there. A look or a listing
+      that finds a folder under its new name before its entry gives
+      the cache the new place, and the entry of the folder is then
+      silent: no move reaches the engine, and what the cache holds
+      under the old path stays there, the places that the look kept
+      and the paths that no look touched. The folder goes file by
+      file through the walk or the reconcile. A look keeps the place
+      of an object in a folder that the cache does not know. When the
+      cache forgot that folder first (the same look found it in the
+      trash, or its entry came first while another object held its
+      path), no entry ends the place.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with

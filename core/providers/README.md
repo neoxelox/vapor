@@ -111,22 +111,28 @@ size and modification time, a folder with its inode, and the files
 that an OS writes into a folder by itself do not count.
 
 The feed keeps one digest of these for each folder that a listing or
-the feed read, with the inode of the folder and the inode of the
-folder that held it. A removed folder pairs only when each folder
-above it, up to the cloud root, still has a digest with the inode
+the feed read, with the inode of the folder and a placement number:
+a folder that takes a path gets a new number, and keeps it while it
+stays there and the folder that holds it keeps its own. The digest of
+a folder also keeps the number of the folder that held it, and the
+feed notes a folder before the folders in it, so a tree that comes
+into the cloud folder pairs at its next rename. A removed folder pairs only when each folder
+above it, up to the cloud root, still has a digest with the number
 that the folder under it took for its parent. The chain ends at the
 cloud root, which has no digest: a folder right under the root needs
 the inode that the root had when the folder was read. A folder that
 moved, left, or was replaced breaks the chain of each digest under
 it, so a digest that is still true of its folder, and no longer of
-its path, pairs nothing. Another folder at the path of a digest, also
-under another spelling of the name or with entries that cannot be
-read, takes the place of that digest. A folder under a folder with no
-digest pairs again after the next listing of that folder; until then
-its rename goes file by file.
+its path, pairs nothing. A folder that comes back to its path later
+gets a new number, so the digests that stayed under the path from
+before stay out of its chain. Another folder at the path of a digest,
+also under another spelling of the name or with entries that cannot
+be read, takes the place of that digest. A folder that was read while
+the folder above it had no digest pairs again after the next listing
+of that folder; until then its rename goes file by file.
 
-The map holds about 33 bytes for each folder, and 200 000 digests at
-most (about 6.6 MB). Past that, a new folder gets no digest. After a
+The map holds about 43 bytes for each folder, and 200 000 digests at
+most (about 8.7 MB). Past that, a new folder gets no digest. After a
 move the feed reads the folders of the moved tree under their new
 paths. A poll with no cursor drops every digest, because the scan
 that follows it lists every folder again.
@@ -152,7 +158,7 @@ safe:
 
 - a folder that appeared is walked file by file;
 - a folder whose entries changed loses the evidence of its entries,
-  and keeps its inode and the inode of its parent, so the folders
+  and keeps its inode and its place in the chain, so the folders
   under it still pair;
 - a folder of a moved tree that the poll did not read has no digest
   under its new path, and neither do the folders under it.
@@ -172,14 +178,6 @@ transfer, and a folder that still holds a file of this device alone
   latest.
 
 Open work for these is in `docs/tasks/core.md`.
-
-A folder that moves and comes back to its old path joins the digests
-that stayed under that path to the chain again. A folder that left it
-in between, and that comes back to the cloud folder under another
-name with the same entries, can then pair with its old path. The
-device removed that path when the feed reported it gone, so the
-engine moves the files one by one, unless this device has another
-folder at that path in those seconds.
 
 A folder with no entries pairs on its inode alone. A volume can give
 the inode number of a removed folder to a new one. When a user removes

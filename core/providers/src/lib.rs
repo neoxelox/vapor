@@ -440,18 +440,18 @@ pub enum RemoteChangeKind {
         entry_kind: RemoteEntryKind,
     },
     /// A folder got another name or another place, the feed says so
-    /// with one entry for the folder and none for the files in it
-    /// (Google Drive), and the backend does not know both places (it
-    /// would send [`Self::Moved`] then). `path` is a path of the
-    /// folder: the one it has now, or the one it had. The engine walks
-    /// the folder that holds that path, and the walk finds what the
-    /// change did. With the root as its path it says that the place of
-    /// something that changed could not be read, and the engine walks
-    /// everything. A feed that reports each file under such a folder
-    /// never sends this for a move. It sends it for a folder whose
-    /// content it left out and has in sight again with no event for
-    /// each file: a folder that a disk was mounted at, after the disk
-    /// left.
+    /// with one entry for the folder and none that the engine can count
+    /// on for the files in it (Google Drive), and the backend does not
+    /// know both places (it would send [`Self::Moved`] then). `path` is
+    /// a path of the folder: the one it has now, or the one it had. The
+    /// engine walks the folder that holds that path, and the walk finds
+    /// what the change did. With the root as its path it says that the
+    /// place of something that changed could not be read, and the
+    /// engine walks everything. A feed that reports each file under
+    /// such a folder never sends this for a move. It sends it for a
+    /// folder whose content it left out and has in sight again with no
+    /// event for each file: a folder that a disk was mounted at, after
+    /// the disk left.
     FolderMoved,
 }
 
