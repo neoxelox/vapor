@@ -248,6 +248,18 @@ pub fn scenarios() -> Vec<Scenario> {
                 ))
             },
         },
+        Scenario {
+            id: "S191",
+            name: "drive-folder-case-rename-in-the-cloud-holds-the-saves-under-it",
+            proves: "with Google Drive, a synced folder that gets a name in other capitals in the cloud while a large file in it uploads from this device keeps its name here until the upload ends; a file saved in it with no change, a file removed, and a new file wait for the rename with no try spent, and end under the new name: the unchanged file keeps its cloud object, the removed file is gone on both sides, the cloud holds one folder, and nothing goes to the trash of this device",
+            needs: &[Need::NativeWatcher, Need::Gdrive, Need::CaseInsensitiveFs],
+            expect: Expect::Pass,
+            run: |ctx| {
+                with_the_cloud_in_mind(folder_case_rename_in_the_cloud_holds_the_saves_under_it(
+                    ctx,
+                ))
+            },
+        },
     ]
 }
 
@@ -759,6 +771,44 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
         listing.unsyncable
     );
     Ok(())
+}
+
+/// The names of the queued items that wait for their folder to take
+/// the capitals of the cloud, with no try spent.
+fn waiting_for_their_folder(cli: &crate::cli::Cli) -> Vec<String> {
+    let Ok(report) = cli.json(&["diagnostics", "--json"]) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = report["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["error"] == constants::engine::SPELLING_WAIT_REASON && item["attempts"] == 0
+        })
+        .filter_map(|item| {
+            Some(
+                Path::new(item["path"].as_str()?)
+                    .file_name()?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The names in a folder, in the spelling that the volume stores, with
+/// no name that Vapor keeps for itself (the marker of a sync root).
+fn names_in(folder: &Path) -> Result<Vec<String>, Failure> {
+    let mut names: Vec<String> = fs::read_dir(folder)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !crate::oracle::is_internal_name(name))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// The stage that `vapor diagnostics` shows for the work on the file
@@ -1454,6 +1504,198 @@ fn folder_case_rename_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
         !log.contains("Removed from the cloud"),
         "the rename removed something from the cloud"
     );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "the rename put something in the trash of this device"
+    );
+    Ok(())
+}
+
+fn folder_case_rename_in_the_cloud_holds_the_saves_under_it(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The upload is slow, so that it still runs when the walk sees the
+    // new capitals and when the user saves in the folder.
+    const SLOW: &str = r#"{"bandwidthPercent": 1}"#;
+    const FAST: &str = r#"{"bandwidthPercent": 100}"#;
+    // The rest of the upload when the link is free again, and the walk
+    // that renames the folder after it. That walk is due after as long
+    // as the upload had been due, so the wait has the room of S171.
+    const UPLOAD_AND_RENAME: Duration = Duration::from_secs(LARGE_UPLOAD.as_secs() * 3);
+    const WAITS_HERE: &str =
+        "A rename to the cloud's spelling of a name waits for the work that runs under it";
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let notes = ["docs/note-1.txt", "docs/note-2.txt"];
+    for note in notes {
+        write_file(&home.local.join(note), document(note))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(TO_THE_CLOUD, "both notes in the cloud folder", || {
+        before = cloud.listing()?;
+        Ok(before.files.keys().map(String::as_str).collect::<Vec<_>>() == notes)
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let folder_id = before.folders.get("docs").cloned().flatten();
+    ensure!(
+        folder_id.is_some(),
+        "the cloud gives the folder no id to compare"
+    );
+
+    cli.config_set("resourceLimits", SLOW)?;
+    let payload: Vec<u8> = (0..LARGE_FILE_BYTES)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(5))
+        .collect();
+    write_file(&home.local.join("docs/big.bin"), &payload)?;
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "the upload of big.bin to be on its way",
+        || stage_of(&cli, "big.bin").as_deref() == Some(constants::intent::STAGE_UPLOADING),
+    )?;
+
+    // The other device gives the folder other capitals. The walk that
+    // the changes feed asks for leaves the folder under its name here,
+    // because the upload runs under it.
+    let started = Instant::now();
+    cloud.rename("docs", "Docs")?;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the walk to leave the folder under its name while the upload runs",
+        || fs::read_to_string(home.daemon_log()).is_ok_and(|log| log.contains(WAITS_HERE)),
+    )?;
+    measured(
+        ctx,
+        "a folder renamed in other capitals in the cloud, to the wait of its rename here",
+        started,
+    );
+    // The daemon takes in what the walk decided when the walk ends.
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the walk that left the folder under its name to end",
+        || {
+            cli.status()
+                .is_some_and(|status| status.reconcile.state != constants::reconcile_state::RUNNING)
+        },
+    )?;
+    ensure!(
+        names_in(&home.local)? == ["docs"],
+        "the folder took the new capitals before the saves, so the run proves nothing"
+    );
+
+    // The user saves in the folder under the name that this device
+    // still shows: one file with no change, one removed, one new. The
+    // cloud has nothing under that name: without the wait, the first
+    // reads as a file that the cloud removed, and the third makes a
+    // second folder.
+    write_file(
+        &home.local.join("docs/note-1.txt"),
+        document("docs/note-1.txt"),
+    )?;
+    fs::remove_file(home.local.join("docs/note-2.txt"))?;
+    write_file(
+        &home.local.join("docs/note-3.txt"),
+        document("docs/note-3.txt"),
+    )?;
+    let (mut waiting, mut trashed, mut folders) = (Vec::new(), 0, Vec::new());
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the three saves to wait for the rename of their folder",
+        || {
+            waiting = waiting_for_their_folder(&cli);
+            trashed = trash_entries(ctx, &home)?;
+            folders = cloud.listing()?.folders.into_keys().collect::<Vec<_>>();
+            Ok(waiting.len() == 3 || trashed > 0 || folders.len() > 1)
+        },
+    )?;
+    ensure!(
+        folders == ["Docs"],
+        "a save under the old name made a second folder in the cloud: {folders:?}"
+    );
+    ensure!(
+        trashed == 0,
+        "a save under the old name went to the trash of this device"
+    );
+    ensure!(
+        waiting == ["note-1.txt", "note-2.txt", "note-3.txt"],
+        "each save must wait for its folder with no try spent: {waiting:?}"
+    );
+    ensure!(
+        stage_of(&cli, "big.bin").as_deref() == Some(constants::intent::STAGE_UPLOADING),
+        "the upload of big.bin ended before the saves waited, so the run proves nothing"
+    );
+
+    let started = Instant::now();
+    cli.config_set("resourceLimits", FAST)?;
+    let expected_files = ["Docs/big.bin", "Docs/note-1.txt", "Docs/note-3.txt"];
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        UPLOAD_AND_RENAME,
+        "each file one time under Docs in the cloud, note-2 gone, and Docs on this device",
+        || {
+            after = cloud.listing()?;
+            Ok(
+                after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected_files
+                    && names_in(&home.local).is_ok_and(|names| names == ["Docs"]),
+            )
+        },
+    )?;
+    measured(
+        ctx,
+        "the rest of a slow upload and the rename of its folder after it",
+        started,
+    );
+    ctx.settle(UPLOAD_AND_RENAME)?;
+    // The queue is empty now, so this listing is the end state.
+    after = cloud.listing()?;
+
+    ensure!(
+        after.files.keys().map(String::as_str).collect::<Vec<_>>() == expected_files
+            && after.unsyncable.is_empty(),
+        "the cloud must hold each file one time under Docs, and not note-2: {:?}, not \
+         syncable: {:?}",
+        after.files.keys().collect::<Vec<_>>(),
+        after.unsyncable
+    );
+    ensure!(
+        after.folders.keys().map(String::as_str).collect::<Vec<_>>() == ["Docs"]
+            && after.folders.get("Docs").cloned().flatten() == folder_id,
+        "the cloud must hold the same folder under the name Docs and no other folder: {:?}",
+        after.folders
+    );
+    let (was, is) = (
+        before.files.get("docs/note-1.txt"),
+        after.files.get("Docs/note-1.txt"),
+    );
+    ensure!(
+        is.map(|entry| &entry.id) == was.map(|entry| &entry.id)
+            && is.map(|entry| entry.modified) == was.map(|entry| entry.modified),
+        "note-1.txt is not the object that it was: the save with no change was sent again"
+    );
+    ensure!(
+        cloud.read("Docs/note-3.txt")?.as_deref() == Some(document("docs/note-3.txt").as_slice()),
+        "the cloud holds other bytes for note-3.txt than this device wrote"
+    );
+    let expected_hash = vapor_providers::gdrive::md5_hex_of_bytes(&payload);
+    ensure!(
+        after.files["Docs/big.bin"].hash.as_deref() == Some(expected_hash.as_str()),
+        "the cloud holds other bytes for big.bin than this device wrote"
+    );
+    let local_names = names_in(&home.local.join("Docs"))?;
+    ensure!(
+        local_names == ["big.bin", "note-1.txt", "note-3.txt"],
+        "the folder on this device must hold each file one time, with no conflict copy and \
+         no note-2.txt: {local_names:?}"
+    );
+    ensure!(
+        file_holds(&home.local.join("Docs/big.bin"), &payload),
+        "big.bin changed on this device"
+    );
+    crate::scenarios::structure::ensure_the_index_names_the_folder_one_way(
+        &ctx.db_for(&home),
+        "docs",
+        "Docs",
+        &local_names,
+    )?;
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "the rename put something in the trash of this device"

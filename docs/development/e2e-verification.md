@@ -535,6 +535,12 @@ and for the moves behind them, with three times that budget (165
 seconds), and notes the time of the wait. It has one sample: the whole
 scenario took 72 seconds on 2026-12-07, so the wait has room.
 
+S191 holds a 24 MiB upload at 1 % of the link while the cloud gives
+its folder other capitals. It then waits for the rest of the upload
+and for the walk that renames the folder after it, with three times
+`LARGE_UPLOAD` (165 seconds), because that walk is due after as long
+as the upload had been due. It notes the time of both waits.
+
 A wait that runs out says in its failure that it depends on how fast
 Google Drive answers, and to run the scenario again by itself first
 (`--only S100 --jobs 1`). A run of the whole mode takes about 2
@@ -732,6 +738,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S182 | with Google Drive, two synced folders that each hold a file sent from this device and a file that came down, replaced here with files while Vapor is paused: the cloud folder that holds only what the index saw goes with no question and the file takes its name; the one where another device put a new file opens one type-mismatch question that names that file, and both sides keep what they hold |
 | S184 | a synced folder that is moved into another synced folder on this device while Vapor does not run, with a new file in it that is the first of the folder by name, is one move of the cloud folder at the next start (same inode); the new file is sent after it, each other file is the same object as before, and nothing goes to a trash |
 | S189 | eight files of one size and one modification time that get other names in the cloud folder, one at a time, are each renamed on this device (same inode): none comes down again, and none goes to the trash |
+| S191 | with Google Drive, a synced folder that gets a name in other capitals in the cloud while a large file in it uploads from this device keeps its name here until the upload ends; a file saved in it with no change, a file removed, and a new file wait for the rename with no try spent, and end under the new name: the unchanged file keeps its cloud object, the removed file is gone on both sides, the cloud holds one folder, and nothing goes to the trash of this device (needs a volume that folds case) |
 | R01 | install registers the daemon and its supervisor with real launchd; then, with the supervisor set aside, start → status → crash-loop supervision through backoff and pause → acknowledge → stop → uninstall; then the supervisor of a new install restarting a killed daemon on its own (`--full`, disposable runners only) |
 
 ## Extending the harness

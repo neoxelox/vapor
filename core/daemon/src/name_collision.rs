@@ -60,6 +60,19 @@ pub fn fold(name: &str) -> String {
     vapor_shared::paths::fold_name(name)
 }
 
+/// `path` with each of its names folded, so that two spellings of one
+/// name compare equal.
+pub fn folded_path(path: &Path) -> PathBuf {
+    path.components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => {
+                std::ffi::OsString::from(fold(&name.to_string_lossy()))
+            }
+            other => other.as_os_str().to_os_string(),
+        })
+        .collect()
+}
+
 /// Whether the volume that holds `directory` treats differently-cased
 /// spellings as one name. The volume answers where the OS can say (a
 /// case-sensitive volume on macOS holds `Readme.md` and `readme.md`

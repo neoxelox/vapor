@@ -3383,21 +3383,24 @@ const ROOM_WAIT_PREFIXES: [&str; 3] = [
     constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
 ];
 
-/// The stored reasons of the waits of a deletion that end by themselves.
-const DELETION_WAIT_REASONS: [&str; 3] = [
+/// The stored reasons of the waits that end by themselves: those of a
+/// deletion, and the wait of work for the capitals of its folder.
+const SELF_ENDING_WAIT_REASONS: [&str; 4] = [
     constants::engine::CLOUD_REMOVAL_WAIT_REASON,
     constants::engine::RENAME_HALF_WAIT_REASON,
     constants::engine::RENAME_HALF_SCAN_WAIT_REASON,
+    constants::engine::SPELLING_WAIT_REASON,
 ];
 
 /// Whether a stored error marks a wait that is no failure of the file:
 /// room in the cloud or on this device, a file that has to stay the
 /// same, a cloud that is still removing, a transfer or a walk that can
-/// find the new name of the file. Such a row is never blocked, and a requeue
+/// find the new name of the file, a folder that has to take the
+/// capitals of the cloud. Such a row is never blocked, and a requeue
 /// that is no try keeps the mark, which the status, the blocked count,
 /// and the end of the wait read.
 pub(crate) fn is_wait_mark(last_error: &str) -> bool {
-    DELETION_WAIT_REASONS.contains(&last_error)
+    SELF_ENDING_WAIT_REASONS.contains(&last_error)
         || ROOM_WAIT_PREFIXES
             .iter()
             .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
@@ -3420,13 +3423,14 @@ fn blocked_predicate() -> String {
     // A transfer that waits for its file to stay the same is not
     // blocked: nothing stops it but the program that writes the file.
     // Nor is a deletion that waits for the cloud to stop removing, for
-    // a transfer of its size, or for a walk: each wait ends by itself.
+    // a transfer of its size, or for a walk, nor work that waits for
+    // the capitals of its folder: each wait ends by itself.
     let waits: Vec<String> = ROOM_WAIT_PREFIXES
         .iter()
         .chain([&constants::engine::SOURCE_CHANGED_WAIT_PREFIX])
         .map(|prefix| without_prefix(prefix))
         .chain(
-            DELETION_WAIT_REASONS
+            SELF_ENDING_WAIT_REASONS
                 .iter()
                 .map(|reason| format!("last_error <> '{}'", reason.replace('\'', "''"))),
         )

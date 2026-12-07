@@ -144,11 +144,6 @@ of the cloud folder (`docs/architecture/data-flow.md` §A name or a
 place that this device changed). What the change found and did not
 build, by what a user loses:
 
-- Found by the review of the wait of a change of capitals for the
-  work under the name: `core.md` E-135 (with Google Drive, a file
-  saved under a folder whose capitals changed in the cloud goes to the
-  trash or makes a second cloud folder), E-136 (both sides change the
-  capitals of a folder while an upload runs under it).
 - A folder that is renamed on this device while a file in it
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).

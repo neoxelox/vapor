@@ -77,6 +77,11 @@ pub struct RemotePollReport {
     /// The walk under way listed the folder before the change, and the
     /// request joins the queue row of that walk, which ends with it.
     pub walk_under_way_again: Option<(PathBuf, bool)>,
+    /// The folders that got other capitals in the cloud and whose rename
+    /// on this device this poll left to a walk, by their path on this
+    /// device. The work under each waits from now, and not only from
+    /// the walk that compares it.
+    pub spellings_left_to_a_walk: Vec<PathBuf>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -1476,6 +1481,9 @@ fn settle_move(
                     "A move of a folder in the cloud is left to the walk of the folder that holds it",
                     &fields,
                 );
+                if only_the_capitals_changed(&from_local, &to_local) {
+                    report.spellings_left_to_a_walk.push(from_local.clone());
+                }
             } else {
                 logging::info(
                     "A move in the cloud is not applied as one rename on this device; working file by file",
@@ -1625,6 +1633,22 @@ fn is_durable_self_write_echo(
         (Some(size), None) => size == index.size_bytes,
         (None, _) => true,
     }
+}
+
+/// Whether `to` is `from` with other capitals in its name, on a volume
+/// that folds names: one folder there, whose rename to the cloud's
+/// spelling can wait for the work under it.
+fn only_the_capitals_changed(from: &Path, to: &Path) -> bool {
+    let (Some(old), Some(new)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    old != new
+        && from.parent() == to.parent()
+        && crate::name_collision::fold(&old.to_string_lossy())
+            == crate::name_collision::fold(&new.to_string_lossy())
+        && from
+            .parent()
+            .is_some_and(crate::name_collision::folds_case_at)
 }
 
 #[cfg(test)]
