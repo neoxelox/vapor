@@ -1045,8 +1045,8 @@ pub struct DaemonRuntime {
     /// instead of restarting from scratch (strict mirror).
     reconcile_walker: Option<crate::reconcile_walk::ReconcileWalker>,
     /// The entries whose change to the cloud's spelling waits for the
-    /// work under them, as the walks decided. The planner holds other
-    /// work under them until the rename.
+    /// work under them, as the changes feed and the walks reported. The
+    /// planner holds other work under them until the rename.
     spelling_waits: crate::spelling_waits::SpellingWaits,
     /// The folders that moved in the cloud whose walk starts with the
     /// holder pass. In memory only: after a restart, the walk of such a

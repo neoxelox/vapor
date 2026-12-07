@@ -4341,7 +4341,7 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     std::fs::write(docs.join("a.txt"), b"the notes").expect("save");
     std::fs::write(docs.join("b.txt"), b"a new page").expect("new page");
     std::fs::remove_file(docs.join("c.txt")).expect("remove");
-    let held = |device: &Device| -> Vec<(String, PendingIntentKind)> {
+    let held = |device: &Device| -> Vec<(PathBuf, PendingIntentKind)> {
         let mut held: Vec<_> = device
             .runtime()
             .state_db()
@@ -4354,7 +4354,7 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
             .inspect(|intent| assert_eq!(intent.tries(), 0, "{}", intent.path.display()))
             .map(|intent| {
                 let name = intent.path.strip_prefix(&device.watch_root).expect("under");
-                (name.to_string_lossy().into_owned(), intent.kind)
+                (name.to_path_buf(), intent.kind)
             })
             .collect();
         held.sort_by(|left, right| left.0.cmp(&right.0));
@@ -4364,9 +4364,9 @@ fn work_under_a_folder_whose_capitals_wait_goes_to_the_folder_after_its_rename()
     assert_eq!(
         held(&device),
         vec![
-            ("docs/a.txt".to_string(), PendingIntentKind::Rename),
-            ("docs/b.txt".to_string(), PendingIntentKind::Rename),
-            ("docs/c.txt".to_string(), PendingIntentKind::Delete),
+            (Path::new("docs").join("a.txt"), PendingIntentKind::Rename),
+            (Path::new("docs").join("b.txt"), PendingIntentKind::Rename),
+            (Path::new("docs").join("c.txt"), PendingIntentKind::Delete),
         ]
     );
     assert_eq!(
