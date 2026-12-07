@@ -287,6 +287,9 @@ pub fn render_status(status: &StatusResponse) -> String {
         }
         _ => {}
     }
+    // The run state line gives the reason of one profile. With more
+    // than one, the line of each profile gives its own.
+    let several = status.profiles.len() > 1;
     for profile in &status.profiles {
         rendered.push_str(&format!(
             "\nProfile {}: {} ({}, {}) queue {} failed {}{}",
@@ -298,6 +301,8 @@ pub fn render_status(status: &StatusResponse) -> String {
             profile.failed,
             if profile.suspended {
                 format!("; suspended: {}", profile.run.reason)
+            } else if several && !profile.run.reason.is_empty() {
+                format!("; {}", profile.run.reason)
             } else {
                 String::new()
             },
@@ -563,6 +568,64 @@ mod tests {
         ));
         assert!(!rendered.contains("profile mirror is on hold"));
         assert!(rendered.contains("suspended: unknown provider gdrvie"));
+    }
+
+    #[test]
+    fn each_of_several_profiles_says_why_it_waits_for_the_cloud() {
+        let starting = "checking the cloud folder Vapor: it cannot be reached now \
+                        (Drive API unreachable: dns failed); Vapor keeps trying";
+        let running = "watching /Users/sam/Work; the cloud cannot be reached now \
+                       (Drive server error (503)); Vapor keeps trying";
+        let profile = |id: &str, state: &str, reason: &str| vapor_ipc::ProfileStatus {
+            id: id.to_string(),
+            provider: "gdrive".to_string(),
+            sync_mode: "two-way".to_string(),
+            run: StateReason {
+                state: state.to_string(),
+                reason: reason.to_string(),
+            },
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let status = StatusResponse {
+            run: StateReason {
+                state: "starting".to_string(),
+                reason: starting.to_string(),
+            },
+            profiles: vec![
+                profile("home", "starting", starting),
+                profile("work", "running", running),
+            ],
+            ..StatusResponse::default()
+        };
+        let rendered = render_status(&status);
+        assert!(
+            rendered.contains(&format!("Run state: starting ({starting})")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "Profile home: starting (gdrive, two-way) queue 0 failed 0; {starting}"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "Profile work: running (gdrive, two-way) queue 0 failed 0; {running}"
+            )),
+            "{rendered}"
+        );
+
+        // One profile: the run state line gives its reason once.
+        let status = StatusResponse {
+            run: StateReason {
+                state: "running".to_string(),
+                reason: running.to_string(),
+            },
+            profiles: vec![profile("work", "running", running)],
+            ..StatusResponse::default()
+        };
+        let rendered = render_status(&status);
+        assert_eq!(rendered.matches(running).count(), 1, "{rendered}");
     }
 
     #[test]

@@ -20,6 +20,10 @@
 # --continue-on-violation  --converge-deadline 20m  --skip-build
 # --provider filesystem|gdrive  --drive-prefix VaporSoak-
 #
+# `--no-skip` is the wrapper's own and never reaches the driver: a host
+# that cannot run the cell fails the run (exit 3) in place of a skip.
+# The release gate passes it, so a leg that did not run fails the gate.
+#
 # Google Drive mode (`--provider gdrive`) uses the dedicated test
 # account. It reads the OAuth client and the sign-in of that account
 # from the environment or from the gitignored `.env`, as
@@ -44,12 +48,14 @@ subcommand="run"
 args=()
 skip_build=0
 drive_mode=0
+no_skip=0
 previous=""
 for arg in "$@"; do
   case "$arg" in
     --status) subcommand="status" ;;
     --verify) subcommand="verify" ;;
     --skip-build) skip_build=1; args+=("$arg") ;;
+    --no-skip) no_skip=1 ;;
     --provider=gdrive) drive_mode=1; args+=("$arg") ;;
     gdrive)
       [[ "$previous" == "--provider" ]] && drive_mode=1
@@ -94,10 +100,14 @@ fi
 # (no native watcher on this OS, no disk image tool, no Unix signals).
 # That is a skip, not a failure: the run is reported as skipped and the
 # wrapper exits clean, the way the e2e harness treats a scenario whose
-# need the host cannot meet.
+# need the host cannot meet. With `--no-skip` it stays a failure.
 status=0
 "$SOAK_BIN" --repo-root "$ROOT_DIR" "$subcommand" ${args[@]+"${args[@]}"} || status=$?
 if [[ "$subcommand" == "run" && "$status" -eq 3 ]]; then
+  if [[ "$no_skip" -eq 1 ]]; then
+    echo "[soak] FAIL: this host cannot run the cell (reasons above), and --no-skip makes that a failure" >&2
+    exit 3
+  fi
   echo "[soak] skipped: this host cannot run the cell (reasons above)"
   exit 0
 fi

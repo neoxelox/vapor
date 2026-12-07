@@ -153,6 +153,243 @@ fn one_change(
     Ok((seconds, queued))
 }
 
+/// How often a case looks at the cloud folder in Google Drive. Each
+/// look costs requests of the test account, which other runs share.
+const DRIVE_LOOK: Duration = Duration::from_millis(500);
+
+/// Looks at Google Drive at most once in [`DRIVE_LOOK`] and gives the
+/// last answer in between. An error of a look ends the wait and is
+/// kept for the case to return.
+#[derive(Default)]
+struct Paced {
+    last: Option<Instant>,
+    answer: bool,
+    error: Option<Failure>,
+}
+
+impl Paced {
+    fn look(&mut self, ask: impl FnOnce() -> Result<bool, Failure>) -> bool {
+        if self.last.is_none_or(|at| at.elapsed() >= DRIVE_LOOK) {
+            self.last = Some(Instant::now());
+            match ask() {
+                Ok(answer) => self.answer = answer,
+                Err(error) => {
+                    self.error = Some(error);
+                    return true;
+                }
+            }
+        }
+        self.answer
+    }
+
+    fn into_result(self) -> Result<(), Failure> {
+        self.error.map_or(Ok(()), Err)
+    }
+}
+
+/// What a change in Google Drive must show on the other side.
+enum Shows {
+    /// A file with these bytes, of this MD5.
+    File {
+        path: String,
+        bytes: Vec<u8>,
+        md5: Option<String>,
+    },
+    /// The file under a new name, and no file under the old one.
+    Moved {
+        gone: String,
+        path: String,
+        bytes: Vec<u8>,
+        md5: Option<String>,
+    },
+    /// No file at the path.
+    Gone(String),
+}
+
+impl Shows {
+    /// Whether the cloud folder in Google Drive shows the change.
+    fn in_drive(&self, side: &vapor_e2e::cloud::CloudSide) -> Result<bool, Failure> {
+        let holds = |path: &str, md5: &Option<String>| -> Result<bool, Failure> {
+            Ok(side
+                .entry(path)?
+                .is_some_and(|entry| entry.content_hash.is_some() && entry.content_hash == *md5))
+        };
+        Ok(match self {
+            Shows::File { path, md5, .. } => holds(path, md5)?,
+            Shows::Moved {
+                gone, path, md5, ..
+            } => holds(path, md5)? && side.entry(gone)?.is_none(),
+            Shows::Gone(path) => side.entry(path)?.is_none(),
+        })
+    }
+
+    /// Whether this device shows the change.
+    fn on_device(&self, local: &Path) -> bool {
+        match self {
+            Shows::File { path, bytes, .. } => holds(&local.join(path), bytes),
+            Shows::Moved {
+                gone, path, bytes, ..
+            } => holds(&local.join(path), bytes) && !local.join(gone).exists(),
+            Shows::Gone(path) => !local.join(path).exists(),
+        }
+    }
+}
+
+/// Makes one change in Google Drive or on this device and returns the
+/// seconds until the other side shows it. A change in Google Drive is
+/// timed from the answer of the request that made it.
+fn one_drive_change(
+    bench: &mut Bench,
+    drive: &crate::drive::DriveCloud,
+    change: Change,
+    dir: Dir,
+    folder: &str,
+    index: usize,
+) -> Result<f64, Failure> {
+    let local = bench.local();
+    let side = drive.side();
+    let stamp = format!(
+        "{} {} {index} {:?}",
+        change.id(),
+        dir.label(),
+        SystemTime::now()
+    );
+    let md5_here = |path: &str| crate::drive::md5_of_file(&local.join(path)).map(Some);
+    let (from, shows) = match change {
+        Change::New | Change::Edit | Change::FiveMegabytes => {
+            let (path, size) = match change {
+                Change::New => (format!("{folder}/f{index}.ts"), 300),
+                Change::Edit => (format!("{folder}/edited.ts"), 300 + index),
+                _ => (format!("{folder}/f{index}.bin"), 5_000_000),
+            };
+            let bytes = payload(&stamp, size);
+            match dir {
+                Dir::Up => write_file(&local.join(&path), &bytes)?,
+                Dir::Down => side.write(&path, &bytes)?,
+            }
+            let from = Instant::now();
+            let md5 = match dir {
+                Dir::Up => md5_here(&path)?,
+                Dir::Down => None,
+            };
+            (from, Shows::File { path, bytes, md5 })
+        }
+        Change::Rename => {
+            let gone = format!("{folder}/victim{index}.ts");
+            let path = format!("{folder}/renamed{index}.ts");
+            let bytes = fs::read(local.join(&gone))?;
+            match dir {
+                Dir::Up => fs::rename(local.join(&gone), local.join(&path))?,
+                Dir::Down => side.rename(&gone, &path)?,
+            }
+            let from = Instant::now();
+            let md5 = match dir {
+                Dir::Up => md5_here(&path)?,
+                Dir::Down => None,
+            };
+            (
+                from,
+                Shows::Moved {
+                    gone,
+                    path,
+                    bytes,
+                    md5,
+                },
+            )
+        }
+        Change::Delete => {
+            let path = format!("{folder}/victim{index}.ts");
+            match dir {
+                Dir::Up => fs::remove_file(local.join(&path))?,
+                Dir::Down => side.remove(&path)?,
+            }
+            (Instant::now(), Shows::Gone(path))
+        }
+    };
+    let what = format!("drive {} {} sample {index}", change.id(), dir.label());
+    let mut paced = Paced::default();
+    let seconds = match dir {
+        Dir::Up => bench.until(from, &what, || paced.look(|| shows.in_drive(side)))?,
+        Dir::Down => bench.until(from, &what, || shows.on_device(&local))?,
+    };
+    paced.into_result()?;
+    Ok(seconds)
+}
+
+/// The one-change cases with the cloud folder in Google Drive: a new
+/// file, an edit, a file of 5 MB, a rename, and a deletion, each made
+/// on this device and in Google Drive. The other device works through
+/// the provider, as another device of the account does.
+pub fn drive_changes(bench: &mut Bench, round: &mut Round) -> Result<(), Failure> {
+    let drive = bench
+        .drive
+        .take()
+        .ok_or_else(|| Failure::new("the bench has no cloud folder in Google Drive"))?;
+    let outcome = drive_changes_with(bench, &drive, round);
+    bench.drive = Some(drive);
+    outcome
+}
+
+fn drive_changes_with(
+    bench: &mut Bench,
+    drive: &crate::drive::DriveCloud,
+    round: &mut Round,
+) -> Result<(), Failure> {
+    bench.start_running()?;
+    let local = bench.local();
+    let side = drive.side();
+
+    // The files that the edit, rename, and deletion cases change are
+    // there and synced before the first sample.
+    let mut seeded = Vec::new();
+    for dir in Dir::BOTH {
+        let mut paths = vec![format!("{}/edited.ts", folder_of("", Change::Edit, dir))];
+        for index in 0..LIGHT_SAMPLES {
+            for change in [Change::Rename, Change::Delete] {
+                paths.push(format!("{}/victim{index}.ts", folder_of("", change, dir)));
+            }
+        }
+        for path in paths {
+            let bytes = payload(&format!("seed {path}"), 300);
+            match dir {
+                Dir::Up => write_file(&local.join(&path), &bytes)?,
+                Dir::Down => side.write(&path, &bytes)?,
+            }
+            seeded.push((dir, path, bytes));
+        }
+    }
+    let mut paced = Paced::default();
+    bench.until(Instant::now(), "the seed files of the cases", || {
+        paced.look(|| {
+            let listing = side.listing()?;
+            Ok(seeded.iter().all(|(dir, path, bytes)| match dir {
+                Dir::Up => listing
+                    .files
+                    .get(path)
+                    .is_some_and(|file| file.size == bytes.len() as u64),
+                Dir::Down => holds(&local.join(path), bytes),
+            }))
+        })
+    })?;
+    paced.into_result()?;
+    bench.settle(Duration::from_secs(120))?;
+
+    for change in Change::ALL {
+        let mut seconds = [Vec::new(), Vec::new()];
+        for index in 0..LIGHT_SAMPLES {
+            for (slot, dir) in Dir::BOTH.into_iter().enumerate() {
+                let folder = folder_of("", change, dir);
+                seconds[slot].push(one_drive_change(bench, drive, change, dir, &folder, index)?);
+                bench.pause(GAP)?;
+            }
+        }
+        let [up, down] = seconds;
+        round.median(&format!("drive-{}-up", change.id()), up)?;
+        round.median(&format!("drive-{}-down", change.id()), down)?;
+    }
+    bench.settle(Duration::from_secs(120))
+}
+
 /// Writes `count` small files under `folder` on each side and returns
 /// the count of them that are on the other side.
 fn changes_on_both_sides(

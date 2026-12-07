@@ -174,7 +174,13 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `unconfigured`. `unconfigured` means the daemon is up and has no
   usable profile: it syncs nothing, creates no folder, and `run.reason`
   says what to fix. `starting` covers a profile's first check of its
-  cloud folder, which runs on a worker so the socket answers at once.
+  cloud folder, which runs on a worker so the socket answers at once,
+  and the wait while the cloud cannot be reached for now (no route, a
+  rate limit, a server error): the reason names the cause, and the
+  check runs again each minute. A cause that does not go away by
+  itself is `error`. A `running` profile whose check of the cloud
+  folder cannot reach the cloud stays `running`, and its reason says
+  so until a check gets through.
 - The daemon-wide `run.state` is the most severe profile's; `run.reason`
   is the daemon's pick (a suspended profile names itself first,
   otherwise the first profile in that state that gives a reason). A

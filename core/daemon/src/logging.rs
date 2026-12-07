@@ -5,6 +5,10 @@ static LOGGER: GlobalComponentLogger = GlobalComponentLogger::new(
     vapor_shared::constants::runtime::DAEMON_LOG_FILE_NAME,
 );
 
+pub fn log(level: vapor_shared::logging::LogLevel, message: &str, metadata: &[(&str, String)]) {
+    LOGGER.log(level, message, metadata)
+}
+
 pub fn debug(message: &str, metadata: &[(&str, String)]) {
     LOGGER.debug(message, metadata)
 }

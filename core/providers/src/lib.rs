@@ -38,6 +38,11 @@ pub use requests::{RequestCount, RequestKind};
 pub struct ProviderError {
     pub kind: ProviderErrorKind,
     pub message: String,
+    /// The cause stays until someone acts on it (a proxy that asks for
+    /// a sign-in, a cloud folder under a file), though the call is
+    /// tried again as `kind` says. A check of the cloud root shows it
+    /// as an error, not as a cloud that is away for now.
+    pub lasting: bool,
 }
 
 impl ProviderError {
@@ -45,7 +50,24 @@ impl ProviderError {
         Self {
             kind,
             message: message.into(),
+            lasting: false,
         }
+    }
+
+    /// The same failure, with a cause that stays until someone acts.
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
+        self
+    }
+
+    /// Whether the cause goes away by itself: no route to the cloud, a
+    /// rate limit, a server error.
+    pub fn passes(&self) -> bool {
+        !self.lasting
+            && matches!(
+                self.kind,
+                ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. }
+            )
     }
 
     pub fn transient(message: impl Into<String>) -> Self {

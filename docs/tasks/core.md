@@ -632,23 +632,23 @@ runners. What remains before Linux ships a surface:
       `environment` may fail too: systemd reads `%` and `$` in
       `Environment=` and `ExecStart=`, and the contract gives values
       with both.
-- [ ] TR-8 The Google Drive leg of the soak. It needs the soak driver
-      (`tools/soak`) with the cloud side of the e2e harness
-      (`tools/e2e/src/cloud.rs`) as its second device, a folder of its
-      own in the test account for each run, the secret store of the
-      harness for the sign-in, and an oracle over cloud listings.
-      Hours of churn also need a budget of requests for the shared
-      account.
-      The perf gate joins this leg with its cases for Google Drive (one
-      change at a time from device to device, measured in a Mac guest
-      on `80c842a`: a new file 9 s to 12 s, an edit 9 s, a 5 MB file
-      23 s to 27 s, a rename 11 s, a deletion 16 s), and with the
-      failed-attempt rate after a network recovery that the budgets
-      document lists as not measured.
+- [ ] TR-8 The rest of the Google Drive leg of the soak and of the
+      perf gate. First, the cost of a Drive soak: for each minute of a
+      phase, the report gives the quota units and the rate-limited
+      answers of the daemon (from its request counts by kind in
+      `vapor status --json`) and of the driver. A minute in which the
+      driver alone uses more than a quarter of the limit of Google for
+      each user is a violation; the daemon has no cap. Second, budgets
+      for the Drive cases of the latency suite: three rounds on the
+      maintainer's Mac with no other build or test on it, adopted as
+      the class `maintainer-mac-gdrive`, which `release.sh` passes to
+      the Drive leg. A red figure of that class names the rate-limited
+      answers of its run.
 - [ ] TR-10 The rest of the Linux soak: a `tmpfs`-backed cloud volume
       for the disk-full fault (the only cell still macOS-only in
       `soak.yml`), cgroup CPU and memory limits, Linux budgets for
-      `perf.yml`, and the Google Drive soak mode once TR-8 lands.
+      `perf.yml`, and a run of the Google Drive soak mode on Linux,
+      which has run on macOS only.
 - [ ] TR-12 The Google Drive leg of the release gate has not run
       inside the gate yet. Its scenarios are there and ran by
       themselves (`./scripts/e2e.sh --provider gdrive`); the first
@@ -990,3 +990,9 @@ is not counted as open work (`README.md`).
       or to look at the old path before it sends a move. Found by the
       review of the pull request that walks the folder that the cloud
       names, 2026-12-07.
+- [ ] E-158 A cause that stays, and that only the read of the changes
+      meets (the cloud folder answers, the changes call is refused),
+      shows nothing in `vapor status`; the log has one WARNING. The
+      status reason could name it. Found by the work on the pull
+      request that shows a lasting cloud cause as an error,
+      2026-12-07.

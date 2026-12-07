@@ -105,12 +105,18 @@ jobs:
         shell: bash
         run: ./scripts/swift/test.sh build
 
+      # On Windows the temporary folders of the tests move from the
+      # system drive to the drive of the workspace (docs/ci/overview.md).
       - name: Run tests
         if: steps.scope.outputs.mode == 'full'
         shell: bash
         env:
           VAPOR_TEST_MAX_SECONDS: "300"
-        run: ./scripts/test.sh
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          fi
+          ./scripts/test.sh
 
       # Tier E2E: black-box run of the real vapor + vapord binaries in a
       # sandbox under the repo-local .vapor/e2e/, on every runner. The

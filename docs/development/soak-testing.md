@@ -192,6 +192,7 @@ that stopped part of the way.
 | `cloud-root-permissions` | every permission is taken off the cloud root for the phase and given back after it: the root is there but unreadable, sync blocks with no question asked, and the daemon recovers on its own | per phase |
 | `throttle-walk` | with `--throttle walk`, the throttle inputs file is set to idle, battery, user-active, or overloaded for the phase | per phase |
 | `disk-full` | with `--cloud-image-mb`, a filler file outside the cloud root fills its volume to the last block for the phase. After half of these phases the driver asks for a sync (`vapor reconcile`), as a user who freed space does | per phase |
+| `network-cut` | with `--provider gdrive`, the route of the daemon to Google Drive is cut for 60 to 300 s and given back (see "Google Drive mode") | per phase, at most one cut at a time |
 
 `none`, `crash`, `all`, or a comma-separated list. A fault that fires
 between operations has a chance of 2% after each operation. A load
@@ -220,7 +221,9 @@ deadline from then on. A sync request ends the hold at once, which is
 what the driver sends after half of these phases. A daemon that
 restarts while the volume is full goes to that state at once, and the
 driver takes it as started. Any other `error` state fails the run as
-before.
+before. The warning of the daemon that the cloud has no room is
+expected from the fill to the end of that phase; the same warning at
+another time is an unexpected warning.
 
 ## Throttle walk
 
@@ -253,7 +256,9 @@ p95 under the storm budget, CPU average under the active budget, every
 injected crash followed by a converged phase with no loss, every phase
 converged inside its deadline. The CPU budget only means something
 against the release profile (`--release`); a debug daemon burns CPU no
-user sees.
+user sees. A run on Google Drive with `network-cut` also checks the
+failed attempts of the daemon after each cut (SLO-4, in "Google Drive
+mode").
 
 ## Running it
 
@@ -365,6 +370,42 @@ folder through the provider crate, as the e2e harness does.
   count is a lower bound. Each phase of the report holds its own
   requests too (`drive_requests`: the driver's, the daemon's, and both
   in a minute of the phase).
+- **The cut of the network.** With `network-cut`, the daemon reaches
+  Google Drive through a proxy that the driver runs on loopback.
+  `HTTPS_PROXY` names the proxy in the environment of the daemon
+  process alone: the driver, the other processes of the host, and the
+  settings of the system keep their route, and no setting of the host
+  changes. The proxy carries TLS tunnels (`CONNECT`) to the hosts of
+  the Google APIs and nothing else, so it sees no request and no
+  token. A cut closes every open tunnel and refuses new ones for 60 to
+  300 s, while the other device goes on. A cut needs room in the run
+  for its longest hold and the ten minutes after it. The first phase
+  of churn with that room has a cut. A later phase has one only when
+  the cut before it was judged. A daemon that runs through a cut keeps `running`, and its
+  reason says that the cloud cannot be reached now. A daemon that a
+  crash restarts during a cut says `starting`, with that reason, until
+  a check of its cloud folder gets through, once a minute. A cloud that
+  cannot be reached is no error: during the cut and for 90 s after it,
+  the driver allows `starting`, never `error`. A frozen run
+  keeps its daemon, which loses its route when the driver exits.
+- **SLO-4.** The daemon logs each failed attempt at debug level, next
+  to the line of the request: an attempt that reached no server, met a
+  rate limit, or met a server error. A refusal that is an answer (a
+  missing file, a changed precondition) is no failed attempt. The line
+  names the method, the endpoint with no id and no query, and the
+  outcome (`unreachable` or the status), and holds no token and no
+  URL. For each cut, the driver counts the attempts and the failed
+  attempts during the cut and in each of the ten minutes after it
+  (`drive.network_cuts` in the report). A cut with no attempt that
+  got no answer is a `network-cut-unseen` violation: the cut did not
+  reach the daemon, so nothing was measured. A rate limit or a server
+  error is an answer. In the tenth minute after the
+  route came back, fewer than 5% of the attempts may fail, or the run
+  has a `failed-attempts` violation. `slo.failed_attempts_recovered`
+  is true when every judged cut passed, and empty in a run with no
+  judged cut. A run that ends less than ten minutes after a cut notes
+  that the cut was not judged. A run with `network-cut` that judged no
+  cut has a `network-cut-unjudged` violation: SLO-4 has no verdict.
 
 The oracle reads the cloud folder after each phase with requests of
 its own, one for each folder, and with none of the rules of the
@@ -398,6 +439,10 @@ refuses each one with its reason, and `--faults all` leaves them out:
 | `cloud-root-vanish` | It renames the folder, which keeps its id in Google Drive, and the e2e suite covers that case. |
 | `bulk` | It makes thousands of files in a phase: more requests than the shared test account takes. |
 | `large` | It writes files of 96 MiB again and again: more than the shared quota of the test account holds. |
+
+`network-cut` is the other way round: it runs on Google Drive only. A
+run with a cloud folder on a disk refuses it, as a folder on a disk
+has no route to cut, and `--faults all` leaves it out there.
 
 `--cloud-image-mb` is refused too, and `--verify` cannot read the
 cloud side of a Google Drive sandbox: the report holds the verdict of
@@ -458,8 +503,8 @@ the matrix when the daemon's native watcher ships there.
 The Google Drive cell runs in `./scripts/release.sh`, by hand on the
 release commit and never in CI: two-way mode, steady load, seed 7, 30
 minutes, `--throttle walk`, and the faults `crash`,
-`crash-mid-transfer`, `freeze`, `pause-resume`, `throttle-walk`, and
-`config-reload`. The gate checks
+`crash-mid-transfer`, `freeze`, `pause-resume`, `throttle-walk`,
+`config-reload`, and `network-cut`, which judges SLO-4. The gate checks
 the sign-in of the test account before its first leg, and the cell
 stops at its start when there is none
 (`docs/operations/release-process.md`).
@@ -469,5 +514,9 @@ the driver checks the needs the cell cannot do without (the daemon's
 native watcher, Unix signals for the crash and freeze faults, a disk
 image for the disk-full fault or a root on one) and exits with code 3 naming each
 unmet one; `./scripts/soak.sh` reports the skip and exits clean, the
-way the e2e harness skips a scenario by name. Exit 1 is a run that
-found something, exit 2 a bad invocation or a provisioning failure.
+way the e2e harness skips a scenario by name. With `--no-skip`, an
+argument of the wrapper alone, the skip is a failure and the wrapper
+exits 3. The release gate passes it to its Google Drive cell and to
+`./scripts/perf.sh`, so a leg that did not run fails the gate. Exit 1
+is a run that found something, exit 2 a bad invocation or a
+provisioning failure.

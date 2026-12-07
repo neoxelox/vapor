@@ -26,10 +26,11 @@ use crate::drive::{DriveCloud, Outcome};
 use crate::faults::{FaultKind, FaultPlan};
 use crate::health::HealthMonitor;
 use crate::model::{Expected, Model, SyncMode, Violation, directories_of};
+use crate::proxy::CutProxy;
 use crate::reaper::Reaped;
 use crate::report::{
-    DriveRecord, FaultRecord, PhaseRecord, PhaseRequests, Report, RunState, SloChecks, Status,
-    StormRecord, StormSummary, unix_now, write_text,
+    Attempts, DriveRecord, FaultRecord, NetworkCutRecord, PhaseRecord, PhaseRequests, Report,
+    RunState, SloChecks, Status, StormRecord, StormSummary, unix_now, write_text,
 };
 use crate::rng::Rng;
 use crate::throttle_file::{Station, ThrottleScript};
@@ -69,6 +70,32 @@ const CPU_BUDGET_PERCENT: f64 = 5.0;
 /// One more stops the run: the account is too busy for a verdict.
 const BUSY_PAUSE: Duration = Duration::from_secs(60);
 const BUSY_PAUSES: u32 = 3;
+/// The shortest and the longest cut of the network.
+const SHORTEST_CUT_SECONDS: u64 = 60;
+const LONGEST_CUT_SECONDS: u64 = 300;
+/// SLO-4: in the tenth minute after the route comes back, less than 5 %
+/// of the attempts of the daemon fail.
+const RECOVERY_MINUTES: u64 = 10;
+const FAILED_ATTEMPTS_BUDGET: f64 = 0.05;
+
+/// A cut of the route between the daemon and Google Drive.
+struct Cut {
+    began: Instant,
+    began_ms: u64,
+    hold: Duration,
+    /// When the route came back, in Unix milliseconds.
+    ended_ms: Option<u64>,
+    /// The tunnels that the proxy had refused before the cut.
+    refused_before: u64,
+    record: NetworkCutRecord,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThrottleMode {
@@ -190,6 +217,10 @@ pub struct Driver {
     violations: Vec<Violation>,
     daemon_errors: Vec<String>,
     warnings_seen: std::collections::BTreeSet<String>,
+    /// From when to when the driver held the cloud volume full, in
+    /// Unix ms: from the fill to the end of the phase. The last span is
+    /// open while its phase runs.
+    full_cloud_spans: Vec<(u64, Option<u64>)>,
     ops_done: u64,
     /// The operations that applied, by side and kind.
     op_counts: std::collections::BTreeMap<String, u64>,
@@ -223,6 +254,12 @@ pub struct Driver {
     /// the test account for the daemon. Alive while the run is.
     secrets: Option<vapor_e2e::secret_agent::SandboxSecrets>,
     busy_pauses: u32,
+    /// The proxy that carries the route of the daemon to Google Drive,
+    /// when the run cuts that route.
+    proxy: Option<CutProxy>,
+    /// Each cut of the route; the last one is in effect while it has no
+    /// end.
+    cuts: Vec<Cut>,
 }
 
 /// How the daemon's run reason starts while uploads wait for room in
@@ -310,6 +347,13 @@ impl Driver {
             }
         };
 
+        let proxy = match &drive {
+            Some(_) if cfg.faults.has(FaultKind::NetworkCut) => {
+                Some(CutProxy::start(crate::proxy::is_google_api)?)
+            }
+            _ => None,
+        };
+
         let image = match cfg.cloud_image_mb {
             Some(size_mb) => {
                 let image = DiskImage::create(&root, "cloud-volume", size_mb, cfg.cloud_image_fs)?;
@@ -392,6 +436,7 @@ impl Driver {
             violations: Vec::new(),
             daemon_errors: Vec::new(),
             warnings_seen: std::collections::BTreeSet::new(),
+            full_cloud_spans: Vec::new(),
             ops_done: 0,
             op_counts: std::collections::BTreeMap::new(),
             storms: Vec::new(),
@@ -409,6 +454,8 @@ impl Driver {
             drive,
             secrets,
             busy_pauses: 0,
+            proxy,
+            cuts: Vec::new(),
         };
         driver.start_daemon()?;
         driver.state = RunState::Running;
@@ -429,12 +476,23 @@ impl Driver {
     // ----- daemon control -----
 
     fn start_daemon(&mut self) -> Result<(), Failure> {
-        let daemon = Daemon::spawn(
+        // The daemon alone goes through the proxy. A host that the
+        // person lists as going around a proxy would go around this one.
+        let daemon_env = match &self.proxy {
+            Some(proxy) => vec![
+                ("HTTPS_PROXY".to_string(), Some(proxy.url())),
+                ("NO_PROXY".to_string(), None),
+                ("no_proxy".to_string(), None),
+            ],
+            None => Vec::new(),
+        };
+        let daemon = Daemon::spawn_with_env(
             self.cfg.daemon_kind,
             &self.paths.cli_bin,
             &self.paths.vapord_bin,
             &self.home,
             &self.sandbox.root,
+            &daemon_env,
         )?;
         self.daemon = Some(Reaped::new(daemon));
         self.health.reset_process();
@@ -447,7 +505,9 @@ impl Driver {
     /// while the cloud root is parked or locked blocks (Error) until
     /// the root is usable again. One whose uploads found the cloud
     /// volume full says Error with the `uploads wait` reason, which a
-    /// poll can meet before it ever sees `running`.
+    /// poll can meet before it ever sees `running`. One that starts
+    /// while its route to Google Drive is cut waits for its cloud
+    /// folder ([`Driver::waits_for_route`]).
     fn wait_started(&self, timeout: Duration) -> Result<(), Failure> {
         let expected = if self.cloud_unavailable() {
             "error"
@@ -463,6 +523,7 @@ impl Driver {
                         || (self.uploads_may_wait()
                             && status.run.state == "error"
                             && status.run.reason.starts_with(UPLOADS_WAIT_REASON))
+                        || self.waits_for_route(&status.run)
                 })
             },
         )
@@ -534,6 +595,32 @@ impl Driver {
     /// away or stripped of its permissions by a phase fault.
     fn cloud_unavailable(&self) -> bool {
         self.cloud_parked.is_some() || self.cloud_locked_mode.is_some()
+    }
+
+    /// The route of the daemon to Google Drive is cut now. The driver
+    /// keeps its own route: it is the other device, which works on.
+    fn route_cut(&self) -> bool {
+        self.cuts.last().is_some_and(|cut| cut.ended_ms.is_none())
+    }
+
+    /// The route came back lately. A daemon that started while it was
+    /// cut checks its cloud folder again on the cadence of a root that
+    /// is not ready, and says `starting` until then.
+    fn route_came_back_lately(&self) -> bool {
+        let cadence = vapor_shared::constants::engine::CLOUD_ROOT_ENSURE_RETRY_SECONDS
+            + STARTUP_TIMEOUT.as_secs();
+        self.cuts
+            .last()
+            .and_then(|cut| cut.ended_ms)
+            .is_some_and(|ended| unix_ms() < ended + cadence * 1000)
+    }
+
+    /// A daemon that started while its route was cut says `starting`
+    /// until a check of its cloud folder gets through after the cut. A
+    /// cloud that cannot be reached is no error, and a daemon that lost
+    /// its route while it ran keeps `running`.
+    fn waits_for_route(&self, run: &vapor_ipc::StateReason) -> bool {
+        (self.route_cut() || self.route_came_back_lately()) && run.state == "starting"
     }
 
     fn daemon_pid(&mut self) -> Option<u32> {
@@ -714,6 +801,12 @@ impl Driver {
                     .violations
                     .iter()
                     .any(|violation| violation.kind == "no-convergence"),
+                failed_attempts_recovered: {
+                    let mut judged = self.cuts.iter().filter_map(|cut| cut.record.recovered);
+                    judged
+                        .next()
+                        .map(|first| first && judged.all(|recovered| recovered))
+                },
             },
             daemon_errors: self.daemon_errors.clone(),
             op_counts: self.op_counts.clone(),
@@ -729,6 +822,7 @@ impl Driver {
                         daemon_requests_per_minute: daemon_requests as f64 / minutes,
                         daemon_requests_complete,
                         busy_pauses: self.busy_pauses,
+                        network_cuts: self.cuts.iter().map(|cut| cut.record.clone()).collect(),
                     }
                 },
             ),
@@ -859,6 +953,28 @@ impl Driver {
     }
 
     fn run_phases(&mut self) -> Result<(), Failure> {
+        self.run_phases_until_the_end()?;
+        let unjudged: Vec<usize> = self
+            .cuts
+            .iter()
+            .filter(|cut| cut.record.recovered.is_none())
+            .map(|cut| cut.record.phase)
+            .collect();
+        for phase in &unjudged {
+            self.note(format!(
+                "network-cut: the run ended before minute {RECOVERY_MINUTES} after the cut of \
+                 phase {phase}; SLO-4 is not judged for that cut"
+            ));
+        }
+        if let Some(violation) =
+            no_cut_judged(self.proxy.is_some(), self.cuts.len(), unjudged.len())
+        {
+            self.violations.push(violation);
+        }
+        Ok(())
+    }
+
+    fn run_phases_until_the_end(&mut self) -> Result<(), Failure> {
         self.run_phase(PhaseKind::Seed)?;
         let mut cycle = 0usize;
         while self.started.elapsed() < self.cfg.duration {
@@ -910,14 +1026,17 @@ impl Driver {
         let index = self.phase_index;
         let started = Instant::now();
         let mut faults_this_phase = Vec::new();
-        // A violation with no path, other than a line of the daemon
-        // log, means that the trees did not converge or were not
-        // compared. Any other violation is about its own path.
+        // A violation with no path, other than one about the daemon log,
+        // means that the trees did not converge or were not compared.
+        // Any other violation is about its own path.
         let last_violations = self.phases.last().map(|phase| phase.violations.as_slice());
-        let converged = last_violations
-            .unwrap_or_default()
-            .iter()
-            .all(|violation| !violation.path.is_empty() || violation.kind == "daemon-error");
+        let converged = last_violations.unwrap_or_default().iter().all(|violation| {
+            !violation.path.is_empty()
+                || matches!(
+                    violation.kind.as_str(),
+                    "daemon-error" | "network-cut-unseen" | "failed-attempts"
+                )
+        });
         let unsynced = last_violations
             .unwrap_or_default()
             .iter()
@@ -928,15 +1047,17 @@ impl Driver {
         self.note(format!("phase {index} {} starting", kind.name()));
 
         // Phase-level faults.
-        let phase_faults: Vec<FaultKind> = self
-            .cfg
-            .faults
-            .kinds
-            .iter()
-            .copied()
-            .filter(|kind| !kind.is_per_op())
-            .filter(|_| self.rng.chance(35))
-            .collect();
+        let mut phase_faults = Vec::new();
+        for fault in self.cfg.faults.kinds.clone() {
+            let fires = match fault {
+                _ if fault.is_per_op() => false,
+                FaultKind::NetworkCut => self.cut_fires(kind),
+                _ => self.rng.chance(35),
+            };
+            if fires {
+                phase_faults.push(fault);
+            }
+        }
         for fault in &phase_faults {
             self.begin_phase_fault(*fault, &mut faults_this_phase)?;
         }
@@ -1061,6 +1182,9 @@ impl Driver {
             }),
         }
         let (errors, unexpected) = self.scan_daemon_log();
+        if let Some((_, end @ None)) = self.full_cloud_spans.last_mut() {
+            *end = Some(unix_ms());
+        }
         for line in errors {
             if !self.daemon_errors.contains(&line) {
                 self.daemon_errors.push(line.clone());
@@ -1071,6 +1195,7 @@ impl Driver {
                 });
             }
         }
+        violations.extend(self.judge_cuts()?);
 
         for entry in &came_back {
             self.log_event(serde_json::json!({
@@ -1562,6 +1687,9 @@ impl Driver {
 
     /// The fault of this moment that stops every transfer, if one does.
     fn transfers_stopped(&self) -> Option<String> {
+        if self.route_cut() {
+            return Some(FaultKind::NetworkCut.label().to_string());
+        }
         if self.cloud_parked.is_some() {
             return Some(FaultKind::CloudRootVanish.label().to_string());
         }
@@ -1900,7 +2028,9 @@ impl Driver {
                 && run.as_ref().is_some_and(|run| {
                     run.state == "error" && run.reason.starts_with(UPLOADS_WAIT_REASON)
                 });
+            let waits_for_route = run.as_ref().is_some_and(|run| self.waits_for_route(run));
             if !waits_for_room
+                && !waits_for_route
                 && (Instant::now() >= deadline || started.elapsed() > STARTUP_TIMEOUT)
             {
                 return Err(Failure::new(format!(
@@ -1970,6 +2100,9 @@ impl Driver {
         );
         let mut unexpected = Vec::new();
         for line in report.unexpected_warnings {
+            if explained_by_a_full_cloud(&line, &self.full_cloud_spans) {
+                continue;
+            }
             // Strip the timestamp so repeats of one message dedupe.
             let message = line
                 .split_once("[WARNING]")
@@ -2155,10 +2288,101 @@ impl Driver {
                     format!("{} MiB filler", written / (1024 * 1024)),
                 );
                 faults.push("disk-full".to_string());
+                self.full_cloud_spans.push((unix_ms(), None));
+            }
+            FaultKind::NetworkCut => {
+                let Some(refused_before) = self.proxy.as_ref().map(|proxy| proxy.counts().1) else {
+                    return Ok(());
+                };
+                let hold = Duration::from_secs(
+                    SHORTEST_CUT_SECONDS
+                        + self
+                            .rng
+                            .below(LONGEST_CUT_SECONDS - SHORTEST_CUT_SECONDS + 1),
+                );
+                if let Some(proxy) = &self.proxy {
+                    proxy.cut();
+                }
+                self.cuts.push(Cut {
+                    began: Instant::now(),
+                    began_ms: unix_ms(),
+                    hold,
+                    ended_ms: None,
+                    refused_before,
+                    record: NetworkCutRecord {
+                        phase: self.phase_index,
+                        seconds: 0.0,
+                        refused_tunnels: 0,
+                        during: None,
+                        minutes_after: Vec::new(),
+                        recovered: None,
+                    },
+                });
+                self.note(format!(
+                    "network-cut: the route of the daemon to Google Drive is cut for {}s",
+                    hold.as_secs()
+                ));
+                self.record_fault_event("network-cut", format!("cut for {}s", hold.as_secs()));
+                faults.push("network-cut".to_string());
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn cut_fires(&mut self, kind: PhaseKind) -> bool {
+        let left = self.cfg.duration.saturating_sub(self.started.elapsed());
+        let last_judged = self.cuts.last().map(|cut| cut.record.recovered.is_some());
+        a_cut_fires(kind, left, last_judged, || self.rng.chance(35))
+    }
+
+    /// Reads the attempts of the daemon around each cut whose time has
+    /// come: those during a cut once it ended, and those of each minute
+    /// after it once the tenth has passed. A cut with no attempt that
+    /// got no answer never reached the daemon, and a tenth minute with 5 % or more
+    /// failed attempts misses SLO-4. Both are violations.
+    fn judge_cuts(&mut self) -> Result<Vec<Violation>, Failure> {
+        let log = self.home.daemon_log();
+        let now = unix_ms();
+        let mut violations = Vec::new();
+        for cut in &mut self.cuts {
+            let Some(ended) = cut.ended_ms else {
+                continue;
+            };
+            if cut.record.during.is_none() {
+                let during = crate::drive::daemon_attempts(&log, &[(cut.began_ms, ended)])?[0];
+                cut.record.during = Some(during);
+                violations.extend(cut_unseen(cut.record.seconds, during));
+            }
+            let minute = 60_000;
+            if cut.record.recovered.is_some() || now < ended + RECOVERY_MINUTES * minute {
+                continue;
+            }
+            let spans: Vec<(u64, u64)> = (0..RECOVERY_MINUTES)
+                .map(|index| (ended + index * minute, ended + (index + 1) * minute))
+                .collect();
+            let minutes = crate::drive::daemon_attempts(&log, &spans)?;
+            let last = minutes.last().copied().unwrap_or_default();
+            let recovered = last.failed_below(FAILED_ATTEMPTS_BUDGET);
+            cut.record.minutes_after = minutes;
+            cut.record.recovered = Some(recovered);
+            if !recovered {
+                violations.push(Violation {
+                    kind: "failed-attempts".to_string(),
+                    path: String::new(),
+                    detail: format!(
+                        "in minute {RECOVERY_MINUTES} after the route came back, {} of {} \
+                         attempts of the daemon failed ({} with no answer); SLO-4 asks for \
+                         less than {:.0} %",
+                        last.failed,
+                        last.attempts,
+                        last.unreachable,
+                        FAILED_ATTEMPTS_BUDGET * 100.0
+                    ),
+                });
+            }
+        }
+        Ok(violations)
     }
 
     fn end_phase_fault(&mut self, fault: FaultKind) -> Result<(), Failure> {
@@ -2221,6 +2445,35 @@ impl Driver {
                     }
                 }
             }
+            FaultKind::NetworkCut => {
+                let Some(until) = self
+                    .cuts
+                    .last()
+                    .filter(|cut| cut.ended_ms.is_none())
+                    .map(|cut| cut.began + cut.hold)
+                else {
+                    return Ok(());
+                };
+                while Instant::now() < until {
+                    self.write_status(false)?;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                let refused = self.proxy.as_ref().map_or(0, |proxy| {
+                    proxy.restore();
+                    proxy.counts().1
+                });
+                let Some(cut) = self.cuts.last_mut() else {
+                    return Ok(());
+                };
+                cut.ended_ms = Some(unix_ms());
+                cut.record.seconds = cut.began.elapsed().as_secs_f64();
+                cut.record.refused_tunnels = refused.saturating_sub(cut.refused_before);
+                let (seconds, refused) = (cut.record.seconds, cut.record.refused_tunnels);
+                self.note(format!(
+                    "network-cut: the route is back after {seconds:.0}s; the proxy refused {refused} tunnel(s)"
+                ));
+                self.record_fault_event("network-cut", format!("restored after {seconds:.0}s"));
+            }
             _ => {}
         }
         Ok(())
@@ -2231,7 +2484,7 @@ impl Driver {
 /// goes to `vapor auth login --token -` on its standard input, and the
 /// product keeps it in `secrets`, the store of the sandbox, and in no
 /// other place.
-fn sign_in(
+pub(crate) fn sign_in(
     cli: &Cli,
     home: &Home,
     secrets: &vapor_e2e::secret_agent::SandboxSecrets,
@@ -2352,9 +2605,114 @@ pub fn verify(sandbox: &Path) -> Result<Vec<Violation>, Failure> {
     model.check(&local, &cloud)
 }
 
+/// The warning of a daemon whose uploads found the cloud full.
+const NO_ROOM_WARNING: &str = "The cloud has no room; uploads wait";
+
+/// A warning line that the disk-full fault explains: the cloud had no
+/// room at a time when the driver held the cloud volume full. The same
+/// line at another time is a warning to report.
+fn explained_by_a_full_cloud(line: &str, spans: &[(u64, Option<u64>)]) -> bool {
+    let Some(at) = line
+        .split_whitespace()
+        .next()
+        .and_then(|stamp| stamp.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    line.contains(NO_ROOM_WARNING)
+        && spans
+            .iter()
+            .any(|(from, to)| *from <= at && to.is_none_or(|to| at <= to))
+}
+
+/// Whether a phase of `kind` cuts the route of the daemon, with `left`
+/// of the run to go. `last_judged` says whether the last cut has its
+/// verdict, and is `None` before the first cut. A cut needs room for
+/// its longest hold and the minutes that SLO-4 gives it. The first
+/// phase of churn with that room cuts, so that a run long enough has a
+/// cut. A later phase cuts at `chance`, once the last cut is judged.
+fn a_cut_fires(
+    kind: PhaseKind,
+    left: Duration,
+    last_judged: Option<bool>,
+    chance: impl FnOnce() -> bool,
+) -> bool {
+    let room = left >= Duration::from_secs(LONGEST_CUT_SECONDS + (RECOVERY_MINUTES + 1) * 60);
+    match last_judged {
+        None => {
+            room && matches!(
+                kind,
+                PhaseKind::LocalChurn | PhaseKind::CloudChurn | PhaseKind::BothChurn
+            )
+        }
+        Some(judged) => kind != PhaseKind::Seed && judged && room && chance(),
+    }
+}
+
+/// A run whose plan cuts the route (`planned`) and that judged none of
+/// its cuts has no verdict for SLO-4. A later cut that the end of the
+/// run left unjudged is only a note: an earlier one gave the verdict.
+fn no_cut_judged(planned: bool, cuts: usize, unjudged: usize) -> Option<Violation> {
+    (planned && cuts == unjudged).then(|| Violation {
+        kind: "network-cut-unjudged".to_string(),
+        path: String::new(),
+        detail: format!(
+            "the plan cuts the route of the daemon, and the run judged no cut ({cuts} cut(s), \
+             none with its {RECOVERY_MINUTES} minutes after it): SLO-4 has no verdict"
+        ),
+    })
+}
+
+/// A cut of `seconds` that the daemon met has an attempt with no answer
+/// in it. A rate limit or a server error is an answer, so a cut that
+/// gave only those never reached the daemon.
+fn cut_unseen(seconds: f64, during: Attempts) -> Option<Violation> {
+    (during.unreachable == 0).then(|| Violation {
+        kind: "network-cut-unseen".to_string(),
+        path: String::new(),
+        detail: format!(
+            "the route of the daemon was cut for {seconds:.0}s and its log has no request \
+             with no answer in that time ({} attempts, {} failed with an answer): the cut did \
+             not reach the daemon, or the daemon no longer logs a failed request",
+            during.attempts, during.failed
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_cloud_explains_its_warning_only_while_the_driver_held_it_full() {
+        let line = |at: u64| {
+            format!(
+                "{at} [WARNING] (vapord): The cloud has no room; uploads wait and are \
+                 tried again later. retry_in_seconds=900"
+            )
+        };
+        let spans = [(1_000, Some(2_000)), (5_000, None)];
+        assert!(explained_by_a_full_cloud(&line(1_500), &spans));
+        assert!(
+            explained_by_a_full_cloud(&line(9_000), &spans),
+            "the open span"
+        );
+        assert!(
+            !explained_by_a_full_cloud(&line(3_000), &spans),
+            "a phase with no fill"
+        );
+        assert!(
+            !explained_by_a_full_cloud(&line(500), &[]),
+            "a run with no fill"
+        );
+        assert!(
+            !explained_by_a_full_cloud(
+                "1500 [WARNING] (vapord): Cloud root became unavailable",
+                &spans
+            ),
+            "another warning in the span"
+        );
+    }
 
     fn top(path: &str) -> &str {
         path.split('/').next().unwrap_or(path)
@@ -2395,5 +2753,61 @@ mod tests {
             ["a/one.txt", "a/b/c/three.txt", "d/e/five.txt", "g/six.txt"]
         );
         assert_eq!(cloud, ["a/b/two.txt", "d/four.txt", "f.txt"]);
+    }
+
+    #[test]
+    fn a_cut_fires_only_with_room_for_itself_and_its_verdict() {
+        let room = Duration::from_secs(LONGEST_CUT_SECONDS + (RECOVERY_MINUTES + 1) * 60);
+        let short = room - Duration::from_secs(1);
+        let never = || panic!("no chance is drawn");
+        assert!(a_cut_fires(PhaseKind::LocalChurn, room, None, never));
+        assert!(
+            !a_cut_fires(PhaseKind::LocalChurn, short, None, never),
+            "a first cut with no room for its verdict"
+        );
+        assert!(!a_cut_fires(PhaseKind::Seed, room, None, never));
+        assert!(!a_cut_fires(PhaseKind::Quiet, room, None, never));
+        assert!(
+            !a_cut_fires(PhaseKind::BothChurn, room, Some(false), never),
+            "the last cut waits for its verdict"
+        );
+        assert!(!a_cut_fires(PhaseKind::BothChurn, short, Some(true), never));
+        assert!(a_cut_fires(PhaseKind::Conflicts, room, Some(true), || true));
+        assert!(!a_cut_fires(PhaseKind::Conflicts, room, Some(true), || {
+            false
+        }));
+    }
+
+    #[test]
+    fn a_run_that_plans_a_cut_and_judges_none_has_no_verdict() {
+        let violation = no_cut_judged(true, 0, 0).expect("no cut fired");
+        assert_eq!(violation.kind, "network-cut-unjudged");
+        assert!(
+            no_cut_judged(true, 1, 1).is_some(),
+            "the one cut is unjudged"
+        );
+        assert!(
+            no_cut_judged(true, 2, 1).is_none(),
+            "an earlier cut gave the verdict"
+        );
+        assert!(no_cut_judged(false, 0, 0).is_none(), "the plan has no cut");
+    }
+
+    #[test]
+    fn a_cut_that_only_met_answers_did_not_reach_the_daemon() {
+        let answers_only = Attempts {
+            attempts: 12,
+            failed: 4,
+            unreachable: 0,
+        };
+        let violation = cut_unseen(90.0, answers_only).expect("429s are answers");
+        assert_eq!(violation.kind, "network-cut-unseen");
+        let met = Attempts {
+            attempts: 12,
+            failed: 4,
+            unreachable: 1,
+        };
+        assert!(cut_unseen(90.0, met).is_none());
+        assert!(cut_unseen(90.0, Attempts::default()).is_some());
     }
 }

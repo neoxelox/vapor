@@ -25,6 +25,7 @@ use vapor_providers::{HashAlgorithm, RemoteEntry, RemoteEntryKind, RemotePath};
 use crate::Failure;
 use crate::faults::FaultKind;
 use crate::model::{CameBack, Model, Violation};
+use crate::report::Attempts;
 use crate::workload::{NotApplied, Op, case_only, content_for};
 
 /// What the name of a run folder starts with when the run names no
@@ -180,36 +181,74 @@ fn content_key(model: &Model, md5: Option<&str>) -> String {
 
 /// The line that the daemon logs at debug level before each request
 /// to the Drive API. A refresh of the access token logs no such line.
-const DAEMON_REQUEST_LINE: &str = "Sending a request to Google Drive";
+const DAEMON_REQUEST_LINE: &str = vapor_providers::gdrive::REQUEST_LOG_LINE;
 
-/// The requests that the daemon sent to Google Drive, counted in its
-/// log and in the files that rotation set aside, and whether the count
-/// is complete. Rotation drops a file only once its oldest kept
-/// generation exists, so before then no line can be lost; after, the
-/// count is a lower bound.
-pub fn daemon_requests(log: &Path) -> Result<(u64, bool), Failure> {
+/// Calls `each` with every line of the daemon log and of the files that
+/// rotation set aside. Returns whether no line can be lost: rotation
+/// drops a file only once its oldest kept generation exists.
+fn each_log_line(log: &Path, mut each: impl FnMut(&str)) -> Result<bool, Failure> {
     let generations = vapor_shared::constants::runtime::LOG_FILE_GENERATIONS;
     let generation = |number: u32| {
         let mut name = log.as_os_str().to_owned();
         name.push(format!(".{number}"));
         std::path::PathBuf::from(name)
     };
-    let mut count = 0;
     for path in std::iter::once(log.to_path_buf()).chain((1..=generations).map(generation)) {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        count += String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter(|line| line.contains(DAEMON_REQUEST_LINE))
-            .count() as u64;
+        String::from_utf8_lossy(&bytes).lines().for_each(&mut each);
     }
-    Ok((count, !generation(generations).exists()))
+    Ok(!generation(generations).exists())
 }
 
-fn md5_of_file(path: &Path) -> Result<String, Failure> {
+/// The requests that the daemon sent to Google Drive, counted in its
+/// log and in the files that rotation set aside, and whether the count
+/// is complete; when it is not, the count is a lower bound.
+pub fn daemon_requests(log: &Path) -> Result<(u64, bool), Failure> {
+    let mut count = 0;
+    let complete = each_log_line(log, |line| {
+        if line.contains(DAEMON_REQUEST_LINE) {
+            count += 1;
+        }
+    })?;
+    Ok((count, complete))
+}
+
+/// The attempts of the daemon in each span `[from, to)` of Unix
+/// milliseconds, read from the time at the start of each log line.
+pub fn daemon_attempts(log: &Path, spans: &[(u64, u64)]) -> Result<Vec<Attempts>, Failure> {
+    let mut found = vec![Attempts::default(); spans.len()];
+    each_log_line(log, |line| {
+        let Some(at) = line
+            .split_whitespace()
+            .next()
+            .and_then(|stamp| stamp.parse::<u64>().ok())
+        else {
+            return;
+        };
+        let Some(index) = spans
+            .iter()
+            .position(|(from, to)| (*from..*to).contains(&at))
+        else {
+            return;
+        };
+        let attempts = &mut found[index];
+        if line.contains(DAEMON_REQUEST_LINE) {
+            attempts.attempts += 1;
+        } else if line.contains(vapor_providers::gdrive::FAILED_REQUEST_LOG_LINE) {
+            attempts.failed += 1;
+            if line.contains("outcome=unreachable") {
+                attempts.unreachable += 1;
+            }
+        }
+    })?;
+    Ok(found)
+}
+
+pub(crate) fn md5_of_file(path: &Path) -> Result<String, Failure> {
     Ok(vapor_providers::filesystem::hash_hex_of_file_with(
         path,
         HashAlgorithm::Md5,
@@ -377,6 +416,11 @@ impl DriveCloud {
 
     pub fn folder(&self) -> &str {
         self.run.folder()
+    }
+
+    /// The other device: it changes the cloud root through the provider.
+    pub fn side(&self) -> &CloudSide {
+        &self.side
     }
 
     /// The requests that the driver sent to Google so far.
@@ -864,6 +908,53 @@ mod tests {
             daemon_requests(&log).unwrap(),
             (3, false),
             "once the oldest generation exists, rotation may have dropped lines"
+        );
+    }
+
+    #[test]
+    fn the_attempts_of_the_daemon_fall_in_the_span_of_their_time() {
+        let temp = TempDir::new().unwrap();
+        let log = temp.path().join("vapord.log");
+        let line = |at: u64, message: &str, fields: &str| {
+            format!("{at} [DEBUG] (providers): {message}. method=GET endpoint=files{fields}\n")
+        };
+        let request = |at| line(at, DAEMON_REQUEST_LINE, "");
+        let failed = |at, outcome: &str| {
+            line(
+                at,
+                vapor_providers::gdrive::FAILED_REQUEST_LOG_LINE,
+                &format!(" outcome={outcome}"),
+            )
+        };
+        fs::write(
+            temp.path().join("vapord.log.1"),
+            request(1_000) + &failed(1_001, "unreachable"),
+        )
+        .unwrap();
+        fs::write(
+            &log,
+            request(1_500)
+                + &failed(1_501, "503")
+                + &request(2_000)
+                + &line(2_100, "Took an intent", "")
+                + &request(2_999)
+                + &request(3_000),
+        )
+        .unwrap();
+        assert_eq!(
+            daemon_attempts(&log, &[(1_000, 2_000), (2_000, 3_000)]).unwrap(),
+            vec![
+                Attempts {
+                    attempts: 2,
+                    failed: 2,
+                    unreachable: 1
+                },
+                Attempts {
+                    attempts: 2,
+                    failed: 0,
+                    unreachable: 0
+                },
+            ]
         );
     }
 }

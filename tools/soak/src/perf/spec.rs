@@ -48,6 +48,10 @@ pub enum Group {
     TenThousand,
     /// Batches of changes that arrive from the cloud folder.
     RemoteApply,
+    /// The one-change cases with the cloud folder in the Google Drive
+    /// test account. Only `--provider gdrive` runs them, never a run of
+    /// all the groups.
+    DriveChanges,
     /// The provider against plain writes, in this process.
     Adapter,
     /// A crashed daemon that the supervisor of an install starts again.
@@ -75,6 +79,7 @@ impl Group {
             Group::Bulk => "bulk",
             Group::TenThousand => "ten-thousand",
             Group::RemoteApply => "remote-apply",
+            Group::DriveChanges => "drive-changes",
             Group::Adapter => "adapter",
             Group::Supervisor => "supervisor",
             Group::SoakCell => "soak-cell",
@@ -385,6 +390,66 @@ pub const SPECS: &[Spec] = &[
         Group::Adapter,
         Unit::Ratio,
         "that upload against a plain durable write of the same bytes",
+    ),
+    lower(
+        "drive-new-file-up",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a new small file, this device to a cloud folder in Google Drive",
+    ),
+    lower(
+        "drive-new-file-down",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a new small file, a cloud folder in Google Drive to this device",
+    ),
+    lower(
+        "drive-edit-up",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "an edit of a small file, this device to Google Drive",
+    ),
+    lower(
+        "drive-edit-down",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "an edit of a small file, Google Drive to this device",
+    ),
+    lower(
+        "drive-file-5mb-up",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a new file of 5 MB, this device to Google Drive",
+    ),
+    lower(
+        "drive-file-5mb-down",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a new file of 5 MB, Google Drive to this device",
+    ),
+    lower(
+        "drive-rename-up",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a rename of a small file, this device to Google Drive",
+    ),
+    lower(
+        "drive-rename-down",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a rename of a small file, Google Drive to this device",
+    ),
+    lower(
+        "drive-delete-up",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a deletion of a small file, this device to Google Drive",
+    ),
+    lower(
+        "drive-delete-down",
+        Group::DriveChanges,
+        Unit::Seconds,
+        "a deletion of a small file, Google Drive to this device",
     ),
     lower(
         "supervisor-restart",
