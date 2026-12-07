@@ -167,7 +167,8 @@ symmetric thing to the cloud), permanently, to match the source. That is the
 whole point of the feature, so the protection is *informed opt-in*.
 What can be undone, stated once for every document that needs it: the
 local trash (`data-flow.md` §Remote to local) keeps what a mirror
-removes on this device for `trash.retentionDays`. An overwrite, on
+removes on this device for `trash.retentionDays`, or until a download
+needs its room (`data-flow.md` §Room on this device). An overwrite, on
 either side, has no undo. A removal in the cloud has an undo on both
 providers: Google Drive moves the file to its trash, and the
 filesystem provider moves it to the trash of the cloud folder

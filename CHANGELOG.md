@@ -38,6 +38,7 @@ in its pull request and in the documents under `docs/`.
 - On macOS, `VAPOR_SECRETS_COMMAND` names a program that keeps the sign-ins in place of the login keychain, as on Linux, and `vapor service install` gives it to the installed daemon. `vapor doctor` and the daemon log name the store in use. The e2e suite also runs against Google Drive (`./scripts/e2e.sh --provider gdrive`).
 - `vapor status` and the Mac app say what waits and why: a file still being written, on either side, and a folder on another disk, which `vapor ignored` lists too (breaking: each entry of `vapor ignored --json` has a `cause`, and a `rule` only for the cause `rule`). A held throttle state gives its own reason, a profile whose local folder moved drops the failures of the old path, and a `push-only` revert counts only when an upload replaced other bytes.
 - A download that does not fit on the disk of this device waits, and the other transfers go on. It lands by itself when you free space.
+- A download that finds its volume full first takes room from the oldest days of Vapor's trash on that volume. A smaller new version of a file that the cloud had no room for goes up at once.
 
 ### Changed
 

@@ -304,9 +304,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   message names it, and says how many more when a tick made several),
   `collision`, `mirror`, `cloud-delete` (a file
   Vapor removed in the cloud, with the cause), `failure`, `reconcile`,
-  `feed`, `cloud-root`, `sign-in`, `cloud-full`, and `device-full`
+  `feed`, `cloud-root`, `sign-in`, `cloud-full`, `device-full`
   (downloads wait for room on this device; one entry when the wait
-  starts and one when it ends) (`constants::timeline`).
+  starts and one when it ends), and `trash-room` (the oldest days of
+  Vapor's trash went to make room for a download; the message says
+  how many days and how many bytes) (`constants::timeline`).
 
 ### Diagnostics (per item of work)
 

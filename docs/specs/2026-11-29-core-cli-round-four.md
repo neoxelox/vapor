@@ -228,6 +228,25 @@ D22 is built as the coordinator approved it on 2026-12-05.
   reload, read by the idle source of each platform.
 - D4: the purge by need runs on a worker, never on the tick thread,
   and removes whole days, oldest first.
+  Built 2026-12-06 for the trash of this device. Choices of the
+  build, not rulings of the owner: a day is the UTC day of each
+  discard. The download takes from the trash of every profile on its
+  volume, and only when the sum of the days makes it fit with the
+  reserve of the device; it stops at the first day that does. With the
+  trash off, the entries that it kept before still give room. One
+  download at a time takes from the trash. An INFO line and a
+  `trash-room` timeline entry name the days and the bytes. When the
+  download still does not fit and the volume got back less than half
+  of the room that the take was for, as under a local snapshot that
+  keeps the blocks, the trash of that volume gives no room for 24
+  hours. A take and a purge pass over an entry that a discard still
+  fills. On a volume, the take and the
+  purge act only in the folders of the profile ids that `vapor.json`
+  names, because the trash folder of a volume has no scope for each
+  install yet. A count of the trash holds for 5 minutes while
+  downloads wait. The trash of a cloud folder on a disk, and the three commands
+  for it, come in a second pull request: there, "fits" is the payload
+  alone, the bar that the upload has to pass.
 - D5: the provider reads where the file is at the time of the copy.
 - D6: the contract body is built as a test program that the Tier VM
   harness runs inside a guest.

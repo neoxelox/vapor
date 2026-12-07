@@ -179,7 +179,10 @@ Do not move heavy compute into an app process or the fs-watch callback path.
   for the retention window, and each provider keeps what a mirror
   removes in the cloud in a trash (the one of Google Drive, the one of
   a cloud folder on a disk); an overwrite has no undo, so the warning
-  is the safeguard.
+  is the safeguard. The retention window is the longest stay: a
+  transfer that finds a volume full first takes the oldest days of
+  Vapor's own trash on that volume, the fewest that make it fit, and
+  never the trash of the OS (owner, 2026-11-29).
   Full design: `docs/architecture/sync-modes.md`.
 
 ## 5) Data durability and migrations

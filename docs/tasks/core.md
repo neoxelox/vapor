@@ -301,23 +301,6 @@ a task costs a user.
          renews the record, and the record counts until the next try
          ends, not for a fixed time.
 
-### Found while the pace of the daemon was measured in a Mac guest (2026-11-29)
-
-- [ ] E-93 An upload that waited for room in the cloud folder stayed
-      queued after a smaller file took its place. Seen one time, in a
-      manual Tier VM guest with the `filesystem` provider, and not
-      verified. The steps: the volume of the cloud folder had 3.7 GB
-      free; a sparse 6.4 GB file was made in the local folder; the
-      daemon hashed it, and `vapor status` said `error (uploads wait:
-      the cloud folder's volume is full)` with one queued; the file
-      was removed and a sparse 1 GB file with the same name was made;
-      for the next 190 seconds the queue stayed at one and the daemon
-      used no CPU. `resourceLimits.cpuPercent` was 50 and
-      `resourceLimits.bandwidthPercent` was 1 at that time, and no
-      `vapor reconcile` was tried. Find out whether the wait ends by
-      itself and when, and whether a new version of the file should
-      end it at once.
-
 ## Providers
 
 - [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
@@ -435,11 +418,11 @@ a task costs a user.
       `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
       frees no room on that volume for `trash.retentionDays` (7 by
       default). On a small volume an upload then waits for room that
-      the user thinks was freed. The trash of a device has the same
-      limit. A trash that gives its oldest days up when an upload
-      finds the volume full would close it. `vapor trash` does not
-      list or restore what is in the trash of the cloud folder; the
-      user moves a file out by hand.
+      the user thinks was freed. The trash of a device gives its
+      oldest days up to a download that finds no room; the trash of
+      the cloud folder does not do that for an upload yet. `vapor
+      trash` does not list or restore what is in the trash of the
+      cloud folder; the user moves a file out by hand.
 - [ ] P-24 The purge of the trash of a cloud folder on a disk runs
       only as a part of the changes poll of the `filesystem` provider.
       A profile that does not poll (paused, held behind a question,
@@ -449,6 +432,22 @@ a task costs a user.
       purged by the daemon for the profiles that do not run; the cloud
       trash has no such caller. Found by the review of the pull
       request, 2026-11-29.
+- [ ] E-146 Give the trash folder of a volume a scope for each
+      install. The trash of a local folder on another volume is
+      `<volume>/.vapor/trash/<profile id>`, so two installs (two users
+      of the device, a dev checkout and the real install) with the
+      same profile id share one folder: `vapor trash list`, restore,
+      the purge, and the take of the oldest days for a download that
+      finds no room mix their entries. Until then the purge and the
+      take act only in the folders of the profile ids that the
+      `vapor.json` of this install holds, so a profile that left
+      `vapor.json` keeps its trash on another volume past the
+      retention. The trash folder of the runtime directory is read
+      whole, so where the runtime directory is `<volume>/.vapor` (on
+      Linux, a home folder that is a mount of its own), the purge and
+      the take of this install reach the folders of another install
+      with a local folder on that volume. Found by the review of the
+      pull request, 2026-12-06.
 - [ ] P-5 Decide the Google verification path again before other
       people use Vapor. The owner decided on 2026-11-29 (D16 of
       `docs/specs/2026-11-29-core-cli-round-four.md`): Vapor keeps the

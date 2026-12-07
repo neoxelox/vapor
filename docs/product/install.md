@@ -94,7 +94,8 @@ What each line removes:
 5. The preferences file of the app.
 6. The runtime directory: settings, logs, sync state, and Vapor's
    trash. The trash holds the files that Vapor removed from this device
-   in the retention window, so look there first if you miss one.
+   in the retention window, unless a download needed their room, so
+   look there first if you miss one.
 
 What stays:
 

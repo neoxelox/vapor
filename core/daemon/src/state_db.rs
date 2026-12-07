@@ -1085,6 +1085,24 @@ impl DurableStateDb {
         }))
     }
 
+    /// Whether an upload waits for room in the cloud: a row with the
+    /// mark of that wait that is queued, or that is leased for its next
+    /// try.
+    pub fn uploads_wait_for_cloud_room(&self) -> Result<bool, StateDbError> {
+        let prefix = constants::engine::CLOUD_FULL_WAIT_PREFIX;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM queue_intents
+                 WHERE state IN (?, ?) AND substr(last_error, 1, ?) = ?
+                 LIMIT 1",
+                params![STATE_PENDING, STATE_LEASED, prefix.len() as i64, prefix],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// The provider's message of one upload that waits for room in the
     /// cloud, when there is one: a daemon that starts reads from the
     /// queue that the cloud was full.
@@ -1702,13 +1720,15 @@ impl DurableStateDb {
             // a transfer that waits for its file is worth one more try.
             wake_waits_for_a_quiet_file(&transaction, &path_text, *observed_at)?;
             // A download whose write found no room has a wait that no
-            // read of the room ends: a scan or an event of the path does.
-            wake_waits_with_prefix(
-                &transaction,
-                &path_text,
-                *observed_at,
+            // read of the room ends, and so has an upload that the cloud
+            // had no room for: a scan or an event of the path does. The
+            // file may be a smaller one now.
+            for prefix in [
                 constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX,
-            )?;
+                constants::engine::CLOUD_FULL_WAIT_PREFIX,
+            ] {
+                wake_waits_with_prefix(&transaction, &path_text, *observed_at, prefix)?;
+            }
             if let Some((existing_id, existing_rank)) = existing_pending {
                 if source == crate::safeguards::IntentSource::Fresh {
                     wake_retries_of(&transaction, &path_text, *observed_at)?;

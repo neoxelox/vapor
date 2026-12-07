@@ -419,6 +419,9 @@ pub struct StagedExecutor {
     /// runtime holds its tick ([`Self::hold_until_saved`]). `None`
     /// while nothing is held: the rename runs at once.
     held_conflict_renames: Option<Vec<ConflictRename>>,
+    /// An owed transfer found the cloud full, and none ended since: the
+    /// provider still owes it. A failure of another kind keeps it.
+    owed_transfer_waits_for_cloud_room: bool,
 }
 
 /// The job id of the owed transfer. The ids of intents are row ids of
@@ -865,6 +868,7 @@ impl StagedExecutor {
             owed_transfer_failures: 0,
             owed_transfer_waits_until: None,
             held_conflict_renames: None,
+            owed_transfer_waits_for_cloud_room: false,
         }
     }
 
@@ -1142,6 +1146,8 @@ impl StagedExecutor {
                     return;
                 }
                 let Some(session) = app.provider_arc().take_owed_transfer() else {
+                    // Nothing is owed any more, so nothing waits for room.
+                    self.owed_transfer_waits_for_cloud_room = false;
                     return;
                 };
                 // With no slot free, the dropped session goes back to
@@ -1227,9 +1233,26 @@ impl StagedExecutor {
         if ended {
             self.owed_transfer_failures = 0;
             self.owed_transfer_waits_until = None;
+            self.owed_transfer_waits_for_cloud_room = false;
         }
         app.release_work(permit);
         ended
+    }
+
+    /// Whether a transfer that the provider owes waits for room in the
+    /// cloud: it has no queue row that says so.
+    pub fn owed_transfer_waits_for_cloud_room(&self) -> bool {
+        self.owed_transfer_waits_for_cloud_room
+    }
+
+    /// Ends the wait of an owed transfer that waits for room in the
+    /// cloud, so the next tick tries it: the user asked for a sync.
+    /// Returns whether one waited.
+    pub fn try_owed_transfer_for_room_now(&mut self) -> bool {
+        if self.owed_transfer_waits_for_cloud_room {
+            self.owed_transfer_waits_until = None;
+        }
+        self.owed_transfer_waits_for_cloud_room
     }
 
     /// Counts a failed owed transfer and returns how long the next one
@@ -1241,6 +1264,9 @@ impl StagedExecutor {
         now: SystemTime,
     ) -> Duration {
         self.owed_transfer_failures = self.owed_transfer_failures.saturating_add(1);
+        if matches!(kind, vapor_shared::ProviderErrorKind::StorageFull) {
+            self.owed_transfer_waits_for_cloud_room = true;
+        }
         let wait = match kind {
             vapor_shared::ProviderErrorKind::StorageFull => {
                 Duration::from_secs(constants::engine::CLOUD_FULL_RETRY_SECONDS)
@@ -8803,6 +8829,7 @@ fn job_context(
         clock: clock.clone(),
         root_identity: root_identity.clone(),
         device_room: env.device_room.cloned(),
+        profile_id: env.profile_id.to_string(),
     }
 }
 
@@ -17043,6 +17070,22 @@ mod tests {
             1,
             "the disk of the path"
         );
+    }
+
+    #[test]
+    fn only_a_full_cloud_makes_the_owed_transfer_wait_for_room() {
+        let mut executor = StagedExecutor::new();
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::Transient, now);
+        assert!(!executor.owed_transfer_waits_for_cloud_room());
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::StorageFull, now);
+        assert!(executor.owed_transfer_waits_for_cloud_room());
+        // A failure of another kind says nothing of the room.
+        executor.owed_transfer_failed(&vapor_shared::ProviderErrorKind::Transient, now);
+        assert!(executor.owed_transfer_waits_for_cloud_room());
+        assert!(executor.owed_transfer_waits_until.is_some());
+        assert!(executor.try_owed_transfer_for_room_now());
+        assert!(executor.owed_transfer_waits_until.is_none());
     }
 
     #[test]

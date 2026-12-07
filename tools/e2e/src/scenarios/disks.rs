@@ -3,8 +3,8 @@
 //! disks are images that the harness makes, attaches, and detaches.
 
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vapor_shared::constants;
 
@@ -48,7 +48,51 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: download_waits_for_room,
         },
+        Scenario {
+            id: "S164",
+            name: "smaller-version-of-a-waiting-upload",
+            proves: "a file whose upload waits for room in a cloud folder on a disk, and that the user replaces with a smaller one that fits, lands at once: no upload stays queued for the next try 15 minutes later, and the status leaves uploads wait",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: smaller_version_of_a_waiting_upload,
+        },
+        Scenario {
+            id: "S165",
+            name: "download-takes-room-from-the-trash",
+            proves: "a download that its volume cannot hold takes the room of the oldest day of Vapor's trash on that volume and lands with no wait, and the daemon log and vapor timeline --json say how many days and bytes went",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: download_takes_room_from_the_trash,
+        },
+        Scenario {
+            id: "S174",
+            name: "purge-reaches-the-trash-on-a-disk",
+            proves: "a disabled profile whose local folder is on a disk loses the entries of its trash on that disk that are past the retention, at the next start of the daemon, and the folder of a profile that vapor.json does not hold keeps its entry there",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: purge_reaches_the_trash_on_a_disk,
+        },
     ]
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// Fills the volume of `image` with a file next to the sync folders,
+/// outside the sync scope, and gives back all but `left` bytes of it.
+fn fill_volume_but(image: &DiskImage, left: u64) -> Result<(), Failure> {
+    use std::io::Write;
+
+    let mut file = fs::File::create(image.mount_point.join("filler.bin"))?;
+    let chunk = vec![0xA5u8; MIB];
+    let mut filled = 0usize;
+    while file.write_all(&chunk).is_ok() {
+        filled += 1;
+        ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
+    }
+    let full = file.metadata()?.len();
+    file.set_len(full.saturating_sub(left))?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn local_disk_leaves(ctx: &mut Ctx) -> Result<(), Failure> {
@@ -204,9 +248,6 @@ fn upload_under_a_new_disk(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 fn download_waits_for_room(ctx: &mut Ctx) -> Result<(), Failure> {
-    use std::io::Write;
-
-    const MIB: usize = 1024 * 1024;
     // The local folder is on a volume of 64 MiB, so a download leaves a
     // twentieth of it free, about 3.2 MiB. A filler next to the folder,
     // outside the sync scope, takes all but about 12 MiB of the rest.
@@ -221,17 +262,7 @@ fn download_waits_for_room(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.allow_warning("This device has no room");
 
     let filler = image.mount_point.join("filler.bin");
-    let mut file = fs::File::create(&filler)?;
-    let chunk = vec![0xA5u8; MIB];
-    let mut filled = 0usize;
-    while file.write_all(&chunk).is_ok() {
-        filled += 1;
-        ensure!(filled < 128, "a 64 MiB volume took more than 128 MiB");
-    }
-    let full = file.metadata()?.len();
-    file.set_len(full.saturating_sub(12 * MIB as u64))?;
-    file.sync_all()?;
-    drop(file);
+    fill_volume_but(&image, 12 * MIB as u64)?;
 
     let big_cloud = home.cloud.join("docs/big.bin");
     let small_cloud = home.cloud.join("docs/small.bin");
@@ -275,6 +306,224 @@ fn download_waits_for_room(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.wait_same_content(&big_cloud, &big, CONVERGE_TIMEOUT)?;
     cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
     ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn smaller_version_of_a_waiting_upload(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The cloud folder is on a volume of 64 MiB, and a filler next to
+    // it takes all but about 12 MiB.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "cloud-volume", 64, ImageFs::Apfs)?;
+    home.cloud = image.mount_point.join("cloud");
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+    ctx.allow_warning("The cloud has no room");
+    fill_volume_but(&image, 12 * MIB as u64)?;
+
+    let local = home.local.join("docs/movie.bin");
+    let cloud = home.cloud.join("docs/movie.bin");
+    write_file(&local, vec![0x5Au8; 24 * MIB])?;
+    let cli = ctx.cli();
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the status to say that uploads wait",
+        || {
+            cli.status().is_some_and(|status| {
+                status.run.state == "error" && status.run.reason.contains("uploads wait")
+            })
+        },
+    )?;
+    ensure!(!cloud.exists(), "an upload got through with no room");
+
+    // The file is removed and a smaller one takes its name. The next
+    // try of the wait is 15 minutes away, and nothing asks for a sync.
+    fs::remove_file(&local)?;
+    write_file(&local, vec![0x3Cu8; 2 * MIB])?;
+    ctx.wait_same_content(&local, &cloud, Duration::from_secs(60))?;
+    cli.wait_run_state("running", Duration::from_secs(30))?;
+    let db = ctx.db();
+    let waiting = db
+        .rows("SELECT last_error FROM queue_intents WHERE last_error IS NOT NULL")
+        .into_iter()
+        .filter(|reason| reason.starts_with(constants::engine::CLOUD_FULL_WAIT_PREFIX))
+        .collect::<Vec<_>>();
+    ensure!(
+        waiting.is_empty(),
+        "an upload still waits for room after the file that fits landed: {waiting:?}"
+    );
+    ensure!(
+        db.failed_intents().unwrap_or(0) == 0,
+        "a full cloud must make the upload wait, not fail"
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn download_takes_room_from_the_trash(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is on a volume of 64 MiB, so its trash is on
+    // that volume too, and a download leaves about 3.2 MiB free.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    // A file comes down and is removed in the cloud, so its copy on
+    // this device goes to the trash and keeps its room.
+    let old_cloud = home.cloud.join("docs/old.bin");
+    let old = home.local.join("docs/old.bin");
+    write_file(&old_cloud, vec![0x11u8; 24 * MIB])?;
+    ctx.wait_same_content(&old_cloud, &old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(&old_cloud)?;
+    ctx.wait_absent(&old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    let listed = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        listed["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.len() == 1),
+        "expected one trash entry, got {listed}"
+    );
+
+    // At most 6 MiB stay free (APFS can show less): a 12 MiB download
+    // with its reserve fits only with the room of the trash.
+    fill_volume_but(&image, 6 * MIB as u64)?;
+    let new_cloud = home.cloud.join("docs/new.bin");
+    let new = home.local.join("docs/new.bin");
+    write_file(&new_cloud, vec![0x22u8; 12 * MIB])?;
+    ctx.wait_same_content(&new_cloud, &new, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+
+    let listed = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        listed["entries"].as_array().is_some_and(Vec::is_empty),
+        "the oldest day of the trash must go to make room: {listed}"
+    );
+    let timeline = cli.json(&["timeline", "--json"])?;
+    let gave = timeline["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["kind"] == constants::timeline::KIND_TRASH_ROOM)
+        .map(|entry| entry["message"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    ensure!(
+        gave.len() == 1 && gave[0].contains("oldest day (24.0 MiB)"),
+        "expected one trash-room entry that names one day and its bytes: {gave:?}"
+    );
+    ensure!(
+        !timeline
+            .to_string()
+            .contains(constants::timeline::KIND_DEVICE_FULL),
+        "the download waited for room that the trash had: {timeline}"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.lines().any(|line| {
+            line.contains("Removed the oldest days of the trash")
+                && line.contains("days=1")
+                && line.contains(&format!("bytes={}", 24 * MIB))
+        }),
+        "the daemon log must name the days and the bytes that the trash gave"
+    );
+    ensure!(
+        ctx.db().failed_intents().unwrap_or(0) == 0,
+        "no room on this device must not fail a download"
+    );
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The local folder is on a disk, so its trash is on that disk.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "local-volume", 64, ImageFs::Apfs)?;
+    home.local = image.mount_point.join("local");
+    fs::create_dir_all(&home.local)?;
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    let daemon = ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    let old_cloud = home.cloud.join("docs/old.txt");
+    let old = home.local.join("docs/old.txt");
+    write_file(&old_cloud, "removed in the cloud\n")?;
+    ctx.wait_same_content(&old_cloud, &old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(&old_cloud)?;
+    ctx.wait_absent(&old, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let on_disk = image
+        .mount_point
+        .join(constants::runtime::VAPOR_DIRECTORY_NAME)
+        .join(constants::runtime::TRASH_DIRECTORY_NAME);
+    let mine: Vec<PathBuf> = fs::read_dir(on_disk.join(constants::profile::DEFAULT_PROFILE_ID))?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    ensure!(
+        mine.len() == 1,
+        "expected one entry in the trash on the disk, got {mine:?}"
+    );
+    let entry = mine[0].clone();
+    // The folder of a profile of another install on the same disk.
+    let stranger = on_disk
+        .join("stranger")
+        .join(entry.file_name().unwrap_or_default());
+    fs::create_dir_all(&stranger)?;
+    for file in fs::read_dir(&entry)?.flatten() {
+        fs::copy(file.path(), stranger.join(file.file_name()))?;
+    }
+
+    // Both entries are past the retention, and the profile does not
+    // run, so no runtime of its own purges its trash.
+    ctx.stop_daemon(daemon)?;
+    let month_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
+    let month_ago_ms = month_ago
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| Failure::new(error.to_string()))?
+        .as_millis() as u64;
+    for folder in [&entry, &stranger] {
+        let meta = folder.join(constants::runtime::TRASH_ENTRY_META_FILE_NAME);
+        let mut fields: serde_json::Value = serde_json::from_slice(&fs::read(&meta)?)?;
+        fields["discardedAtMs"] = month_ago_ms.into();
+        fs::write(&meta, serde_json::to_vec(&fields)?)?;
+    }
+    let cli = ctx.cli();
+    cli.ok(&[
+        "profiles",
+        "disable",
+        constants::profile::DEFAULT_PROFILE_ID,
+    ])?;
+    let kind = ctx.paths.daemon_kind;
+    ctx.start_daemon_in(&home, kind, false)?;
+
+    ctx.wait_absent(&entry, CONVERGE_TIMEOUT)?;
+    ensure!(
+        stranger
+            .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)
+            .is_file(),
+        "the trash of a profile that vapor.json does not hold lost its entry"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.lines().any(|line| {
+            line.contains("Purged expired trash entries of profiles that do not run")
+                && line.contains("purged=1")
+        }),
+        "the daemon log must say that the purge removed one entry"
+    );
     ctx.keep_alive(Box::new(image));
     Ok(())
 }

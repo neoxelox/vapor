@@ -785,6 +785,9 @@ pub mod timeline {
     /// This device has no room for a download; downloads wait. One
     /// entry when the wait starts and one when it ends.
     pub const KIND_DEVICE_FULL: &str = "device-full";
+    /// The oldest days of Vapor's trash went to make room for a
+    /// transfer.
+    pub const KIND_TRASH_ROOM: &str = "trash-room";
 }
 
 /// `vapor init`: the steps of a first run, and the state of each.
@@ -1389,6 +1392,16 @@ pub mod engine {
     /// The most of a volume, in percent of its size, that the reserve
     /// takes, so that a small volume still takes downloads.
     pub const DEVICE_ROOM_RESERVE_PERCENT: u64 = 5;
+    /// How long the trash of a volume gives no room after a take from
+    /// it that freed none, as when a local snapshot keeps the blocks of
+    /// the removed files. Takes that repeat would empty the trash and
+    /// land nothing.
+    pub const TRASH_ROOM_PAUSE_SECONDS: u64 = 24 * 60 * 60;
+    /// How long a count of Vapor's trash on a volume holds for the
+    /// downloads that wait for room there. A count reads every entry
+    /// of the trash, and the wait looks at the room every few seconds;
+    /// a download that needs more than the count walks no trash.
+    pub const TRASH_ROOM_RECOUNT_SECONDS: u64 = 5 * 60;
     /// A download that this device had no room for is tried again
     /// after this long when no read of the room ends the wait first.
     /// While a download waits, the room is read at each check of the
