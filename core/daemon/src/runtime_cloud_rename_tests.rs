@@ -4575,6 +4575,65 @@ fn a_folder_moved_in_gets_no_walk_when_its_holder_takes_a_name_that_does_not_syn
     assert!(!device.local("node_modules").exists());
 }
 
+#[test]
+fn a_folder_that_takes_the_old_name_of_a_folder_that_moved_keeps_its_walk() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("A/a.txt", b"synced")]);
+    device.start();
+    device.converge();
+
+    // Another device renames `A` to `B` and moves a folder in under the
+    // name `A`. The entry of the new `A` comes before the entry of the
+    // rename, in one page.
+    device.cloud.rename_with_no_feed_entry("A", "B");
+    let outside = device.temp.path().join("outside/A");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::write(outside.join("new.txt"), b"in the new folder").expect("file");
+    std::fs::rename(&outside, device.cloud.root.join("A")).expect("move in");
+    device.cloud.announce_folder("A");
+    device.cloud.announce("A", "B");
+    device.converge();
+
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(side), vec!["A/new.txt", "B/a.txt"]);
+    }
+}
+
+/// A file comes into the cloud folder `A` with no feed entry of its
+/// own, the feed names `A`, and another device renames `A` to `B`, in
+/// one page. Returns the files of this device at the end.
+fn a_folder_named_then_renamed_in_one_page(without_ids: bool) -> Vec<String> {
+    let mut device = Device::synced_on(SyncMode::TwoWay, &[("A/a.txt", b"synced")], without_ids);
+    device.start();
+    device.converge();
+
+    std::fs::write(device.cloud.root.join("A/new.txt"), b"no entry").expect("file");
+    device.cloud.announce_folder("A");
+    device.cloud.rename("A", "B");
+    device.converge();
+
+    assert_eq!(
+        files_under(&device.watch_root),
+        files_under(&device.cloud.root)
+    );
+    files_under(&device.watch_root)
+}
+
+#[test]
+fn a_walk_of_a_folder_follows_its_move_when_the_entry_has_the_id_of_the_move() {
+    assert_eq!(
+        a_folder_named_then_renamed_in_one_page(false),
+        vec!["B/a.txt", "B/new.txt"]
+    );
+}
+
+#[test]
+fn a_walk_of_a_folder_with_no_id_follows_the_move_of_its_path() {
+    assert_eq!(
+        a_folder_named_then_renamed_in_one_page(true),
+        vec!["B/a.txt", "B/new.txt"]
+    );
+}
+
 /// A folder `F` with 69 folders in it comes in the cloud, and its walk
 /// starts. After `ticks` ticks, a file comes into `F` with no feed entry
 /// of its own, and the feed names `F` again. The cloud has no ids, so

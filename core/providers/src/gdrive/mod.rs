@@ -3012,6 +3012,22 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = read;
     }
 
+    /// [`Self::note_the_engine_has`] for an entry of the read under
+    /// way: a record that it sets goes with the read.
+    fn note_in_this_read(&self, path: &str, id: &str) {
+        if !self.note_the_engine_has(path, id) {
+            return;
+        }
+        if let Some(read) = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            read.recorded.push(id.to_string());
+        }
+    }
+
     /// Whether the engine has the folder `id` at `path`. A place that a
     /// lookup found, on its way down a path under the folder, is not
     /// one: no walk compared the folder there.
@@ -5270,8 +5286,13 @@ impl Provider for GoogleDriveProvider {
             ProviderError::transient(format!("unparsable changes response: {error}"))
         })?;
         let owed_walks = self.forget_a_page_the_engine_did_not_take(cursor);
-        // The folders that this read puts in `engine_has`.
-        let mut recorded = Vec::new();
+        // Remembered from its start, so that a read that ends anywhere
+        // leaves its records and its walks to the next read.
+        self.remember_the_read(Some(LastRead {
+            from: cursor.to_string(),
+            recorded: Vec::new(),
+            twin_walks: owed_walks,
+        }));
 
         let now = SystemTime::now();
         // Set when the place of a changed file or folder could not be
@@ -5400,10 +5421,8 @@ impl Provider for GoogleDriveProvider {
                                     now,
                                     &file.id,
                                 ));
-                                if resolved.names_the_path
-                                    && self.note_the_engine_has(&resolved.new_path, &file.id)
-                                {
-                                    recorded.push(file.id.clone());
+                                if resolved.names_the_path {
+                                    self.note_in_this_read(&resolved.new_path, &file.id);
                                 }
                             }
                         }
@@ -5432,9 +5451,7 @@ impl Provider for GoogleDriveProvider {
                             now,
                             &file.id,
                         ));
-                        if self.note_the_engine_has(&path_before, &file.id) {
-                            recorded.push(file.id.clone());
-                        }
+                        self.note_in_this_read(&path_before, &file.id);
                     }
                     continue;
                 }
@@ -5468,9 +5485,7 @@ impl Provider for GoogleDriveProvider {
                     )
                 {
                     self.reroot_under(&path_before, &resolved.new_path);
-                    if self.note_the_engine_has(&resolved.new_path, &file.id) {
-                        recorded.push(file.id.clone());
-                    }
+                    self.note_in_this_read(&resolved.new_path, &file.id);
                     changes.push(bare_change(
                         to,
                         RemoteChangeKind::Moved {
@@ -5611,12 +5626,8 @@ impl Provider for GoogleDriveProvider {
         // transient so the poll retries instead of wedging.
         let has_more = list.next_page_token.is_some();
         let Some(next_cursor) = list.next_page_token.or(list.new_start_page_token) else {
-            // The engine reads from this cursor again.
-            self.remember_the_read(Some(LastRead {
-                from: cursor.to_string(),
-                recorded,
-                twin_walks: owed_walks,
-            }));
+            // The read stays remembered: the engine reads from this
+            // cursor again.
             return Err(ProviderError::transient(
                 "Drive changes response advanced no cursor (no nextPageToken/newStartPageToken)",
             ));
@@ -5625,16 +5636,24 @@ impl Provider for GoogleDriveProvider {
         // one of two under its name left. A listing tells the engine
         // the id of the object that is there. Taken last, when the
         // page is sure to go out.
-        let mut twin_walks = owed_walks;
-        twin_walks.extend(self.take_twin_walks(now));
-        changes.extend(twin_walks.iter().cloned());
+        let taken = self.take_twin_walks(now);
+        let mut last_read = self
+            .last_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let read = last_read.get_or_insert_with(|| LastRead {
+            from: cursor.to_string(),
+            recorded: Vec::new(),
+            twin_walks: Vec::new(),
+        });
+        read.twin_walks.extend(taken);
+        changes.extend(read.twin_walks.iter().cloned());
         // A page that does not move the cursor gives the engine nothing
         // to save, so a read from it again is no sign of a lost page.
-        self.remember_the_read((next_cursor != cursor).then(|| LastRead {
-            from: cursor.to_string(),
-            recorded,
-            twin_walks,
-        }));
+        if next_cursor == cursor {
+            *last_read = None;
+        }
+        drop(last_read);
         Ok(ChangesPoll::Page(RemoteChangesPage {
             changes,
             next_cursor,

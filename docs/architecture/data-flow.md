@@ -146,6 +146,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    move: its walk is of the place that the cloud gives it at the end
    of the page, whatever this device makes of the move. A folder that
    goes to a name that an ignore rule hides gets no walk.
+   With two folders of one name in one folder, the walk of a folder in
+   the second one can follow a move of the first one when the provider
+   trusted the old path or a request failed: its compare waits for the
+   next whole-scope walk, and nothing is removed.
    A signal costs at most one listing of each folder. A folder gets no
    walk of its own when a walk lists it already: a walk from the queue
    above it that is due or under way, or the walk in memory, which
@@ -1491,7 +1495,7 @@ The record of a file waits for the record of the folder that holds it: a merge t
 
 - The maps of the provider bind the path to the other object at once, and forget the id that left.
 - The changes feed reports the own object in the trash. The request that put it there wrote the `vaporTwin` property in the same step, so the entry carries it. An object in the trash with that property is no removal of its path, on this device and on every other one, also after a restart with the old id restored: the provider drops the binding and asks for a walk.
-- The engine learns the id of the object at a path from a listing. The provider reports the path for a walk of the folder that holds it (`FolderMoved`), one change for each folder, when the removals of a burst are done.
+- The engine learns the id of the object at a path from a listing. The provider reports the path for a walk of the folder that holds it (`FolderMoved`), one change for each folder, when the removals of a burst are done. A poll that keeps the cursor of the feed keeps no memory of these walks: when the tick that reads it fails before it queues them, the compare waits for the next whole-scope walk, at most 24 hours later and at each start, and nothing is removed.
 
 An object that carries the property and is not in the trash (a person took it back out by hand) is an object like any other: it is listed, and it syncs. When a person removes it later, the feed entry still carries the property and does not say who removed it. The provider reports the path for a walk, and the walk finds no object under the name: the deletion goes on from there, by the evidence of the sync index.
 

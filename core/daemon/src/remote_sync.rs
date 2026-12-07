@@ -743,6 +743,7 @@ impl RemotePoller {
                                 &mut moved_folders,
                                 &from.to_local(local_root),
                                 &change.path.to_local(local_root),
+                                change.id.as_deref(),
                             );
                             if let Some(filter) = path_filter {
                                 let before = moved_folders.len();
@@ -1070,15 +1071,24 @@ struct MovedFolder {
 }
 
 /// Moves each folder of `moved` that is at or under `from` to the same
-/// place under `to`.
-fn follow_the_move(moved: &mut [MovedFolder], from: &Path, to: &Path) {
+/// place under `to`. `id` is the id of the folder that moved. A folder
+/// at `from` with another id is another folder that has the name now,
+/// and it stays. With no id on one side, the path stands for the
+/// folder: a provider that gives no ids has one object at a path.
+fn follow_the_move(moved: &mut [MovedFolder], from: &Path, to: &Path, id: Option<&str>) {
     for entry in moved {
-        if let Ok(rest) = entry.folder.strip_prefix(from) {
-            entry.folder = if rest.as_os_str().is_empty() {
-                to.to_path_buf()
-            } else {
-                to.join(rest)
-            };
+        let Ok(rest) = entry.folder.strip_prefix(from) else {
+            continue;
+        };
+        if !rest.as_os_str().is_empty() {
+            entry.folder = to.join(rest);
+        } else if entry
+            .id
+            .as_deref()
+            .zip(id)
+            .is_none_or(|(own, moved)| own == moved)
+        {
+            entry.folder = to.to_path_buf();
         }
     }
 }

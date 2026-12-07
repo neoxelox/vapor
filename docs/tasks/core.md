@@ -976,3 +976,17 @@ is not counted as open work (`README.md`).
       closes this, and that is a change of the `Provider` trait. Found
       by the review of the pull request that checks the id before an
       owed cloud move, 2026-12-07.
+- [ ] E-157 Two folders of one name in one folder of Google Drive
+      leave two compares to the next whole-scope walk. Nothing is
+      removed in either case.
+      - When the provider trusted the old path, or a request failed,
+        the walk of a new folder in the second folder can follow a
+        rename of the first one in the same page. That walk lists a
+        place in the renamed folder.
+      - When the first folder leaves the name, the second one takes
+        the name and gets no walk: no entry of the feed names it.
+
+      A fix needs the provider to say which object a walk is under,
+      or to look at the old path before it sends a move. Found by the
+      review of the pull request that walks the folder that the cloud
+      names, 2026-12-07.
