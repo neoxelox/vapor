@@ -339,7 +339,11 @@ file is kept and not sent.
   forgets it. A folder above that the cache does not know is another
   folder: the object left the synced folder, or went into one that no
   listing saw. While another object holds the old path, the entry is
-  no move from it (`docs/tasks/core.md` E-149).
+  no move from it, and an object whose path another object took
+  never gets that place back. The removal of a folder ends the places
+  under it. A feed that starts again (a cursor that expired) ends
+  each place that a look kept, because its entry does not come
+  (`docs/tasks/core.md` E-149).
 - A rename in the cloud to a name that an ignore rule hides, or from
   one, is not applied as a rename. It is a removal or a new entry, as
   before.

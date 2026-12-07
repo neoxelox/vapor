@@ -130,6 +130,17 @@ enum Binding {
     Unknown,
 }
 
+/// What an entry of the feed that ends the place of an object found.
+enum EndedPlace {
+    /// The cache held no place for the object, or not the one asked.
+    Unknown,
+    /// Another object holds the path that the object had: the path
+    /// names that one. The object has no place now.
+    Taken,
+    /// The object left this path, and the path names no object now.
+    Left(String),
+}
+
 /// What a lookup of a path found.
 struct Found {
     /// The object at the path, when there is one.
@@ -1818,6 +1829,7 @@ pub struct GoogleDriveProvider {
     /// ([`Provider::restore_remote_ids`]).
     id_by_path: Mutex<BTreeMap<String, String>>,
     /// File-id → path cache for changes mapping, filled the same way.
+    /// A call that holds both maps locks this one first.
     path_by_id: Mutex<BTreeMap<String, String>>,
     /// File ids the changes feed has resolved to be outside the sync root,
     /// with the time they were last confirmed so the entry can expire.
@@ -2861,15 +2873,15 @@ impl GoogleDriveProvider {
     }
 
     fn cache_mapping(&self, path: &str, id: &str) {
-        let had = self
+        let mut path_by_id = self
             .path_by_id
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id.to_string(), path.to_string());
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut id_by_path = self
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let had = path_by_id.insert(id.to_string(), path.to_string());
         // An object is at one path. The path that it had is free
         // again: a binding left there would stand for an object that
         // is gone from it, and a new file under that name would read
@@ -2879,7 +2891,14 @@ impl GoogleDriveProvider {
         {
             id_by_path.remove(&old);
         }
-        id_by_path.insert(path.to_string(), id.to_string());
+        // The object that the path stood for lost it for good: when
+        // this one leaves the path too, the path is not its place again.
+        if let Some(before) = id_by_path.insert(path.to_string(), id.to_string())
+            && before != id
+            && path_by_id.get(&before).is_some_and(|known| known == path)
+        {
+            path_by_id.remove(&before);
+        }
     }
 
     /// Whether the cache binds `path` to the file `id`.
@@ -3032,19 +3051,24 @@ impl GoogleDriveProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(path);
-        // A folder that changed takes the trust of everything under it
-        // with it: those paths hang off the old place.
+        self.distrust_folders_at(path);
+        id
+    }
+
+    /// A folder that changed takes the trust of everything under it
+    /// with it: those paths hang off the old place.
+    fn distrust_folders_at(&self, path: &str) {
         let below = format!("{path}/");
         self.folder_confirmed_at
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|folder, _| folder != path && !folder.starts_with(&below));
-        id
     }
 
-    /// Where the cache last saw the object `id`, while no other object
-    /// has that path. A look that found the object under another name
-    /// leaves this place until the feed reports the move.
+    /// Where the cache last saw the object `id`. A place of an object is
+    /// bound to that object or to no object, never to another one. A
+    /// look that found the object under another name leaves its place
+    /// bound to no object, until an entry of the feed moves or ends it.
     fn place_of(&self, id: &str) -> Option<String> {
         let path = self
             .path_by_id
@@ -3061,12 +3085,52 @@ impl GoogleDriveProvider {
         (!another_has_it).then_some(path)
     }
 
-    /// The object `id` left `path`, its place: the path stands for no
-    /// object, and the cache holds no place for the object. A look can
-    /// have freed the path before.
-    fn leave_place(&self, path: &str, id: &str) {
-        self.unbind_path(path);
-        self.forget_file(id);
+    /// Ends the place of the object `id`, when it is `at` or, with no
+    /// `at`, whatever it is. After this the cache holds no place for
+    /// the object, and the path stands for no object unless another
+    /// object holds it. One pass of the locks reads and ends the place,
+    /// so a listing on another worker cannot slip in between.
+    fn end_place(&self, id: &str, at: Option<&str>) -> EndedPlace {
+        let mut path_by_id = self
+            .path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut id_by_path = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(path) = path_by_id
+            .get(id)
+            .filter(|known| at.is_none_or(|at| at == known.as_str()))
+            .cloned()
+        else {
+            return EndedPlace::Unknown;
+        };
+        path_by_id.remove(id);
+        if id_by_path.get(&path).is_some_and(|bound| bound != id) {
+            return EndedPlace::Taken;
+        }
+        // A look can have freed the path before.
+        id_by_path.remove(&path);
+        drop(id_by_path);
+        drop(path_by_id);
+        self.distrust_folders_at(&path);
+        EndedPlace::Left(path)
+    }
+
+    /// Drops each place that no path names. A look left it for an entry
+    /// of the feed that moves or ends it, and the feed starts again
+    /// after that entry.
+    fn forget_the_places_no_path_names(&self) {
+        let mut path_by_id = self
+            .path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id_by_path = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        path_by_id.retain(|id, path| id_by_path.get(path).is_some_and(|bound| bound == id));
     }
 
     /// Forgets every file and folder the cache holds under `path`. A
@@ -3966,10 +4030,12 @@ impl GoogleDriveProvider {
         let has_a_new_place = cached.as_deref() != Some(new_path.as_str());
         let old_path = cached
             .filter(|cached_path| cached_path != &new_path)
-            .filter(|cached_path| self.place_of(&file.id).as_ref() == Some(cached_path));
-        if let Some(old) = &old_path {
-            self.leave_place(old, &file.id);
-        }
+            .filter(|cached_path| {
+                matches!(
+                    self.end_place(&file.id, Some(cached_path.as_str())),
+                    EndedPlace::Left(_)
+                )
+            });
         let binding = self.bind_changed_file(&new_path, file);
         // It resolved in scope, so no verdict on it stands. A folder
         // that came into the sync root brought everything under it
@@ -4981,6 +5047,7 @@ impl Provider for GoogleDriveProvider {
             // The feed starts again here, and the changes before this
             // point are not read.
             self.forget_what_the_trash_held();
+            self.forget_the_places_no_path_names();
             let start: GdStartPageToken =
                 self.api_json("GET", format!("{API_BASE}/changes/startPageToken"), None)?;
             return Ok(ChangesPoll::Page(RemoteChangesPage {
@@ -5001,6 +5068,7 @@ impl Provider for GoogleDriveProvider {
             // The page token expired server-side: the engine reconciles
             // and re-baselines. The changes since the token are lost.
             self.forget_what_the_trash_held();
+            self.forget_the_places_no_path_names();
             return Ok(ChangesPoll::CursorExpired);
         }
         if response.status >= 300 {
@@ -5044,28 +5112,31 @@ impl Provider for GoogleDriveProvider {
                     self.a_later_twin_left(file);
                     continue;
                 }
-                let known_path = self
-                    .path_by_id
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&change.file_id)
-                    .cloned();
-                let Some(path) = known_path else {
-                    // A deletion of a file we never mapped cannot be
-                    // applied by path; reconcile owns that convergence.
-                    logging::debug(
-                        "Skipping Drive deletion of an unmapped file id",
-                        &[("file_id", change.file_id.clone())],
-                    );
-                    continue;
-                };
-                if self.place_of(&change.file_id).is_none() {
+                let path = match self.end_place(&change.file_id, None) {
+                    EndedPlace::Left(path) => path,
+                    EndedPlace::Unknown => {
+                        // A deletion of a file we never mapped cannot be
+                        // applied by path; reconcile owns that convergence.
+                        logging::debug(
+                            "Skipping Drive deletion of an unmapped file id",
+                            &[("file_id", change.file_id.clone())],
+                        );
+                        continue;
+                    }
                     // Another file has this name now. The path still
                     // names that one.
-                    self.forget_file(&change.file_id);
-                    continue;
+                    EndedPlace::Taken => continue,
+                };
+                // Nothing that the cache held under a folder that left
+                // is at that path now. A file holds nothing, so only an
+                // entry that can be a folder pays for the scan.
+                if change
+                    .file
+                    .as_ref()
+                    .is_none_or(|file| file.mime_type == FOLDER_MIME)
+                {
+                    self.forget_under(&path);
                 }
-                self.leave_place(&path, &change.file_id);
                 // A person put the object that holds the path in the
                 // trash: a look for the removal needs no query for the
                 // trash of its name.
@@ -5160,7 +5231,7 @@ impl Provider for GoogleDriveProvider {
                 }
                 // The folder got another name or another place. What
                 // the cache holds for it names the old place.
-                self.leave_place(&path_before, &file.id);
+                self.end_place(&file.id, Some(path_before.as_str()));
                 let resolved = match self.path_for_changed_file(file) {
                     ChangedPath::InScope(resolved) => Some(resolved),
                     ChangedPath::OutOfScope => None,
@@ -5229,26 +5300,10 @@ impl Provider for GoogleDriveProvider {
                     // Not ours, or not ours any more: a file that was
                     // moved out of the sync root left its path, as one
                     // that went to the trash did.
-                    let had_path = self
-                        .path_by_id
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .get(&file.id)
-                        .cloned();
-                    if let Some(path) = had_path {
-                        if self.place_of(&file.id).is_some() {
-                            self.leave_place(&path, &file.id);
-                            if let Ok(path) = RemotePath::new(path) {
-                                changes.push(bare_change(
-                                    path,
-                                    RemoteChangeKind::Removed,
-                                    now,
-                                    &file.id,
-                                ));
-                            }
-                        } else {
-                            self.forget_file(&file.id);
-                        }
+                    if let EndedPlace::Left(path) = self.end_place(&file.id, None)
+                        && let Ok(path) = RemotePath::new(path)
+                    {
+                        changes.push(bare_change(path, RemoteChangeKind::Removed, now, &file.id));
                     }
                     continue;
                 }

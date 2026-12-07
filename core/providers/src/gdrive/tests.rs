@@ -3399,6 +3399,117 @@ fn a_file_looked_at_under_a_renamed_folder_and_trashed_later_is_removed_at_its_n
 }
 
 #[test]
+fn a_file_whose_name_another_file_took_gets_no_place_back_when_that_one_leaves() {
+    // The cloud moved `notes.txt` (f9) into `Archive`, and a new file
+    // (f2) took the name. A listing finds f2 at the path before the
+    // feed reports f9, and f2 goes to the trash after that.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    transport.push_response(200, file_listed("f2", "notes.txt", "root-folder"));
+    provider.enumerate(&RemotePath::root()).expect("list");
+    let trashed = r#"{"fileId":"f2","file":{"id":"f2","name":"notes.txt","mimeType":"text/plain","parents":["root-folder"],"trashed":true}}"#;
+    assert_eq!(
+        poll_the_feed(&provider, &transport, trashed, &[]),
+        vec![("notes.txt".to_string(), RemoteChangeKind::Removed)]
+    );
+    assert_eq!(
+        poll_the_feed(
+            &provider,
+            &transport,
+            &file_entry("f9", "notes.txt", "d2", "h9"),
+            &[(200, &file_listed("f9", "notes.txt", "d2"))],
+        ),
+        vec![(
+            "Archive/notes.txt".to_string(),
+            RemoteChangeKind::CreatedOrModified
+        )],
+        "f9 lost the path to f2 for good, so it is no move from that path"
+    );
+}
+
+#[test]
+fn ending_a_place_reads_and_ends_it_only_at_the_path_asked() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_that_got_its_ids_back(&transport);
+    assert!(matches!(
+        provider.end_place("f9", Some("old.txt")),
+        EndedPlace::Unknown
+    ));
+    assert_eq!(provider.place_of("f9").as_deref(), Some("notes.txt"));
+    assert!(matches!(
+        provider.end_place("f9", Some("notes.txt")),
+        EndedPlace::Left(path) if path == "notes.txt"
+    ));
+    assert_eq!(provider.place_of("f9"), None);
+    assert!(!provider.path_is_bound_to("notes.txt", "f9"));
+}
+
+#[test]
+fn a_folder_in_the_trash_takes_the_places_of_what_it_holds_along() {
+    for looked in [false, true] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        if looked {
+            look_at_the_old_name(&provider, &transport);
+        }
+        let trashed = r#"{"fileId":"d1","file":{"id":"d1","name":"reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"],"trashed":true}}"#;
+        assert_eq!(
+            poll_the_feed(&provider, &transport, trashed, &[]),
+            vec![("Reports".to_string(), RemoteChangeKind::Removed)]
+        );
+        // Drive puts what the folder holds in the trash with it. The
+        // removal of the folder covers it.
+        let in_it = r#"{"fileId":"f1","file":{"id":"f1","name":"q1.pdf","mimeType":"text/plain","parents":["d1"],"trashed":true}}"#;
+        assert_eq!(
+            poll_the_feed(&provider, &transport, in_it, &[]),
+            vec![],
+            "looked: {looked}"
+        );
+    }
+}
+
+#[test]
+fn a_place_that_a_look_kept_ends_when_the_feed_starts_again() {
+    for expired in [true, false] {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_that_got_its_ids_back(&transport);
+        // A look finds `Reports` (d1) outside the root. The entry that
+        // reports the move is lost: the cursor expired, or the feed
+        // starts again from now.
+        transport.push_response(200, reports_outside());
+        transport.push_response(200, r#"{"files":[]}"#);
+        assert!(
+            provider
+                .stat(&RemotePath::new("Reports").expect("path"))
+                .expect("stat")
+                .is_none()
+        );
+        if expired {
+            transport.push_response(410, "");
+            assert_eq!(
+                provider.poll_changes(Some("stale"), 100).expect("poll"),
+                ChangesPoll::CursorExpired
+            );
+        } else {
+            transport.push_response(200, r#"{"startPageToken":"fresh"}"#);
+            provider.poll_changes(None, 100).expect("baseline");
+        }
+        // A file in d1 changes outside the root: it left the root, and
+        // is no change at its old path.
+        assert_eq!(
+            poll_the_feed(
+                &provider,
+                &transport,
+                &file_entry("f1", "q1.pdf", "d1", "h1"),
+                &[(200, &reports_outside()), (200, &outside())],
+            ),
+            vec![("Reports/q1.pdf".to_string(), RemoteChangeKind::Removed)],
+            "expired: {expired}"
+        );
+    }
+}
+
+#[test]
 fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_that_got_its_ids_back(&transport);

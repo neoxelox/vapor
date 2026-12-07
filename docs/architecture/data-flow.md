@@ -96,7 +96,8 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    before the feed reports it. The look frees the path, and the
    provider keeps the old place until an entry moves it or ends it:
    the entry of the object, or the one of a folder above it. An object
-   under a folder whose path another object holds now keeps no place.
+   under a folder whose path another object holds now keeps no place,
+   and a feed that starts again ends every place that a look kept.
    A file of a renamed folder reads at the old place until the folder
    moves. When no one
    place in the synced folder names the folder afterwards (it left the

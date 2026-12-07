@@ -979,7 +979,22 @@ is not counted as open work (`README.md`).
       folder above each object in the cache, so that a place holds
       only while its chain does, or forget the cache under a path when
       a new object takes it. Found by the review of the cloud folder
-      rename, 2026-12-06.
+      rename, 2026-12-06. The review of the kept place found three
+      more cases of the same kind, 2026-12-07. A place that a look
+      kept, that another object then took, and that this object left
+      again, is the place of the first object again: two objects
+      have one place, and the second move from it goes file by file,
+      because the index holds another id there. A look or a listing
+      that finds a folder under its new name before its entry gives
+      the cache the new place, and the entry of the folder is then
+      silent: no move reaches the engine, and what the cache holds
+      under the old path stays there, the places that the look kept
+      and the paths that no look touched. The folder goes file by
+      file through the walk or the reconcile. A look keeps the place
+      of an object in a folder that the cache does not know. When the
+      cache forgot that folder first (the same look found it in the
+      trash, or its entry came first while another object held its
+      path), no entry ends the place.
 - [ ] PT-9 Match a watcher event only against the ignore rules of the
       folders above its path. The callback matches each event against
       every glob set of the tree (sets of 4 096 globs), so a tree with
