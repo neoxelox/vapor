@@ -111,17 +111,16 @@ pub(crate) fn note_lost_uploads(
     Ok(())
 }
 
-/// Writes what the provider reported since the last call: a record
-/// that started is stored, and one that finished is removed. The
-/// runtime calls it at the end of each tick, inside the batch of the
-/// tick, so the record of a write is saved with the sync index row of
-/// that write.
-pub(crate) fn save(
+/// Writes what the provider reported (`Provider::take_follow_up_changes`):
+/// a record that started is stored, and one that finished is removed.
+/// The runtime calls it at the end of each tick, inside the batch of
+/// the tick, so the record of a write is saved with the sync index row
+/// of that write.
+pub(crate) fn store(
     state_db: &mut DurableStateDb,
-    provider: &dyn Provider,
+    changes: Vec<FollowUpChange>,
     now: SystemTime,
 ) -> Result<(), StateDbError> {
-    let changes = provider.take_follow_up_changes();
     if changes.is_empty() {
         return Ok(());
     }
@@ -283,15 +282,15 @@ mod tests {
 
         provider.report(FollowUpChange::Started("check a".to_string()));
         provider.report(FollowUpChange::Started("check b".to_string()));
-        save(&mut state_db, &provider, at(10)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
         assert_eq!(stored(&state_db), ["check a", "check b"]);
 
         // Nothing new: nothing is written, and nothing is lost.
-        save(&mut state_db, &provider, at(20)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
         assert_eq!(stored(&state_db), ["check a", "check b"]);
 
         provider.report(FollowUpChange::Finished("check a".to_string()));
-        save(&mut state_db, &provider, at(30)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(30)).expect("store");
         assert_eq!(stored(&state_db), ["check b"]);
 
         // A record that starts and ends between two saves leaves
@@ -300,7 +299,7 @@ mod tests {
         provider.report(FollowUpChange::Started("check c".to_string()));
         provider.report(FollowUpChange::Finished("check c".to_string()));
         provider.report(FollowUpChange::Finished("never stored".to_string()));
-        save(&mut state_db, &provider, at(40)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(40)).expect("store");
         assert_eq!(stored(&state_db), ["check b"]);
     }
 
@@ -314,14 +313,14 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let provider = OwingProvider::default();
         provider.report(FollowUpChange::Started("before the write".to_string()));
-        save(&mut state_db, &provider, at(10)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
         assert_eq!(stored(&state_db), ["before the write"]);
 
         provider.report(FollowUpChange::Started("with the outcome".to_string()));
-        save(&mut state_db, &provider, at(20)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
         assert_eq!(stored(&state_db), ["before the write", "with the outcome"]);
         provider.report(FollowUpChange::Finished("before the write".to_string()));
-        save(&mut state_db, &provider, at(30)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(30)).expect("store");
         assert_eq!(stored(&state_db), ["with the outcome"]);
 
         // In one tick the three changes leave the same.
@@ -329,7 +328,7 @@ mod tests {
         provider.report(FollowUpChange::Started("before the write".to_string()));
         provider.report(FollowUpChange::Started("with the outcome".to_string()));
         provider.report(FollowUpChange::Finished("before the write".to_string()));
-        save(&mut state_db, &provider, at(40)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(40)).expect("store");
         assert_eq!(stored(&state_db), ["with the outcome"]);
     }
 
@@ -339,7 +338,7 @@ mod tests {
         let earlier = OwingProvider::default();
         for (record, when) in [("oldest", 10), ("unreadable", 20), ("newest", 30)] {
             earlier.report(FollowUpChange::Started(record.to_string()));
-            save(&mut state_db, &earlier, at(when)).expect("save");
+            store(&mut state_db, earlier.take_follow_up_changes(), at(when)).expect("store");
         }
 
         let provider = OwingProvider {
@@ -366,7 +365,7 @@ mod tests {
         let mut state_db = DurableStateDb::open_in_memory().expect("open");
         let earlier = OwingProvider::default();
         earlier.report(FollowUpChange::Started("check a".to_string()));
-        save(&mut state_db, &earlier, at(10)).expect("save");
+        store(&mut state_db, earlier.take_follow_up_changes(), at(10)).expect("store");
 
         let stand_in = vapor_providers::suspended_provider();
         resume(&mut state_db, stand_in.as_ref()).expect("resume");
@@ -384,7 +383,7 @@ mod tests {
         provider.report(FollowUpChange::Started(
             "x".repeat(constants::state::MAX_STATE_VALUE_LENGTH + 1),
         ));
-        save(&mut state_db, &provider, at(10)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(10)).expect("store");
         assert_eq!(
             stored(&state_db).len(),
             constants::provider::FOLLOW_UPS_STORED_MAX
@@ -394,7 +393,7 @@ mod tests {
         // The end of a stored record makes room for the next one.
         provider.report(FollowUpChange::Finished("check 0".to_string()));
         provider.report(FollowUpChange::Started("fits again".to_string()));
-        save(&mut state_db, &provider, at(20)).expect("save");
+        store(&mut state_db, provider.take_follow_up_changes(), at(20)).expect("store");
         assert!(stored(&state_db).contains(&"fits again".to_string()));
         assert_eq!(
             stored(&state_db).len(),
