@@ -38,6 +38,19 @@ are never reused.
       where the purge after a UTC midnight removes the day before, and
       a take that needs the day of today. A fix needs a lock in the
       trash of the cloud folder that every device sees.
+- [ ] E-161 A profile that was suspended stores no record that a
+      worker reports after the suspension. This holds for a compared
+      deletion and for a removal of files that do not sync. The
+      suspension stops the workers (`abort_and_release`), and no wait
+      for them follows: the end of the profile, the stop of the
+      daemon, and the new start of the profile skip a slot that
+      failed. A version that such a worker put in the trash of the
+      cloud then stays there with no comparison. A fix waits for the
+      workers of a failed slot off the tick thread, and stores their
+      records before a new runtime of the profile starts. The runtime
+      that failed can be in any state, so the wait must not trust it.
+      Found by the review of the pull request that stops a removal of
+      files that do not sync when its answer goes, 2026-12-07.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one

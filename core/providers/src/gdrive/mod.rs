@@ -1731,6 +1731,19 @@ fn the_one_the_name_stands_for(found: Vec<GdFile>, name: &str) -> Option<GdFile>
         .min_by(names_the_path_first)
 }
 
+/// What a walk to a folder takes for each name on the way
+/// ([`GoogleDriveProvider::ensure_folders`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnTheWay {
+    /// The object that the name stands for, as an upload does.
+    TheNamedObject,
+    /// A folder only, as the put-back of a lost removal walks. A file
+    /// of the name is passed over, and the folder is made next to it
+    /// when the name has none. The walk trusts no cached folder, and a
+    /// folder that it makes is not one that the engine has.
+    FoldersOnly,
+}
+
 // ---------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------
@@ -3908,7 +3921,7 @@ impl GoogleDriveProvider {
         path: &RemotePath,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         match path.parent() {
-            Some(parent) => self.ensure_folders(&parent),
+            Some(parent) => self.ensure_folders(&parent, OnTheWay::TheNamedObject),
             None => Ok((self.require_root_id()?, Vec::new())),
         }
     }
@@ -3920,14 +3933,18 @@ impl GoogleDriveProvider {
     fn ensure_folders(
         &self,
         folder: &RemotePath,
+        on_the_way: OnTheWay,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         let root_id = self.require_root_id()?;
         if folder.is_root() {
             return Ok((root_id, Vec::new()));
         }
+        let use_the_cache = on_the_way == OnTheWay::TheNamedObject;
         let only_the_folder = |id: String| (id.clone(), vec![(folder.as_str().to_string(), id)]);
         // The common case: another upload into this folder a moment ago.
-        if let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST) {
+        if use_the_cache
+            && let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST)
+        {
             return Ok(only_the_folder(id));
         }
         // One walk at a time: the second one finds what the first made.
@@ -3935,40 +3952,79 @@ impl GoogleDriveProvider {
             .folder_creation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST) {
+        if use_the_cache
+            && let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST)
+        {
             return Ok(only_the_folder(id));
         }
         let mut parent_id = root_id;
         let mut walked = String::new();
         let mut folders = Vec::new();
+        // Past a file that keeps the name of a folder on the way, the
+        // path names no folder in a listing, and nothing goes into the
+        // cache.
+        let mut past_a_file = false;
         for segment in folder.as_str().split('/') {
             if !walked.is_empty() {
                 walked.push('/');
             }
             walked.push_str(segment);
-            if let Some(id) = self.folder_id_confirmed_within(&walked, FOLDER_WRITE_TRUST) {
+            if use_the_cache
+                && let Some(id) = self.folder_id_confirmed_within(&walked, FOLDER_WRITE_TRUST)
+            {
                 parent_id = id;
                 folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
-            let made = match self.find_child(&parent_id, segment)? {
-                Some(existing) => {
-                    parent_id = existing.id;
-                    false
-                }
-                None => {
-                    parent_id = self.create_folder_for_an_upload(&parent_id, segment)?;
-                    true
+            let existing = match on_the_way {
+                OnTheWay::TheNamedObject => self.find_child(&parent_id, segment)?,
+                OnTheWay::FoldersOnly => {
+                    let (folder, named) = self.find_child_folder(&parent_id, segment)?;
+                    past_a_file |= !named;
+                    folder
                 }
             };
-            self.cache_mapping(&walked, &parent_id);
-            if made {
-                self.note_the_engine_has(&walked, &parent_id);
+            let made = existing.is_none();
+            parent_id = match existing {
+                Some(existing) => existing.id,
+                None => self.create_folder_for_an_upload(&parent_id, segment)?,
+            };
+            if !past_a_file {
+                self.cache_mapping(&walked, &parent_id);
+                // The engine has the folders of an upload. A folder that
+                // a put-back made has no row: the feed tells of it.
+                if made && on_the_way == OnTheWay::TheNamedObject {
+                    self.note_the_engine_has(&walked, &parent_id);
+                }
+                self.trust_folder(&walked);
             }
-            self.trust_folder(&walked);
             folders.push((walked.clone(), parent_id.clone()));
         }
         Ok((parent_id, folders))
+    }
+
+    /// The folder of `name` in `parent_id` that a walk of
+    /// [`OnTheWay::FoldersOnly`] takes, and whether the name stands for
+    /// it. It does not when a file of the name was made first: that
+    /// file keeps the path in a listing.
+    fn find_child_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<(Option<GdFile>, bool), ProviderError> {
+        let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
+        let folder = list
+            .files
+            .iter()
+            .filter(|file| file.name == name && file.mime_type == FOLDER_MIME)
+            .min_by(|left, right| names_the_path_first(left, right))
+            .cloned();
+        let named = match (the_one_the_name_stands_for(list.files, name), &folder) {
+            (None, _) => true,
+            (Some(named), Some(folder)) => named.id == folder.id,
+            (Some(_), None) => false,
+        };
+        Ok((folder, named))
     }
 
     /// Makes a folder on the way to a path that this device writes

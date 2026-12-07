@@ -2867,6 +2867,77 @@ fn a_lost_removal_puts_the_object_into_the_folder_of_its_path_when_its_folder_is
 }
 
 #[test]
+fn a_lost_removal_makes_the_folder_of_its_path_next_to_a_file_that_has_its_name() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T11:00:00.000Z", true),
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"],"trashed":true}"#,
+    );
+    // A file has the name of the folder now.
+    transport.push_response(
+        200,
+        entries(&[
+            r#"{"id":"f5","name":"Reports","mimeType":"application/pdf","size":"4","parents":["root-folder"],"trashed":false,"createdTime":"2026-12-01T12:00:00.000Z"}"#,
+        ]),
+    );
+    transport.push_response(200, r#"{"id":"d2"}"#);
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let made: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .filter_map(|request| serde_json::from_slice(&request.body).ok())
+        .collect();
+    assert_eq!(made.len(), 1, "the folder is made next to the file");
+    assert_eq!(made[0]["name"], "Reports");
+    assert_eq!(made[0]["mimeType"], "application/vnd.google-apps.folder");
+    assert_eq!(
+        moves(&transport),
+        vec!["g1?fields=id&addParents=d2&removeParents=d1"]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == "GET" || !request.url.contains("f5")),
+        "the file is not touched"
+    );
+    assert!(
+        provider
+            .take_follow_up_changes()
+            .contains(&FollowUpChange::Finished(record))
+    );
+
+    // The file keeps the path, and the name is one to ask the user
+    // about: the sync comes to rest.
+    transport.push_response(
+        200,
+        entries(&[
+            r#"{"id":"f5","name":"Reports","mimeType":"application/pdf","size":"4","parents":["root-folder"],"trashed":false,"createdTime":"2026-12-01T12:00:00.000Z"}"#,
+            r#"{"id":"d2","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"],"trashed":false,"createdTime":"2026-12-07T12:00:00.000Z","appProperties":{"vaporMade":"t"}}"#,
+        ]),
+    );
+    let listed = provider
+        .enumerate_with_unsyncable(&RemotePath::root())
+        .expect("listing");
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].path.as_str(), "Reports");
+    assert_eq!(listed.entries[0].kind, RemoteEntryKind::File);
+    assert_eq!(listed.unsyncable.len(), 1);
+    assert_eq!(listed.unsyncable[0].name, "Reports");
+}
+
+#[test]
 fn a_lost_removal_keeps_both_when_another_object_has_the_name_now() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let record = a_removal_whose_answer_is_lost(&transport);

@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, a_listing_shows,
+    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, OnTheWay, a_listing_shows,
     is_the_named_object, is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
@@ -308,7 +308,10 @@ impl GoogleDriveProvider {
                 {
                     self.evict_path(top);
                 }
-                let folder = self.ensure_folders(folder)?.0;
+                // A file that has the name of a folder on the way would
+                // take the object into a file, which Drive refuses at
+                // each poll until the record ends.
+                let folder = self.ensure_folders(folder, OnTheWay::FoldersOnly)?.0;
                 // Taken back out of the trash since the read above.
                 let moved_from = Some(was_in.cloned())
                     .filter(|was_in| was_in.as_deref() != Some(folder.as_str()));

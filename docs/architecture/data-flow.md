@@ -1572,7 +1572,7 @@ A record stays open when the answer of the trash request is lost, when the reque
 - **Another cloud folder.** The profile syncs another folder now, and Vapor writes nothing outside it. The record ends with one WARNING and no request. For the filesystem provider, a cloud folder whose name got other capitals since is the same folder: when the paths differ, the record is of the cloud folder of now if it holds the identity of that folder's root marker.
 - **No place.** The filesystem provider moved the file and did not note its place before the daemon stopped. The record ends with one WARNING, and the file stays in the trash of the cloud folder.
 
-The removal of an object that a `cloud-only-files` answer names leaves a record of the same kind before the object leaves its name. It holds the key, the kind, the size, and the modification time that the question named. The poll ends it in the same way: the object that the question named stays in the trash (with the trash off, the filesystem provider removes it now), and another version goes back to its name. The filesystem provider finds the object in the trash by the bytes of its name, which need not be text. Google Drive puts the other version back as it puts back the object of a compared deletion (**Another version**, above): into the folder that it was in while that folder is under the cloud root, and else into the folder of its path, which Drive makes again under the cloud root. An object that another act moved out of the folder that the question named comes out of the trash in the folder where it is now. When another object has the name, the version comes back as a `~conflict-replaced-<ms>` copy next to it, and nothing is replaced.
+The removal of an object that a `cloud-only-files` answer names leaves a record of the same kind before the object leaves its name. It holds the key, the kind, the size, and the modification time that the question named. The poll ends it in the same way: the object that the question named stays in the trash (with the trash off, the filesystem provider removes it now), and another version goes back to its name. The filesystem provider finds the object in the trash by the bytes of its name, which need not be text. Google Drive puts the other version back as it puts back the object of a compared deletion (**Another version**, above): into the folder that it was in while that folder is under the cloud root, and else into the folder of its path, which Drive makes again under the cloud root. The walk to that folder takes only folders: when a file has the name of a folder on the way, the folder is made next to it, the listing keeps the file at that path, and the user gets an `unsyncable-name` question about the name. An object that another act moved out of the folder that the question named comes out of the trash in the folder where it is now. When another object has the name, the version comes back as a `~conflict-replaced-<ms>` copy next to it, and nothing is replaced.
 
 On Google Drive, a compared deletion of a folder can end at a poll with the folder back at its path and with files in it that do not sync. A poll has no way to ask the user: one WARNING says so, the files and the folder stay in the cloud, and the next removal of the folder asks.
 
@@ -1592,6 +1592,8 @@ The purge of the trash of a cloud folder (`trash.retentionDays`) keeps each day 
 4. The engine stores what the provider reported again.
 
 The first save holds every record that a deletion reported before the stop. The second save holds the records that deletions reported during the wait, and the ends of the deletions that ended. A deletion that still runs at the end of the wait and had reported its record is in a save, and the next start ends its comparison.
+
+A profile that the engine suspended after a failure takes no part in the stop. Its deletions in flight at the suspension are not waited for, and a record that one of them reports after the suspension is not stored. The same holds when the profile ends, and when the engine composes it again. That version can stay in the trash of the cloud with no comparison. The fix is open work in `docs/tasks/core.md`.
 
 The longest stop adds the tick under way, the two saves, the wait of 4 seconds, and the 5 seconds for which the process waits for its workers (`SHUTDOWN_JOIN_LIMIT_SECONDS`): about 9 seconds and a tick. Three bounds end a stop with SIGKILL:
 
@@ -1732,10 +1734,15 @@ say which reading is right. The rules:
   `pull-only` or `push-only`, an open question and an answer that was
   not applied yet are withdrawn. The worker of an answer stops before
   its next object when its answer is withdrawn, when the cloud root
-  is another folder, and at a stop of the daemon. The object in work
-  ends with its record, the others are not touched, and a stop waits
-  for that within the wait of the compared deletions. The answer
-  that a stop left is applied again at the next start. A `push-only`
+  is another folder, when the cloud root is missing or in question,
+  and at a stop of the daemon. The object in work ends with its
+  record, the others are not touched, and a stop waits for that
+  within the wait of the compared deletions. An answer that a hold
+  stopped stays and waits behind the hold. The answer that a stop
+  left is applied again at the next start. A profile that the engine
+  suspended after a failure is not waited for: a record that its
+  worker reports after the suspension is not stored, as for its
+  compared deletions (open work in `docs/tasks/core.md`). A `push-only`
   mirror asks nothing (`sync-modes.md`). `conflict` (path scope, the conflicted file) for a
   file with keep-both copies, with one option per version keyed by its
   file name; the versions not kept go to the trash. Nothing waits for

@@ -5022,6 +5022,7 @@ impl DaemonRuntime {
         if self.root_holds.of(side).is_some_and(|hold| !hold.missing) {
             return Ok(());
         }
+        self.stop_cloud_only_removals_at_a_hold(side);
         self.withdraw_root_decisions(side, crate::root_identity::MISSING_DECISION_KIND, now)?;
         let root = self.root_text(side);
         let mode = self.sync_scope.sync_mode;
@@ -5077,6 +5078,7 @@ impl DaemonRuntime {
         if self.root_holds.of(side).is_some_and(|hold| hold.missing) {
             return Ok(());
         }
+        self.stop_cloud_only_removals_at_a_hold(side);
         self.withdraw_root_decisions(side, crate::root_identity::DECISION_KIND, now)?;
         let root = self.root_text(side);
         let mode = self.sync_scope.sync_mode;
@@ -5105,6 +5107,16 @@ impl DaemonRuntime {
             self.app.set_run_state(RunState::Error, reason);
         }
         Ok(())
+    }
+
+    /// Stops each `remove` answer that runs when the cloud root holds:
+    /// the folder at its path may not be the adopted one, and a worker
+    /// would take its files by their names. The answer stays resolved,
+    /// and waits behind the hold like every answer about a path.
+    fn stop_cloud_only_removals_at_a_hold(&mut self, side: crate::root_identity::RootSide) {
+        if side == crate::root_identity::RootSide::Cloud {
+            self.stop_cloud_only_removals(|_| false);
+        }
     }
 
     /// Withdraws every open decision of `kind` about `side`: the
@@ -25315,6 +25327,66 @@ mod tests {
                 .join(odd[0].file_name().expect("a name"))
                 .exists()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_of_the_cloud_root_stops_a_remove_answer_before_its_next_file() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        let (mut fixture, odd, question, hold) = a_remove_answer_held_before_its_second_file();
+        // A clone of the cloud folder at its path: the second file is
+        // there with its name, its size, and its time.
+        let parked = fixture._temp.path().join("parked");
+        std::fs::rename(&fixture.cloud_root, &parked).expect("unplug");
+        let twin = odd[1].clone();
+        std::fs::create_dir_all(twin.parent().expect("a folder")).expect("another folder");
+        std::fs::write(&twin, b"cloud only").expect("the twin");
+        let modified =
+            std::fs::metadata(parked.join("plans").join(twin.file_name().expect("a name")))
+                .expect("the second file")
+                .modified()
+                .expect("a time");
+        std::fs::File::options()
+            .write(true)
+            .open(&twin)
+            .expect("open")
+            .set_modified(modified)
+            .expect("the same time");
+        assert!(
+            fixture.tick_until(6_000, |fixture| fixture
+                .open_root_question(DECISION_KIND, RootSide::Cloud)
+                .is_some()),
+            "the root question opens"
+        );
+
+        // The worker goes on while the root question is open.
+        hold.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for worker in &mut fixture.runtime.stopped_removals {
+            assert!(worker.call.wait_until(deadline), "the worker ends");
+        }
+        for removal in fixture.runtime.cloud_only_removals.values_mut() {
+            if let CloudOnlyRemoval::Moving(worker) = removal {
+                assert!(worker.call.wait_until(deadline), "the worker ends");
+            }
+        }
+
+        assert_eq!(
+            std::fs::read(&twin).expect("the file of the clone stays"),
+            b"cloud only"
+        );
+        let answer = fixture
+            .runtime
+            .state_db()
+            .decision(question.id)
+            .expect("read")
+            .expect("the answer");
+        assert_eq!(
+            answer.choice.as_deref(),
+            Some("remove"),
+            "it stays resolved"
+        );
+        assert!(answer.applied_at.is_none(), "it waits behind the hold");
     }
 
     #[cfg(unix)]

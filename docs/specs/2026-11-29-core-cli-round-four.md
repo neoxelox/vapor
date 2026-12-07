@@ -275,6 +275,25 @@ The second review of the build gave these notes (coordinator,
 - The listing that finds such objects on Google Drive asks for the
   size, so the first removal compares the size that the question named.
 
+The review of those notes gave these (coordinator, 2026-12-07):
+
+- A hold of the cloud root, missing or in question, sets the stop flag
+  too. The answer stays resolved and waits behind the hold. The answer
+  about the root then withdraws it or lets it run again.
+- On Google Drive, an object of a lost removal that another act moved
+  out of the folder of the question comes out of the trash where it is
+  now, with no move. Vapor's own request can have put it there, and it
+  is not the version that the question named, so keeping it wins.
+- The walk to the folder of the path of a put-back takes only folders.
+  A file that has the name of a folder on the way is passed over, and
+  the folder is made next to it. The walk of an upload does not
+  change.
+- A profile that the engine suspended after a failure does not wait
+  for its worker, and a record that the worker reports after the
+  suspension is not stored. Its compared deletions have the same gap.
+  The fix touches the end, the stop, and the new start of a suspended
+  profile, so it is TODO E-161 in `docs/tasks/core.md`.
+
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
 installed job, so the app at its start never moves the daemon to
