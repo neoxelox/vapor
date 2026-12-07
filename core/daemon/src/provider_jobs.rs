@@ -57,6 +57,10 @@ pub(crate) struct TransferGates {
     /// ([`ProviderJobPool::stop_compared_deletions`]).
     compared_deletions: Mutex<ComparedDeletions>,
     compared_deletion_ended: Condvar,
+    /// The jobs that workers run now, of every kind. A job that waits
+    /// in the queue is not one of them.
+    running_jobs: Mutex<usize>,
+    job_ended: Condvar,
 }
 
 #[derive(Default)]
@@ -74,7 +78,18 @@ impl TransferGates {
             generation: AtomicU64::new(0),
             compared_deletions: Mutex::new(ComparedDeletions::default()),
             compared_deletion_ended: Condvar::new(),
+            running_jobs: Mutex::new(0),
+            job_ended: Condvar::new(),
         }
+    }
+
+    /// Counts a job that a worker runs, until the guard drops.
+    fn job_starts(&self) -> JobRuns<'_> {
+        *self
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        JobRuns(self)
     }
 
     /// Counts a compared deletion that a worker starts, until the
@@ -93,12 +108,12 @@ impl TransferGates {
     }
 }
 
-/// The compared deletions that the workers of one pool run. It reads
-/// nothing of the runtime that owns the pool, so it serves a runtime
-/// that failed.
-pub(crate) struct DeletionsInFlight(Arc<TransferGates>);
+/// The compared deletions and the other jobs that the workers of one
+/// pool run. It reads nothing of the runtime that owns the pool, so it
+/// serves a runtime that failed.
+pub(crate) struct WorkInFlight(Arc<TransferGates>);
 
-impl DeletionsInFlight {
+impl WorkInFlight {
     /// Lets no compared deletion start from now on.
     pub fn stop(&self) {
         self.0
@@ -108,8 +123,8 @@ impl DeletionsInFlight {
             .stopped = true;
     }
 
-    /// Waits until `deadline` at most. Returns how many still run at
-    /// the end of the wait.
+    /// Waits until `deadline` at most for the compared deletions.
+    /// Returns how many still run at the end of the wait.
     pub fn wait(&self, deadline: Instant) -> usize {
         let deletions = self
             .0
@@ -128,9 +143,9 @@ impl DeletionsInFlight {
         deletions.running
     }
 
-    /// Waits with no deadline until one of the deletions that run
-    /// ends. Returns how many still run. After [`Self::stop`] the count
-    /// only falls.
+    /// Waits with no deadline until one of the compared deletions that
+    /// run ends. Returns how many still run. After [`Self::stop`] the
+    /// count only falls.
     pub fn wait_for_an_end(&self) -> usize {
         let deletions = self
             .0
@@ -146,6 +161,50 @@ impl DeletionsInFlight {
             .wait_while(deletions, |deletions| deletions.running >= running)
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .running
+    }
+
+    /// How many jobs of every kind the workers run now.
+    pub fn jobs(&self) -> usize {
+        *self
+            .0
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits with no deadline until one of the jobs that run ends.
+    /// Returns how many still run. After an abort of the pool a job
+    /// that leaves the queue runs no step: it ends at once, or aborts
+    /// the session that it holds, so the count reaches zero.
+    pub fn wait_for_a_job_end(&self) -> usize {
+        let jobs = self
+            .0
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running = *jobs;
+        if running == 0 {
+            return 0;
+        }
+        *self
+            .0
+            .job_ended
+            .wait_while(jobs, |jobs| *jobs >= running)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct JobRuns<'a>(&'a TransferGates);
+
+impl Drop for JobRuns<'_> {
+    fn drop(&mut self) {
+        let mut jobs = self
+            .0
+            .running_jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *jobs = jobs.saturating_sub(1);
+        self.0.job_ended.notify_all();
     }
 }
 
@@ -754,19 +813,19 @@ impl ProviderJobPool {
     /// after it while it runs, and the last save of the runtime must
     /// hold that ([`Self::wait_for_compared_deletions`]).
     pub fn stop_compared_deletions(&self) {
-        self.deletions_in_flight().stop();
+        self.work_in_flight().stop();
     }
 
     /// Waits until `deadline` at most for the compared deletions that
     /// workers run. Returns how many still run at the end of the wait.
     pub fn wait_for_compared_deletions(&self, deadline: Instant) -> usize {
-        self.deletions_in_flight().wait(deadline)
+        self.work_in_flight().wait(deadline)
     }
 
-    /// The compared deletions of this pool, for a wait that outlasts
-    /// the runtime that owns the pool.
-    pub fn deletions_in_flight(&self) -> DeletionsInFlight {
-        DeletionsInFlight(self.gates.clone())
+    /// The compared deletions and the jobs of this pool, for a wait
+    /// that outlasts the runtime that owns the pool.
+    pub fn work_in_flight(&self) -> WorkInFlight {
+        WorkInFlight(self.gates.clone())
     }
 
     /// Jobs dispatched and not yet harvested.
@@ -919,6 +978,7 @@ fn worker_main(
             return;
         };
         let (intent_id, generation) = (job.intent_id, job.generation);
+        let runs = gates.job_starts();
         let completed =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job, &gates))) {
                 Ok(completed) => completed,
@@ -928,6 +988,7 @@ fn worker_main(
                     generation,
                 },
             };
+        drop(runs);
         if results_tx.send(completed).is_err() {
             return;
         }

@@ -708,7 +708,7 @@ fn forget_ended_removals(workers: &mut Vec<RemovalWorker>) {
 /// end of a runtime that failed can use it. A new runtime of the
 /// profile starts only after [`Self::end`].
 pub(crate) struct WorkersOfAnEnd {
-    deletions: crate::provider_jobs::DeletionsInFlight,
+    work: crate::provider_jobs::WorkInFlight,
     removals: Vec<RemovalWorker>,
     provider: Arc<dyn vapor_providers::Provider>,
     database: PathBuf,
@@ -718,16 +718,37 @@ pub(crate) struct WorkersOfAnEnd {
     taken: Vec<vapor_providers::FollowUpChange>,
 }
 
+/// What still runs of the workers of a runtime that ends.
+#[derive(Clone, Copy)]
+pub(crate) struct StillRunning {
+    pub(crate) deletions: usize,
+    pub(crate) removals: usize,
+    /// The jobs of every kind that the pool runs, compared deletions
+    /// included.
+    pub(crate) jobs: usize,
+}
+
+impl StillRunning {
+    pub(crate) fn any(self) -> bool {
+        self.deletions > 0 || self.removals > 0 || self.jobs > 0
+    }
+}
+
 impl WorkersOfAnEnd {
-    /// How many compared deletions and moves of files that do not sync
-    /// still run after a wait until `deadline`.
-    pub(crate) fn wait(&mut self, deadline: Instant) -> (usize, usize) {
-        let deletions = self.deletions.wait(deadline);
+    /// What still runs after a wait until `deadline` for the compared
+    /// deletions and the moves of files that do not sync. The other
+    /// jobs are counted with no wait.
+    pub(crate) fn wait(&mut self, deadline: Instant) -> StillRunning {
+        let deletions = self.work.wait(deadline);
         for worker in &mut self.removals {
             worker.call.wait_until(deadline);
         }
         forget_ended_removals(&mut self.removals);
-        (deletions, self.removals.len())
+        StillRunning {
+            deletions,
+            removals: self.removals.len(),
+            jobs: self.work.jobs(),
+        }
     }
 
     /// Whether a record waits for a store: one that a tick of the
@@ -747,31 +768,43 @@ impl WorkersOfAnEnd {
     /// Waits for the workers until the deadline, and stores what the
     /// provider reported. When a worker still runs, waits on with no
     /// deadline, first for the compared deletions, then for each move
-    /// of files that do not sync, and stores after each end. A worker
-    /// that stopped acts on one object at most, and it reports its
-    /// record before it acts.
+    /// of files that do not sync, then for the other jobs of the pool,
+    /// and stores after each end. A worker that stopped acts on one
+    /// object at most, and it reports its record before it acts. The
+    /// pool runs no job after this, so its drop waits for no step: a
+    /// job still in its queue only aborts the session that it holds.
     pub(crate) fn end(mut self, profile_id: &str) {
-        let (mut deletions, removals) = self.wait(self.deadline);
+        let still = self.wait(self.deadline);
         self.store(profile_id);
-        if deletions == 0 && removals == 0 {
+        if !still.any() {
             return;
         }
         logging::info(
-            "A worker of a profile whose runtime ends still acts in the cloud at the end of the wait of a stop; the profile starts again after it",
+            "A worker of a profile whose runtime ends still runs at the end of the wait of a stop; the profile starts again after it",
             &[
                 ("profile_id", profile_id.to_string()),
-                ("deletions", deletions.to_string()),
-                ("removals_of_files_that_do_not_sync", removals.to_string()),
+                ("deletions", still.deletions.to_string()),
+                (
+                    "removals_of_files_that_do_not_sync",
+                    still.removals.to_string(),
+                ),
+                ("provider_jobs", still.jobs.to_string()),
             ],
         );
+        let mut deletions = still.deletions;
         while deletions > 0 {
-            deletions = self.deletions.wait_for_an_end();
+            deletions = self.work.wait_for_an_end();
             forget_ended_removals(&mut self.removals);
             self.store(profile_id);
         }
         while let Some(worker) = self.removals.first_mut() {
             worker.call.wait();
             forget_ended_removals(&mut self.removals);
+            self.store(profile_id);
+        }
+        let mut jobs = self.work.jobs();
+        while jobs > 0 {
+            jobs = self.work.wait_for_a_job_end();
             self.store(profile_id);
         }
     }
@@ -6779,7 +6812,8 @@ impl DaemonRuntime {
     /// comparison.
     pub fn end_compared_deletions(&mut self, deadline: Instant) -> Result<(), DaemonRuntimeError> {
         let mut workers = self.hand_over_workers(deadline);
-        let (still_running, removals_running) = workers.wait(deadline);
+        let still = workers.wait(deadline);
+        let (still_running, removals_running) = (still.deletions, still.removals);
         if still_running > 0 || removals_running > 0 {
             logging::info(
                 "A deletion in the cloud still ran at the end of the wait of the stop; a record that it reported is stored, and the next start ends its comparison",
@@ -6819,8 +6853,8 @@ impl DaemonRuntime {
     /// part of the runtime, so it serves a runtime that failed.
     /// `deadline` ends the first wait of [`WorkersOfAnEnd::end`].
     pub(crate) fn hand_over_workers(&mut self, deadline: Instant) -> WorkersOfAnEnd {
-        let deletions = self.staged_executor.deletions_in_flight();
-        deletions.stop();
+        let work = self.staged_executor.work_in_flight();
+        work.stop();
         let mut removals = std::mem::take(&mut self.stopped_removals);
         removals.extend(self.cloud_only_removals.drain().filter_map(
             |(_, removal)| match removal {
@@ -6832,7 +6866,7 @@ impl DaemonRuntime {
             worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         WorkersOfAnEnd {
-            deletions,
+            work,
             removals,
             provider: self.app.provider_arc(),
             database: self.state_db.path().to_path_buf(),

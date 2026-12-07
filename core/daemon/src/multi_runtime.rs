@@ -1531,10 +1531,13 @@ impl MultiProfileRuntime {
         self.composer
             .keep_polls_in_flight(&profile_id, &mut slot.runtime);
         if !self.transfer_workers {
-            // No worker thread holds a call of this runtime. The thread
-            // of a suspension only stores what the provider reported.
+            // No worker thread holds a call of this runtime, so the ends
+            // here only store what the provider reported.
             if let Some(end) = slot.workers_end.take() {
                 let _ = end.join();
+            }
+            if let Some(workers) = workers {
+                workers.end(&profile_id);
             }
             drop(slot);
             return;
@@ -2516,17 +2519,20 @@ fn suspend_profile(
     // A worker that acts in the cloud goes on after the suspension, and
     // its provider holds the record of what it does. No part of the
     // runtime runs for it: a thread waits for the workers and stores
-    // the records through a connection of its own.
+    // the records through a connection of its own. The pool of the
+    // runtime runs no job when the thread ends, so the next try drops
+    // it on the tick thread: a job still in its queue only aborts the
+    // session that it holds.
     let profile_id = slot.profile.id.clone();
     let handed = catch_unwind(AssertUnwindSafe(|| {
         let mut workers = slot
             .runtime
             .hand_over_workers(slot.runtime.deadline_of_the_stop());
-        let (deletions, removals) = workers.wait(Instant::now());
+        let still = workers.wait(Instant::now());
         let holds_records = workers.holds_records();
-        (deletions > 0 || removals > 0 || holds_records).then_some((workers, deletions, removals))
+        (still.any() || holds_records).then_some((workers, still))
     }));
-    let (workers, deletions, removals) = match handed {
+    let (workers, still) = match handed {
         Ok(Some(handed)) => handed,
         Ok(None) => return,
         Err(_) => {
@@ -2538,11 +2544,15 @@ fn suspend_profile(
         }
     };
     logging::info(
-        "A suspended profile waits for its workers that act in the cloud, and stores what they report",
+        "A suspended profile waits for its workers, and stores what they report",
         &[
             ("profile_id", profile_id.clone()),
-            ("deletions", deletions.to_string()),
-            ("removals_of_files_that_do_not_sync", removals.to_string()),
+            ("deletions", still.deletions.to_string()),
+            (
+                "removals_of_files_that_do_not_sync",
+                still.removals.to_string(),
+            ),
+            ("provider_jobs", still.jobs.to_string()),
         ],
     );
     let waker = waker.clone();
@@ -8664,6 +8674,10 @@ mod tests {
         gate: Arc<WorkGate>,
         /// The gate of the compared deletion of `last.txt`.
         last: Arc<WorkGate>,
+        /// The gate of the upload of `slow.txt`.
+        upload: Arc<WorkGate>,
+        /// The upload of `slow.txt` panics after its gate.
+        upload_panics: Arc<std::sync::atomic::AtomicBool>,
         changes: Arc<Mutex<Vec<vapor_providers::FollowUpChange>>>,
         /// The records that a new runtime handed back to its provider.
         resumed: Arc<Mutex<Vec<String>>>,
@@ -8746,6 +8760,16 @@ mod tests {
             request: vapor_providers::UploadRequest,
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
+            if request.remote_path.to_string() == "slow.txt" {
+                self.work.upload.pass();
+                assert!(
+                    !self
+                        .work
+                        .upload_panics
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    "the upload of slow.txt panics"
+                );
+            }
             self.inner.begin_upload(request)
         }
         fn begin_download(
@@ -8850,30 +8874,53 @@ mod tests {
     }
 
     fn held_profile_with(files: &[&str]) -> HeldProfile {
+        held_profile_in(files, false)
+    }
+
+    /// [`held_profile_with`], and with `neighbour` a second profile,
+    /// `other`, on folders of its own.
+    fn held_profile_in(files: &[&str], neighbour: bool) -> HeldProfile {
         let temp = TempDir::new().expect("temp dir");
         let clock = Arc::new(ManualClock::at_now());
-        let local = temp.path().join("local");
-        let cloud = temp.path().join("cloud");
-        std::fs::create_dir_all(&local).expect("local folder");
-        std::fs::create_dir_all(&cloud).expect("cloud folder");
-        let local = vapor_shared::paths::canonicalize(&local).expect("canonical local");
-        let cloud = vapor_shared::paths::canonicalize(&cloud).expect("canonical cloud");
+        let folder = |name: &str| {
+            let path = temp.path().join(name);
+            std::fs::create_dir_all(&path).expect("folder");
+            vapor_shared::paths::canonicalize(&path).expect("canonical folder")
+        };
+        let (local, cloud) = (folder("local"), folder("cloud"));
+        let (other_local, other_cloud) = (folder("other-local"), folder("other-cloud"));
         for file in files {
             std::fs::write(local.join(file), b"kept").expect("file");
         }
         let config_path = temp.path().join("vapor.json");
-        std::fs::write(&config_path, held_profile_config(&local, &cloud, "two-way"))
-            .expect("config");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&held_profile_config(&local, &cloud, "two-way")).expect("json");
+        if neighbour {
+            config["profiles"]
+                .as_array_mut()
+                .expect("profiles")
+                .push(serde_json::json!({
+                    "id": "other",
+                    "localRoot": other_local,
+                    "cloudRoot": other_cloud,
+                }));
+        }
+        std::fs::write(&config_path, config.to_string()).expect("config");
         let work = HeldWork::default();
         let shared = work.clone();
         let root = cloud.clone();
         PROVIDERS_OF_THE_TEST.with(|make| {
-            *make.borrow_mut() = Some(Box::new(move |_: &str| {
+            *make.borrow_mut() = Some(Box::new(move |profile_id: &str| {
                 let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> = Arc::new(
                     vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host(),
                 );
+                let root = if profile_id == "other" {
+                    &other_cloud
+                } else {
+                    &root
+                };
                 let (inner, feed) =
-                    vapor_providers::FilesystemProvider::with_manual_feed(&root, caps)
+                    vapor_providers::FilesystemProvider::with_manual_feed(root, caps)
                         .expect("provider");
                 Box::new(HeldWorkProvider {
                     inner,
@@ -8911,18 +8958,38 @@ mod tests {
     impl Drop for HeldProfile {
         /// Opens the gates, also when the test fails, and waits for the
         /// threads that end the workers: one that outlived the test
-        /// would make its folder again.
+        /// would make its folder again. A thread that still waits after
+        /// 30 seconds fails a test that passed, and a test that failed
+        /// leaves it behind, so a wait that never ends is no hang.
         fn drop(&mut self) {
             self.work.gate.release();
             self.work.last.release();
-            for slot in &mut self.multi.slots {
-                if let Some(end) = slot.workers_end.take() {
+            self.work.upload.release();
+            let mut ends: Vec<std::thread::JoinHandle<()>> = self
+                .multi
+                .slots
+                .iter_mut()
+                .filter_map(|slot| slot.workers_end.take())
+                .collect();
+            ends.extend(self.multi.retiring.drain(..).map(|(_, retire)| retire));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while ends.iter().any(|end| !end.is_finished()) && Instant::now() < deadline {
+                self.multi
+                    .tick_waker
+                    .wait_timeout(Duration::from_millis(20));
+            }
+            let mut still_waiting = 0;
+            for end in ends {
+                if end.is_finished() {
                     let _ = end.join();
+                } else {
+                    still_waiting += 1;
                 }
             }
-            for (_, retire) in self.multi.retiring.drain(..) {
-                let _ = retire.join();
-            }
+            assert!(
+                still_waiting == 0 || std::thread::panicking(),
+                "{still_waiting} threads that end workers still wait after 30 seconds"
+            );
         }
     }
 
@@ -8966,6 +9033,46 @@ mod tests {
             assert!(
                 self.tick_until(300, |fixture| fixture.work.gate.passes() > 0),
                 "the deletion reaches the cloud"
+            );
+        }
+
+        /// Ticks once, 6 seconds later, and opens the gates when the tick
+        /// has not returned after 10 seconds. Whether it returned in that
+        /// time.
+        fn tick_returns(&mut self) -> bool {
+            let (tick_ended, ended) = std::sync::mpsc::channel::<()>();
+            let work = self.work.clone();
+            let opener = std::thread::spawn(move || {
+                let returned = ended.recv_timeout(Duration::from_secs(10)).is_ok();
+                if !returned {
+                    work.gate.release();
+                    work.last.release();
+                    work.upload.release();
+                }
+                returned
+            });
+            self.clock.advance(Duration::from_secs(6));
+            self.clock.advance_system(Duration::from_secs(6));
+            self.multi.tick_all(self.clock.now_system());
+            let _ = tick_ended.send(());
+            opener.join().expect("the opener")
+        }
+
+        /// Writes `name` in `folder` on this device, as the watcher of
+        /// `profile` reports it.
+        fn create(&mut self, profile: &str, folder: &Path, name: &str) {
+            let file = folder.join(name);
+            std::fs::write(&file, b"new").expect("the local file");
+            let observed_at = self.clock.now_system();
+            let runtime = self.multi.runtime_for(profile).expect("runtime");
+            let recorder = runtime.event_recorder().expect("recorder");
+            crate::fs_events::FsEventRecording::record_event(
+                recorder.as_ref(),
+                FsEventRecord {
+                    path: file,
+                    kind: crate::fs_events::FsEventKind::Created,
+                    observed_at,
+                },
             );
         }
 
@@ -9132,6 +9239,73 @@ mod tests {
             .end_compared_deletions(Instant::now())
             .expect("the end of the stop");
         assert_eq!(fixture.stored_records(), [RECORD_OF_THE_DELETION]);
+    }
+
+    /// Holds the upload of `slow.txt` at its gate, suspends the profile
+    /// `only`, and lets the time of its next try come.
+    fn hold_an_upload_past_the_next_try(fixture: &mut HeldProfile) {
+        fixture.work.upload.hold();
+        let local = fixture.local.clone();
+        fixture.create("only", &local, "slow.txt");
+        assert!(
+            fixture.tick_until(300, |fixture| fixture.work.upload.passes() > 0),
+            "the upload reaches the cloud"
+        );
+        fixture.suspend();
+        fixture.clock.advance(Duration::from_secs(61));
+        fixture.clock.advance_system(Duration::from_secs(61));
+    }
+
+    #[test]
+    fn a_suspended_profile_is_composed_after_a_transfer_of_its_earlier_run_and_the_other_profiles_go_on()
+     {
+        let mut fixture = held_profile_in(&["doc.txt"], true);
+        hold_an_upload_past_the_next_try(&mut fixture);
+
+        assert!(
+            fixture.tick_returns(),
+            "the tick goes on while the upload of the earlier run holds"
+        );
+        assert_eq!(fixture.multi.failed_profile_count(), 1);
+        let other_local =
+            vapor_shared::paths::canonicalize(&fixture.temp.path().join("other-local"))
+                .expect("canonical folder");
+        fixture.create("other", &other_local, "next.txt");
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                fixture.temp.path().join("other-cloud/next.txt").is_file()
+            }),
+            "the other profile syncs"
+        );
+        assert_eq!(
+            fixture.multi.failed_profile_count(),
+            1,
+            "no runtime of the profile starts while the upload holds"
+        );
+
+        fixture.work.upload.release();
+        assert!(
+            fixture.tick_until(100, |fixture| fixture.multi.failed_profile_count() == 0),
+            "the profile is composed again"
+        );
+    }
+
+    #[test]
+    fn a_suspended_profile_is_composed_after_a_job_of_its_earlier_run_that_panics() {
+        let mut fixture = held_profile();
+        fixture
+            .work
+            .upload_panics
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        hold_an_upload_past_the_next_try(&mut fixture);
+        assert!(fixture.tick_returns(), "the tick goes on");
+        assert_eq!(fixture.multi.failed_profile_count(), 1);
+
+        fixture.work.upload.release();
+        assert!(
+            fixture.tick_until(100, |fixture| fixture.multi.failed_profile_count() == 0),
+            "the profile is composed again after the job panicked"
+        );
     }
 
     #[test]

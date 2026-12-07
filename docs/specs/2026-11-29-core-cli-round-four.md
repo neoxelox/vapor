@@ -175,7 +175,7 @@ The coordinator answered the plan of the fix for a suspended profile.
 
 | # | Decision |
 |---|---|
-| D36 | A new runtime of a profile starts only after the workers of its earlier runtime ended and their records are stored. A worker is a compared deletion or a move of files that do not sync. The rule holds for a profile that the engine suspended after a failure, and for a profile whose runtime ends while the daemon runs, such as a change of its folders or its mode in the file. A thread of its own waits for the workers and stores their records through a connection of its own to the state database, because the runtime that failed can be in any state. While the next try of a suspended profile waits for that thread, the reason in its status says so, with no new field. A store that fails writes a WARNING. The stop of the daemon keeps its one deadline of 4 seconds. No new timeout bounds the wait: a worker whose call never returns holds the profile (coordinator, 2026-12-07). |
+| D36 | A new runtime of a profile starts only after the workers of its earlier runtime ended and their records are stored. A worker is a compared deletion, a move of files that do not sync, or another job of the worker pool, such as a hash, a probe, or a step of a transfer (coordinator, 2026-12-07). The drop of the earlier runtime then waits for no step of a job on the tick thread. The rule holds for a profile that the engine suspended after a failure, and for a profile whose runtime ends while the daemon runs, such as a change of its folders or its mode in the file. A thread of its own waits for the workers and stores their records through a connection of its own to the state database, because the runtime that failed can be in any state. While the next try of a suspended profile waits for that thread, the reason in its status says so, with no new field. A store that fails writes a WARNING. The stop of the daemon keeps its one deadline of 4 seconds. No new timeout bounds the wait: a worker whose call never returns holds the profile (coordinator, 2026-12-07). |
 
 ## Design
 
@@ -316,6 +316,9 @@ The review of those notes gave these (coordinator, 2026-12-07):
   retry of a suspended profile dropped the old runtime on the tick
   thread, and that drop waited for a deletion that still ran, so every
   profile stopped: the retry now waits for the end of the workers.
+  The review found that every other job of the worker pool, such as a
+  probe or a step of a transfer, held that drop in the same way, so
+  the thread now waits for those jobs too (coordinator, 2026-12-07).
 - A file that took the name of the folder here (a swap) stays, and no
   folder is made at its path. The question has a second text that
   says so. One question at a time: while the question is open, or
