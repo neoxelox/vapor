@@ -87,6 +87,7 @@ in its pull request and in the documents under `docs/`.
 - A file that you replace while its upload or download runs no longer leaves "uploads wait" or "downloads wait" in the status for 15 minutes after the new version lands, when the old version found no room.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
 - A file removed in a cloud folder on a disk leaves this device about 3 seconds sooner.
+- A file that gets another name in a cloud folder on a disk is renamed on this device, not downloaded again, and a change made in a folder while the cloud renames it syncs at once.
 - A disk mounted inside a sync folder is left out, so unplugging it deletes nothing. `vapor profiles set` changes the folders, the cloud, or the direction of one profile with no restart. Two Drive profiles on one folder with nested cloud folders are refused. A scan you ask for holds no other work.
 - A disk mounted inside a cloud folder that is a folder on a disk is left out: its files do not come down, and the files that it hides stay on your devices and sync again when it leaves. A file saved again while it uploads no longer stays in the cloud as the older version.
 - A folder that had a burst of changes keeps syncing on battery and while you type.

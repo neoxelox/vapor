@@ -42,12 +42,18 @@ struct SelfWriteRecord {
 }
 
 /// A rename that the daemon made on this device: a file or a folder
-/// that went from `from` to `to` in one step.
+/// that went from `from` to `to` in one step. The record ends one
+/// debounce window after the watcher reported both paths, when what it
+/// reports of the files in a folder is in, and at the latest at
+/// `OWN_RENAME_MAX_MILLIS`. Memory pressure does not shorten it: a
+/// rename is one record however many files the folder holds.
 #[derive(Clone, Debug)]
 struct OwnRename {
     from: PathBuf,
     to: PathBuf,
-    expires_at: SystemTime,
+    from_reported: bool,
+    to_reported: bool,
+    ends_at: SystemTime,
 }
 
 /// The most renames of the daemon that are remembered at one time. A
@@ -284,8 +290,28 @@ impl SelfWriteCache {
         self.renames.push_back(OwnRename {
             from: from.to_path_buf(),
             to: to.to_path_buf(),
-            expires_at: now + self.ttl,
+            from_reported: false,
+            to_reported: false,
+            ends_at: now
+                + Duration::from_millis(constants::self_write_cache::OWN_RENAME_MAX_MILLIS),
         });
+    }
+
+    /// Notes that the watcher reported `path`. A rename whose two paths
+    /// were both reported ends one debounce window later.
+    pub fn note_reported(&mut self, path: &Path, now: SystemTime) {
+        let window = Duration::from_millis(constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS);
+        for rename in self
+            .renames
+            .iter_mut()
+            .filter(|rename| rename.ends_at > now)
+        {
+            rename.from_reported |= path == rename.from;
+            rename.to_reported |= path == rename.to;
+            if rename.from_reported && rename.to_reported {
+                rename.ends_at = rename.ends_at.min(now + window);
+            }
+        }
     }
 
     /// Whether the daemon made a rename that is still remembered.
@@ -300,7 +326,7 @@ impl SelfWriteCache {
         self.renames
             .iter()
             .rev()
-            .filter(|rename| rename.expires_at > now)
+            .filter(|rename| rename.ends_at > now)
             .find_map(|rename| {
                 let below = path.strip_prefix(&rename.from).ok()?;
                 Some(if below.as_os_str().is_empty() {
@@ -318,7 +344,7 @@ impl SelfWriteCache {
         self.renames
             .iter()
             .rev()
-            .find(|rename| rename.expires_at > now && path.starts_with(&rename.to))
+            .find(|rename| rename.ends_at > now && path.starts_with(&rename.to))
             .map(|rename| rename.to.as_path())
     }
 
@@ -330,7 +356,7 @@ impl SelfWriteCache {
 
     /// TTL sweep; runs on the 1s throttle-sampling cadence.
     pub fn purge_expired(&mut self, now: SystemTime) {
-        self.renames.retain(|rename| rename.expires_at > now);
+        self.renames.retain(|rename| rename.ends_at > now);
         let expired: Vec<String> = self
             .entries
             .iter()
@@ -585,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_of_the_daemon_answers_for_its_two_paths_until_it_expires() {
+    fn a_rename_of_the_daemon_answers_for_its_two_paths_until_its_report_is_in() {
         let mut cache = SelfWriteCache::new();
         let (old_path, new_path) = (Path::new("/root/Photos"), Path::new("/root/Pictures"));
         cache.record_rename(old_path, new_path, ts(0));
@@ -612,11 +638,53 @@ mod tests {
             None
         );
 
-        let past_ttl = ts(constants::self_write_cache::DEFAULT_TTL_MILLIS + 1);
-        assert_eq!(cache.new_path_after_own_rename(old_path, past_ttl), None);
-        assert_eq!(cache.own_rename_that_made(new_path, past_ttl), None);
-        cache.purge_expired(past_ttl);
+        // A watcher can report a rename late: with no report, the record
+        // outlives a write record.
+        let late = constants::self_write_cache::DEFAULT_TTL_MILLIS + 1;
+        assert_eq!(
+            cache.new_path_after_own_rename(old_path, ts(late)),
+            Some(new_path.to_path_buf())
+        );
+        // It ends one debounce window after the watcher reported both
+        // paths, and not after one of them.
+        let window = constants::engine::MAX_DEBOUNCE_WINDOW_MILLIS;
+        cache.note_reported(old_path, ts(late));
+        assert_eq!(
+            cache.own_rename_that_made(new_path, ts(late + window)),
+            Some(new_path)
+        );
+        cache.note_reported(new_path, ts(late));
+        assert_eq!(
+            cache.own_rename_that_made(new_path, ts(late + window - 1)),
+            Some(new_path)
+        );
+        assert_eq!(
+            cache.new_path_after_own_rename(old_path, ts(late + window)),
+            None
+        );
+        cache.purge_expired(ts(late + window));
         assert!(cache.renames.is_empty());
+    }
+
+    #[test]
+    fn a_rename_whose_report_never_comes_ends_at_the_cap() {
+        let mut cache = SelfWriteCache::new();
+        // Memory pressure shortens the life of a write record, not the
+        // one of a rename.
+        cache.set_bounds(
+            Duration::from_millis(constants::self_write_cache::MIN_TTL_MILLIS),
+            constants::self_write_cache::MIN_ENTRIES,
+        );
+        let (old_path, new_path) = (Path::new("/root/Photos"), Path::new("/root/Pictures"));
+        cache.record_rename(old_path, new_path, ts(0));
+        cache.note_reported(new_path, ts(1));
+
+        let cap = constants::self_write_cache::OWN_RENAME_MAX_MILLIS;
+        assert_eq!(
+            cache.own_rename_that_made(new_path, ts(cap - 1)),
+            Some(new_path)
+        );
+        assert_eq!(cache.new_path_after_own_rename(old_path, ts(cap)), None);
     }
 
     #[test]

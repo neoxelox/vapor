@@ -8,8 +8,8 @@
 //! the daemon, change the cloud, and start a daemon again.
 
 use super::tests::{
-    LocalTreeState, OfflineFixture, local_tree_state, names_in, offline_fixture_with_synced,
-    timestamp_ms,
+    CallGate, LocalTreeState, OfflineFixture, local_tree_state, names_in,
+    offline_fixture_with_synced, timestamp_ms,
 };
 use super::*;
 use crate::fs_events::{FsEventKind, FsEventRecord, FsEventRecording};
@@ -22,6 +22,9 @@ use vapor_providers::{
     RemoteIdentity, RemotePath, TransferSession, TransferStep, UploadRequest,
 };
 use vapor_shared::SyncMode;
+
+#[path = "runtime_cloud_rename_down_tests.rs"]
+mod down;
 
 /// What the cloud keeps: the id of each object, the changes feed, and
 /// a count of what a daemon asked of it.
@@ -53,6 +56,9 @@ struct CloudBook {
     next_delete_fails: bool,
     /// The listings that a daemon asked for, by folder.
     listings: BTreeMap<String, usize>,
+    /// An upload or a move that the cloud made passes this gate before
+    /// it answers: a test that holds the gate holds the answer.
+    landed: Arc<CallGate>,
     /// The most entries that a page of the feed holds; all of them
     /// when `None`.
     page_size: Option<usize>,
@@ -354,12 +360,17 @@ struct IdSession {
     inner: Box<dyn TransferSession>,
     cloud: IdCloud,
     path: String,
+    /// The gate of a landed upload; none for a download.
+    landed: Option<Arc<CallGate>>,
 }
 
 impl TransferSession for IdSession {
     fn step(&mut self, max_bytes: u64) -> Result<TransferStep, ProviderError> {
         Ok(match self.inner.step(max_bytes)? {
             TransferStep::Completed(mut outcome) => {
+                if let Some(landed) = &self.landed {
+                    landed.pass();
+                }
                 let mut book = self.cloud.book();
                 if !book.without_ids {
                     outcome.remote_id = Some(book.id_of(&self.path));
@@ -450,11 +461,16 @@ impl Provider for IdProvider {
     ) -> Result<Box<dyn TransferSession>, ProviderError> {
         let path = request.remote_path.as_str().to_string();
         let inner = self.inner.begin_upload(request)?;
-        self.cloud.book().uploads += 1;
+        let landed = {
+            let mut book = self.cloud.book();
+            book.uploads += 1;
+            book.landed.clone()
+        };
         Ok(Box::new(IdSession {
             inner,
             cloud: self.cloud.clone(),
             path,
+            landed: Some(landed),
         }))
     }
     fn begin_download(
@@ -468,6 +484,7 @@ impl Provider for IdProvider {
             inner,
             cloud: self.cloud.clone(),
             path,
+            landed: None,
         }))
     }
     fn delete(
@@ -517,6 +534,8 @@ impl Provider for IdProvider {
             return Err(ProviderError::transient("the cloud did not answer"));
         }
         self.inner.move_object(from, to, op_id)?;
+        let landed = self.cloud.book().landed.clone();
+        landed.pass();
         let with_ids = {
             let mut book = self.cloud.book();
             book.rekey(from.as_str(), to.as_str());

@@ -1877,6 +1877,41 @@ impl DurableStateDb {
     }
 }
 
+/// A synced file that a cloud object can be the moved copy of
+/// ([`DurableStateDb::move_candidates`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveCandidate {
+    pub entry: SyncIndexEntry,
+    pub chosen_by: MoveCandidateBy,
+}
+
+/// What puts a move candidate before the others.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoveCandidateBy {
+    /// Its row holds the id of the cloud object.
+    Id,
+    /// Its path waits for a removal from the cloud: the other half of
+    /// a rename.
+    QueuedCloudRemoval,
+    /// Neither, and its file has the name of the new object: a folder
+    /// that got another name keeps the names of its files.
+    SameName,
+    /// None of these: the order in which the rows were first written.
+    OrderOfWriting,
+}
+
+impl MoveCandidateBy {
+    /// Its name in the log.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::QueuedCloudRemoval => "queued-cloud-removal",
+            Self::SameName => "same-name",
+            Self::OrderOfWriting => "order-of-writing",
+        }
+    }
+}
+
 /// Per-path last-synced state. One row per path that has
 /// completed a transfer in either direction; the conflict machinery
 /// compares current local/remote state against it to distinguish
@@ -2183,34 +2218,66 @@ impl DurableStateDb {
         Ok(paths)
     }
 
-    /// Every synced path whose remote object had this size and mtime
-    /// at the last transfer: the cheap first filter for a cloud-side
-    /// move (the object keeps both when it is renamed).
-    pub fn sync_index_by_remote_state(
+    /// The synced files whose cloud object had this size and this time
+    /// at the last transfer, at most 16: the files that a cloud object
+    /// can be the moved copy of, since an object keeps both when it
+    /// gets another name. Many files can share a size and a
+    /// millisecond, so the likeliest come first: the row that holds
+    /// `remote_id`, then the rows whose path waits for a removal from
+    /// the cloud (the other half of a rename), then the others. In each
+    /// group a file named `file_name` comes first, since a folder that
+    /// got another name keeps the names of its files, and then the
+    /// order in which the rows were first written.
+    pub fn move_candidates(
         &self,
         size_bytes: u64,
         remote_modified_at: SystemTime,
-    ) -> Result<Vec<SyncIndexEntry>, StateDbError> {
-        let mut statement = self.connection.prepare(
-            "SELECT path_text FROM sync_index
-             WHERE size_bytes = ? AND remote_modified_at_ms = ? LIMIT 16",
+        remote_id: Option<&str>,
+        file_name: Option<&str>,
+    ) -> Result<Vec<MoveCandidate>, StateDbError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text,
+                    coalesce(remote_id = ?3, 0) AS by_id,
+                    EXISTS (SELECT 1 FROM queue_intents
+                            WHERE path_text = candidate.path_text AND kind = ?4) AS by_removal,
+                    coalesce(substr(path_text, -length(?5)) = ?5, 0) AS by_name
+             FROM sync_index AS candidate
+             WHERE size_bytes = ?1 AND remote_modified_at_ms = ?2
+             ORDER BY by_id DESC, by_removal DESC, by_name DESC, rowid
+             LIMIT 16",
         )?;
-        let paths: Vec<String> = statement
+        // The path of a row ends with a separator and the name.
+        let name_at_the_end = file_name.map(|name| format!("{}{name}", std::path::MAIN_SEPARATOR));
+        let rows: Vec<(String, MoveCandidateBy)> = statement
             .query_map(
                 params![
                     i64::try_from(size_bytes).unwrap_or(i64::MAX),
-                    system_time_to_millis(remote_modified_at)?
+                    system_time_to_millis(remote_modified_at)?,
+                    remote_id,
+                    intent_kind_label(PendingIntentKind::ApplyRemoteDelete),
+                    name_at_the_end,
                 ],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    let chosen_by = if row.get::<_, bool>(1)? {
+                        MoveCandidateBy::Id
+                    } else if row.get::<_, bool>(2)? {
+                        MoveCandidateBy::QueuedCloudRemoval
+                    } else if row.get::<_, bool>(3)? {
+                        MoveCandidateBy::SameName
+                    } else {
+                        MoveCandidateBy::OrderOfWriting
+                    };
+                    Ok((row.get::<_, String>(0)?, chosen_by))
+                },
             )?
             .collect::<Result<_, _>>()?;
-        let mut entries = Vec::new();
-        for path in paths {
+        let mut candidates = Vec::new();
+        for (path, chosen_by) in rows {
             if let Some(entry) = self.sync_index(&path_from_text(path))? {
-                entries.push(entry);
+                candidates.push(MoveCandidate { entry, chosen_by });
             }
         }
-        Ok(entries)
+        Ok(candidates)
     }
 
     /// Moves the row of `from` to `to`: the same file under a new name
@@ -7055,6 +7122,166 @@ mod tests {
                     timestamp_ms(at_ms),
                 )
                 .expect("record")
+        );
+    }
+
+    #[test]
+    fn a_move_candidate_with_the_id_or_a_queued_cloud_removal_comes_before_the_order_of_writing() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let file = |index: usize| PathBuf::from("/tmp/vapor-root").join(format!("f{index:02}.ts"));
+        let remote_time = timestamp_ms(5_000);
+        // More files than the query returns share one size and one
+        // millisecond, as a burst of small files does.
+        for index in 0..20 {
+            database
+                .set_sync_index(
+                    &file(index),
+                    "hash",
+                    300,
+                    None,
+                    Some(remote_time),
+                    "op",
+                    timestamp_ms(1),
+                )
+                .expect("row");
+        }
+        database
+            .set_sync_index(
+                &file(20),
+                "hash",
+                301,
+                None,
+                Some(remote_time),
+                "op",
+                timestamp_ms(1),
+            )
+            .expect("a row of another size");
+        let candidates = |database: &DurableStateDb, id: Option<&str>| -> Vec<PathBuf> {
+            database
+                .move_candidates(300, remote_time, id, None)
+                .expect("candidates")
+                .into_iter()
+                .map(|candidate| candidate.entry.path)
+                .collect()
+        };
+        let first_by = |database: &DurableStateDb, id: Option<&str>| {
+            database
+                .move_candidates(300, remote_time, id, None)
+                .expect("candidates")[0]
+                .chosen_by
+        };
+        assert_eq!(
+            candidates(&database, None),
+            (0..16).map(file).collect::<Vec<_>>(),
+            "the order of writing, at most 16"
+        );
+        assert_eq!(first_by(&database, None), MoveCandidateBy::OrderOfWriting);
+
+        // The cloud removed the last file written: the other half of a
+        // rename. Other work on a file does not count.
+        database
+            .enqueue_intents_coalesced(
+                &[
+                    (
+                        file(19),
+                        PendingIntentKind::ApplyRemoteDelete,
+                        timestamp_ms(2),
+                    ),
+                    (file(18), PendingIntentKind::Upload, timestamp_ms(2)),
+                ],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+        let with_a_removal = candidates(&database, None);
+        assert_eq!(with_a_removal[0], file(19));
+        assert_eq!(
+            with_a_removal[1..],
+            (0..15).map(file).collect::<Vec<_>>()[..]
+        );
+        assert_eq!(
+            first_by(&database, None),
+            MoveCandidateBy::QueuedCloudRemoval
+        );
+
+        // The id of the object comes before all of them. An id that no
+        // row holds changes nothing.
+        database
+            .set_sync_index_remote_id(&file(17), "id-17")
+            .expect("id");
+        assert_eq!(
+            candidates(&database, Some("id-17"))[..2],
+            [file(17), file(19)]
+        );
+        assert_eq!(first_by(&database, Some("id-17")), MoveCandidateBy::Id);
+        assert_eq!(candidates(&database, Some("id-other")), with_a_removal);
+    }
+
+    #[test]
+    fn a_move_candidate_with_the_name_of_the_new_file_comes_first_in_its_group() {
+        let mut database = DurableStateDb::open_in_memory().expect("open");
+        let at = |relative: &str| {
+            relative
+                .split('/')
+                .fold(PathBuf::from("/tmp/vapor-root"), |path, name| {
+                    path.join(name)
+                })
+        };
+        let remote_time = timestamp_ms(5_000);
+        let row = |database: &mut DurableStateDb, relative: &str, size: u64| {
+            database
+                .set_sync_index(
+                    &at(relative),
+                    "hash",
+                    size,
+                    None,
+                    Some(remote_time),
+                    "op",
+                    timestamp_ms(1),
+                )
+                .expect("row");
+        };
+        // A folder of files of one size and one millisecond that got
+        // another name in the cloud: each old file waits for its removal.
+        let old_files: Vec<String> = (0..8).map(|index| format!("F/f{index:02}.ts")).collect();
+        for relative in &old_files {
+            row(&mut database, relative, 300);
+        }
+        let removals: Vec<_> = old_files
+            .iter()
+            .map(|relative| {
+                (
+                    at(relative),
+                    PendingIntentKind::ApplyRemoteDelete,
+                    timestamp_ms(2),
+                )
+            })
+            .collect();
+        database
+            .enqueue_intents_coalesced(&removals, crate::safeguards::IntentSource::Fresh)
+            .expect("queue");
+        let first = |database: &DurableStateDb, size: u64, name: &str| {
+            let candidates = database
+                .move_candidates(size, remote_time, None, Some(name))
+                .expect("candidates");
+            (candidates[0].entry.path.clone(), candidates[0].chosen_by)
+        };
+        assert_eq!(
+            first(&database, 300, "f05.ts"),
+            (at("F/f05.ts"), MoveCandidateBy::QueuedCloudRemoval)
+        );
+
+        // With no removal, the name decides before the order of writing.
+        // A name that only ends like it is another name.
+        for relative in ["H/xb.ts", "H/a.ts", "H/b.ts"] {
+            row(&mut database, relative, 301);
+        }
+        assert_eq!(
+            first(&database, 301, "b.ts"),
+            (at("H/b.ts"), MoveCandidateBy::SameName)
+        );
+        assert_eq!(
+            first(&database, 301, "c.ts"),
+            (at("H/xb.ts"), MoveCandidateBy::OrderOfWriting)
         );
     }
 

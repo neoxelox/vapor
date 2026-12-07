@@ -818,7 +818,7 @@ enum PendingPlan {
     /// local file is renamed instead of the object downloaded.
     DownloadMoveCheck {
         plan: TransferPlan,
-        candidate: crate::state_db::SyncIndexEntry,
+        candidate: crate::state_db::MoveCandidate,
     },
     /// A download whose remote object has the size of the content last
     /// synced at this path, while the local file is here: waiting on
@@ -6978,7 +6978,7 @@ fn continue_plan_download(
         && env.sync_mode == vapor_shared::SyncMode::TwoWay
         && !crate::name_collision::exactly_present(&plan.local_path)
         && let Some(candidate) = local_move_candidate(state_db, &plan.local_path, remote)
-        && let Some(old_name) = remote_path_of(state_db, env.local_root, &candidate.path)
+        && let Some(old_name) = remote_path_of(state_db, env.local_root, &candidate.entry.path)
     {
         // The object is a moved one only when the candidate's own
         // object is gone. A copy that kept the time (`cp -p`, a Finder
@@ -7265,16 +7265,24 @@ fn a_scan_decides_the_removal(
 
 /// A synced local file the remote object could be the moved copy of:
 /// same size, the remote mtime the index recorded, the local copy still
-/// exactly what was last synced.
+/// exactly what was last synced. The likeliest one, in the order of
+/// [`DurableStateDb::move_candidates`]: the check that follows asks the
+/// cloud about this one candidate only.
 fn local_move_candidate(
     state_db: &DurableStateDb,
     target: &Path,
     remote: &vapor_providers::RemoteEntry,
-) -> Option<crate::state_db::SyncIndexEntry> {
+) -> Option<crate::state_db::MoveCandidate> {
     let candidates = state_db
-        .sync_index_by_remote_state(remote.size_bytes, remote.modified_at)
+        .move_candidates(
+            remote.size_bytes,
+            remote.modified_at,
+            remote.id.as_deref(),
+            target.file_name().and_then(|name| name.to_str()),
+        )
         .ok()?;
-    candidates.into_iter().find(|entry| {
+    candidates.into_iter().find(|candidate| {
+        let entry = &candidate.entry;
         entry.path != target
             && crate::name_collision::exactly_present(&entry.path)
             && fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
@@ -7289,10 +7297,14 @@ fn continue_download_move_check(
     env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
     mut plan: TransferPlan,
-    candidate: crate::state_db::SyncIndexEntry,
+    candidate: crate::state_db::MoveCandidate,
     probe: &ProbeResult,
     now: SystemTime,
 ) -> PlanOutcome {
+    let crate::state_db::MoveCandidate {
+        entry: candidate,
+        chosen_by,
+    } = candidate;
     let Some(remote) = probe
         .stat
         .as_ref()
@@ -7310,8 +7322,19 @@ fn continue_download_move_check(
         .content_hash
         .clone()
         .or_else(|| probe.content_hash_ok());
-    if old_name_is_gone && remote_hash.as_deref() == Some(candidate.content_hash.as_str()) {
-        apply_local_move(env, state_db, plan, &candidate, remote.modified_at, now)
+    let same_content = remote_hash.as_deref() == Some(candidate.content_hash.as_str());
+    crate::logging::debug(
+        "Checked whether a new cloud object is a synced file under another name",
+        &[
+            ("path", plan.local_path.display().to_string()),
+            ("candidate", candidate.path.display().to_string()),
+            ("chosen_by", chosen_by.label().to_string()),
+            ("old_name_in_the_cloud", (!old_name_is_gone).to_string()),
+            ("same_content", same_content.to_string()),
+        ],
+    );
+    if old_name_is_gone && same_content {
+        apply_local_move(env, state_db, plan, &candidate, remote, now)
     } else {
         PlanOutcome::Download(plan)
     }
@@ -7339,7 +7362,7 @@ fn apply_local_move(
     state_db: &mut DurableStateDb,
     plan: TransferPlan,
     source: &crate::state_db::SyncIndexEntry,
-    remote_modified_at: SystemTime,
+    remote: &vapor_providers::RemoteEntry,
     now: SystemTime,
 ) -> PlanOutcome {
     // The candidate was chosen before the cloud was asked for the
@@ -7409,12 +7432,18 @@ fn apply_local_move(
         &source.content_hash,
         source.size_bytes,
         local_modified_at,
-        Some(remote_modified_at),
+        Some(remote.modified_at),
         plan.remote_op_id.as_deref().unwrap_or(""),
         now,
     );
     forget_deleted_path(state_db, &source.path);
-    record_remote_id(state_db, &plan.local_path, source.remote_id.as_deref());
+    // The candidate can be another object with the same content: the
+    // row takes the id of the object at its name.
+    record_remote_id(
+        state_db,
+        &plan.local_path,
+        remote.id.as_deref().or(source.remote_id.as_deref()),
+    );
     ask_about_emptied_folder(env, state_db, &source.path, now);
     crate::logging::info(
         "Renamed the local file instead of downloading a moved cloud object",

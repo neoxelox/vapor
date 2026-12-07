@@ -65,17 +65,6 @@ found and did not build:
       discard of such a file needs a copy, which only a worker makes.
       The file then stays, and the folder with it. Read from the code;
       no run showed it.
-- [ ] E-52 The daemon remembers a rename that it made for 30 seconds
-      (the life of a self-write record). A watcher that reports the
-      rename later than that is not recognised: each file under the
-      new name then gets one remote lookup and one hash, and nothing
-      is transferred. A burst that the watcher folds into a scan can
-      take longer than 30 seconds to arrive. Inside the 30 seconds the
-      record hides too much: a file that the user removes under the
-      old path in the moment of the rename, and a folder that the user
-      moves in at that moment, read as the echo of the rename and wait
-      for the next scan. In `pull-only` a file that the user changed
-      around the rename gets no restore until that scan.
 
 ### Left open by the folder rename as one move (2026-11-29)
 
@@ -247,29 +236,6 @@ a task costs a user.
       proxy that needs a sign-in other than a user and a password in
       its address, and a script that names the proxy (PAC), are not
       followed.
-- [ ] P-37 A file that gets another name in a cloud folder on a disk
-      reaches this device in one of two ways, and mostly in the same
-      way for one start of the daemon. The perf gate on 2026-11-29,
-      one rename at a time, seven for each start. The fast way: the
-      log says `Renamed the local file instead of downloading a moved
-      cloud object` (0.3 s to 0.9 s). The slow way: it says `Moved a
-      file Vapor removed on this device to the trash` with
-      `reason=cloud-delete`, and the new name comes down as a new file
-      (4.2 s to 4.7 s). Of three starts on the runner, two took the
-      slow way for six and seven renames, and one took the fast way
-      for all seven. What differs: both slow starts log `The cloud
-      root watcher asked for a rescan; the next poll expires the
-      cursor` and `Remote changes cursor expired; scheduling
-      whole-scope reconcile and re-baselining` about 1.2 s after the
-      start, while the tool writes its first files, and the fast start
-      logs neither. So a re-baseline of the changes feed is a likely
-      cause, which three starts do not prove. The `filesystem` provider
-      has no id for a file, so a rename arrives as a removal
-      and a new file, and the removal waits `MOVE_SETTLE_DELAY_SECONDS`
-      for its other half when the two are not paired. Make every start
-      pair. The perf gate holds the figure as `rename-down`, with a
-      wide budget that spans both ways; after the fix, measure its
-      budget again.
 - [ ] P-25 Two devices that make the same new cloud root folder in
       Google Drive at the same moment make it twice. A first contact
       looks for the folder and then creates it, and Drive lets two
