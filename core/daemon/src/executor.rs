@@ -9173,11 +9173,14 @@ fn probe_saw_cloud_root_unavailable(probe: &ProbeResult) -> bool {
 
 /// One intent of a path waits for room, in the cloud or on this device,
 /// never two. A leased intent takes no event, so an event that came
-/// while this try ran queued another intent of the same path, kind, and
-/// cloud path. That one reads the file as it is now, which can be a
-/// smaller version, and the wake of a later event reaches it and not
-/// this one. When the queue holds one, this try ends and that intent
-/// carries on. Returns whether this try ended.
+/// while this try ran queued another intent of the same path and cloud
+/// path: an upload or a rename for an upload, which both send the file
+/// at the path, or a download for a download. That one reads the file
+/// as it is now, which can be a smaller version, and the wake of a
+/// later event reaches it and not this one. When the queue holds one,
+/// this try ends and that intent carries on
+/// ([`DurableStateDb::hand_over_leased_to_queued`]). Returns whether
+/// this try ended.
 fn gives_way_to_a_queued_twin(
     state_db: &mut DurableStateDb,
     intent: &DurableIntentRecord,

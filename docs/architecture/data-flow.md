@@ -329,7 +329,11 @@ goes on at the normal pace.
    event, so a new version of the file that comes while the download
    runs queues a second row. When the first finds no room, it ends and
    the second carries the file as it is now. An upload that finds the
-   cloud full does the same.
+   cloud full does the same, and the second row also carries its wait
+   for room, so the status says that uploads wait until one of them
+   lands. An upload and a rename of a path (an editor that saves by a
+   rename over the file) both send the file at the path, so either
+   row carries the other.
 5. A write of the payload can find no room though the read said that
    it fits (`DeviceFull`): another program took the room during the
    transfer, a quota holds the folder, or the payload had no known
