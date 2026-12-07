@@ -44,6 +44,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Changed
 
+- Small files move through Google Drive with fewer requests each, and in more lanes at once while the account gets no rate-limit answer (half as many after one). `vapor status --json` shows the lanes of each profile.
 - A fresh install syncs nothing and creates no folder until you set the two folders. `localRoot` and `cloudRoot` have no default; `vapor status` says `unconfigured` and names the command to run.
 - Sync no longer stops on battery, while you use the device, or in Low Power Mode. Those slow it down. Only a device that is critically hot pauses it.
 - A scan of both folders runs in every throttle state but `suspended`, and a full one runs once a day.

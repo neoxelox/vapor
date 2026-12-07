@@ -180,6 +180,15 @@ pub struct ProviderCapabilities {
     /// each transfer on its own (a request to a cloud API, which counts
     /// against a rate limit) leaves this off.
     pub small_transfers_share_a_commit: bool,
+    /// Each request counts against a rate limit of the account that the
+    /// provider signs in to, and the cloud answers with a rate limit
+    /// when the account sends too many
+    /// ([`Provider::rate_limit_answers`]). The engine then runs small
+    /// transfers and the probes that plan them in lanes whose width it
+    /// sets from those answers: the slots of the throttle state at the
+    /// start, wider while the account gets no rate-limit answer, half
+    /// as wide at one.
+    pub paced_small_lanes: bool,
     /// The changes feed reports each change that can move the cloud
     /// root: the root or a folder above it gone, in the trash, renamed,
     /// or moved, and an object that takes the name and the place of
@@ -196,6 +205,7 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: true,
         small_transfers_share_a_commit: true,
+        paced_small_lanes: false,
         // The watcher sees what is in the root, and not a rename of a
         // folder above it. A probe of this root is a look at a local
         // folder and costs no request.
@@ -207,6 +217,7 @@ impl ProviderCapabilities {
         supports_server_side_move: true,
         changes_feed_is_watched: false,
         small_transfers_share_a_commit: false,
+        paced_small_lanes: true,
         changes_feed_reports_the_root: true,
     };
 }
@@ -839,6 +850,19 @@ pub trait Provider: Send + Sync {
         Vec::new()
     }
 
+    /// The rate-limit answers that the account of this provider got
+    /// since the daemon started, from every provider in this process
+    /// that signs in to that account: a `403` for the rate limit or the
+    /// quota of the user, and a `429`. It never goes down while the
+    /// provider runs. The engine sets the width of its lanes of small
+    /// work from it ([`ProviderCapabilities::paced_small_lanes`]).
+    ///
+    /// The engine reads it on the tick thread: memory only. The default
+    /// is for a backend that reports no rate limit.
+    fn rate_limit_answers(&self) -> u64 {
+        0
+    }
+
     /// Metadata for a single remote path; `Ok(None)` when absent.
     fn stat(&self, path: &RemotePath) -> Result<Option<RemoteEntry>, ProviderError>;
 
@@ -1274,6 +1298,7 @@ impl Provider for SuspendedProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            paced_small_lanes: false,
             changes_feed_reports_the_root: false,
         }
     }
@@ -1369,6 +1394,7 @@ impl Provider for FilesystemStubProvider {
             supports_server_side_move: false,
             changes_feed_is_watched: false,
             small_transfers_share_a_commit: false,
+            paced_small_lanes: false,
             changes_feed_reports_the_root: false,
         }
     }

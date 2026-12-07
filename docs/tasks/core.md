@@ -242,28 +242,6 @@ a task costs a user.
       choice then is verification, or a narrower scope with what it
       costs. The task stays open: it gates general availability of the
       Drive provider.
-- [ ] P-9 Small files move through Google Drive at about 2 a second.
-      400 files of 1 KB took 214 s from one device to the other (the
-      upload, the changes poll, and the download together), and 31
-      files with one of 20 MiB took 110 s. On `80c842a` the 400 files
-      took 301 s (1.3 a second), their removal 286 s, and the 31
-      files 64 s. One save took 9 s to 12 s from device to device. On
-      the build of 2026-11-24 the 400 files took 208 s (1.9 a second),
-      their removal 82 s, the 31 files 32 s, and one save 5 s to
-      11 s. The later runs of that day timed the upload apart:
-      the 400 files took 154 s with a quiet host and 181 s with a soak
-      on it, and the queue of the sending device was empty after 63 s
-      and 73 s (about 6 uploads a second). So more than half of the
-      way is the changes poll and the downloads of the other device.
-      Measure those two apart, then
-      raise what runs in parallel within the rate limits of the API.
-      The engine has a lane for small transfers since 2026-11-24, five
-      for each transfer slot, and Google Drive leaves it off
-      (`small_transfers_share_a_commit`): each of its transfers is a
-      request that counts against the rate limit, so the width for
-      Drive has to come from a measurement with the account.
-      Found with the dedicated test account in a Mac guest,
-      2026-11-22.
 
 ## Platform layer
 
@@ -695,6 +673,23 @@ is not counted as open work (`README.md`).
       the calls like it), so a path that leads to another folder writes
       nothing there. Found by the review of the pull request that takes
       a cloud root by its identity, 2026-12-06.
+- [ ] P-61 Check the count of the Google Drive cache by path. A walk
+      or a listing keeps nothing that it found when any trust of a
+      folder was dropped while one of its requests ran, wherever that
+      was. So while deletions, removals of the feed, or moves run next
+      to writes, a write walks from the root (up to 3 lists in place of
+      1), and a read by path walks in place of one read by id. The
+      idea: keep a short list of the paths that changed after the
+      count that the walk noted, and refuse only a write at or under
+      such a path, or every write when the list ran over. The count
+      also moves for objects outside the cloud folder (a removal of an
+      id that was never mapped, a new folder anywhere in the account),
+      because the feed is for the whole account and the count comes
+      before the place is known. In one burst, the download phase of
+      the receiving device sent 0.77 lists for each file against 0.44
+      before the count covered new objects and listings: one run, and
+      the cause is not proven. Found by the review of the pull request
+      for small files, 2026-12-07.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.

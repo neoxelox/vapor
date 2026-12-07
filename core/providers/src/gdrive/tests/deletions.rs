@@ -368,7 +368,12 @@ fn a_version_whose_folder_went_to_the_trash_comes_back_in_a_folder_of_its_path()
     // A request confirmed the folder a moment ago, and the cache
     // trusts it.
     provider.cache_mapping("Reports", "d1");
-    provider.trust_folder("Reports");
+    provider.trust_folder(
+        provider.trust_changes_so_far(),
+        "Reports",
+        "d1",
+        std::time::Instant::now(),
+    );
     // A deletion of the folder found it with no entry that a listing
     // shows, and sent it to the trash.
     transport.push_response(200, in_the_trash_in_reports());

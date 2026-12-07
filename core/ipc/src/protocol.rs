@@ -410,6 +410,21 @@ pub struct ProfileStatus {
     /// request. Empty for a provider whose calls are no requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestCount>,
+    /// The width of the lanes of small work in effect, for a provider
+    /// that paces them by the rate-limit answers of its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_lanes: Option<SmallLanes>,
+}
+
+/// The width of each lane of small work of a profile, in places: the
+/// transfer slots of the throttle state (`floor`), wider while the
+/// cloud account gets no rate-limit answer, and never wider than `cap`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SmallLanes {
+    pub width: u64,
+    pub floor: u64,
+    pub cap: u64,
 }
 
 /// The requests of one kind (`constants::request_kind`) that the

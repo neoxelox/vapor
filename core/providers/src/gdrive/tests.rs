@@ -1,13 +1,14 @@
 //! Offline Google Drive provider tests over the scripted transport.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::http::ScriptedHttpTransport;
+use crate::http::{HttpTransportError, ScriptedHttpTransport};
 use vapor_platform::{InMemorySecretStore, SecretStore};
 use vapor_shared::ProviderErrorKind;
 
 mod deletions;
+mod echoes;
 mod twins;
 
 fn provider_with(transport: Arc<dyn HttpTransport>) -> GoogleDriveProvider {
@@ -434,6 +435,9 @@ fn a_walk_of_the_root_path_that_ends_after_a_later_one_keeps_what_the_later_one_
     }));
     inner.push_response(200, folder_listed("id-work-2", "Work", "my-drive"));
     inner.push_response(200, folder_listed("id-vapor", "Vapor", "id-work-2"));
+    // The later walk reads the account of the sign-in, and the first
+    // one has no need to.
+    inner.push_response(200, r#"{"user":{"permissionId":"account-of-two-walks"}}"#);
     inner.push_response(200, folder_listed("id-work", "Work", "my-drive"));
     inner.push_response(200, folder_listed("id-vapor", "Vapor", "id-work"));
     provider
@@ -1281,6 +1285,16 @@ fn an_upload_that_gives_its_session_up_ends_the_session_at_drive() {
                 .any(|(name, value)| name == "Authorization" && value.starts_with("Bearer ")),
             "{way}: the DELETE is signed as the chunks are"
         );
+        let failed: u64 = provider
+            .request_counts()
+            .iter()
+            .map(|count| count.failed)
+            .sum();
+        assert_eq!(
+            failed,
+            u64::from(!drive_answers),
+            "{way}: the 499 that ends a session is no failure"
+        );
     }
 }
 
@@ -1711,13 +1725,985 @@ fn a_download_names_the_folders_that_its_lookup_resolved() {
     transport.push_response(206, "abc");
     assert_eq!(folders_of(&download()), ["a=id-a", "a/b=id-b"]);
 
-    // A hit of the cache confirms the folder that holds the file, and
-    // names that folder only.
+    // A hit of the cache names the folder that holds the file only.
+    // The walk confirmed that folder a moment ago, so the hit reads the
+    // file and nothing above it.
+    let before = transport.recorded_requests().len();
     transport.push_response(200, file.clone());
-    transport.push_response(200, folder("id-b", "b", "id-a"));
-    transport.push_response(200, folder("id-a", "a", "root-folder"));
     transport.push_response(206, "abc");
     assert_eq!(folders_of(&download()), ["a/b=id-b"]);
+    assert_eq!(transport.recorded_requests().len() - before, 2);
+}
+
+/// The requests of each kind that `provider` sent since the counts
+/// `before`.
+fn sent_since(provider: &GoogleDriveProvider, before: &[RequestCount]) -> Vec<(RequestKind, u64)> {
+    provider
+        .request_counts()
+        .into_iter()
+        .filter_map(|count| {
+            let earlier = before
+                .iter()
+                .find(|earlier| earlier.kind == count.kind)
+                .map_or(0, |earlier| earlier.sent);
+            (count.sent > earlier).then_some((count.kind, count.sent - earlier))
+        })
+        .collect()
+}
+
+/// A provider whose folder `t/p` a request confirmed a moment ago, as
+/// the upload of a file into it does.
+fn provider_with_a_confirmed_folder(transport: &Arc<ScriptedHttpTransport>) -> GoogleDriveProvider {
+    let provider = ensured_provider(transport.clone());
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    transport.push_response(200, folder("id-t", "t"));
+    transport.push_response(200, folder("id-p", "p"));
+    let first = RemotePath::new("t/p/first.txt").expect("path");
+    assert_eq!(provider.ensure_parent_id(&first).expect("walk"), "id-p");
+    provider
+}
+
+#[test]
+fn the_look_at_a_new_file_in_a_confirmed_folder_costs_one_list() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    let before = provider.request_counts();
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/new.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 1)],
+        "the name in the folder, and not each folder from the root"
+    );
+    let asked = transport.recorded_requests().pop().expect("the list").url;
+    assert!(asked.contains("id-p"), "{asked}");
+
+    // A folder under it that nobody confirmed: the look starts at the
+    // confirmed one.
+    let before = provider.request_counts();
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/new.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 1)]);
+}
+
+#[test]
+fn a_walk_confirms_the_folders_it_lists_and_the_next_look_in_them_costs_one_list() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    let before = provider.request_counts();
+    transport.push_response(200, folder("id-a", "a"));
+    transport.push_response(200, folder("id-b", "b"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let first = RemotePath::new("a/b/first.txt").expect("path");
+    assert_eq!(provider.stat(&first).expect("stat"), None);
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 3)],
+        "nobody confirmed a folder yet: a list in each one from the root"
+    );
+
+    let before = provider.request_counts();
+    transport.push_response(200, r#"{"files":[]}"#);
+    let second = RemotePath::new("a/b/second.txt").expect("path");
+    assert_eq!(provider.stat(&second).expect("stat"), None);
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 1)]);
+    let asked = transport.recorded_requests().pop().expect("the list").url;
+    assert!(asked.contains("id-b"), "{asked}");
+}
+
+#[test]
+fn a_folder_path_that_another_folder_takes_drops_the_trust_of_the_folders_under_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    transport.push_response(200, folder("id-a", "a"));
+    transport.push_response(200, folder("id-b", "b"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let first = RemotePath::new("a/b/first.txt").expect("path");
+    assert_eq!(provider.stat(&first).expect("stat"), None);
+    // The trust of `a` ends before the one of `a/b`. Another device
+    // gave `a` another name and made a new folder `a`.
+    confirmed_ago(&provider, "a", FOLDER_ID_TRUST + Duration::from_secs(1));
+    transport.push_response(200, folder("id-a2", "a"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let other = RemotePath::new("a/c/x.txt").expect("path");
+    assert_eq!(provider.stat(&other).expect("stat"), None);
+
+    // A look under `a/b` starts in the new folder `a`, and not in the
+    // folder `b` of the old one.
+    transport.push_response(200, r#"{"files":[]}"#);
+    let sent = transport.recorded_requests().len();
+    let under = RemotePath::new("a/b/y.txt").expect("path");
+    assert_eq!(provider.stat(&under).expect("stat"), None);
+    let asked = &transport.recorded_requests()[sent].url;
+    assert!(
+        asked.contains("id-a2") && !asked.contains("id-b"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn a_listing_of_a_folder_under_a_confirmed_one_finds_it_with_one_list() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-q","name":"q","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-x","name":"x.txt","mimeType":"text/plain","md5Checksum":"aa","size":"1"}]}"#,
+    );
+    let listing = provider
+        .enumerate(&RemotePath::new("t/p/q").expect("path"))
+        .expect("listing");
+    assert_eq!(listing.len(), 1);
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 2)],
+        "the folder in the confirmed one, then its page"
+    );
+}
+
+#[test]
+fn the_look_for_a_removal_walks_from_the_root_under_a_confirmed_folder_too() {
+    // A removal on this device acts on a look of that moment, and a
+    // confirmed folder is a look of an earlier one.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    let first = transport.recorded_requests().len();
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#); // no live entry
+    transport.push_response(200, r#"{"files":[]}"#); // none in the trash
+    assert!(matches!(
+        provider
+            .look_for_removal(&RemotePath::new("t/p/gone.txt").expect("path"))
+            .expect("look"),
+        RemovalLook::Absent
+    ));
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 4)]);
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("root-folder"), "{asked}");
+}
+
+#[test]
+fn a_delete_walks_from_the_root_under_a_confirmed_folder_too() {
+    // A mirror removes what the path names with no compare, so its
+    // look is one of that moment.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    let first = transport.recorded_requests().len();
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-g","name":"gone.txt","mimeType":"text/plain","parents":["id-p"]}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"id-g","name":"gone.txt","mimeType":"text/plain","parents":["id-p"],"trashed":true}"#,
+    );
+    let outcome = provider
+        .delete(
+            &RemotePath::new("t/p/gone.txt").expect("path"),
+            "op-1",
+            None,
+        )
+        .expect("delete");
+    assert_eq!(outcome, DeleteOutcome::Removed);
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 3), (RequestKind::Update, 1)],
+        "a list in each folder from the root, then the move to the trash"
+    );
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("root-folder"), "{asked}");
+}
+
+#[test]
+fn the_look_for_a_removal_checks_the_folder_of_a_known_id_from_the_root() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    provider.cache_mapping("t/p/q/f.txt", "id-f");
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"id":"id-f","name":"f.txt","mimeType":"text/plain","parents":["id-q"],"md5Checksum":"aa","size":"1"}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-q","name":"q","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    assert!(matches!(
+        provider
+            .look_for_removal(&RemotePath::new("t/p/q/f.txt").expect("path"))
+            .expect("look"),
+        RemovalLook::Present(_)
+    ));
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 3), (RequestKind::Get, 1)],
+        "the read of the id, then the folder it is in from the root"
+    );
+}
+
+/// Sets the time at which requests confirmed the folder that the cache
+/// binds at `path` to `ago` before now.
+fn confirmed_ago(provider: &GoogleDriveProvider, path: &str, ago: Duration) {
+    let at = std::time::Instant::now()
+        .checked_sub(ago)
+        .expect("a clock that runs for longer than the window");
+    let id = provider
+        .id_by_path
+        .lock()
+        .expect("lock")
+        .get(path)
+        .cloned()
+        .expect("a folder that the cache binds");
+    provider.trust_folder(provider.trust_changes_so_far(), path, &id, at);
+}
+
+const FOLDER_A: &str =
+    r#"{"files":[{"id":"id-a","name":"a","mimeType":"application/vnd.google-apps.folder"}]}"#;
+const FOLDER_B: &str =
+    r#"{"files":[{"id":"id-b","name":"b","mimeType":"application/vnd.google-apps.folder"}]}"#;
+
+#[test]
+fn a_folder_that_a_look_finds_from_an_older_folder_gives_a_write_no_newer_trust() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/first.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    // `a` stands for a read for some seconds more, and `a/b` no longer.
+    confirmed_ago(&provider, "a", Duration::from_secs(50));
+    confirmed_ago(&provider, "a/b", FOLDER_ID_TRUST + Duration::from_secs(1));
+
+    // A look starts at `a` and finds `b` there. The place of `b` rests
+    // on the read of `a`, 50 seconds old.
+    let before = provider.request_counts();
+    transport.push_response(200, FOLDER_B);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 2)]);
+    assert_eq!(
+        provider.folder_id_confirmed_within("a/b", FOLDER_ID_TRUST),
+        Some("id-b".to_string())
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("a/b", FOLDER_WRITE_TRUST),
+        None
+    );
+
+    // An upload into `a/b` confirms the way from the root.
+    let first = transport.recorded_requests().len();
+    let before = provider.request_counts();
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("a/b/y.txt").expect("path"))
+            .expect("walk"),
+        "id-b"
+    );
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 2)]);
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("root-folder"), "{asked}");
+}
+
+#[test]
+fn a_folder_that_an_upload_finds_under_a_confirmed_one_stands_from_its_time() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    confirmed_ago(&provider, "t", Duration::from_secs(4));
+    confirmed_ago(&provider, "t/p", FOLDER_ID_TRUST + Duration::from_secs(1));
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("t/p/y.txt").expect("path"))
+            .expect("walk"),
+        "id-p"
+    );
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 1)],
+        "`p` in the confirmed `t`"
+    );
+    let confirmed = provider.folder_confirmed_at.lock().expect("lock").clone();
+    let time = |path: &str| confirmed.get(path).map(|(_, at)| *at);
+    assert_eq!(
+        time("t/p"),
+        time("t"),
+        "the place of `p` rests on the read of `t`"
+    );
+}
+
+#[test]
+fn a_time_that_a_path_kept_from_a_folder_that_left_it_confirms_no_folder_bound_there_later() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    // A look finds the folder under another name, and the cache later
+    // binds `a` to another folder with no request that confirms it.
+    provider.cache_mapping("b", "id-a");
+    provider.cache_mapping("a", "id-a2");
+    assert_eq!(
+        provider.folder_id_confirmed_within("a", FOLDER_ID_TRUST),
+        None
+    );
+    let first = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-a2","name":"a","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/y.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("root-folder"), "{asked}");
+}
+
+/// Polls the feed while the `nth` request from now runs: its one entry
+/// gives the folder `id` the name `name` in the folder `parent`. Then
+/// scripts `next`, the answers that the caller of that request gets
+/// after it.
+fn the_feed_moves_a_folder_while_request_runs(
+    provider: &Arc<GoogleDriveProvider>,
+    transport: &Arc<ScriptedHttpTransport>,
+    nth: usize,
+    (id, name, parent): (&'static str, &'static str, &'static str),
+    next: Vec<&'static str>,
+) {
+    let feed = Arc::downgrade(provider);
+    let scripted = Arc::downgrade(transport);
+    transport.while_request_runs(nth, move || {
+        let provider = feed.upgrade().expect("the provider");
+        let transport = scripted.upgrade().expect("the transport");
+        let changes = poll_the_feed(&provider, &transport, &folder_entry(id, name, parent), &[]);
+        assert_eq!(changes.len(), 1, "the feed moves the folder: {changes:?}");
+        for answer in next {
+            transport.push_response(200, answer);
+        }
+    });
+}
+
+/// Whether the cache binds `path` to an object, or trusts a folder
+/// there with no request.
+fn kept_at(provider: &GoogleDriveProvider, path: &str) -> (Option<String>, Option<String>) {
+    let bound = provider.id_by_path.lock().expect("lock").get(path).cloned();
+    (bound, provider.trusted_folder_id(path))
+}
+
+#[test]
+fn a_walk_from_the_root_keeps_nothing_under_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    // The feed moves `a` to `a2` while the walk lists `b` in it.
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-a", "a2", "root-folder"),
+        vec![r#"{"files":[]}"#],
+    );
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(
+        kept_at(&provider, "a/b"),
+        (None, None),
+        "`b` is at `a2/b` now, and nothing sends a write to `a/b` into it"
+    );
+}
+
+#[test]
+fn a_walk_from_a_confirmed_folder_keeps_nothing_under_it_when_the_feed_moved_it_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    transport.push_response(200, folder_listed("id-q", "q", "id-p"));
+    // The feed moves `t/p` to `t/p2` while the walk lists `q` in it.
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        1,
+        ("id-p", "p2", "id-t"),
+        vec![r#"{"files":[]}"#],
+    );
+    let before = transport.recorded_requests().len();
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    let walked_from = &transport.recorded_requests()[before].url;
+    assert!(walked_from.contains("id-p"), "{walked_from}");
+    assert_eq!(kept_at(&provider, "t/p/q"), (None, None));
+}
+
+#[test]
+fn an_upload_walk_keeps_nothing_under_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-a", "a2", "root-folder"),
+        Vec::new(),
+    );
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("walk"),
+        "id-b",
+        "the upload goes where the walk found the folder, as one sent just before the move"
+    );
+    assert_eq!(kept_at(&provider, "a/b"), (None, None));
+}
+
+#[test]
+fn a_walk_that_no_change_passed_keeps_what_it_found() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    for (path, id) in [("a", "id-a"), ("a/b", "id-b")] {
+        assert_eq!(
+            kept_at(&provider, path),
+            (Some(id.to_string()), Some(id.to_string())),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_walk_keeps_nothing_of_a_folder_that_the_feed_placed_elsewhere_while_it_ran() {
+    // The cache does not know `b` yet. Another device renames it `c`,
+    // and the feed reports that while the walk lists `b` in `a`.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-b", "c", "id-a"),
+        vec![r#"{"files":[]}"#],
+    );
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(kept_at(&provider, "a/b"), (None, None));
+    assert_eq!(
+        provider.id_by_path.lock().expect("lock").get("a/c"),
+        Some(&"id-b".to_string()),
+        "the place that the feed gave the folder stays"
+    );
+}
+
+#[test]
+fn a_walk_keeps_nothing_under_a_folder_that_a_look_found_elsewhere_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    transport.push_response(200, folder_listed("id-q", "q", "id-p"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    // Another look reads `t/p` by its id under the name `p2` while the
+    // walk lists `q` in it.
+    let look = Arc::downgrade(&provider);
+    transport.while_request_runs(1, move || {
+        look.upgrade()
+            .expect("the provider")
+            .cache_mapping("t/p2", "id-p");
+    });
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(kept_at(&provider, "t/p/q"), (None, None));
+}
+
+#[test]
+fn a_listing_binds_nothing_in_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    // The read of the known folder by its id, then its one page.
+    transport.push_response(
+        200,
+        r#"{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder","parents":["id-t"]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-x","name":"x.txt","mimeType":"text/plain","md5Checksum":"aa","size":"1","parents":["id-p"]}]}"#,
+    );
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-p", "p2", "id-t"),
+        Vec::new(),
+    );
+    let listing = provider
+        .enumerate(&RemotePath::new("t/p").expect("path"))
+        .expect("listing");
+    assert_eq!(listing.len(), 1, "the answer of the listing stands");
+    assert_eq!(kept_at(&provider, "t/p/x.txt").0, None);
+}
+
+#[test]
+fn a_read_of_a_folder_by_its_id_stands_no_longer_than_the_folder_above_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    provider.cache_mapping("t/p/f.txt", "id-f");
+    confirmed_ago(&provider, "t", Duration::from_secs(50));
+    confirmed_ago(&provider, "t/p", FOLDER_ID_TRUST + Duration::from_secs(1));
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"id":"id-f","name":"f.txt","mimeType":"text/plain","parents":["id-p"],"md5Checksum":"aa","size":"1"}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder","parents":["id-t"]}"#,
+    );
+    assert!(
+        provider
+            .stat(&RemotePath::new("t/p/f.txt").expect("path"))
+            .expect("stat")
+            .is_some()
+    );
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::Get, 2)],
+        "the file and its folder by id; `t` stands for a read"
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
+        Some("id-p".to_string())
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p", FOLDER_WRITE_TRUST),
+        None,
+        "the place of `p` rests on the read of `t`, 50 seconds old"
+    );
+}
+
+#[test]
+fn a_removal_of_a_known_path_reads_each_folder_by_its_id_up_to_the_root() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    provider.cache_mapping("t/p/f.txt", "id-f");
+    // Both folders still stand for a read, and a removal takes neither.
+    confirmed_ago(&provider, "t", Duration::from_secs(50));
+    confirmed_ago(&provider, "t/p", Duration::from_secs(50));
+    let first = transport.recorded_requests().len();
+    let before = provider.request_counts();
+    transport.push_response(
+        200,
+        r#"{"id":"id-f","name":"f.txt","mimeType":"text/plain","parents":["id-p"],"md5Checksum":"aa","size":"1"}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"id-p","name":"p","mimeType":"application/vnd.google-apps.folder","parents":["id-t"]}"#,
+    );
+    transport.push_response(
+        200,
+        r#"{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#,
+    );
+    assert!(matches!(
+        provider
+            .look_for_removal(&RemotePath::new("t/p/f.txt").expect("path"))
+            .expect("look"),
+        RemovalLook::Present(_)
+    ));
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::Get, 3)]);
+    let asked: Vec<String> = transport.recorded_requests()[first..]
+        .iter()
+        .map(|request| request.url.clone())
+        .collect();
+    for (asked, id) in asked.iter().zip(["id-f", "id-p", "id-t"]) {
+        assert!(asked.contains(&format!("/files/{id}?")), "{asked}");
+    }
+    // The reads confirmed the way now: a write takes it.
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p", FOLDER_WRITE_TRUST),
+        Some("id-p".to_string())
+    );
+}
+
+#[test]
+fn a_read_of_a_folder_that_left_its_place_confirms_nothing_for_a_removal() {
+    let folder_p = |name: &str, parent: &str, trashed: bool| {
+        format!(
+            r#"{{"id":"id-p","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"],"trashed":{trashed}}}"#
+        )
+    };
+    let cases = [
+        ("in the trash", folder_p("p", "id-t", true), false),
+        (
+            "in another folder",
+            folder_p("p", "id-elsewhere", false),
+            true,
+        ),
+        ("under another name", folder_p("p2", "id-t", false), false),
+    ];
+    for (case, read_of_p, reads_t) in cases {
+        let transport = Arc::new(ScriptedHttpTransport::new());
+        let provider = provider_with_a_confirmed_folder(&transport);
+        provider.cache_mapping("t/p/f.txt", "id-f");
+        let before = provider.request_counts();
+        transport.push_response(
+            200,
+            r#"{"id":"id-f","name":"f.txt","mimeType":"text/plain","parents":["id-p"],"md5Checksum":"aa","size":"1"}"#,
+        );
+        transport.push_response(200, read_of_p);
+        if reads_t {
+            transport.push_response(
+                200,
+                r#"{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"]}"#,
+            );
+        }
+        // The walk from the root finds no `p` in `t`: for the folder,
+        // then for the file.
+        for _ in 0..2 {
+            transport.push_response(
+                200,
+                r#"{"files":[{"id":"id-t","name":"t","mimeType":"application/vnd.google-apps.folder"}]}"#,
+            );
+            transport.push_response(200, r#"{"files":[]}"#);
+        }
+        let error = provider
+            .delete(&RemotePath::new("t/p/f.txt").expect("path"), "op-1", None)
+            .expect_err(case);
+        assert_eq!(error.kind, ProviderErrorKind::NotFound, "{case}");
+        let gets = if reads_t { 3 } else { 2 };
+        assert_eq!(
+            sent_since(&provider, &before),
+            [(RequestKind::List, 4), (RequestKind::Get, gets)],
+            "{case}: nothing goes to the trash"
+        );
+        assert_eq!(
+            provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
+            None,
+            "{case}"
+        );
+    }
+}
+
+/// A transport that runs `hook` before request number `at` (from 0)
+/// goes out, as another thread of the daemon can at that moment.
+struct HookBefore {
+    inner: Arc<ScriptedHttpTransport>,
+    at: usize,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HttpTransport for HookBefore {
+    fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
+        if self.inner.recorded_requests().len() == self.at {
+            let hook = self.hook.lock().expect("hook").take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.inner.execute(request)
+    }
+}
+
+#[test]
+fn a_walk_confirms_no_folder_that_it_found_in_a_folder_that_joins() {
+    // Another thread makes a folder `p` of this device while the walk
+    // runs, so the walk began with no folder check owed. The `q` it
+    // finds is in that folder, and not where its path says.
+    let scripted = Arc::new(ScriptedHttpTransport::new());
+    let hooked = Arc::new(HookBefore {
+        inner: scripted.clone(),
+        at: 2,
+        hook: Mutex::new(None),
+    });
+    scripted.push_response(
+        200,
+        r#"{"files":[{"id":"root-folder","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    let provider = provider_with(hooked.clone());
+    provider.ensure_cloud_root("/Vapor").expect("ensure");
+    // What the cache held for the path before.
+    provider.cache_mapping("t/p/q", "id-old-q");
+    let twins = provider.twins.clone();
+    *hooked.hook.lock().expect("hook") = Some(Box::new(move || {
+        super::twins::NewObjectReport::of_a_folder(&twins, "root-folder", "id-t", "p", "token-p")
+            .landed(Some("id-own-p"));
+    }));
+    let folder = |id: &str, name: &str, parent: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"]}}]}}"#
+        )
+    };
+    scripted.push_response(200, folder("id-t", "t", "root-folder"));
+    scripted.push_response(200, folder("id-p", "p", "id-t")); // made first, by another device
+    scripted.push_response(200, r#"{"files":[]}"#); // no `q` in it
+    scripted.push_response(200, folder("id-q", "q", "id-own-p"));
+    scripted.push_response(200, r#"{"files":[]}"#); // no `f.txt` in `q`
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/f.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(
+        scripted.recorded_requests().len(),
+        6,
+        "the root and five lists"
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
+        Some("id-p".to_string())
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
+        None,
+        "the walk did not bind the path, so it confirms nothing there"
+    );
+}
+
+#[test]
+fn a_look_under_a_new_folder_of_this_device_starts_at_the_confirmed_folder_above_it() {
+    // This device made `q` and owes its check: `q` can stand for a
+    // folder that another device made first. The folders above it join
+    // none, so the look lists `q` in the confirmed `t/p`.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    super::twins::NewObjectReport::of_a_folder(
+        &provider.twins,
+        "root-folder",
+        "id-p",
+        "q",
+        "token-q",
+    )
+    .landed(Some("id-q"));
+    let folder_q = r#"{"files":[{"id":"id-q","name":"q","mimeType":"application/vnd.google-apps.folder","parents":["id-p"]}]}"#;
+    for name in ["f.txt", "g.txt"] {
+        let first = transport.recorded_requests().len();
+        let before = provider.request_counts();
+        transport.push_response(200, folder_q);
+        transport.push_response(200, r#"{"files":[]}"#);
+        let path = RemotePath::new(format!("t/p/q/{name}")).expect("path");
+        assert_eq!(provider.stat(&path).expect("stat"), None);
+        assert_eq!(
+            sent_since(&provider, &before),
+            [(RequestKind::List, 2)],
+            "`q` in the confirmed folder above it, then the name in `q`"
+        );
+        let asked = &transport.recorded_requests()[first].url;
+        assert!(asked.contains("id-p"), "{asked}");
+        assert_eq!(
+            provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
+            None,
+            "a folder whose check is owed confirms nothing"
+        );
+    }
+}
+
+#[test]
+fn a_walk_confirms_the_folders_above_a_new_folder_of_this_device_and_not_that_one() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    super::twins::NewObjectReport::of_a_folder(
+        &provider.twins,
+        "root-folder",
+        "id-t",
+        "p",
+        "token-p",
+    )
+    .landed(Some("id-p"));
+    let folder = |id: &str, name: &str, parent: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","parents":["{parent}"]}}]}}"#
+        )
+    };
+    let before = provider.request_counts();
+    transport.push_response(200, folder("id-t", "t", "root-folder"));
+    transport.push_response(200, folder("id-p", "p", "id-t"));
+    transport.push_response(200, folder("id-q", "q", "id-p"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/f.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 4)]);
+    assert_eq!(
+        provider.folder_id_confirmed_within("t", FOLDER_ID_TRUST),
+        Some("id-t".to_string())
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p", FOLDER_ID_TRUST),
+        None
+    );
+    assert_eq!(
+        provider.folder_id_confirmed_within("t/p/q", FOLDER_ID_TRUST),
+        None
+    );
+
+    // The next look starts at `t`, and reads from there which `p` the
+    // name stands for.
+    let first = transport.recorded_requests().len();
+    let before = provider.request_counts();
+    transport.push_response(200, folder("id-p", "p", "id-t"));
+    transport.push_response(200, folder("id-q", "q", "id-p"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/g.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(sent_since(&provider, &before), [(RequestKind::List, 3)]);
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("id-t"), "{asked}");
+}
+
+#[test]
+fn a_new_small_file_in_a_folder_that_an_upload_confirmed_costs_one_list_and_its_upload() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with_a_confirmed_folder(&transport);
+    let before = provider.request_counts();
+    let first = transport.recorded_requests().len();
+    transport.push_response(200, r#"{"files":[]}"#); // the name is free
+    let scratch = tempfile::TempDir::new().expect("scratch");
+    let source = scratch.path().join("new.js");
+    std::fs::write(&source, b"export const v = 1;\n").expect("seed");
+    transport.push_response(
+        200,
+        format!(
+            r#"{{"id":"new-file","md5Checksum":"{}"}}"#,
+            md5_hex_of_bytes(b"export const v = 1;\n")
+        ),
+    );
+    let mut session = provider
+        .begin_upload(UploadRequest {
+            planned_hash: planned_hash(&source),
+            local_source: source,
+            remote_path: RemotePath::new("t/p/new.js").expect("path"),
+            op_id: "dev-op-new".to_string(),
+            precondition: RemotePrecondition::Absent,
+        })
+        .expect("session");
+    match session.step(u64::MAX).expect("step") {
+        TransferStep::Completed(outcome) => {
+            assert_eq!(outcome.remote_id.as_deref(), Some("new-file"));
+        }
+        other => panic!("a small upload ends in one step, got {other:?}"),
+    }
+    assert_eq!(
+        sent_since(&provider, &before),
+        [(RequestKind::List, 1), (RequestKind::Upload, 1)],
+        "the name in the folder, then the create"
+    );
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(
+        asked.contains("id-p"),
+        "the look starts at the folder: {asked}"
+    );
+    let create = transport.recorded_requests().pop().expect("the create");
+    assert!(
+        String::from_utf8_lossy(&create.body).contains(r#""parents":["id-p"]"#),
+        "the file goes into the confirmed folder"
+    );
 }
 
 /// The transfer reports what the object holds, and the engine compares
@@ -4340,11 +5326,11 @@ fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
         folder("d2", "Archive", "root-folder")
     );
     // The source by its id, the folder of the new path, the new name
-    // (free), the folder once more for the write, and the move.
+    // (free), and the move: the look at the new name confirmed the
+    // folder for the write.
     transport.push_response(200, folder("d1", "Reports", "root-folder"));
-    transport.push_response(200, archive_listed.clone());
-    transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, archive_listed);
+    transport.push_response(200, r#"{"files":[]}"#);
     transport.push_response(200, r#"{"id":"d1"}"#);
     let moved = provider.move_object(
         &RemotePath::new("Reports").expect("path"),
@@ -4363,6 +5349,7 @@ fn a_folder_that_this_device_moves_keeps_the_paths_of_what_it_holds() {
     let requests = transport.recorded_requests();
     let work = &requests[before..];
     let urls: Vec<&String> = work.iter().map(|request| &request.url).collect();
+    assert_eq!(work.len(), 4, "{urls:?}");
     let moved = work.last().expect("the move");
     assert_eq!(moved.method, "PATCH", "{urls:?}");
     assert!(moved.url.contains("/files/d1?"), "{urls:?}");
@@ -5535,6 +6522,148 @@ fn each_request_to_drive_counts_once_by_its_kind_and_its_answer() {
     );
 }
 
+/// A provider whose check of the root found the folder `Vapor` and
+/// read the account of the sign-in: `account`, or none when `account`
+/// is a status to answer the read with.
+fn provider_of_account(
+    account: Result<&str, u16>,
+) -> (Arc<ScriptedHttpTransport>, GoogleDriveProvider) {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"root-folder","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    match account {
+        Ok(account) => {
+            transport.push_response(200, format!(r#"{{"user":{{"permissionId":"{account}"}}}}"#))
+        }
+        Err(status) => transport.push_response(status, ""),
+    }
+    provider.root_identity("/Vapor").expect("the root");
+    (transport, provider)
+}
+
+/// Sends one request that Drive answers with a rate limit.
+fn answer_with_a_rate_limit(transport: &ScriptedHttpTransport, provider: &GoogleDriveProvider) {
+    transport.push_response(
+        403,
+        r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+    );
+    provider
+        .enumerate(&RemotePath::root())
+        .expect_err("a rate limit");
+}
+
+#[test]
+fn a_check_of_the_root_reads_the_account_of_the_sign_in_one_time() {
+    let (transport, provider) = provider_of_account(Ok("account-read-once"));
+    let reads = |transport: &ScriptedHttpTransport| {
+        transport
+            .recorded_requests()
+            .iter()
+            .filter(|request| request.url.contains("/about?"))
+            .count()
+    };
+    assert_eq!(reads(&transport), 1);
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"root-folder","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    provider.root_identity("/Vapor").expect("the root again");
+    assert_eq!(reads(&transport), 1, "the account is known");
+}
+
+#[test]
+fn the_providers_of_one_account_share_its_rate_limit_answers() {
+    let (first_transport, first) = provider_of_account(Ok("account-shared-by-two"));
+    let (second_transport, second) = provider_of_account(Ok("account-shared-by-two"));
+    let (_, other) = provider_of_account(Ok("account-of-someone-else"));
+    answer_with_a_rate_limit(&first_transport, &first);
+    // A 429 counts as well.
+    second_transport.push_response(429, "");
+    second
+        .enumerate(&RemotePath::root())
+        .expect_err("a rate limit");
+    assert_eq!(first.rate_limit_answers(), 2);
+    assert_eq!(second.rate_limit_answers(), 2);
+    assert_eq!(other.rate_limit_answers(), 0);
+    // Another failure is no rate limit.
+    first_transport.push_response(500, "");
+    first
+        .enumerate(&RemotePath::root())
+        .expect_err("a server error");
+    assert_eq!(second.rate_limit_answers(), 2);
+}
+
+#[test]
+fn a_provider_that_could_not_read_its_account_counts_alone_and_reads_it_at_the_next_check() {
+    let (_, already) = provider_of_account(Ok("account-joined-late"));
+    let (transport, late) = provider_of_account(Err(500));
+    answer_with_a_rate_limit(&transport, &late);
+    answer_with_a_rate_limit(&transport, &late);
+    assert_eq!(late.rate_limit_answers(), 2);
+    assert_eq!(already.rate_limit_answers(), 0, "not of the account yet");
+
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"root-folder","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(200, r#"{"user":{"permissionId":"account-joined-late"}}"#);
+    late.root_identity("/Vapor").expect("the next check");
+    // The count goes on from its own: the join takes nothing back.
+    assert_eq!(late.rate_limit_answers(), 2);
+    let (other_transport, other) = provider_of_account(Ok("account-joined-late"));
+    answer_with_a_rate_limit(&other_transport, &other);
+    assert_eq!(late.rate_limit_answers(), 3);
+    assert_eq!(already.rate_limit_answers(), 1);
+}
+
+#[test]
+fn a_new_sign_in_counts_alone_until_the_next_check_of_the_root_reads_its_account() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    transport.push_response(200, ROOT_LISTING);
+    transport.push_response(
+        200,
+        r#"{"user":{"permissionId":"account-before-a-new-sign-in"}}"#,
+    );
+    provider
+        .root_identity("/Vapor")
+        .expect("the check of the root");
+    let (other_transport, other) = provider_of_account(Ok("account-before-a-new-sign-in"));
+    answer_with_a_rate_limit(&other_transport, &other);
+    assert_eq!(provider.rate_limit_answers(), 1);
+
+    // `vapor auth login` stores the sign-in of another account, and the
+    // next call takes it.
+    secrets
+        .set(
+            "auth.default.gdrive.token",
+            &format!(
+                r#"{{"accessToken":"ya29.other","refreshToken":"1//other","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("store the new sign-in");
+    look_at_the_store_now(&provider, Duration::ZERO);
+    answer_with_a_rate_limit(&transport, &provider);
+    assert_eq!(
+        provider.rate_limit_answers(),
+        2,
+        "its own answer, after the ones that it reported"
+    );
+    answer_with_a_rate_limit(&other_transport, &other);
+    assert_eq!(
+        provider.rate_limit_answers(),
+        2,
+        "the old account is not its account any more"
+    );
+}
+
 #[test]
 fn a_request_to_drive_is_counted_by_what_it_does() {
     let file = format!("{API_BASE}/files/id-1");
@@ -5595,6 +6724,61 @@ fn a_request_to_drive_is_counted_by_what_it_does() {
         ),
     ] {
         assert_eq!(request_kind(method, &url), kind, "{method} {url}");
+    }
+}
+
+#[test]
+fn a_request_that_fails_writes_a_line_with_no_part_of_its_address() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = provider_with(transport.clone());
+    let address = format!("{API_BASE}/files/id-of-diary?fields=id%2Cname%2Cmd5Checksum");
+    let send = |method: &'static str| {
+        let _ = execute_authed_with(
+            &provider.tokens,
+            method,
+            address.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+    };
+    let _ = crate::logging::seen::take();
+
+    transport.push_response(200, "{}");
+    send("GET");
+    transport.push_response(
+        403,
+        r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#,
+    );
+    send("GET");
+    assert_eq!(crate::logging::seen::take(), Vec::<String>::new());
+
+    transport.push_response(
+        404,
+        r#"{"error":{"message":"File not found: id-of-diary."}}"#,
+    );
+    send("PATCH");
+    transport.push_transport_error(format!("{address}: Dns Failed"));
+    send("GET");
+    let lines = crate::logging::seen::take();
+    assert_eq!(
+        lines,
+        [
+            "Google Drive answered a request with a failure. kind=update method=PATCH status=404",
+            "Google Drive did not answer a request. kind=get method=GET class=Scripted Failure",
+        ]
+    );
+    for part in [
+        "id-of-diary",
+        "fields",
+        "md5",
+        "googleapis",
+        "drive/v3",
+        "files/",
+    ] {
+        assert!(
+            lines.iter().all(|line| !line.contains(part)),
+            "{part} in {lines:?}"
+        );
     }
 }
 
@@ -6265,6 +7449,7 @@ fn a_failed_attempt_is_one_that_drive_did_not_answer() {
     let denied = br#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
     let unreachable = Err(HttpTransportError {
         message: "Network Error: connection refused".to_string(),
+        class: "Network Error".to_string(),
         lasting: false,
     });
 

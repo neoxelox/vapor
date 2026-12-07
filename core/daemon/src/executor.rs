@@ -1395,6 +1395,9 @@ impl StagedExecutor {
             }
             let now_inst = self.clock.now();
             for job in completed {
+                if a_job_that_sent_requests_ended(&job.outcome) {
+                    app.note_a_job_that_sent_requests();
+                }
                 if job.intent_id == OWED_TRANSFER_JOB {
                     // The next one the provider owes starts in the same
                     // harvest, so a run of them does not go at the
@@ -4747,7 +4750,7 @@ impl StagedExecutor {
         };
         let places = planner
             + if lanes {
-                workgate.available_small_probes()
+                app.available_small_probes()
             } else {
                 0
             };
@@ -4879,8 +4882,35 @@ impl ActiveExecution {
 
 /// Whether small work has lanes of its own: the provider commits the
 /// transfers of a moment together, so many small ones cost the device
-/// about what one costs.
+/// about what one costs, or it paces the lanes by the rate-limit
+/// answers of its account ([`DaemonApp::small_lane_width`]).
 fn small_lanes_open(app: &DaemonApp) -> bool {
+    let capabilities = app.provider().capabilities();
+    capabilities.small_transfers_share_a_commit || capabilities.paced_small_lanes
+}
+
+/// Whether the job that gave `outcome` sent requests to the cloud and
+/// ended: the paced lanes grow from these. A transfer that is held
+/// goes on later, and counts when it ends.
+fn a_job_that_sent_requests_ended(outcome: &ProviderJobOutcome) -> bool {
+    matches!(
+        outcome,
+        ProviderJobOutcome::Probe(_)
+            | ProviderJobOutcome::RemoteDelete(_)
+            | ProviderJobOutcome::Move(_)
+            | ProviderJobOutcome::MoveMadeEarlier { .. }
+            | ProviderJobOutcome::MoveSourceMissing { .. }
+            | ProviderJobOutcome::TransferCompleted { .. }
+            | ProviderJobOutcome::LandingHeld { .. }
+            | ProviderJobOutcome::DownloadSourceMissing { .. }
+            | ProviderJobOutcome::TransferFailed { .. }
+    )
+}
+
+/// Whether the hashes of small files have a lane: only where the
+/// transfers share a commit. A paced lane is for work that sends
+/// requests, and a hash sends none.
+fn small_hashes_open(app: &DaemonApp) -> bool {
     app.provider().capabilities().small_transfers_share_a_commit
 }
 
@@ -4914,15 +4944,15 @@ fn probe_reads_no_content(request: &ProbeRequest) -> bool {
         && request.local_hashes_if_absent.is_none()
 }
 
-/// A permit for a hash. A small file, where small work has lanes, takes
-/// a place in the lane of small hashes; when the lane is full or closed
-/// it takes a hash place like any other.
+/// A permit for a hash. A small file, where small hashes have a lane
+/// ([`small_hashes_open`]), takes a place in it; when the lane is full
+/// or closed it takes a hash place like any other.
 fn acquire_hash(
     app: &mut DaemonApp,
     small: bool,
 ) -> Result<crate::workgate::WorkPermit, crate::workgate::WorkPermitDenied> {
     if small
-        && small_lanes_open(app)
+        && small_hashes_open(app)
         && let Ok(permit) = app.try_acquire_work(WorkClass::SmallHash)
     {
         return Ok(permit);
@@ -4930,10 +4960,10 @@ fn acquire_hash(
     app.try_acquire_work(WorkClass::Hash)
 }
 
-/// A permit for a transfer. A small one, on a provider whose commits
-/// are shared by the transfers of the moment, takes a place in the
-/// lane of small transfers; when the lane is full or closed it takes a
-/// transfer slot like any other.
+/// A permit for a transfer. A small one, where small work has lanes
+/// ([`small_lanes_open`]), takes a place in the lane of small
+/// transfers; when the lane is full or closed it takes a transfer slot
+/// like any other.
 fn acquire_transfer(
     app: &mut DaemonApp,
     class: WorkClass,
@@ -10367,6 +10397,303 @@ mod tests {
                 .expect("a slot")
                 .class,
             WorkClass::Upload
+        );
+    }
+
+    /// A provider whose requests count against a rate limit of its
+    /// account: it paces its lanes, and a test sets its answers.
+    struct PacedProvider {
+        answers: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl vapor_providers::Provider for PacedProvider {
+        fn name(&self) -> &'static str {
+            "paced"
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            vapor_providers::ProviderCapabilities {
+                small_transfers_share_a_commit: false,
+                paced_small_lanes: true,
+                ..vapor_providers::ProviderCapabilities::GDRIVE_MVP
+            }
+        }
+        fn rate_limit_answers(&self) -> u64 {
+            self.answers.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn ensure_cloud_root(&self, _dir: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn take_cloud_root(
+            &self,
+            _dir: &str,
+            _identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
+            Ok(None)
+        }
+        fn enumerate(
+            &self,
+            _dir: &RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        fn stat(
+            &self,
+            _path: &RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
+            Ok(None)
+        }
+        fn content_hash(&self, _path: &RemotePath) -> Result<String, ProviderError> {
+            Ok("hash".to_string())
+        }
+        fn begin_upload(
+            &self,
+            _request: vapor_providers::UploadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
+            Err(ProviderError::permanent("no transfers"))
+        }
+        fn begin_download(
+            &self,
+            _request: vapor_providers::DownloadRequest,
+        ) -> Result<Box<dyn vapor_providers::TransferSession>, ProviderError> {
+            Err(ProviderError::permanent("no transfers"))
+        }
+        fn delete(
+            &self,
+            _path: &RemotePath,
+            _op_id: &str,
+            _seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            Ok(vapor_providers::DeleteOutcome::Removed)
+        }
+        fn poll_changes(
+            &self,
+            _cursor: Option<&str>,
+            _max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
+            Err(ProviderError::permanent("no feed"))
+        }
+    }
+
+    fn paced_app() -> (DaemonApp, Arc<std::sync::atomic::AtomicU64>, usize) {
+        let answers = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut app = DaemonApp::new_with_clock(
+            Box::new(PacedProvider {
+                answers: answers.clone(),
+            }),
+            Arc::new(crate::clock::ManualClock::at_now()),
+        );
+        app.apply_throttle_inputs(ThrottleInputs::default());
+        let slots = app.workgate_snapshot().caps.upload_concurrency;
+        (app, answers, slots)
+    }
+
+    #[test]
+    fn a_paced_lane_starts_at_the_slots_grows_with_each_job_and_halves_at_a_rate_limit_answer() {
+        let (mut app, answers, slots) = paced_app();
+        let cap = slots * (1 + constants::engine::SMALL_TRANSFERS_PER_SLOT);
+        assert_eq!(
+            app.small_lane_width(),
+            Some(crate::lane_pace::LaneWidth {
+                width: slots,
+                floor: slots,
+                cap,
+            })
+        );
+        assert_eq!(
+            acquire_transfer(&mut app, WorkClass::Upload, true)
+                .expect("a slot")
+                .class,
+            WorkClass::Upload,
+            "the lane is closed at the start"
+        );
+        assert_eq!(app.available_small_probes(), 0);
+
+        // A place given back is no job that sent requests: a plan can
+        // end with none.
+        for _ in 0..3 {
+            let permit = app.try_acquire_work(WorkClass::Planner).expect("a place");
+            assert!(app.release_work(permit));
+        }
+        let hash = app.try_acquire_work(WorkClass::Hash).expect("a hash slot");
+        assert!(app.release_work(hash));
+        assert_eq!(app.small_lane_width().map(|lanes| lanes.width), Some(slots));
+
+        // Three jobs end with no rate-limit answer: three places.
+        for _ in 0..3 {
+            app.note_a_job_that_sent_requests();
+        }
+        let small: Vec<_> = (0..3)
+            .map(|_| {
+                app.try_acquire_work(WorkClass::SmallUpload)
+                    .expect("a place")
+            })
+            .collect();
+        assert!(app.try_acquire_work(WorkClass::SmallUpload).is_err());
+        assert_eq!(app.available_small_probes(), 3);
+        assert_eq!(
+            app.small_lane_width().map(|lanes| lanes.width),
+            Some(slots + 3)
+        );
+        assert_eq!(app.take_lane_narrowing(), None);
+
+        // The next permit reads an answer of the account: it halves the
+        // width, which here is the floor, and the runtime gets it one
+        // time for its log. A hash sends no request and ends no job of
+        // the lane.
+        answers.store(1, std::sync::atomic::Ordering::SeqCst);
+        let hash = app.try_acquire_work(WorkClass::Hash).expect("a hash slot");
+        assert!(app.release_work(hash));
+        let halved = crate::lane_pace::LaneWidth {
+            width: ((slots + 3) / 2).max(slots),
+            floor: slots,
+            cap,
+        };
+        assert_eq!(app.take_lane_narrowing(), Some(halved));
+        assert_eq!(app.take_lane_narrowing(), None);
+        assert_eq!(app.small_lane_width(), Some(halved));
+        for permit in small {
+            assert!(app.release_work(permit));
+        }
+        assert_eq!(
+            acquire_transfer(&mut app, WorkClass::Upload, true)
+                .expect("a slot")
+                .class,
+            WorkClass::Upload,
+            "the lane is closed again"
+        );
+    }
+
+    #[test]
+    fn a_paced_provider_has_no_lane_for_the_hashes_of_small_files() {
+        let (mut app, _, _) = paced_app();
+        for _ in 0..10 {
+            app.note_a_job_that_sent_requests();
+        }
+        assert_eq!(
+            acquire_transfer(&mut app, WorkClass::Upload, true)
+                .expect("a place")
+                .class,
+            WorkClass::SmallUpload,
+            "the lane is open"
+        );
+        assert_eq!(
+            acquire_hash(&mut app, true).expect("a hash place").class,
+            WorkClass::Hash,
+            "a hash sends no request"
+        );
+    }
+
+    #[test]
+    fn the_status_gives_the_lane_in_effect_and_no_lane_while_a_ceiling_closes_it() {
+        let (mut app, _, slots) = paced_app();
+        for _ in 0..3 {
+            app.note_a_job_that_sent_requests();
+        }
+        let hash = app.try_acquire_work(WorkClass::Hash).expect("a hash slot");
+        assert!(app.release_work(hash));
+        assert_eq!(
+            app.small_lane_width().map(|lanes| lanes.width),
+            Some(slots + 3)
+        );
+        // A ceiling of the user on transfers closes the lanes of small
+        // work, and lowers the slots.
+        app.set_concurrent_transfers(Some(1));
+        let lanes = app.small_lane_width().expect("a paced provider");
+        assert_eq!((lanes.width, lanes.cap), (lanes.floor, lanes.floor));
+        assert!(lanes.floor <= 1, "the ceiling holds: {lanes:?}");
+    }
+
+    /// The filesystem provider, with the lanes of a provider whose
+    /// requests count against a rate limit of its account.
+    struct PacedFilesystem(FilesystemProvider);
+
+    impl vapor_providers::Provider for PacedFilesystem {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            vapor_providers::ProviderCapabilities {
+                small_transfers_share_a_commit: false,
+                paced_small_lanes: true,
+                ..self.0.capabilities()
+            }
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+            self.0.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+            identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
+            self.0.take_cloud_root(dir, identity)
+        }
+        fn enumerate(
+            &self,
+            directory: &RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, ProviderError> {
+            self.0.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
+            self.0.stat(path)
+        }
+        fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+            self.0.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: UploadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            self.0.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: DownloadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            self.0.begin_download(request)
+        }
+        fn delete(
+            &self,
+            path: &RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            self.0.delete(path, op_id, seen)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
+            self.0.poll_changes(cursor, max)
+        }
+    }
+
+    #[test]
+    fn a_paced_lane_grows_by_the_jobs_of_an_upload_that_sent_requests() {
+        let mut fixture = Fixture::with_provider(|cloud_root| {
+            Box::new(PacedFilesystem(
+                FilesystemProvider::with_root(cloud_root).expect("provider"),
+            ))
+        });
+        let slots = fixture.app.workgate_snapshot().caps.upload_concurrency;
+        std::fs::write(fixture.local_root.join("a.txt"), b"one").expect("seed");
+
+        let report = run_one(&mut fixture, "a.txt", PendingIntentKind::Upload);
+
+        assert_eq!((report.completed, report.failed), (1, 0));
+        let hash = fixture
+            .app
+            .try_acquire_work(WorkClass::Hash)
+            .expect("a hash slot");
+        assert!(fixture.app.release_work(hash));
+        assert_eq!(
+            fixture.app.small_lane_width().map(|lanes| lanes.width),
+            Some(slots + 2),
+            "the probe and the transfer"
         );
     }
 

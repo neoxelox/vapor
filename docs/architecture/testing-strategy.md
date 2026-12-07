@@ -301,6 +301,12 @@ Properties that exist:
   apart. Any other peer gets one `IncompatibleVersion` frame with both
   versions and no answer to its request. The camelCase and snake_case
   spellings of a hello give the same result.
+- **Paced lanes**: whatever the throttle state, the ended jobs, and
+  the rate-limit answers of the account do, the lane of small work of
+  a paced provider stays between the slots of the state and six times
+  the slots. An answer never widens it, a halving comes only with a
+  new answer after the first look, and two halvings are at least a
+  second apart.
 
 ### Platform trait contract tests (Tier 1; macOS CI + each shipping OS)
 

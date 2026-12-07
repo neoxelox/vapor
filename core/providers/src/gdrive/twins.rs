@@ -30,10 +30,11 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_MIME, GdFile, GdFileList,
+    API_BASE, DUPLICATE_NAME_PAGE, FILE_FIELDS, FOLDER_ID_TRUST, FOLDER_MIME, GdFile, GdFileList,
     GoogleDriveProvider, OP_ID_PROPERTY, OP_MOVED_PROPERTY, REPLACED_CHECK_MAX_AGE,
-    REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, bare_change, epoch_millis_now, escape_query,
-    is_google_native_non_folder, moved_mark, names_the_path_first, oauth, parse_rfc3339_millis,
+    REPLACED_WORK_ATTEMPTS, REPLACED_WORK_PER_POLL, WalkFrom, bare_change, epoch_millis_now,
+    escape_query, is_google_native_non_folder, moved_mark, names_the_path_first, oauth,
+    parse_rfc3339_millis,
 };
 use crate::{FollowUpChange, ProviderError, RemoteChange, RemoteChangeKind, RemotePath, logging};
 
@@ -351,6 +352,9 @@ struct Made {
     /// made first under its name.
     merge: Option<Merge>,
     attempts: u32,
+    /// The feed gave an entry of the object. Its place is the feed's
+    /// to keep from then on.
+    in_the_feed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -389,6 +393,7 @@ impl Made {
             due: None,
             merge: None,
             attempts: 0,
+            in_the_feed: false,
         }
     }
 }
@@ -921,6 +926,62 @@ impl GoogleDriveProvider {
             .any(|made| made.record.id() == Some(id))
     }
 
+    /// The place that the create of a file by this device gave the
+    /// object `id`, as its folder and its name, while the check of
+    /// that create is owed. The record notes that the feed gave the
+    /// object.
+    pub(super) fn place_of_a_create_in_the_feed(&self, id: &str) -> Option<(String, String)> {
+        let mut state = self.twin_state();
+        let made = state.made.values_mut().find(|made| {
+            !made.record.is_a_folder() && made.due.is_some() && made.record.id() == Some(id)
+        })?;
+        made.in_the_feed = true;
+        Some((
+            made.record.parent_id().to_string(),
+            made.record.name().to_string(),
+        ))
+    }
+
+    /// Puts the place `name` in the folder `parent_id`, where a create
+    /// of this device made the object `id`, into the maps when they
+    /// hold no place for the object. It binds no path. A feed entry of
+    /// the object under another name or in another folder then finds
+    /// where it was, and is a move from there.
+    pub(super) fn keep_the_place_of_a_create(&self, id: &str, parent_id: &str, name: &str) {
+        let Some(path) = self.path_in(parent_id, name) else {
+            return;
+        };
+        self.path_by_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(id.to_string())
+            .or_insert(path);
+    }
+
+    /// [`Self::keep_the_place_of_a_create`] for the create `key` of a
+    /// file, whose object the check found live away from its name,
+    /// when the feed has not given the object yet.
+    fn keep_the_place_of_a_create_the_feed_did_not_give(&self, key: &str) {
+        let place = {
+            let state = self.twin_state();
+            let Some(made) = state.made.get(key) else {
+                return;
+            };
+            if made.in_the_feed || made.record.is_a_folder() {
+                return;
+            }
+            let Some(id) = made.record.id() else {
+                return;
+            };
+            (
+                id.to_string(),
+                made.record.parent_id().to_string(),
+                made.record.name().to_string(),
+            )
+        };
+        self.keep_the_place_of_a_create(&place.0, &place.1, &place.2);
+    }
+
     /// The record of the folder `id`, when this provider made it and
     /// its check is owed: its key, its record, and whether it is
     /// merged.
@@ -964,6 +1025,35 @@ impl GoogleDriveProvider {
                 joins.then(|| id.to_string())
             })
             .collect()
+    }
+
+    /// Whether this provider made a folder named `name` whose check is
+    /// owed. The name can then stand for a folder that another device
+    /// made first, which the own one joins
+    /// ([`Self::own_folders_that_join`]), and a walk from the folder
+    /// above it reads which one it stands for. With none, no folder
+    /// joins a folder of that name.
+    pub(super) fn owes_the_check_of_a_folder_named(&self, name: &str) -> bool {
+        self.twin_state()
+            .made
+            .values()
+            .any(|made| match &made.record {
+                TwinRecord::NewFolder(record) => record.name == name && record.id.is_some(),
+                _ => false,
+            })
+    }
+
+    /// Whether `file` is the object of a create of a file by this
+    /// provider whose check is owed, in the folder and under the name
+    /// that the create gave it.
+    pub(super) fn is_an_unchecked_create(&self, file: &GdFile) -> bool {
+        self.twin_state().made.values().any(|made| {
+            !made.record.is_a_folder()
+                && made.due.is_some()
+                && made.record.id() == Some(file.id.as_str())
+                && made.record.name() == file.name
+                && file.parents.first().map(String::as_str) == Some(made.record.parent_id())
+        })
     }
 
     /// Whether the check of a folder that this provider made is owed.
@@ -1181,7 +1271,13 @@ impl GoogleDriveProvider {
                     if known.is_none() && !budget.spend() {
                         return;
                     }
-                    match known.map_or_else(|| self.resolve_folder_id(&folder), |id| Ok(Some(id))) {
+                    match known.map_or_else(
+                        || {
+                            self.resolve_folder_id(&folder, WalkFrom::Confirmed(FOLDER_ID_TRUST))
+                                .map(|resolved| resolved.map(|(id, _)| id))
+                        },
+                        |id| Ok(Some(id)),
+                    ) {
                         Ok(folder_id) => folder_id,
                         Err(error) => {
                             self.a_twin_check_failed(std::slice::from_ref(&key), &error);
@@ -1318,6 +1414,41 @@ impl GoogleDriveProvider {
         }
         self.cache_mapping(&path, first_id);
         Some(path)
+    }
+
+    /// Binds the path of `name` in the folder `parent_id` to the object
+    /// that `shown`, a read of the name, shows first, as a lookup does,
+    /// when the maps bind the path to no object. The echo of a create
+    /// leaves the path to this read. `own`, the object of the create,
+    /// keeps no place there when it is not that object.
+    fn bind_a_free_name(&self, parent_id: &str, name: &str, shown: &[GdFile], own: Option<&str>) {
+        let Some(first) = shown
+            .iter()
+            .min_by(|left, right| names_the_path_first(left, right))
+        else {
+            return;
+        };
+        let Some(path) = self.path_in(parent_id, name) else {
+            return;
+        };
+        let bound = self
+            .id_by_path
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&path);
+        if bound {
+            return;
+        }
+        self.cache_mapping(&path, &first.id);
+        if let Some(own) = own.filter(|own| *own != first.id) {
+            let mut path_by_id = self
+                .path_by_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if path_by_id.get(own).is_some_and(|place| *place == path) {
+                path_by_id.remove(own);
+            }
+        }
     }
 
     /// Asks the engine for a walk of the folder that holds `path`: a
@@ -1727,7 +1858,12 @@ impl GoogleDriveProvider {
                     continue;
                 }
                 match verdict {
-                    Verdict::KeepsTheName | Verdict::Differs => self.twin_state().end(&key),
+                    Verdict::KeepsTheName | Verdict::Differs => {
+                        if let Some(shown) = &shown {
+                            self.bind_a_free_name(parent_id, &name, shown, record.id());
+                        }
+                        self.twin_state().end(&key);
+                    }
                     Verdict::Gone => {
                         // Not under the name. A removal that did not
                         // come to its end can have put it in the
@@ -1773,6 +1909,9 @@ impl GoogleDriveProvider {
                             Ok(Finish::Later) => {}
                             Ok(finish) => {
                                 came_back = matches!(finish, Finish::PutBack);
+                                if matches!(finish, Finish::Live(_)) {
+                                    self.keep_the_place_of_a_create_the_feed_did_not_give(&key);
+                                }
                                 self.twin_state().end(&key);
                             }
                             Err(error) => failures.push((key, error)),

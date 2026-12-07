@@ -550,6 +550,42 @@ D22 is built as the coordinator approved it on 2026-12-05.
   went to the trash. The planner now removes them with the row of the
   folder.
 
+The speed of small files through Google Drive (`core.md` P-9) is
+built in two changes. The first counts the requests of each profile,
+by kind and by answer, in `vapor status --json`. Three runs of 400
+small files measured it before any fix: about 7 requests for each
+file on the device that sends, 6 of them lists, and no rate-limit
+answer. The second change sends fewer lists and paces the lanes of
+small work by the rate-limit answers of the account. The coordinator
+approved the pacing on 2026-12-07 with these rules, and the owner can
+change any of them:
+
+- The engine reads a capability of the provider and the count of the
+  rate-limit answers of the account through the `Provider` trait. It
+  names no provider (coordinator, 2026-12-07).
+- A `403` with a rate-limit or quota reason of the user and a `429`
+  both count as rate-limit answers, as the retry policy already
+  classifies them (coordinator, 2026-12-07).
+- The count is of the account and not of the profile: two profiles
+  on one Drive account read one count. The key is the account id of
+  the sign-in, read with one request at a check of the cloud root on
+  a worker. It stays in memory, never in a log, a status, diagnostics,
+  the timeline, or a report. When the read fails, the profile counts
+  its own answers and reads the id again at the next check of the
+  root, with no timer of its own (coordinator, 2026-12-07).
+- A lane starts at the slots of the throttle state and is never
+  narrower. A change to a lower throttle state cuts it to the cap of
+  that state at once. A rate-limit answer halves it, at most one time
+  a second, and the daemon logs each halving at INFO (coordinator,
+  2026-12-07).
+- The cap is the lane of a provider that shares a commit, six times
+  the slots. It is a bound of the engine, and the documents say so and
+  name the limit that Google documents with its source. The width
+  follows the answers and never a figure, because the limit is shared
+  with the other devices of the user (coordinator, 2026-12-07).
+- The retry policy and its backoff do not change, also for an answer
+  of a daily limit (coordinator, 2026-12-07).
+
 ## Verification
 
 Each change proves its part: Tier 1, a Tier E2E scenario that fails on

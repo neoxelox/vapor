@@ -76,6 +76,10 @@ impl HttpResponse {
 #[derive(Debug)]
 pub struct HttpTransportError {
     pub message: String,
+    /// What failed, in fixed words that hold no part of the request:
+    /// the kind of the `ureq` error, or the step of the answer that
+    /// failed. A line of the log names a failed request by it.
+    pub class: String,
     /// The request cannot go out until someone acts: a proxy that asks
     /// for a sign-in, a proxy setting or an address that is not valid,
     /// a header that cannot be sent. It is tried again all the same.
@@ -83,9 +87,10 @@ pub struct HttpTransportError {
 }
 
 impl HttpTransportError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(class: &str, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            class: class.to_string(),
             lasting: false,
         }
     }
@@ -487,6 +492,7 @@ impl HttpTransport for NativeHttpTransport {
             Err(error) => {
                 return Err(HttpTransportError {
                     message: in_words(&error),
+                    class: error.kind().to_string(),
                     lasting: lasts(error.kind()),
                 });
             }
@@ -514,15 +520,16 @@ impl HttpTransport for NativeHttpTransport {
             .take(cap + 1)
             .read_to_end(&mut body)
             .map_err(|error| {
-                HttpTransportError::new(format!(
-                    "cannot read response body: {}",
-                    io_in_words(&error)
-                ))
+                HttpTransportError::new(
+                    "Answer Read Failed",
+                    format!("cannot read response body: {}", io_in_words(&error)),
+                )
             })?;
         if body.len() as u64 > cap {
-            return Err(HttpTransportError::new(format!(
-                "response body exceeded the {cap}-byte cap"
-            )));
+            return Err(HttpTransportError::new(
+                "Answer Too Large",
+                format!("response body exceeded the {cap}-byte cap"),
+            ));
         }
         Ok(HttpResponse {
             status,
@@ -613,17 +620,16 @@ mod tests {
             })
             .expect_err("a closed port");
         assert!(!refused.message.is_empty());
+        assert_eq!(refused.class, "Connection Failed");
         assert!(
             !refused.lasting,
             "a closed port can open: {}",
             refused.message
         );
         for part in ["127.0.0.1", "the-file-id", "diary", "drive/v3"] {
-            assert!(
-                !refused.message.contains(part),
-                "{part} in {:?}",
-                refused.message
-            );
+            for words in [&refused.message, &refused.class] {
+                assert!(!words.contains(part), "{part} in {words:?}");
+            }
         }
     }
 
@@ -863,12 +869,19 @@ mod scripted {
 
     use super::{HttpRequest, HttpResponse, HttpTransport, HttpTransportError};
 
+    /// The class of a failure that a test scripts.
+    pub const SCRIPTED_FAILURE: &str = "Scripted Failure";
+
+    /// Work that runs when the request of its number has its answer.
+    type Hook = (usize, Box<dyn FnOnce() + Send>);
+
     /// Scripted transport for tests: responses are consumed in order, and
     /// every request is recorded for assertions.
     #[derive(Default)]
     pub struct ScriptedHttpTransport {
         responses: Mutex<VecDeque<Result<HttpResponse, String>>>,
         requests: Mutex<Vec<HttpRequest>>,
+        hook: Mutex<Option<Hook>>,
     }
 
     impl ScriptedHttpTransport {
@@ -909,23 +922,49 @@ mod scripted {
                 .expect("scripted transport mutex")
                 .clone()
         }
+
+        /// Runs `hook` when the `nth` request from now has its answer,
+        /// before the caller gets it: what another thread does while
+        /// that request runs. The hook may send requests of its own.
+        pub fn while_request_runs(&self, nth: usize, hook: impl FnOnce() + Send + 'static) {
+            let due = self
+                .requests
+                .lock()
+                .expect("scripted transport mutex")
+                .len()
+                + nth;
+            *self.hook.lock().expect("scripted transport mutex") = Some((due, Box::new(hook)));
+        }
     }
 
     impl HttpTransport for ScriptedHttpTransport {
         fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-            self.requests
-                .lock()
-                .expect("scripted transport mutex")
-                .push(request);
-            match self
+            let sent = {
+                let mut requests = self.requests.lock().expect("scripted transport mutex");
+                requests.push(request);
+                requests.len()
+            };
+            let answer = self
                 .responses
                 .lock()
                 .expect("scripted transport mutex")
-                .pop_front()
-            {
+                .pop_front();
+            let hook = {
+                let mut hook = self.hook.lock().expect("scripted transport mutex");
+                if hook.as_ref().is_some_and(|(due, _)| *due == sent) {
+                    hook.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+            match answer {
                 Some(Ok(response)) => Ok(response),
-                Some(Err(message)) => Err(HttpTransportError::new(message)),
+                Some(Err(message)) => Err(HttpTransportError::new(SCRIPTED_FAILURE, message)),
                 None => Err(HttpTransportError::new(
+                    SCRIPTED_FAILURE,
                     "scripted transport ran out of responses",
                 )),
             }

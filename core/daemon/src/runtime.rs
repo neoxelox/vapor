@@ -2187,6 +2187,17 @@ impl DaemonRuntime {
         report: &mut RuntimeTickReport,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
+        if let Some(lanes) = self.app.take_lane_narrowing() {
+            logging::info(
+                "Narrowed the lanes of small work after a rate-limit answer to the cloud account",
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("width", lanes.width.to_string()),
+                    ("floor", lanes.floor.to_string()),
+                    ("cap", lanes.cap.to_string()),
+                ],
+            );
+        }
         if executor_report.completed > 0 {
             // This device is syncing: another device may answer soon.
             self.remote_poller.note_activity(self.clock.now());
@@ -9924,7 +9935,8 @@ mod tests {
     }
 
     /// A runtime on `state_db` whose clock starts at the time of its
-    /// queue. The stub has no lane of small transfers, as Google Drive.
+    /// queue. The stub has no lane of small work, so each planning
+    /// takes a planner place.
     fn runtime_on_a_manual_clock(
         watch_root: &Path,
         state_db: DurableStateDb,

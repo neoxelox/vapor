@@ -2416,6 +2416,13 @@ impl MultiProfileRuntime {
                         failed: count.failed,
                     })
                     .collect(),
+                small_lanes: slot.runtime.app().small_lane_width().map(|lanes| {
+                    vapor_ipc::SmallLanes {
+                        width: lanes.width as u64,
+                        floor: lanes.floor as u64,
+                        cap: lanes.cap as u64,
+                    }
+                }),
             });
             daemon_reconcile = daemon_reconcile.more_active(reconcile);
             snapshot.queued += queued;

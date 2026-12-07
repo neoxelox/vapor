@@ -5,11 +5,12 @@
 //! (`scripts/perf.sh`), which reaches the rare counterexample.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use proptest::prelude::*;
 use vapor_daemon::event_intents::PendingIntentKind;
 use vapor_daemon::fs_events::resolve_event_path_within_watch_root;
+use vapor_daemon::lane_pace::{HALVING_GAP, LanePace};
 use vapor_daemon::path_filter::{EventPathFilter, EventPathFilterOptions};
 use vapor_daemon::retry::{RetryFailureKind, RetryPolicy};
 use vapor_daemon::scheduler::KeyedSupersedingScheduler;
@@ -568,6 +569,45 @@ proptest! {
             prop_assert_eq!(refusal.local_version, current);
         } else {
             prop_assert!(false, "peer {} reading from {}: {:?}", version, floor, answers);
+        }
+    }
+
+    /// The lane of small work of a paced provider stays between the
+    /// slots of the throttle state and the lane that the state allows,
+    /// whatever the state, the jobs, and the rate-limit answers do. An
+    /// answer never widens it, and the answers of one second halve it
+    /// one time.
+    #[test]
+    fn a_paced_lane_stays_in_its_bounds_and_halves_at_most_once_a_second(
+        steps in prop::collection::vec((0u64..1_500, 0usize..=8, 0u64..3, 0usize..60), 1..64),
+    ) {
+        let mut pace = LanePace::default();
+        let mut at = Instant::now();
+        let mut answers = 0;
+        let mut extra_before = 0;
+        let mut last_halving: Option<Instant> = None;
+        for (index, (gap_ms, slots, new_answers, ended)) in steps.into_iter().enumerate() {
+            at += Duration::from_millis(gap_ms);
+            answers += new_answers;
+            let halved = pace.observe(at, slots, answers, ended);
+            let lane = pace.width();
+            prop_assert_eq!(lane.floor, slots);
+            prop_assert_eq!(lane.cap, slots * (1 + vapor_shared::constants::engine::SMALL_TRANSFERS_PER_SLOT));
+            prop_assert!(lane.floor <= lane.width && lane.width <= lane.cap, "{:?}", lane);
+            // The answers before the first look are no signal.
+            let answered = index > 0 && new_answers > 0;
+            if answered {
+                prop_assert!(lane.width - lane.floor <= extra_before, "an answer widened the lane: {:?}", lane);
+            }
+            if let Some(halved) = halved {
+                prop_assert!(answered, "a halving with no new answer");
+                prop_assert_eq!(halved, lane);
+                if let Some(before) = last_halving {
+                    prop_assert!(at.duration_since(before) >= HALVING_GAP, "two halvings in one second");
+                }
+                last_halving = Some(at);
+            }
+            extra_before = lane.width - lane.floor;
         }
     }
 }

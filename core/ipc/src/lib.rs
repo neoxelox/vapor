@@ -38,7 +38,7 @@ pub use framing::{FrameError, read_frame, write_frame};
 pub use protocol::{
     AckResponse, BandwidthCeiling, BlockedFile, Ceiling, DiagnosticsResponse, ErrorBody, Hello,
     HelloAck, IncompatibleVersion, Method, MirrorCounts, ProfileStatus, ReconcileStatus, Request,
-    RequestCount, ResourcesStatus, Response, ResponseBody, StateReason, StatusResponse,
+    RequestCount, ResourcesStatus, Response, ResponseBody, SmallLanes, StateReason, StatusResponse,
     TimelineEntry, TimelineResponse, WorkItem, WriterWait, daemon_supported_versions,
 };
 pub use server::{ServeError, Service, serve_connection};

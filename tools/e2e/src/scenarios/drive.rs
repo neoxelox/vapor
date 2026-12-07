@@ -207,7 +207,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "S171",
             name: "drive-files-moved-behind-slow-uploads-are-moves",
-            proves: "with Google Drive, which has no lane of small transfers, synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are moves of the same cloud objects: each keeps its id, nothing is removed from the cloud, and nothing goes to the trash of this device",
+            proves: "with Google Drive, synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are moves of the same cloud objects: the deletion of each old name could take a place in the paced lane of small work at once, and it waits while the upload of its size waits; each file keeps its id, nothing is removed from the cloud, and nothing goes to the trash of this device",
             needs: NEEDS,
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(files_moved_behind_slow_uploads_are_moves(ctx)),
@@ -1168,10 +1168,11 @@ fn files_moved_behind_slow_uploads_are_moves(ctx: &mut Ctx) -> Result<(), Failur
     })?;
     ctx.settle(TO_THE_CLOUD)?;
 
-    // Large and slow uploads hold every place for an upload. Google
-    // Drive has no lane of small transfers, so a deletion that left
-    // the planner waits for one of those places too, and a move then
-    // takes nothing from it: the file goes up again.
+    // Large and slow uploads hold every place for an upload. A
+    // deletion moves no bytes, so on Google Drive it can take a place
+    // in the paced lane of small work at once. Only its wait for the
+    // upload of its size keeps it from removing the cloud object before
+    // that upload finds the move.
     cli.config_set("resourceLimits", SLOW)?;
     let footage: Vec<String> = (0..constants::engine::IDLE_CONCURRENCY_MAX)
         .map(|number| format!("footage{number}.bin"))

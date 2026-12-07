@@ -164,7 +164,8 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
       "requests": [
         { "kind": "list", "sent": 24, "rateLimited": 0, "failed": 0 },
         { "kind": "upload", "sent": 400, "rateLimited": 1, "failed": 0 }
-      ]
+      ],
+      "smallLanes": { "width": 12, "floor": 4, "cap": 24 }
     }
   ]
 }
@@ -268,10 +269,20 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
   `delete`, `changes`, `other` (`constants::request_kind`). `sent`
   counts every request, `rateLimited` those that the cloud refused for
   its rate limit or its quota, and `failed` the other failures and the
-  requests with no answer. A request that is sent again after a refresh
+  requests with no answer. A request with no answer counts also when it
+  never reached the cloud (no network): the transport cannot tell it
+  from one whose answer was lost. A request that is sent again after a refresh
   of the sign-in counts twice. The list is absent for a provider whose
   calls are no requests (a cloud folder on a disk). Status reads the
   counts from memory.
+- `smallLanes` is the width of the lanes of small work of the profile,
+  for a provider that paces them by the rate-limit answers of its
+  account (`data-flow.md` §User resource budgets, Small transfers): the
+  `width` in effect, the `floor` (the upload slots in effect), and the
+  `cap` that those slots allow. A retry slowdown and a
+  `concurrentTransfers` ceiling close the lanes, and all three are the
+  slots then. The object is absent for a provider that does not pace
+  its lanes.
 - The daemon-wide `provider` is the configured provider of the profile
   whose state is reported, and `throttle` comes from a profile that is
   running, never from a suspended one's stand-in.
