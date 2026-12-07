@@ -80,7 +80,7 @@ list of choices that wait for the owner.
 
 - Engine: `core.md` E-7. The owner put E-7 off: no shipping setup
   reaches it.
-- Providers: `core.md` P-3, P-5. The owner decided P-5 for now
+- Providers: `core.md` P-5. The owner decided P-5 for now
   (2026-11-29): the Google client stays in Testing. The verification
   path is decided again before other people use Vapor.
 - The open points of the spec: each one is a question with the choice
@@ -245,6 +245,8 @@ shim or the desktop Secret Service. Left before Linux ships a surface:
   that may not be read in it.
 - `core.md` PL-15: the idle time of the display server, and the
   pressure stall information of the kernel.
+- `core.md` PL-16: the proxy of a Linux desktop, and a runner for
+  its auto-configuration script.
 - `core.md` E-75: a btrfs subvolume that the list of mounts does not
   show, so the look for a disk still walks the folder on Linux.
 - `core.md` E-74: a disk that leaves a folder of this device may ask

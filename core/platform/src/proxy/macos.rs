@@ -1,22 +1,75 @@
 //! macOS proxy settings, from the System Configuration framework: the
 //! proxies of the network the device is on now, as System Settings
-//! shows them under Network, Proxies.
+//! shows them under Network, Proxies. A proxy auto-configuration script
+//! runs in CFNetwork, which runs it in a process of the system.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use core_foundation::array::CFArray;
-use core_foundation::base::{CFType, TCFType};
+use core_foundation::array::{CFArray, CFArrayRef};
+use core_foundation::base::{CFIndex, CFType, TCFType};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::error::{CFError, CFErrorRef};
 use core_foundation::number::CFNumber;
-use core_foundation::string::CFString;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopRunResult, CFRunLoopSourceInvalidate};
+use core_foundation::runloop::{CFRunLoopSource, CFRunLoopSourceRef};
+use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::{CFURL, CFURLCreateWithString, CFURLRef};
 
-use super::{ProxySettings, SystemProxy};
+use vapor_shared::constants;
+
+use super::{
+    HttpsProxy, ProxyScript, ProxySettings, ScriptAnswer, ScriptRoute, ScriptSource, SystemProxy,
+};
 
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
     fn SCDynamicStoreCopyProxies(store: *const c_void) -> CFDictionaryRef;
 }
+
+/// `CFStreamClientContext`, with the callbacks that may be null as
+/// options.
+#[repr(C)]
+struct ClientContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(info: *const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(info: *const c_void)>,
+    copy_description: Option<extern "C" fn(info: *const c_void) -> CFStringRef>,
+}
+
+type ResultCallback = extern "C" fn(client: *mut c_void, proxies: CFArrayRef, error: CFErrorRef);
+
+#[link(name = "CFNetwork", kind = "framework")]
+unsafe extern "C" {
+    fn CFNetworkExecuteProxyAutoConfigurationScript(
+        script: CFStringRef,
+        target: CFURLRef,
+        callback: ResultCallback,
+        context: *mut ClientContext,
+    ) -> CFRunLoopSourceRef;
+    static kCFProxyTypeKey: CFStringRef;
+    static kCFProxyHostNameKey: CFStringRef;
+    static kCFProxyPortNumberKey: CFStringRef;
+    static kCFProxyTypeNone: CFStringRef;
+    static kCFProxyTypeHTTP: CFStringRef;
+    static kCFProxyTypeHTTPS: CFStringRef;
+}
+
+/// The run loop mode a script run waits in. A mode of its own, so the
+/// wait serves no other source of the thread.
+const RUN_LOOP_MODE: &str = "sh.arn.vapor.proxy-script";
+
+/// How long one turn of the run loop waits before it looks again. The
+/// answer ends a turn at once.
+const RUN_LOOP_WAIT: Duration = Duration::from_secs(60);
+
+/// Where the answer of a script lands: shared by the caller and
+/// CFNetwork, which holds one count of it while the run is open.
+type Slot = Mutex<Option<ScriptAnswer>>;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeProxySettings;
@@ -28,13 +81,13 @@ impl NativeProxySettings {
 }
 
 impl ProxySettings for NativeProxySettings {
-    fn https_proxy(&self) -> Option<SystemProxy> {
+    fn https_proxy(&self) -> HttpsProxy {
         // SAFETY: a null store asks for a temporary session, which the
         // function documents. The dictionary that comes back is owned
         // by the caller (the Copy rule), and null means "no answer".
         let raw = unsafe { SCDynamicStoreCopyProxies(std::ptr::null()) };
         if raw.is_null() {
-            return None;
+            return HttpsProxy::None;
         }
         // SAFETY: `raw` is a non-null dictionary this call owns.
         let proxies: CFDictionary<CFString, CFType> =
@@ -45,16 +98,12 @@ impl ProxySettings for NativeProxySettings {
                 .and_then(|value| value.downcast::<CFNumber>())
                 .and_then(|number| number.to_i64())
         };
-        if number("HTTPSEnable") != Some(1) {
-            return None;
-        }
-        let host = value("HTTPSProxy")
-            .and_then(|value| value.downcast::<CFString>())
-            .map(|host| host.to_string())
-            .filter(|host| !host.trim().is_empty())?;
-        let port = number("HTTPSPort")
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port != 0)?;
+        let text = |key: &'static str| {
+            value(key)
+                .and_then(|value| value.downcast::<CFString>())
+                .map(|text| text.to_string())
+                .filter(|text| !text.trim().is_empty())
+        };
         let bypass = value("ExceptionsList")
             .and_then(|value| value.downcast::<CFArray>())
             .map(|rules| {
@@ -71,6 +120,282 @@ impl ProxySettings for NativeProxySettings {
                     .collect()
             })
             .unwrap_or_default();
-        Some(SystemProxy { host, port, bypass })
+        // A script names the proxy of each request, so it comes before
+        // a fixed proxy, as in the system's own order.
+        if number("ProxyAutoConfigEnable") == Some(1) {
+            let source = text("ProxyAutoConfigJavaScript")
+                .map(ScriptSource::Text)
+                .or_else(|| text("ProxyAutoConfigURLString").map(ScriptSource::Url));
+            if let Some(source) = source {
+                return HttpsProxy::Script(ProxyScript { source, bypass });
+            }
+        }
+        if number("HTTPSEnable") != Some(1) {
+            return HttpsProxy::None;
+        }
+        let Some(host) = text("HTTPSProxy") else {
+            return HttpsProxy::None;
+        };
+        let Some(port) = number("HTTPSPort")
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+        else {
+            return HttpsProxy::None;
+        };
+        HttpsProxy::Fixed(SystemProxy { host, port, bypass })
+    }
+
+    fn run_script(&self, script: &str, host: &str) -> Receiver<ScriptAnswer> {
+        let (answer, answers) = mpsc::channel();
+        let (script, host) = (script.to_string(), host.to_string());
+        let late = answer.clone();
+        let started = std::thread::Builder::new()
+            .name("vapor-proxy-script".to_string())
+            .spawn(move || {
+                let _ = late.send(run_to_its_end(&script, &host));
+            });
+        if let Err(error) = started {
+            let _ = answer.send(ScriptAnswer::Failed(format!(
+                "no thread for the script: {error}"
+            )));
+        }
+        answers
+    }
+}
+
+/// Runs `script` for `https://<host>/` on this thread, and waits in a
+/// run loop until the system answers, or until the run limit. The source
+/// is not invalidated before then: an invalidated run goes on in the
+/// system with no one to answer, while the system ends a run that a
+/// client still waits for, with a failure, when it takes too long.
+fn run_to_its_end(script: &str, host: &str) -> ScriptAnswer {
+    let target = CFString::new(&format!("https://{host}/"));
+    // SAFETY: the string is a valid CFString for the call; a null
+    // allocator and a null base are documented defaults. The URL that
+    // comes back is owned by the caller, and null means the text is no
+    // URL.
+    let raw = unsafe {
+        CFURLCreateWithString(
+            std::ptr::null(),
+            target.as_concrete_TypeRef(),
+            std::ptr::null(),
+        )
+    };
+    if raw.is_null() {
+        return ScriptAnswer::Failed("the host makes no valid address".to_string());
+    }
+    // SAFETY: `raw` is a non-null URL this call owns.
+    let target = unsafe { CFURL::wrap_under_create_rule(raw) };
+    let script = CFString::new(script);
+    let slot: Arc<Slot> = Arc::new(Mutex::new(None));
+    let mut context = ClientContext {
+        version: 0,
+        info: Arc::as_ptr(&slot) as *mut c_void,
+        retain: Some(retain_slot),
+        release: Some(release_slot),
+        copy_description: None,
+    };
+    // SAFETY: the script and the URL are valid for the call. The context
+    // names the slot with the callbacks that keep it alive while
+    // CFNetwork holds it, and CFNetwork copies the context. The source
+    // that comes back is owned by the caller.
+    let raw = unsafe {
+        CFNetworkExecuteProxyAutoConfigurationScript(
+            script.as_concrete_TypeRef(),
+            target.as_concrete_TypeRef(),
+            answered,
+            &mut context,
+        )
+    };
+    if raw.is_null() {
+        return ScriptAnswer::Failed("the system did not start the script".to_string());
+    }
+    // SAFETY: `raw` is a non-null source this call owns.
+    let source = unsafe { CFRunLoopSource::wrap_under_create_rule(raw) };
+    let mode = CFString::from_static_string(RUN_LOOP_MODE);
+    CFRunLoop::get_current().add_source(&source, mode.as_concrete_TypeRef());
+    let answer = wait_for_answer(
+        &slot,
+        Duration::from_secs(constants::provider::HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS),
+        Instant::now,
+        |wait| {
+            CFRunLoop::run_in_mode(mode.as_concrete_TypeRef(), wait, true)
+                != CFRunLoopRunResult::Finished
+        },
+    );
+    // SAFETY: the source is valid. After an answer the system has taken
+    // it off the run loop already; at the limit this ends the run, and
+    // no answer is delivered after it.
+    unsafe { CFRunLoopSourceInvalidate(source.as_concrete_TypeRef()) };
+    answer
+}
+
+/// Waits for the answer in `slot`, one turn of the run loop at a time,
+/// until `limit` after the start. `turn` runs the run loop for at most
+/// the time it gets, and says whether the mode still has a source.
+fn wait_for_answer(
+    slot: &Slot,
+    limit: Duration,
+    now: impl Fn() -> Instant,
+    mut turn: impl FnMut(Duration) -> bool,
+) -> ScriptAnswer {
+    let deadline = now() + limit;
+    loop {
+        if let Some(answer) = taken(slot) {
+            return answer;
+        }
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() {
+            return ScriptAnswer::Failed(format!(
+                "the system gave no answer in {} seconds",
+                limit.as_secs()
+            ));
+        }
+        if !turn(left.min(RUN_LOOP_WAIT)) {
+            // The mode has no source left: the system dropped the run.
+            return taken(slot).unwrap_or_else(|| {
+                ScriptAnswer::Failed("the system ended the run with no answer".to_string())
+            });
+        }
+    }
+}
+
+fn taken(slot: &Slot) -> Option<ScriptAnswer> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+extern "C" fn retain_slot(info: *const c_void) -> *const c_void {
+    // SAFETY: `info` is the pointer of an `Arc<Slot>` that is alive:
+    // the caller holds one count, and each retain adds one.
+    unsafe { Arc::increment_strong_count(info as *const Slot) };
+    info
+}
+
+extern "C" fn release_slot(info: *const c_void) {
+    // SAFETY: `info` is the pointer of an `Arc<Slot>` with a count that
+    // a retain added.
+    unsafe { Arc::decrement_strong_count(info as *const Slot) };
+}
+
+extern "C" fn answered(client: *mut c_void, proxies: CFArrayRef, error: CFErrorRef) {
+    // SAFETY: `client` is the slot the context named, held alive by
+    // the count of CFNetwork for the time of the callback.
+    let slot = unsafe { &*(client as *const Slot) };
+    let answer = if !error.is_null() {
+        // SAFETY: a non-null error that the callback lends.
+        let error = unsafe { CFError::wrap_under_get_rule(error) };
+        ScriptAnswer::Failed(error.description().to_string())
+    } else if proxies.is_null() {
+        ScriptAnswer::Failed("the script gave no list".to_string())
+    } else {
+        // SAFETY: a non-null array that the callback lends; the wrapper
+        // retains it.
+        let proxies: CFArray<CFType> = unsafe { CFArray::wrap_under_get_rule(proxies) };
+        ScriptAnswer::Routes(
+            proxies
+                .iter()
+                .filter_map(|entry| route_of(&entry))
+                .collect(),
+        )
+    };
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(answer);
+}
+
+/// One entry of the list a script gave: a dictionary with a kind, and
+/// a host and a port for a proxy.
+fn route_of(entry: &CFType) -> Option<ScriptRoute> {
+    let entry = entry.downcast::<CFDictionary>()?;
+    // SAFETY: the entry is a dictionary of the list, retained by its
+    // wrapper, whose keys and values are Core Foundation objects.
+    let entry: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_get_rule(entry.as_concrete_TypeRef()) };
+    // SAFETY: reads of constant strings of CFNetwork, which are set
+    // when the framework loads and never change.
+    let constants = unsafe {
+        [
+            kCFProxyTypeKey,
+            kCFProxyHostNameKey,
+            kCFProxyPortNumberKey,
+            kCFProxyTypeNone,
+            kCFProxyTypeHTTP,
+            kCFProxyTypeHTTPS,
+        ]
+    };
+    let [type_key, host_key, port_key, direct, http, https] = constants.map(|constant| {
+        // SAFETY: a constant string of CFNetwork, which the wrapper
+        // retains.
+        unsafe { CFString::wrap_under_get_rule(constant) }
+    });
+    let kind = entry.find(&type_key)?.downcast::<CFString>()?;
+    if kind == direct {
+        return Some(ScriptRoute::Direct);
+    }
+    if kind == http || kind == https {
+        let host = entry.find(&host_key)?.downcast::<CFString>()?.to_string();
+        let port = entry
+            .find(&port_key)?
+            .downcast::<CFNumber>()?
+            .to_i64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)?;
+        return Some(ScriptRoute::Proxy { host, port });
+    }
+    Some(ScriptRoute::Other(kind.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// A run loop that never answers, on a clock that moves by the time
+    /// of each turn: the wait ends at the limit, with a failure.
+    #[test]
+    fn a_run_with_no_answer_ends_at_the_limit() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let slot: Slot = Mutex::new(None);
+        let mut turns = 0;
+        let answer = wait_for_answer(
+            &slot,
+            Duration::from_secs(constants::provider::HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS),
+            || clock.get(),
+            |wait| {
+                turns += 1;
+                clock.set(clock.get() + wait);
+                true
+            },
+        );
+        assert!(matches!(answer, ScriptAnswer::Failed(_)), "{answer:?}");
+        assert_eq!(
+            clock.get() - start,
+            Duration::from_secs(constants::provider::HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS)
+        );
+        assert_eq!(turns, 10, "turns of one minute");
+    }
+
+    #[test]
+    fn an_answer_in_a_turn_ends_the_wait() {
+        let slot: Slot = Mutex::new(None);
+        let mut turns = 0;
+        let answer = wait_for_answer(&slot, Duration::from_secs(60), Instant::now, |_| {
+            turns += 1;
+            if turns == 2 {
+                *slot.lock().expect("slot") = Some(ScriptAnswer::Routes(vec![ScriptRoute::Direct]));
+            }
+            true
+        });
+        assert_eq!(answer, ScriptAnswer::Routes(vec![ScriptRoute::Direct]));
+        assert_eq!(turns, 2);
+    }
+
+    #[test]
+    fn a_run_that_the_system_drops_ends_with_a_failure() {
+        let slot: Slot = Mutex::new(None);
+        let answer = wait_for_answer(&slot, Duration::from_secs(60), Instant::now, |_| false);
+        assert!(matches!(answer, ScriptAnswer::Failed(_)), "{answer:?}");
     }
 }

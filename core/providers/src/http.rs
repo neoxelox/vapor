@@ -6,10 +6,16 @@
 //! `ureq`-backed [`NativeHttpTransport`]; tests script a
 //! `ScriptedHttpTransport`, which a build has only for its tests.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use vapor_platform::ProxySettings as _;
+use sha2::{Digest, Sha256};
+use vapor_platform::{
+    HttpsProxy, ProxyScript, ProxySettings, ScriptAnswer, ScriptRoute, ScriptSource,
+};
 use vapor_shared::constants;
 
 use crate::logging;
@@ -112,13 +118,16 @@ pub trait HttpTransport: Send + Sync {
 ///
 /// It trusts the certificate authorities that ship with Vapor and the
 /// ones the system trusts, so it works on a network that inspects TLS
-/// with an authority of its own. It sends a request through the proxy
-/// that the environment or the network settings of the system name
-/// ([`ProxyRoute::of_this_host`]).
+/// with an authority of its own. After a certificate of an unknown
+/// issuer it reads the ones of the system again, at most once each
+/// [`constants::provider::HTTP_ROOTS_REREAD_SECONDS`]. It sends a
+/// request through the proxy that the environment or the network
+/// settings of the system name, also a proxy that an auto-configuration
+/// script names ([`Agents::route_for`]).
 #[derive(Default)]
 pub struct NativeHttpTransport {
-    /// Agents of this transport alone, for a test that names its own
-    /// proxy. `None` shares the agents of the process.
+    /// Agents of this transport alone, for a test that gives its own
+    /// host. `None` shares the agents of the process.
     own: Option<Arc<Agents>>,
 }
 
@@ -130,12 +139,11 @@ impl std::fmt::Debug for NativeHttpTransport {
 }
 
 impl NativeHttpTransport {
-    /// A transport whose proxy comes from `route`, read again as the
-    /// shared one reads the settings of the host.
+    /// A transport of its own on `host`.
     #[cfg(test)]
-    fn with_route(route: impl Fn() -> Option<ProxyRoute> + Send + Sync + 'static) -> Self {
+    fn on(host: Host) -> Self {
         Self {
-            own: Some(Arc::new(Agents::new(Box::new(route)))),
+            own: Some(Arc::new(Agents::new(host))),
         }
     }
 
@@ -143,9 +151,66 @@ impl NativeHttpTransport {
         static SHARED: OnceLock<Agents> = OnceLock::new();
         match &self.own {
             Some(own) => own,
-            None => SHARED.get_or_init(|| Agents::new(Box::new(ProxyRoute::of_this_host))),
+            None => SHARED.get_or_init(|| Agents::new(Host::this_device())),
         }
     }
+}
+
+/// What a transport reads from the device it runs on. A test gives its
+/// own.
+struct Host {
+    /// The proxy that the environment names, which wins over the
+    /// settings of the system.
+    environment: Box<dyn Fn() -> Option<ProxyRoute> + Send + Sync>,
+    system: Arc<dyn ProxySettings>,
+    /// The certificate authorities that the transport trusts.
+    roots: Box<dyn Fn() -> rustls::RootCertStore + Send + Sync>,
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+    /// How long a request waits for the answer of a script.
+    script_timeout: Duration,
+    /// How long a request waits for the read of a script, the lookup of
+    /// its host included.
+    script_read_timeout: Duration,
+}
+
+impl Host {
+    fn this_device() -> Self {
+        Self {
+            environment: Box::new(ProxyRoute::of_the_environment),
+            system: Arc::new(vapor_platform::NativeProxySettings::for_current_host()),
+            roots: Box::new(trusted_roots),
+            now: Box::new(Instant::now),
+            script_timeout: Duration::from_secs(
+                constants::provider::HTTP_PROXY_SCRIPT_TIMEOUT_SECONDS,
+            ),
+            script_read_timeout: Duration::from_secs(
+                constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS,
+            ),
+        }
+    }
+
+    /// The proxy setting of now: the environment, else the system.
+    fn setting(&self) -> Setting {
+        if let Some(route) = (self.environment)() {
+            return Setting::Fixed(route);
+        }
+        match self.system.https_proxy() {
+            HttpsProxy::None => Setting::Direct,
+            HttpsProxy::Fixed(proxy) => Setting::Fixed(ProxyRoute::new(
+                &format!("{}:{}", proxy.host, proxy.port),
+                proxy.bypass,
+            )),
+            HttpsProxy::Script(script) => Setting::Script(script),
+        }
+    }
+}
+
+/// Where the proxy of a request comes from.
+#[derive(Clone, PartialEq, Eq)]
+enum Setting {
+    Direct,
+    Fixed(ProxyRoute),
+    Script(ProxyScript),
 }
 
 /// The proxy that requests go through, and the hosts that go around it.
@@ -168,12 +233,11 @@ impl std::fmt::Debug for ProxyRoute {
 }
 
 impl ProxyRoute {
-    /// The route this host names. The environment wins: `HTTPS_PROXY`,
-    /// then `ALL_PROXY` (each also in lower case), with `NO_PROXY` for
-    /// the hosts that go around. That is how a server and a container
-    /// say it. Without one, the network settings of the system decide,
-    /// where the platform layer can read them.
-    pub fn of_this_host() -> Option<Self> {
+    /// The route the environment names: `HTTPS_PROXY`, then `ALL_PROXY`
+    /// (each also in lower case), with `NO_PROXY` for the hosts that go
+    /// around. That is how a server and a container say it, and it wins
+    /// over the network settings of the system.
+    fn of_the_environment() -> Option<Self> {
         let variable = |names: [&str; 2]| {
             names
                 .into_iter()
@@ -181,19 +245,12 @@ impl ProxyRoute {
                 .map(|value| value.trim().to_string())
                 .find(|value| !value.is_empty())
         };
-        if let Some(proxy) = variable(["HTTPS_PROXY", "https_proxy"])
-            .or_else(|| variable(["ALL_PROXY", "all_proxy"]))
-        {
-            let bypass = variable(["NO_PROXY", "no_proxy"])
-                .map(|list| Self::rules_of_no_proxy(&list))
-                .unwrap_or_default();
-            return Some(Self::new(&proxy, bypass));
-        }
-        let system = vapor_platform::NativeProxySettings::for_current_host().https_proxy()?;
-        Some(Self::new(
-            &format!("{}:{}", system.host, system.port),
-            system.bypass,
-        ))
+        let proxy = variable(["HTTPS_PROXY", "https_proxy"])
+            .or_else(|| variable(["ALL_PROXY", "all_proxy"]))?;
+        let bypass = variable(["NO_PROXY", "no_proxy"])
+            .map(|list| Self::rules_of_no_proxy(&list))
+            .unwrap_or_default();
+        Some(Self::new(&proxy, bypass))
     }
 
     /// `address` is `host:port`, with or without a scheme in front.
@@ -245,106 +302,717 @@ impl ProxyRoute {
     }
 }
 
-/// The agents of a transport: one that connects directly, and one for
-/// the proxy that the route names now.
+/// The agents of a transport: one that connects directly, one for each
+/// proxy in use, and what decides which one a request takes.
 struct Agents {
-    route: Box<dyn Fn() -> Option<ProxyRoute> + Send + Sync>,
-    direct: ureq::Agent,
-    proxied: Mutex<Proxied>,
+    host: Host,
+    state: Mutex<State>,
+    /// Wakes the requests that wait while a script is read or run.
+    script_ended: Condvar,
+    /// A read of the script is on its way, on a thread of its own.
+    reading: Arc<AtomicBool>,
 }
 
-struct Proxied {
-    route: Option<ProxyRoute>,
-    agent: Option<ureq::Agent>,
-    /// When the route is read next.
-    due: Instant,
+struct State {
+    tls: Arc<rustls::ClientConfig>,
+    direct: ureq::Agent,
+    /// The agent through each proxy in use, by its address. `None` is a
+    /// proxy that cannot be used, which was logged one time.
+    proxied: HashMap<String, Option<ureq::Agent>>,
+    /// The roots are not read again before this time.
+    roots_due: Instant,
+    setting: Setting,
+    /// The setting is read again at this time.
+    setting_due: Instant,
+    script: ScriptState,
+    /// The hosts whose certificate has an issuer that no trusted
+    /// authority names, since their last answer. The state of each is
+    /// logged one time when it starts and one time when it ends.
+    untrusted: HashSet<String>,
+}
+
+/// What the transport knows of the proxy auto-configuration script.
+#[derive(Default)]
+struct ScriptState {
+    /// A request reads or runs the script now, and the others wait.
+    running: bool,
+    /// The requests that wait for that run.
+    waiting: usize,
+    /// Moves on with each setting, so a run that a change overtook
+    /// records no answer.
+    generation: u64,
+    /// The text that was read, and when it is read again.
+    text: Option<(Arc<str>, Instant)>,
+    /// The route of each host, and when the script runs for it again.
+    answers: HashMap<String, (Option<ProxyRoute>, Instant)>,
+    /// No script is read or run before this time.
+    idle_until: Option<Instant>,
+    /// The prints of the texts that gave no answer in time and no
+    /// answer since. The system cannot stop a script, so none of them
+    /// runs again in this process.
+    silent: HashSet<[u8; 32]>,
+    /// The run that gave no answer in time, while its answer can still
+    /// arrive.
+    open: Option<OpenRun>,
+    /// Requests go directly because the script failed. The state is
+    /// logged one time when it starts and one time when it ends.
+    failing: bool,
+    /// An answer named only proxies of a kind the transport cannot
+    /// speak to, and that was logged.
+    warned_of_kinds: bool,
 }
 
 impl Agents {
-    fn new(route: Box<dyn Fn() -> Option<ProxyRoute> + Send + Sync>) -> Self {
+    fn new(host: Host) -> Self {
+        let now = (host.now)();
+        let tls = tls_config((host.roots)());
         Self {
-            route,
-            direct: agent_builder().build(),
-            proxied: Mutex::new(Proxied {
-                route: None,
-                agent: None,
-                due: Instant::now(),
+            state: Mutex::new(State {
+                direct: agent_builder(tls.clone()).build(),
+                tls,
+                proxied: HashMap::new(),
+                roots_due: now
+                    + Duration::from_secs(constants::provider::HTTP_ROOTS_REREAD_SECONDS),
+                setting: Setting::Direct,
+                setting_due: now,
+                script: ScriptState::default(),
+                untrusted: HashSet::new(),
             }),
+            script_ended: Condvar::new(),
+            reading: Arc::new(AtomicBool::new(false)),
+            host,
         }
     }
 
-    /// The agent for a request to `host`. The route is read again each
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The agent for a request to `target`.
+    fn agent_for(&self, target: &str) -> ureq::Agent {
+        let route = self.route_for(target);
+        let mut state = self.lock();
+        route
+            .and_then(|route| state.proxied_agent(&route))
+            .unwrap_or_else(|| state.direct.clone())
+    }
+
+    /// The proxy for a request to `target`, or `None` when the request
+    /// goes directly. The setting is read again each
     /// [`constants::provider::HTTP_PROXY_RECHECK_SECONDS`], so a device
     /// that joins or leaves a network with a proxy follows it.
-    fn agent_for(&self, host: &str) -> ureq::Agent {
-        self.proxied_agent_for(host)
-            .unwrap_or_else(|| self.direct.clone())
-    }
-
-    /// The agent that sends a request to `host` through the proxy, or
-    /// `None` when the request goes directly: no route, a route that
-    /// cannot be used, or a host that a bypass rule names.
-    fn proxied_agent_for(&self, host: &str) -> Option<ureq::Agent> {
-        let mut proxied = self
-            .proxied
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        if now >= proxied.due {
-            proxied.due =
-                now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS);
-            let route = (self.route)();
-            if route != proxied.route {
-                proxied.agent = route.as_ref().and_then(|route| {
-                    if !route.opens_a_tunnel() {
-                        // Before Vapor read the setting at all, such a
-                        // host connected directly. An agent for a kind
-                        // of proxy it cannot speak to would fail every
-                        // request.
-                        logging::warning(
-                            "This kind of proxy is not supported; requests go directly",
-                            &[("proxy", route.shown())],
-                        );
+    ///
+    /// A script runs for a host at most one time in that interval, and
+    /// one script runs in the process at a time: the other requests wait
+    /// for its answer, with no lock held. The first request waits for
+    /// the read of the script, at most
+    /// [`constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS`] with the
+    /// lookup of its host, and for its run, at most
+    /// [`constants::provider::HTTP_PROXY_SCRIPT_TIMEOUT_SECONDS`]. A run
+    /// with no answer by then stays open, and requests go directly until
+    /// it answers or the pause ends. No run starts while one is open, and
+    /// a run ends within
+    /// [`constants::provider::HTTP_PROXY_SCRIPT_RUN_LIMIT_SECONDS`], so
+    /// one run thread at most exists.
+    fn route_for(&self, target: &str) -> Option<ProxyRoute> {
+        let mut state = self.lock();
+        loop {
+            let now = (self.host.now)();
+            if now >= state.setting_due {
+                state.setting_due =
+                    now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS);
+                let setting = self.host.setting();
+                if setting != state.setting {
+                    state.change_to(setting, now);
+                }
+            }
+            state.script.settle_open(now);
+            let source = match &state.setting {
+                Setting::Direct => return None,
+                Setting::Fixed(route) => return route.applies_to(target).then(|| route.clone()),
+                Setting::Script(script) => {
+                    if vapor_platform::proxy::bypasses(&script.bypass, target) {
                         return None;
                     }
-                    match ureq::Proxy::new(&route.url) {
-                        Ok(proxy) => {
-                            logging::info(
-                                "Requests go through a proxy",
-                                &[("proxy", route.shown())],
-                            );
-                            Some(agent_builder().proxy(proxy).build())
-                        }
-                        Err(error) => {
-                            logging::warning(
-                                "The proxy setting cannot be used; requests go directly",
-                                &[("proxy", route.shown()), ("error", in_words(&error))],
-                            );
-                            None
-                        }
-                    }
-                });
-                if route.is_none() && proxied.route.is_some() {
-                    logging::info("Requests no longer go through a proxy", &[]);
+                    script.source.clone()
                 }
-                proxied.route = route;
+            };
+            if let Some((route, until)) = state.script.answers.get(target)
+                && now < *until
+            {
+                return route.clone();
+            }
+            if state.script.running {
+                state.script.waiting += 1;
+                state = self
+                    .script_ended
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.script.waiting -= 1;
+                continue;
+            }
+            if state.script.open.is_some()
+                || state.script.idle_until.is_some_and(|until| now < until)
+            {
+                return None;
+            }
+            state.script.running = true;
+            let run = ScriptRun {
+                generation: state.script.generation,
+                text: state
+                    .script
+                    .text
+                    .clone()
+                    .filter(|(_, until)| now < *until)
+                    .map(|(text, _)| text),
+                direct: state.direct.clone(),
+                silent: state.script.silent.clone(),
+            };
+            drop(state);
+            return self.run_script(run, &source, target);
+        }
+    }
+
+    /// Reads the script when its text is not fresh, and runs it for
+    /// `target`, with no lock held. Then it records the answer and wakes
+    /// the requests that wait for it.
+    fn run_script(
+        &self,
+        run: ScriptRun,
+        source: &ScriptSource,
+        target: &str,
+    ) -> Option<ProxyRoute> {
+        let mut running = Running {
+            agents: self,
+            ended: false,
+        };
+        let outcome = match run.text {
+            Some(text) => Ok((text, false)),
+            None => self
+                .read_in_time(&run.direct, source)
+                .map(|text| (text, true)),
+        }
+        .map(|(text, read)| {
+            let print: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+            let ran = if run.silent.contains(&print) {
+                Ran::Skipped
+            } else {
+                let answers = self.host.system.run_script(&text, target);
+                match answers.recv_timeout(self.host.script_timeout) {
+                    Ok(answer) => Ran::Answered(answer),
+                    Err(RecvTimeoutError::Timeout) => Ran::Open(answers),
+                    Err(RecvTimeoutError::Disconnected) => Ran::Answered(ScriptAnswer::Failed(
+                        "the run ended with no answer".to_string(),
+                    )),
+                }
+            };
+            (text, read, print, ran)
+        });
+        let now = (self.host.now)();
+        let mut state = self.lock();
+        state.script.running = false;
+        running.ended = true;
+        self.script_ended.notify_all();
+        let waited = state.script.waiting;
+        let current = state.script.generation == run.generation;
+        let recheck = now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS);
+        let script = &mut state.script;
+        match outcome {
+            Err(reason) => {
+                if current {
+                    script.text = None;
+                    script.idle_until = Some(recheck);
+                    script.fail(
+                        "The proxy auto-configuration script cannot be read; requests go directly",
+                        &[("error", reason)],
+                    );
+                }
+                None
+            }
+            Ok((text, read, print, ran)) => {
+                if current && read {
+                    script.text = Some((text, recheck));
+                }
+                match ran {
+                    Ran::Skipped => {
+                        if current {
+                            script.idle_until = Some(recheck);
+                            script.fail(
+                                "The proxy auto-configuration script gave no answer before, and it does not run again; requests go directly",
+                                &[],
+                            );
+                        }
+                        None
+                    }
+                    Ran::Open(answers) => {
+                        // The pause and the mark hold whatever the
+                        // setting is now: the script still runs in the
+                        // system.
+                        let pause = now
+                            + Duration::from_secs(
+                                constants::provider::HTTP_PROXY_SCRIPT_PAUSE_SECONDS,
+                            );
+                        script.silent.insert(print);
+                        script.idle_until = Some(pause);
+                        script.open = Some(OpenRun {
+                            answers,
+                            print,
+                            host: target.to_string(),
+                            generation: run.generation,
+                            until: pause,
+                        });
+                        script.fail(
+                            "The proxy auto-configuration script gave no answer in time; requests go directly, and no script runs for an hour",
+                            &[("seconds", self.host.script_timeout.as_secs().to_string())],
+                        );
+                        None
+                    }
+                    Ran::Answered(ScriptAnswer::Failed(reason)) => {
+                        if current {
+                            script.answers.insert(target.to_string(), (None, recheck));
+                            script.fail(
+                                "The proxy auto-configuration script failed; requests go directly",
+                                &[("error", reason)],
+                            );
+                        }
+                        None
+                    }
+                    Ran::Answered(ScriptAnswer::Routes(routes)) => {
+                        let route = first_usable(&routes);
+                        if current {
+                            script.record(target, &routes, recheck);
+                        }
+                        logging::debug(
+                            "The proxy auto-configuration script answered",
+                            &[
+                                (
+                                    "proxy",
+                                    route.as_ref().map_or("none".to_string(), ProxyRoute::shown),
+                                ),
+                                ("waited", waited.to_string()),
+                            ],
+                        );
+                        route
+                    }
+                }
             }
         }
-        match (&proxied.agent, &proxied.route) {
-            (Some(agent), Some(route)) if route.applies_to(host) => Some(agent.clone()),
-            _ => None,
+    }
+
+    /// Reads the script at an address on a thread of its own, and waits
+    /// for it at most the read timeout of the host, the lookup of its
+    /// host included. A read that ends too late counts as one that
+    /// failed, and no read starts while the last one is still on its way,
+    /// so one read thread at most exists.
+    fn read_in_time(
+        &self,
+        direct: &ureq::Agent,
+        source: &ScriptSource,
+    ) -> Result<Arc<str>, String> {
+        if let ScriptSource::Text(text) = source {
+            return Ok(text.as_str().into());
+        }
+        if self.reading.swap(true, Ordering::SeqCst) {
+            return Err("the last read of the script has not ended".to_string());
+        }
+        let (read, text) = mpsc::channel();
+        let (direct, source, reading) = (direct.clone(), source.clone(), self.reading.clone());
+        let started = std::thread::Builder::new()
+            .name("vapor-proxy-script-read".to_string())
+            .spawn(move || {
+                let result = read_script(&direct, &source);
+                reading.store(false, Ordering::SeqCst);
+                let _ = read.send(result);
+            });
+        if let Err(error) = started {
+            self.reading.store(false, Ordering::SeqCst);
+            return Err(format!("no thread for the read: {error}"));
+        }
+        text.recv_timeout(self.host.script_read_timeout)
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "the script was not read in {} seconds",
+                    self.host.script_read_timeout.as_secs()
+                ))
+            })
+    }
+
+    /// After a certificate of an unknown issuer: reads the authorities
+    /// again, at most once each
+    /// [`constants::provider::HTTP_ROOTS_REREAD_SECONDS`], with no lock
+    /// held while it reads. An authority that an administrator added
+    /// while the daemon runs is then trusted with no restart.
+    fn read_roots_again(&self) {
+        {
+            let mut state = self.lock();
+            let now = (self.host.now)();
+            if now < state.roots_due {
+                return;
+            }
+            state.roots_due =
+                now + Duration::from_secs(constants::provider::HTTP_ROOTS_REREAD_SECONDS);
+        }
+        let tls = tls_config((self.host.roots)());
+        self.lock().use_tls(tls);
+        logging::debug(
+            "Read the certificate authorities again after a certificate of an unknown issuer",
+            &[],
+        );
+    }
+
+    /// A request to `host` failed on a certificate of an unknown issuer.
+    /// The first one since the last answer of the host is one warning,
+    /// because only someone who trusts the authority ends it; the retries
+    /// after it log nothing. The authorities are read again.
+    fn refused_by_issuer(&self, host: &str) {
+        if self.lock().untrusted.insert(host.to_string()) {
+            logging::warning(
+                "Requests to a server fail: its certificate has an issuer that this device does not trust. They get through when the device trusts that authority; Vapor reads the trusted authorities again by itself",
+                &[("host", host.to_string())],
+            );
+        }
+        self.read_roots_again();
+    }
+
+    /// A request to `host` got an answer, so its certificate is trusted.
+    fn answered_by(&self, host: &str) {
+        if self.lock().untrusted.remove(host) {
+            logging::info(
+                "Requests to a server whose certificate was not trusted get through again",
+                &[("host", host.to_string())],
+            );
         }
     }
 }
 
+/// What came of a run of the script.
+enum Ran {
+    /// The text gave no answer before, so it did not run.
+    Skipped,
+    Answered(ScriptAnswer),
+    /// No answer in time. The answer can still arrive here.
+    Open(Receiver<ScriptAnswer>),
+}
+
+/// A run that gave no answer in time.
+struct OpenRun {
+    answers: Receiver<ScriptAnswer>,
+    /// The print of its text.
+    print: [u8; 32],
+    host: String,
+    generation: u64,
+    /// The transport stops waiting at the end of the pause.
+    until: Instant,
+}
+
+/// What a request that runs the script takes from the state.
+struct ScriptRun {
+    generation: u64,
+    /// The text, when it was read in the last interval.
+    text: Option<Arc<str>>,
+    direct: ureq::Agent,
+    silent: HashSet<[u8; 32]>,
+}
+
+/// Ends a run that did not record its answer, so a panic in it leaves
+/// no request waiting for ever.
+struct Running<'a> {
+    agents: &'a Agents,
+    ended: bool,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.agents.lock().script.running = false;
+            self.agents.script_ended.notify_all();
+        }
+    }
+}
+
+impl State {
+    fn change_to(&mut self, setting: Setting, now: Instant) {
+        self.proxied.clear();
+        let script = &mut self.script;
+        script.generation += 1;
+        script.text = None;
+        script.answers.clear();
+        script.warned_of_kinds = false;
+        match &setting {
+            Setting::Direct => {
+                script.failing = false;
+                logging::info("Requests no longer go through a proxy", &[]);
+            }
+            Setting::Fixed(route) => {
+                script.failing = false;
+                let _ = self.proxied_agent(route);
+            }
+            Setting::Script(script_setting) => {
+                logging::info(
+                    "Requests follow a proxy auto-configuration script",
+                    &[("script", shown_source(&script_setting.source))],
+                );
+                if script.idle_until.is_some_and(|until| now < until) {
+                    script.fail(
+                        "No proxy auto-configuration script runs yet, after one that gave no answer; requests go directly",
+                        &[],
+                    );
+                }
+            }
+        }
+        self.setting = setting;
+    }
+
+    /// The agent through `route`, built and logged the first time.
+    fn proxied_agent(&mut self, route: &ProxyRoute) -> Option<ureq::Agent> {
+        if let Some(agent) = self.proxied.get(&route.url) {
+            return agent.clone();
+        }
+        let agent = if !route.opens_a_tunnel() {
+            // Before Vapor read the setting at all, such a host
+            // connected directly. An agent for a kind of proxy it
+            // cannot speak to would fail every request.
+            logging::warning(
+                "This kind of proxy is not supported; requests go directly",
+                &[("proxy", route.shown())],
+            );
+            None
+        } else {
+            match proxy_agent(&self.tls, &route.url) {
+                Ok(agent) => {
+                    logging::info("Requests go through a proxy", &[("proxy", route.shown())]);
+                    Some(agent)
+                }
+                Err(error) => {
+                    logging::warning(
+                        "The proxy setting cannot be used; requests go directly",
+                        &[("proxy", route.shown()), ("error", error)],
+                    );
+                    None
+                }
+            }
+        };
+        self.proxied.insert(route.url.clone(), agent.clone());
+        agent
+    }
+
+    /// Builds every agent again on `tls`.
+    fn use_tls(&mut self, tls: Arc<rustls::ClientConfig>) {
+        self.direct = agent_builder(tls.clone()).build();
+        for (url, agent) in &mut self.proxied {
+            if agent.is_some() {
+                *agent = proxy_agent(&tls, url).ok();
+            }
+        }
+        self.tls = tls;
+    }
+}
+
+impl ScriptState {
+    fn fail(&mut self, message: &str, metadata: &[(&str, String)]) {
+        if self.failing {
+            logging::debug(message, metadata);
+        } else {
+            self.failing = true;
+            logging::warning(message, metadata);
+        }
+    }
+
+    fn answered(&mut self) {
+        if self.failing {
+            self.failing = false;
+            logging::info(
+                "The proxy auto-configuration script answers again; requests follow it",
+                &[],
+            );
+        }
+    }
+
+    /// Keeps the answer of the script for `host` until `until`.
+    fn record(&mut self, host: &str, routes: &[ScriptRoute], until: Instant) {
+        let route = first_usable(routes);
+        self.answers
+            .insert(host.to_string(), (route.clone(), until));
+        self.answered();
+        if route.is_none()
+            && routes
+                .iter()
+                .any(|route| matches!(route, ScriptRoute::Other(_)))
+            && !self.warned_of_kinds
+        {
+            self.warned_of_kinds = true;
+            logging::warning(
+                "The proxy auto-configuration script names only kinds of proxy that are not supported; requests go directly",
+                &[],
+            );
+        }
+    }
+
+    /// Takes the answer of the run that gave none in time, when it has
+    /// arrived. Routes end the pause and the mark of its text, so a
+    /// script that was only slow works again with no restart. A failure
+    /// keeps both: the system ends a script that runs too long with a
+    /// failure. At the end of the pause the transport stops waiting.
+    fn settle_open(&mut self, now: Instant) {
+        let Some(open) = &self.open else {
+            return;
+        };
+        let answer = match open.answers.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) if now < open.until => return,
+            Err(TryRecvError::Empty) => {
+                self.open = None;
+                logging::debug(
+                    "No longer waiting for the proxy auto-configuration script that gave no answer",
+                    &[],
+                );
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                ScriptAnswer::Failed("the run ended with no answer".to_string())
+            }
+        };
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        match answer {
+            ScriptAnswer::Routes(routes) => {
+                self.silent.remove(&open.print);
+                self.idle_until = None;
+                logging::debug(
+                    "The proxy auto-configuration script answered late; scripts run again",
+                    &[],
+                );
+                if open.generation == self.generation {
+                    let recheck =
+                        now + Duration::from_secs(constants::provider::HTTP_PROXY_RECHECK_SECONDS);
+                    self.record(&open.host, &routes, recheck);
+                }
+            }
+            ScriptAnswer::Failed(reason) => logging::debug(
+                "The proxy auto-configuration script that gave no answer in time failed",
+                &[("error", reason)],
+            ),
+        }
+    }
+}
+
+/// The first route of a script that the transport can take: directly,
+/// or through a proxy that opens a tunnel. A kind it cannot speak to is
+/// passed over, as a client passes over a proxy that fails.
+fn first_usable(routes: &[ScriptRoute]) -> Option<ProxyRoute> {
+    routes.iter().find_map(|route| match route {
+        ScriptRoute::Direct => Some(None),
+        ScriptRoute::Proxy { host, port } => {
+            Some(Some(ProxyRoute::new(&format!("{host}:{port}"), Vec::new())))
+        }
+        ScriptRoute::Other(_) => None,
+    })?
+}
+
+/// The source of a script for a log line: the scheme and the host of
+/// its address, never its path, or that the settings hold its text.
+fn shown_source(source: &ScriptSource) -> String {
+    match source {
+        ScriptSource::Url(url) => match url.split_once("://") {
+            Some((scheme, _)) => format!("{scheme}://{}", host_of(url)),
+            None => "an address that is not valid".to_string(),
+        },
+        ScriptSource::Text(_) => "the text in the settings".to_string(),
+    }
+}
+
+/// The text of the script that `source` names. An address is read
+/// directly, never through a proxy, with the cap of
+/// [`constants::provider::HTTP_PROXY_SCRIPT_MAX_BYTES`]; over HTTP it
+/// gets [`constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS`] in all.
+fn read_script(direct: &ureq::Agent, source: &ScriptSource) -> Result<Arc<str>, String> {
+    let url = match source {
+        ScriptSource::Text(text) => return Ok(text.as_str().into()),
+        ScriptSource::Url(url) => url.trim(),
+    };
+    let scheme = url
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    let bytes = match scheme.as_deref() {
+        Some("http" | "https") => {
+            let response = direct
+                .get(url)
+                .timeout(Duration::from_secs(
+                    constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS,
+                ))
+                .call()
+                .map_err(|error| in_words(&error))?;
+            read_capped(response.into_reader())?
+        }
+        Some("file") => {
+            let path = path_of_file_url(url).ok_or("the address names no file of this device")?;
+            read_capped(std::fs::File::open(path).map_err(|error| io_in_words(&error))?)?
+        }
+        _ => return Err("a script at an address of this kind is not read".to_string()),
+    };
+    Ok(String::from_utf8_lossy(&bytes).into())
+}
+
+/// The bytes of `reader`, or an error past the cap of a script.
+fn read_capped(reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let cap = constants::provider::HTTP_PROXY_SCRIPT_MAX_BYTES;
+    let mut bytes = Vec::new();
+    reader
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_in_words(&error))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("the script is longer than {cap} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// The path of a `file:` address of this device, with its escapes
+/// decoded: `file:///path` or `file://localhost/path`.
+fn path_of_file_url(url: &str) -> Option<std::path::PathBuf> {
+    let (_, rest) = url.split_once("://")?;
+    let path = rest
+        .strip_prefix("localhost")
+        .unwrap_or(rest)
+        .split(['?', '#'])
+        .next()?;
+    if !path.starts_with('/') {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    Some(std::path::PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+
 /// An agent with explicit socket and connect timeouts, and the roots
-/// of [`tls_config`]. ureq's default agent leaves read and write
-/// timeouts unset ("may block forever on reads"), which on the
-/// synchronous provider stack would hold a worker on a stalled
-/// connection.
-fn agent_builder() -> ureq::AgentBuilder {
+/// of `tls`. ureq's default agent leaves read and write timeouts unset
+/// ("may block forever on reads"), which on the synchronous provider
+/// stack would hold a worker on a stalled connection.
+fn agent_builder(tls: Arc<rustls::ClientConfig>) -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
-        .tls_config(tls_config())
+        .tls_config(tls)
         .timeout_connect(Duration::from_secs(
             constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS,
         ))
@@ -356,29 +1024,30 @@ fn agent_builder() -> ureq::AgentBuilder {
         ))
 }
 
+/// An agent that sends each request through the proxy at `url`, or
+/// why it cannot, in words.
+fn proxy_agent(tls: &Arc<rustls::ClientConfig>, url: &str) -> Result<ureq::Agent, String> {
+    let proxy = ureq::Proxy::new(url).map_err(|error| in_words(&error))?;
+    Ok(agent_builder(tls.clone()).proxy(proxy).build())
+}
+
 /// TLS for every agent: the certificate authorities that ship with
 /// Vapor, and the ones the system trusts. A network that inspects TLS
 /// signs each site with an authority of its own, which the
 /// administrator of the device put in the trust store of the system;
 /// with the shipped list alone every request there fails. The shipped
 /// list stays, so a trust store that cannot be read costs nothing.
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let roots = trusted_roots();
-            // The provider is named, as `ureq` names it: with no
-            // process-wide default set, the plain builder would panic.
-            let config = rustls::ClientConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
-            )
-            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-            .expect("the ring provider has suites for TLS 1.2 and 1.3")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            Arc::new(config)
-        })
-        .clone()
+fn tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    // The provider is named, as `ureq` names it: with no process-wide
+    // default set, the plain builder would panic.
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+    .expect("the ring provider has suites for TLS 1.2 and 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Arc::new(config)
 }
 
 /// The shipped authorities, and with them the ones the system trusts.
@@ -459,6 +1128,24 @@ fn lasts(kind: ureq::ErrorKind) -> bool {
     )
 }
 
+/// Whether a request failed on a certificate whose issuer no trusted
+/// authority names.
+fn of_an_unknown_issuer(error: &ureq::Error) -> bool {
+    let ureq::Error::Transport(transport) = error else {
+        return false;
+    };
+    std::error::Error::source(transport)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .and_then(|io| io.get_ref())
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|tls| {
+            matches!(
+                tls,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            )
+        })
+}
+
 /// The host of `url`: what a bypass rule is matched on.
 fn host_of(url: &str) -> &str {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -474,7 +1161,8 @@ fn host_of(url: &str) -> &str {
 
 impl HttpTransport for NativeHttpTransport {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-        let agent = self.agents().agent_for(host_of(&request.url));
+        let host = host_of(&request.url);
+        let agent = self.agents().agent_for(host);
         let mut builder = agent.request(request.method, &request.url);
         for (name, value) in &request.headers {
             builder = builder.set(name, value);
@@ -490,6 +1178,9 @@ impl HttpTransport for NativeHttpTransport {
             // as responses, not transport failures.
             Err(ureq::Error::Status(_code, response)) => response,
             Err(error) => {
+                if of_an_unknown_issuer(&error) {
+                    self.agents().refused_by_issuer(host);
+                }
                 return Err(HttpTransportError {
                     message: in_words(&error),
                     class: error.kind().to_string(),
@@ -497,6 +1188,7 @@ impl HttpTransport for NativeHttpTransport {
                 });
             }
         };
+        self.agents().answered_by(host);
 
         let status = response.status();
         let headers: Vec<(String, String)> = response
@@ -543,6 +1235,27 @@ impl HttpTransport for NativeHttpTransport {
 mod tests {
     use super::*;
 
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use vapor_platform::FixedProxySettings;
+
+    /// A test authority, and a certificate for `cloud.test` that it
+    /// signed, with its key. They protect nothing; the README next to
+    /// them says how they were made.
+    const AUTHORITY: &[u8] = include_bytes!("../tests/fixtures/tls/authority.test.der");
+    const CLOUD: &[u8] = include_bytes!("../tests/fixtures/tls/cloud.test.der");
+    const CLOUD_KEY: &[u8] = include_bytes!("../tests/fixtures/tls/cloud.test.key.der");
+
+    /// The text of a script. The fake runner does not read it; the
+    /// system runs no script in these tests.
+    const PROXY_SCRIPT: &str =
+        "function FindProxyForURL(url, host) { return \"PROXY proxy.example:3128\"; }";
+
+    const RECHECK: u64 = constants::provider::HTTP_PROXY_RECHECK_SECONDS;
+
     fn route(address: &str, bypass: &[&str]) -> ProxyRoute {
         ProxyRoute::new(
             address,
@@ -550,66 +1263,731 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_request_goes_through_the_proxy_that_the_route_names() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        // A stand-in for a proxy: it reads the first line of what
-        // reaches it and refuses the tunnel. It stops when the request
-        // is over, so a request that went around it cannot hang the
-        // test.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let address = listener.local_addr().expect("address");
-        let over = Arc::new(AtomicBool::new(false));
-        let request_is_over = over.clone();
-        let proxy = std::thread::spawn(move || {
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).expect("blocking");
-                        let mut first_line = String::new();
-                        BufReader::new(&stream)
-                            .read_line(&mut first_line)
-                            .expect("request line");
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-                        return Some(first_line);
-                    }
-                    Err(_) if request_is_over.load(Ordering::SeqCst) => return None,
-                    Err(_) => std::thread::yield_now(),
-                }
-            }
-        });
-        let transport = NativeHttpTransport::with_route(move || {
-            Some(route(&address.to_string(), &["*.local"]))
-        });
-        // The target is a closed port of this device: a request that
-        // went around the proxy reaches nothing, and no network.
-        let refused = transport.execute(HttpRequest {
+    fn get(url: &str) -> HttpRequest {
+        HttpRequest {
             method: "GET",
-            url: "https://127.0.0.1:9/drive/v3/about".to_string(),
+            url: url.to_string(),
             headers: Vec::new(),
             body: Arc::new(Vec::new()),
+        }
+    }
+
+    /// The authorities that ship, with the test authority when the
+    /// device trusts it.
+    fn roots(with_the_test_authority: bool) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        if with_the_test_authority {
+            roots
+                .add(CertificateDer::from(AUTHORITY))
+                .expect("the test authority");
+        }
+        roots
+    }
+
+    /// A host whose environment names `route`, whose system names no
+    /// proxy, which trusts the authorities that ship, on the real time.
+    fn host(route: impl Fn() -> Option<ProxyRoute> + Send + Sync + 'static) -> Host {
+        Host {
+            environment: Box::new(route),
+            system: Arc::new(FixedProxySettings::new(HttpsProxy::None)),
+            roots: Box::new(|| roots(false)),
+            now: Box::new(Instant::now),
+            // The fake answers before the run returns, or holds it.
+            script_timeout: Duration::ZERO,
+            script_read_timeout: Duration::from_secs(
+                constants::provider::HTTP_CONNECT_TIMEOUT_SECONDS,
+            ),
+        }
+    }
+
+    /// A host whose system names `system`.
+    fn host_with(system: &Arc<FixedProxySettings>, clock: &TestClock) -> Host {
+        Host {
+            system: system.clone(),
+            now: clock.boxed(),
+            ..host(|| None)
+        }
+    }
+
+    fn script(source: ScriptSource, bypass: &[&str]) -> HttpsProxy {
+        HttpsProxy::Script(ProxyScript {
+            source,
+            bypass: bypass.iter().map(|rule| rule.to_string()).collect(),
+        })
+    }
+
+    fn through(host: &str, port: u16) -> ScriptAnswer {
+        ScriptAnswer::Routes(vec![ScriptRoute::Proxy {
+            host: host.to_string(),
+            port,
+        }])
+    }
+
+    /// The hosts that a runner ran a script for, in order.
+    #[derive(Clone, Default)]
+    struct Runs(Arc<Mutex<Vec<String>>>);
+
+    impl Runs {
+        fn record(&self, host: &str) {
+            self.0.lock().expect("runs").push(host.to_string());
+        }
+
+        fn hosts(&self) -> Vec<String> {
+            self.0.lock().expect("runs").clone()
+        }
+    }
+
+    /// A clock that moves only when the test moves it.
+    #[derive(Clone)]
+    struct TestClock(Arc<Mutex<Instant>>);
+
+    impl TestClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Instant::now())))
+        }
+
+        fn boxed(&self) -> Box<dyn Fn() -> Instant + Send + Sync> {
+            let clock = self.0.clone();
+            Box::new(move || *clock.lock().expect("clock"))
+        }
+
+        fn advance(&self, seconds: u64) {
+            *self.0.lock().expect("clock") += Duration::from_secs(seconds);
+        }
+    }
+
+    fn through_a_proxy(agents: &Agents, host: &str) -> bool {
+        agents
+            .route_for(host)
+            .and_then(|route| agents.lock().proxied_agent(&route))
+            .is_some()
+    }
+
+    /// A proxy of this device that answers `CONNECT` itself and ends TLS
+    /// with the certificate for `cloud.test`, as a network that inspects
+    /// TLS does, and answers each request with `ok`. Nothing leaves the
+    /// device: a client asks the proxy for the tunnel by name, so the
+    /// name `cloud.test` is never looked up.
+    struct InspectingProxy {
+        address: std::net::SocketAddr,
+        tunnels: Arc<Mutex<Vec<String>>>,
+        over: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl InspectingProxy {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            let config = Arc::new(
+                rustls::ServerConfig::builder_with_provider(
+                    rustls::crypto::ring::default_provider().into(),
+                )
+                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(CLOUD.to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(CLOUD_KEY.to_vec())),
+                )
+                .expect("the certificate for cloud.test"),
+            );
+            let tunnels = Arc::new(Mutex::new(Vec::new()));
+            let over = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let tunnels = tunnels.clone();
+                let over = over.clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if over.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Ok(stream) = stream {
+                            Self::serve(stream, config.clone(), &tunnels);
+                        }
+                    }
+                })
+            };
+            Self {
+                address,
+                tunnels,
+                over,
+                thread: Some(thread),
+            }
+        }
+
+        fn route(&self) -> ProxyRoute {
+            route(&self.address.to_string(), &[])
+        }
+
+        /// The first line of each tunnel that a client asked for.
+        fn tunnels(&self) -> Vec<String> {
+            self.tunnels.lock().expect("tunnels").clone()
+        }
+
+        /// One connection: the tunnel, TLS, and one answer. A client
+        /// that refuses the certificate ends it.
+        fn serve(
+            mut stream: TcpStream,
+            config: Arc<rustls::ServerConfig>,
+            tunnels: &Mutex<Vec<String>>,
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let Some(head) = head_of(&mut stream) else {
+                return;
+            };
+            tunnels
+                .lock()
+                .expect("tunnels")
+                .push(head.lines().next().unwrap_or_default().to_string());
+            if stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .is_err()
+            {
+                return;
+            }
+            let Ok(connection) = rustls::ServerConnection::new(config) else {
+                return;
+            };
+            let mut tls = rustls::StreamOwned::new(connection, stream);
+            if head_of(&mut tls).is_none() {
+                return;
+            }
+            let _ = tls
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    }
+
+    impl Drop for InspectingProxy {
+        fn drop(&mut self) {
+            self.over.store(true, Ordering::SeqCst);
+            // A connection of its own wakes the listener to see the end.
+            let _ = TcpStream::connect(self.address);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// The head of a request, read one byte at a time, so no byte after
+    /// it is taken from the stream.
+    fn head_of(stream: &mut impl Read) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0_u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).ok()? != 1 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        Some(String::from_utf8_lossy(&head).into_owned())
+    }
+
+    /// A server of this device that gives each request the next answer
+    /// of `answers`, and ends with them.
+    fn serve_answers(answers: Vec<Vec<u8>>) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().expect("request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                head_of(&mut stream).expect("a request");
+                stream.write_all(&answer).expect("answer");
+            }
         });
-        over.store(true, Ordering::SeqCst);
-        assert!(refused.is_err(), "the stand-in refuses the tunnel");
+        (address, server)
+    }
+
+    fn answer(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(body);
+        answer
+    }
+
+    #[test]
+    fn a_network_that_inspects_tls_is_reached_when_the_device_trusts_its_authority() {
+        let proxy = InspectingProxy::start();
+        let inspected = proxy.route();
+        let trusting = NativeHttpTransport::on(Host {
+            roots: Box::new(|| roots(true)),
+            ..host(move || Some(inspected.clone()))
+        });
+        let answer = trusting
+            .execute(get("https://cloud.test/drive/v3/about"))
+            .expect("an answer through the proxy that inspects TLS");
         assert_eq!(
-            proxy
-                .join()
-                .expect("proxy thread")
-                .as_deref()
-                .map(str::trim),
-            Some("CONNECT 127.0.0.1:9 HTTP/1.1"),
-            "the request asked the proxy for a tunnel to the host"
+            (answer.status, answer.body.as_slice()),
+            (200, b"ok".as_slice())
         );
+        let inspected = proxy.route();
+        let not_trusting = NativeHttpTransport::on(host(move || Some(inspected.clone())));
+        let refused = not_trusting
+            .execute(get("https://cloud.test/drive/v3/about"))
+            .expect_err("an authority the device does not trust");
+        assert!(
+            refused.message.contains("UnknownIssuer"),
+            "{}",
+            refused.message
+        );
+        assert!(!refused.lasting, "an administrator can add the authority");
+        assert_eq!(
+            proxy.tunnels(),
+            vec!["CONNECT cloud.test:443 HTTP/1.1".to_string(); 2],
+            "each request asked the proxy for a tunnel to the host"
+        );
+    }
+
+    #[test]
+    fn an_authority_added_while_the_transport_runs_is_trusted_after_an_unknown_issuer() {
+        let proxy = InspectingProxy::start();
+        let inspected = proxy.route();
+        let clock = TestClock::new();
+        let trusted = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let transport = NativeHttpTransport::on(Host {
+            roots: {
+                let trusted = trusted.clone();
+                let reads = reads.clone();
+                Box::new(move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    roots(trusted.load(Ordering::SeqCst))
+                })
+            },
+            now: clock.boxed(),
+            ..host(move || Some(inspected.clone()))
+        });
+        let request = || transport.execute(get("https://cloud.test/drive/v3/about"));
+        // The administrator adds the authority after the transport read
+        // the roots.
+        trusted.store(true, Ordering::SeqCst);
+        request().expect_err("the roots that the transport read when it started");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "no read again within ten minutes of the last"
+        );
+        clock.advance(constants::provider::HTTP_ROOTS_REREAD_SECONDS);
+        request().expect_err("the request whose failure reads the roots again");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        let answer = request().expect("the authority is trusted now");
+        assert_eq!(answer.status, 200);
+        request().expect("again");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_untrusted_issuer_is_one_warning_for_all_the_retries_until_an_answer() {
+        let proxy = InspectingProxy::start();
+        let inspected = proxy.route();
+        let clock = TestClock::new();
+        let trusted = Arc::new(AtomicBool::new(false));
+        let transport = NativeHttpTransport::on(Host {
+            roots: {
+                let trusted = trusted.clone();
+                Box::new(move || roots(trusted.load(Ordering::SeqCst)))
+            },
+            now: clock.boxed(),
+            ..host(move || Some(inspected.clone()))
+        });
+        let request = || transport.execute(get("https://cloud.test/drive/v3/files/the-file-id"));
+        let _ = crate::logging::seen::take_warnings();
+        // Retries while the device does not trust the authority, each
+        // with a read of the authorities.
+        for _ in 0..4 {
+            request().expect_err("an authority that the device does not trust");
+            clock.advance(constants::provider::HTTP_ROOTS_REREAD_SECONDS);
+        }
+        assert_eq!(
+            crate::logging::seen::take_warnings(),
+            [
+                "Requests to a server fail: its certificate has an issuer that this device does not trust. They get through when the device trusts that authority; Vapor reads the trusted authorities again by itself. host=cloud.test"
+            ],
+            "one warning, with the host and no part of the path"
+        );
+        let _ = crate::logging::seen::take();
+        // An administrator adds the authority. The next failure reads it.
+        trusted.store(true, Ordering::SeqCst);
+        request().expect_err("the authorities that the transport read before");
+        request().expect("the authority is trusted now");
+        request().expect("again");
+        assert_eq!(crate::logging::seen::take_warnings(), Vec::<String>::new());
+        assert_eq!(
+            crate::logging::seen::take(),
+            [
+                "Requests to a server whose certificate was not trusted get through again. host=cloud.test"
+            ],
+            "one line when the state ends, and none for the read of the authorities"
+        );
+    }
+
+    #[test]
+    fn a_request_goes_through_the_proxy_that_a_script_names() {
+        let proxy = InspectingProxy::start();
+        let port = proxy.address.port();
+        let runs = Runs::default();
+        let system = Arc::new(
+            FixedProxySettings::new(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]))
+                .with_runner({
+                    let runs = runs.clone();
+                    move |_, host| {
+                        runs.record(host);
+                        // A kind of proxy the transport cannot speak to
+                        // is passed over for the next one.
+                        Some(ScriptAnswer::Routes(vec![
+                            ScriptRoute::Other("kCFProxyTypeSOCKS".to_string()),
+                            ScriptRoute::Proxy {
+                                host: "127.0.0.1".to_string(),
+                                port,
+                            },
+                            ScriptRoute::Direct,
+                        ]))
+                    }
+                }),
+        );
+        let transport = NativeHttpTransport::on(Host {
+            roots: Box::new(|| roots(true)),
+            ..host_with(&system, &TestClock::new())
+        });
+        for _ in 0..2 {
+            let answer = transport
+                .execute(get("https://cloud.test/drive/v3/about"))
+                .expect("an answer through the proxy that the script names");
+            assert_eq!(answer.status, 200);
+        }
+        assert_eq!(proxy.tunnels().len(), 2);
+        assert_eq!(runs.hosts(), ["cloud.test"], "one run for the host");
+    }
+
+    #[test]
+    fn a_script_runs_one_time_for_each_host_in_an_interval() {
+        let clock = TestClock::new();
+        let runs = Runs::default();
+        let system = Arc::new(
+            FixedProxySettings::new(script(
+                ScriptSource::Text(PROXY_SCRIPT.to_string()),
+                &["*.local"],
+            ))
+            .with_runner({
+                let runs = runs.clone();
+                move |_, host| {
+                    runs.record(host);
+                    Some(through("proxy.example", 3128))
+                }
+            }),
+        );
+        let agents = Agents::new(host_with(&system, &clock));
+        let proxy = Some(route("proxy.example:3128", &[]));
+        assert_eq!(agents.route_for("www.googleapis.com"), proxy);
+        assert_eq!(agents.route_for("www.googleapis.com"), proxy);
+        assert_eq!(agents.route_for("oauth2.googleapis.com"), proxy);
+        assert_eq!(
+            agents.route_for("nas.local"),
+            None,
+            "a bypass rule goes around the script"
+        );
+        assert_eq!(
+            runs.hosts(),
+            ["www.googleapis.com", "oauth2.googleapis.com"]
+        );
+        clock.advance(RECHECK);
+        assert_eq!(agents.route_for("www.googleapis.com"), proxy);
+        assert_eq!(runs.hosts().len(), 3, "the answer is kept for one interval");
+    }
+
+    #[test]
+    fn a_script_with_no_answer_never_runs_again_and_no_script_runs_for_an_hour() {
+        const SILENT: &str = "function FindProxyForURL(url, host) { return longWork(); }";
+        let clock = TestClock::new();
+        let runs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let system = Arc::new(
+            FixedProxySettings::new(script(ScriptSource::Text(SILENT.to_string()), &[]))
+                .with_runner({
+                    let runs = runs.clone();
+                    move |text, _| {
+                        runs.lock().expect("runs").push(text.to_string());
+                        // The run of the silent text never answers.
+                        (text != SILENT).then(|| through("proxy.example", 3128))
+                    }
+                }),
+        );
+        let agents = Agents::new(host_with(&system, &clock));
+        let failing = || agents.lock().script.failing;
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert!(failing());
+        assert_eq!(agents.route_for("oauth2.googleapis.com"), None);
+        // A server that gives a new text at each read starts no run in
+        // the hour after a run with no answer.
+        system.set(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]));
+        clock.advance(RECHECK);
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert_eq!(runs.lock().expect("runs").len(), 1);
+        clock.advance(constants::provider::HTTP_PROXY_SCRIPT_PAUSE_SECONDS);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            Some(route("proxy.example:3128", &[]))
+        );
+        assert!(!failing(), "the state ends with an answer");
+        // The text that gave no answer is never run again.
+        system.set(script(ScriptSource::Text(SILENT.to_string()), &[]));
+        clock.advance(constants::provider::HTTP_PROXY_SCRIPT_PAUSE_SECONDS);
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert!(failing());
+        assert_eq!(
+            *runs.lock().expect("runs"),
+            [SILENT.to_string(), PROXY_SCRIPT.to_string()]
+        );
+    }
+
+    /// A system whose script holds its first run open, and answers each
+    /// run after it through `proxy.example`.
+    fn slow_at_first(runs: &Runs) -> Arc<FixedProxySettings> {
+        Arc::new(
+            FixedProxySettings::new(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]))
+                .with_runner({
+                    let runs = runs.clone();
+                    move |_, host| {
+                        runs.record(host);
+                        (runs.hosts().len() > 1).then(|| through("proxy.example", 3128))
+                    }
+                }),
+        )
+    }
+
+    #[test]
+    fn a_script_that_answers_late_is_followed_again_with_no_restart() {
+        let clock = TestClock::new();
+        let runs = Runs::default();
+        let system = slow_at_first(&runs);
+        let agents = Agents::new(host_with(&system, &clock));
+        let failing = || agents.lock().script.failing;
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert!(failing());
+        assert_eq!(agents.route_for("oauth2.googleapis.com"), None, "no run");
+        system.answer_held(&through("proxy.example", 3128));
+        let proxy = Some(route("proxy.example:3128", &[]));
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            proxy,
+            "the late answer is used"
+        );
+        assert!(!failing(), "the late answer ends the state");
+        assert_eq!(
+            agents.route_for("oauth2.googleapis.com"),
+            proxy,
+            "the text runs again before the end of the hour"
+        );
+        assert_eq!(
+            runs.hosts(),
+            ["www.googleapis.com", "oauth2.googleapis.com"]
+        );
+    }
+
+    #[test]
+    fn a_script_that_fails_late_runs_no_more() {
+        let clock = TestClock::new();
+        let runs = Runs::default();
+        let system = slow_at_first(&runs);
+        let agents = Agents::new(host_with(&system, &clock));
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        // The system ends a script that runs too long with a failure.
+        system.answer_held(&ScriptAnswer::Failed("the script ran too long".to_string()));
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        clock.advance(constants::provider::HTTP_PROXY_SCRIPT_PAUSE_SECONDS);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            None,
+            "the text never runs again"
+        );
+        assert!(agents.lock().script.failing);
+        assert_eq!(runs.hosts(), ["www.googleapis.com"]);
+    }
+
+    #[test]
+    fn a_script_that_cannot_be_read_gives_direct_requests_until_the_recheck() {
+        let cap = constants::provider::HTTP_PROXY_SCRIPT_MAX_BYTES as usize;
+        let (address, server) = serve_answers(vec![
+            answer("404 Not Found", b""),
+            answer("200 OK", PROXY_SCRIPT.as_bytes()),
+            answer("200 OK", &vec![b' '; cap + 1]),
+        ]);
+        let clock = TestClock::new();
+        let runs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let system = Arc::new(
+            FixedProxySettings::new(script(
+                ScriptSource::Url(format!("http://{address}/proxy.pac")),
+                &[],
+            ))
+            .with_runner({
+                let runs = runs.clone();
+                move |text, _| {
+                    runs.lock().expect("runs").push(text.to_string());
+                    Some(through("proxy.example", 3128))
+                }
+            }),
+        );
+        let agents = Agents::new(host_with(&system, &clock));
+        let failing = || agents.lock().script.failing;
+        assert_eq!(agents.route_for("www.googleapis.com"), None, "a 404");
+        assert!(failing());
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            None,
+            "no read again before the recheck"
+        );
+        clock.advance(RECHECK);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            Some(route("proxy.example:3128", &[]))
+        );
+        assert!(!failing());
+        clock.advance(RECHECK);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            None,
+            "a script over the cap"
+        );
+        assert!(failing());
+        server.join().expect("server");
+        system.set(script(
+            ScriptSource::Url("ftp://wpad.example/proxy.pac".to_string()),
+            &[],
+        ));
+        clock.advance(RECHECK);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            None,
+            "an address of another kind"
+        );
+        assert_eq!(*runs.lock().expect("runs"), [PROXY_SCRIPT.to_string()]);
+    }
+
+    #[test]
+    fn a_script_that_is_not_read_in_time_gives_direct_requests() {
+        // A server that takes the connection and never answers, as a
+        // host whose name or answer never comes.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let held = listener.accept();
+            let _ = stopped.recv();
+            drop(held);
+        });
+        let clock = TestClock::new();
+        let runs = Runs::default();
+        let system = Arc::new(
+            FixedProxySettings::new(script(
+                ScriptSource::Url(format!("http://{address}/proxy.pac")),
+                &[],
+            ))
+            .with_runner({
+                let runs = runs.clone();
+                move |_, host| {
+                    runs.record(host);
+                    Some(through("proxy.example", 3128))
+                }
+            }),
+        );
+        let agents = Agents::new(Host {
+            script_read_timeout: Duration::from_millis(50),
+            ..host_with(&system, &clock)
+        });
+        assert_eq!(agents.route_for("www.googleapis.com"), None);
+        assert!(agents.lock().script.failing);
+        clock.advance(RECHECK);
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            None,
+            "no second read while the first is on its way"
+        );
+        stop.send(()).expect("stop");
+        server.join().expect("server");
+        assert!(runs.hosts().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_in_a_file_of_this_device_is_read() {
+        let folder = tempfile::tempdir().expect("folder");
+        let file = folder.path().join("proxy settings.pac");
+        std::fs::write(&file, PROXY_SCRIPT).expect("script");
+        let runs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let system = Arc::new(
+            FixedProxySettings::new(script(
+                ScriptSource::Url(format!(
+                    "file://{}",
+                    file.display().to_string().replace(' ', "%20")
+                )),
+                &[],
+            ))
+            .with_runner({
+                let runs = runs.clone();
+                move |text, _| {
+                    runs.lock().expect("runs").push(text.to_string());
+                    Some(through("proxy.example", 3128))
+                }
+            }),
+        );
+        let agents = Agents::new(host_with(&system, &TestClock::new()));
+        assert_eq!(
+            agents.route_for("www.googleapis.com"),
+            Some(route("proxy.example:3128", &[]))
+        );
+        assert_eq!(*runs.lock().expect("runs"), [PROXY_SCRIPT.to_string()]);
+    }
+
+    #[test]
+    fn one_request_runs_the_script_while_the_others_wait_for_its_answer() {
+        let (entered, entry) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let runs = Runs::default();
+        let system = Arc::new(
+            FixedProxySettings::new(script(ScriptSource::Text(PROXY_SCRIPT.to_string()), &[]))
+                .with_runner({
+                    let runs = runs.clone();
+                    move |_, host| {
+                        runs.record(host);
+                        entered.send(()).expect("entered");
+                        released.lock().expect("gate").recv().expect("released");
+                        Some(through("proxy.example", 3128))
+                    }
+                }),
+        );
+        let agents = Arc::new(Agents::new(host_with(&system, &TestClock::new())));
+        let request = |agents: &Arc<Agents>| {
+            let agents = agents.clone();
+            std::thread::spawn(move || agents.route_for("www.googleapis.com"))
+        };
+        let first = request(&agents);
+        entry.recv().expect("the first request runs the script");
+        let second = request(&agents);
+        // The state is free while the script runs: the second request
+        // waits for the answer with no lock held.
+        while agents.lock().script.waiting == 0 {
+            std::thread::yield_now();
+        }
+        release.send(()).expect("release");
+        let proxy = Some(route("proxy.example:3128", &[]));
+        assert_eq!(first.join().expect("first"), proxy);
+        assert_eq!(second.join().expect("second"), proxy);
+        assert_eq!(runs.hosts(), ["www.googleapis.com"]);
     }
 
     #[test]
     fn a_transport_failure_names_no_part_of_the_url() {
         // A closed port of this device: the request fails before any
         // byte goes out, and nothing leaves the device.
-        let transport = NativeHttpTransport::with_route(|| None);
+        let transport = NativeHttpTransport::on(host(|| None));
         let refused = transport
             .execute(HttpRequest {
                 method: "GET",
@@ -638,7 +2016,7 @@ mod tests {
         // A sign-in with a line break at its end: the request fails
         // before a byte leaves the device, and fails again until the
         // sign-in is another one.
-        let transport = NativeHttpTransport::with_route(|| None);
+        let transport = NativeHttpTransport::on(host(|| None));
         let refused = transport
             .execute(HttpRequest {
                 method: "GET",
@@ -686,7 +2064,7 @@ mod tests {
                 )
                 .expect("answer");
         });
-        let transport = NativeHttpTransport::with_route(|| None);
+        let transport = NativeHttpTransport::on(host(|| None));
         let refused = transport
             .execute(HttpRequest {
                 method: "GET",
@@ -736,7 +2114,7 @@ mod tests {
                 .shutdown(std::net::Shutdown::Write)
                 .expect("end of the answer");
         });
-        let transport = NativeHttpTransport::with_route(|| None);
+        let transport = NativeHttpTransport::on(host(|| None));
         let cut = transport
             .execute(HttpRequest {
                 method: "POST",
@@ -761,12 +2139,12 @@ mod tests {
 
     #[test]
     fn a_host_that_a_bypass_rule_names_goes_around_the_proxy() {
-        let agents = Agents::new(Box::new(|| {
+        let agents = Agents::new(host(|| {
             Some(route("proxy.example:3128", &["*.local", "direct.example"]))
         }));
-        assert!(agents.proxied_agent_for("www.googleapis.com").is_some());
-        assert!(agents.proxied_agent_for("nas.local").is_none());
-        assert!(agents.proxied_agent_for("direct.example").is_none());
+        assert!(through_a_proxy(&agents, "www.googleapis.com"));
+        assert!(!through_a_proxy(&agents, "nas.local"));
+        assert!(!through_a_proxy(&agents, "direct.example"));
     }
 
     #[test]
@@ -779,14 +2157,11 @@ mod tests {
             "socks5h://127.0.0.1:1080",
             "https://proxy.example:443",
         ] {
-            let agents = Agents::new(Box::new(move || Some(route(address, &[]))));
-            assert!(
-                agents.proxied_agent_for("www.googleapis.com").is_none(),
-                "{address}"
-            );
+            let agents = Agents::new(host(move || Some(route(address, &[]))));
+            assert!(!through_a_proxy(&agents, "www.googleapis.com"), "{address}");
         }
-        let agents = Agents::new(Box::new(|| Some(route("http://proxy.example:3128", &[]))));
-        assert!(agents.proxied_agent_for("www.googleapis.com").is_some());
+        let agents = Agents::new(host(|| Some(route("http://proxy.example:3128", &[]))));
+        assert!(through_a_proxy(&agents, "www.googleapis.com"));
     }
 
     #[test]

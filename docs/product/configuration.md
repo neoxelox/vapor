@@ -471,7 +471,13 @@ not used, and neither is this key.
 Vapor reaches a cloud over HTTPS. It trusts the certificate
 authorities that ship with it and the ones your device trusts, so a
 network that inspects traffic with a certificate of its own works when
-that certificate is in the trust store of the system.
+that certificate is in the trust store of the system. After a
+certificate of an unknown issuer, Vapor reads the authorities of the
+system again, at most one time each 10 minutes, so an authority that
+an administrator adds while Vapor runs is trusted with no restart.
+Vapor logs one warning that names the server when its requests start
+to fail on such a certificate, and one line when they get through
+again.
 
 A proxy needs no setting in `vapor.json`. Vapor reads `HTTPS_PROXY`,
 then `ALL_PROXY`, with `NO_PROXY` for the hosts that go around the
@@ -479,8 +485,30 @@ proxy: that is how a server or a container names one. With none of
 them set, it uses the HTTPS proxy of the system's network settings on
 macOS, and follows a change of network within 30 seconds. A name in
 `NO_PROXY` also stands for the hosts under it. The proxy is one that is
-reached as `http://host:port` and opens a tunnel. A SOCKS proxy, a
-proxy that is itself reached over TLS, and a proxy that a script names
-(automatic proxy configuration) are not followed: Vapor logs one
+reached as `http://host:port` and opens a tunnel. A SOCKS proxy and a
+proxy that is itself reached over TLS are not followed: Vapor logs one
 warning and connects directly, as it did before it read these
 settings.
+
+On macOS the network settings can name a proxy auto-configuration
+script (PAC) in place of a proxy. Vapor reads the script at its
+address (`http`, `https`, or a `file` address of the device, at most
+1 MiB), or takes the text that the settings hold, and the system runs
+it for each host that Vapor connects to, as `https://<host>/`. A read
+gets 30 seconds in all, the lookup of the host of its address
+included. Vapor
+takes the first route of the answer that it can use: directly, or
+through a proxy that the script names with `PROXY` or `HTTPS`. The
+answer for a host is kept for 30 seconds, and the script is read again
+after 30 seconds. A script that cannot be read, or that fails, gives
+direct requests, with one warning, until the next read. A device that
+must find its script by itself (WPAD) is not followed.
+
+The system runs a script in a process of its own, and nothing can stop
+a script there. So Vapor runs one script at a time and waits 5 seconds
+for its answer. With no answer by then, requests go directly, with one
+warning, and no script runs for one hour. That text never runs again
+while Vapor runs, unless its answer arrives late: a late answer ends
+the hour and the warning at once. A script that never ends keeps one
+core of the system process busy until the system ends it, which took
+about 2 minutes in a test.

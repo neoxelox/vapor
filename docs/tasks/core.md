@@ -147,17 +147,6 @@ a task costs a user.
 
 ## Providers
 
-- [ ] P-3 Check the HTTP transport on a network that inspects TLS, and
-      follow a proxy that an auto-configuration script names. The
-      transport now trusts the system's root certificates next to the
-      shipped ones, and reads the proxy from `HTTPS_PROXY`,
-      `ALL_PROXY`, and `NO_PROXY`, or from the network settings of
-      macOS. A stand-in for a proxy proves in Tier 1 that a request
-      asks it for a tunnel. Nobody ran it on a network that inspects
-      TLS or behind a real proxy, and no test may use the network. A
-      proxy that needs a sign-in other than a user and a password in
-      its address, and a script that names the proxy (PAC), are not
-      followed.
 - [ ] P-25 Two devices that make the same new cloud root folder in
       Google Drive at the same moment make it twice. A first contact
       looks for the folder and then creates it, and Drive lets two
@@ -277,7 +266,10 @@ the primary path is blocked by it. See `docs/tasks/README.md`.
       live state. The redactor splits a path at `/` today, and its
       tests with path fixtures run on Unix only.
 - [ ] C6-12 `core/platform/proxy` on Windows: the WinHTTP proxy
-      settings of the user, into `ProxySettings::https_proxy`. It
+      settings of the user, into `ProxySettings::https_proxy`, with
+      the auto-configuration script that they name, run by
+      `ProxySettings::run_script` (`WinHttpGetProxyForUrl`), and with
+      WPAD when the settings ask the device to find the script. It
       reports none today, so only `HTTPS_PROXY` in the environment is
       followed there.
 - [ ] C6-13 A rename of a folder that refuses a taken name, native on
@@ -402,6 +394,14 @@ runners. What remains before Linux ships a surface:
         task starts.
       - A host with no display server, or a kernel with no PSI, keeps
         the input it reads today. The interface speed is PL-3.
+- [ ] PL-16 Read the proxy of a Linux desktop. GNOME keeps it in the
+      `org.gnome.system.proxy` settings, and KDE in `kioslaverc`: no
+      proxy, a proxy with a fixed address, or the address of an
+      auto-configuration script. `ProxySettings` reports none on Linux
+      today, so only the environment of the service is followed. A
+      script needs a JavaScript engine to run it, which Linux does not
+      ship: which one, and its size, is a question for the owner when
+      the task starts.
 - The `vapor service` round-trip against a real `systemctl --user`
   session (`cli.md` L2-6) and the rest of the Linux soak (TR-10).
 
@@ -451,6 +451,13 @@ runners. What remains before Linux ships a surface:
 Ideas that may be done: an entry here never holds work back, and it
 is not counted as open work (`README.md`).
 
+- [ ] P-62 Follow the kinds of proxy and the proxy sign-ins that the
+      HTTP transport does not: an NTLM, Kerberos, or Digest sign-in; a
+      password that the keychain holds; a SOCKS proxy; a proxy that is
+      itself reached over TLS; and WPAD, where the device finds its
+      proxy script by itself. Today a request goes directly when its
+      proxy is of such a kind, and a proxy that asks for such a sign-in
+      refuses it (`docs/product/configuration.md`, Network).
 - [ ] CT-3 Audit the current `core/*` test corpus for trivial-test
       smell per `AGENTS.md §9.3` (defaults that mirror constants,
       Debug/Display string equality, serde round-trips of trivial

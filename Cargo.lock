@@ -1496,6 +1496,7 @@ name = "vapor-vm"
 version = "0.2.0-alpha.3"
 dependencies = [
  "clap",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -1504,6 +1505,7 @@ dependencies = [
  "vapor-e2e",
  "vapor-platform",
  "vapor-shared",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

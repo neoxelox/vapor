@@ -1,0 +1,34 @@
+# TLS fixtures
+
+A test authority, and a certificate for `cloud.test` that it signed,
+in DER. The tests of the HTTP transport (`src/http.rs`) end TLS with
+them in a stand-in for a network that inspects TLS. They protect
+nothing: `.test` is a name that no real host has, and the key is here
+so that a test can use it.
+
+| File | What it is |
+|---|---|
+| `authority.test.der` | The test authority, a self-signed CA certificate |
+| `cloud.test.der` | A server certificate for `cloud.test`, signed by the authority |
+| `cloud.test.key.der` | The PKCS #8 key of `cloud.test.der` |
+
+Both certificates are valid until 2126. The key of the authority was
+not kept. To make a new set, with OpenSSL 3 or later:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout authority.key -days 36500 -subj "/CN=Vapor test authority" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign" \
+  -outform DER -out authority.test.der
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout cloud.key -subj "/CN=cloud.test" -out cloud.csr
+printf '%s\n' 'subjectAltName=DNS:cloud.test' 'extendedKeyUsage=serverAuth' \
+  'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
+  > cloud.ext
+openssl x509 -req -in cloud.csr -CA authority.test.der -CAform DER \
+  -CAkey authority.key -days 36500 -extfile cloud.ext \
+  -outform DER -out cloud.test.der
+openssl pkcs8 -topk8 -nocrypt -in cloud.key -outform DER -out cloud.test.key.der
+rm authority.key cloud.key cloud.csr cloud.ext
+```
