@@ -5031,6 +5031,94 @@ fn a_keep_answer_asks_at_once_whether_the_file_that_took_the_name_of_a_folder_or
     );
 }
 
+/// A file here over a synced folder: the index vouches for each file
+/// that the listing of the cloud folder shows, so the removal of the
+/// folder asks no `type-mismatch` question. The cloud folder also holds
+/// a file that no listing shows, so the removal keeps the folder for it
+/// and asks about that file, one question.
+#[cfg(unix)]
+#[test]
+fn a_swap_that_the_index_vouches_for_keeps_the_cloud_folder_for_a_file_that_does_not_sync() {
+    let (device, odd, _timeline, question) =
+        a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync();
+    assert_eq!(question.kind, crate::cloud_only_files::DECISION_KIND);
+    assert!(
+        question.question.contains("\"odd\\name\""),
+        "{}",
+        question.question
+    );
+    assert!(odd.exists());
+    let asked = device
+        .runtime()
+        .state_db()
+        .decisions(true)
+        .expect("decisions");
+    assert!(
+        asked
+            .iter()
+            .all(|decision| decision.kind != crate::type_mismatch::DECISION_KIND),
+        "{asked:?}"
+    );
+    assert!(device.trash_is_empty());
+}
+
+/// Both questions guard one path, one at a time. While the question
+/// about the file that does not sync is open, another device may put a
+/// new file in the cloud folder. After `remove`, the removal of the
+/// folder reads its listing: with nothing more in it, the folder goes
+/// and the file here takes its place with no question; with the new
+/// file, the `type-mismatch` question names it and nothing more goes.
+#[cfg(unix)]
+#[test]
+fn a_remove_answer_about_a_swap_asks_one_question_when_the_cloud_folder_holds_a_new_file() {
+    for a_new_file in [false, true] {
+        let (mut device, odd, _timeline, question) =
+            a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync();
+        if a_new_file {
+            device.cloud.create("Top/new.txt", b"added elsewhere");
+            for _ in 0..5 {
+                device.tick(6_000);
+            }
+            let open = open_questions(&device);
+            assert_eq!(open.len(), 1, "one question at a time: {open:?}");
+            assert_eq!(open[0].id, question.id);
+        }
+        let now = timestamp_ms(device.now_ms);
+        device
+            .running()
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "remove", now)
+            .expect("answer");
+        for _ in 0..40 {
+            device.tick(6_000);
+            let open = open_questions(&device);
+            assert!(open.len() <= 1, "new file: {a_new_file}: {open:?}");
+        }
+        device.converge();
+
+        assert!(!odd.exists(), "new file: {a_new_file}");
+        assert_eq!(
+            std::fs::read(device.local("Top")).expect("the file here"),
+            b"a file now"
+        );
+        assert!(device.trash_is_empty(), "new file: {a_new_file}");
+        if a_new_file {
+            assert_asks_about_top(&device, "Top/new.txt", false, "after remove");
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("Top/new.txt")).expect("kept"),
+                b"added elsewhere"
+            );
+        } else {
+            assert!(open_questions(&device).is_empty());
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+                b"a file now"
+            );
+        }
+    }
+}
+
 /// Another device moves the folder `X`, with a file that no feed entry
 /// names, from outside the root into the cloud folder `holder`. The
 /// feed has the entry of `X`, and the entries that the test adds after

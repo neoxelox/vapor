@@ -695,10 +695,11 @@ this device synced (a folder that a move made has none until a scan
 sees it), so an empty folder is no evidence of another device. That is
 a limit: an empty folder that another device put in a folder that the
 user removes here leaves the cloud with it. No file that a listing
-shows leaves that way. On Google Drive, an item that no listing shows
-(a Google Doc, Sheet, or Slide, a shortcut, a file with `/` in its
-name) goes to the trash of Drive with the folder, as it does with any
-cloud folder that a removal here takes (`docs/tasks/core.md`).
+shows leaves that way. In `two-way`, an item that no listing shows
+does not leave either (on Google Drive a Google Doc, Sheet, or Slide,
+a shortcut, a file with `/` in its name): the folder stays in the
+cloud with it, and the `cloud-only-files` question asks the user
+(§Decisions).
 An empty remote
 directory is removed, and the provider removes it only while a listing
 of that moment shows nothing in it: a file that another device put
@@ -1908,7 +1909,12 @@ whose row has the mark of an ignored name, or a file that fails the
 quick check of its row and the hash that its listing carries. A folder
 counts by the files that it holds, as in a removal: an empty folder
 that another device put in the cloud folder leaves with it, and no
-file leaves that way. The removal of the cloud folder reads its
+file leaves that way. A file that no listing shows (a Google Docs
+file, a shortcut, a name that cannot be a sync path) is outside this
+check. The removal keeps the cloud folder for it and asks the
+`cloud-only-files` question (§Decisions). Until that answer and the
+deletion that it queues have ended, no `type-mismatch` question opens
+for the name. The removal of the cloud folder reads its
 listing each time no other work waits under the folder, so a file that
 another device adds while the removal runs stops it too. What the
 removal took out before that was as synced and gone here: that
