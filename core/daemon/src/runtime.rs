@@ -483,6 +483,25 @@ fn probe_cloud_root(
         },
         probe => classify_cloud_probe(&adopted.identity, probe),
     };
+    // A root adopted with an empty identity, under a backend that gives
+    // one: a marker that held an empty id. Nothing told that folder from
+    // another one at its place, so it gets an identity now, and the
+    // profile records it as another folder: its index starts empty, and
+    // nothing is deleted on either side.
+    if matches!(status, RootStatus::Ready) && adopted.identity.is_empty() {
+        match provider.adopt_root(cloud_root, device_id) {
+            Ok(Some(identity)) if !identity.is_empty() => {
+                return match adopt(false, Some(&identity)) {
+                    Ok(identity) => CloudRootOutcome::Ready {
+                        adopted: Some(identity),
+                    },
+                    Err(failed) => failed.outcome,
+                };
+            }
+            Ok(_) => {}
+            Err(error) => return unreachable(error),
+        }
+    }
     match status {
         RootStatus::Ready if holds_the_root => CloudRootOutcome::Ready { adopted: None },
         RootStatus::Ready => {
@@ -4940,7 +4959,13 @@ impl DaemonRuntime {
         {
             self.note_store_answer(&outcome);
             match outcome {
-                CloudRootOutcome::Ready { .. } => {
+                // A root recorded with an empty identity got one. The
+                // retry records it with the profile held, as another
+                // folder.
+                CloudRootOutcome::Ready { adopted: Some(_) } => {
+                    self.mark_cloud_root_unavailable("the cloud root got an identity", now);
+                }
+                CloudRootOutcome::Ready { adopted: None } => {
                     if self.release_sign_in_hold(now) {
                         self.restore_run_state_after_root_recovery("signed in again");
                     }
@@ -5500,6 +5525,33 @@ impl DaemonRuntime {
             } else {
                 ("The trash", "the trash", "a download")
             };
+            if days == 0 {
+                // Every removal failed: the pause that the take started
+                // is the news.
+                logging::info(
+                    &format!(
+                        "Could not remove the oldest days of {the_trash} to make room for {transfer}; it gives no room for a while"
+                    ),
+                    &[
+                        ("profile_id", self.profile_id.clone()),
+                        (
+                            "pause_seconds",
+                            constants::engine::TRASH_ROOM_PAUSE_SECONDS.to_string(),
+                        ),
+                    ],
+                );
+                if let Some(timeline) = &self.timeline {
+                    timeline.push(
+                        constants::timeline::KIND_TRASH_ROOM,
+                        self.profile_id.clone(),
+                        format!(
+                            "{trash} could not give its oldest days to make room for {transfer}"
+                        ),
+                        now,
+                    );
+                }
+                continue;
+            }
             logging::info(
                 &format!("Removed the oldest days of {the_trash} to make room for {transfer}"),
                 &[
@@ -12317,6 +12369,73 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_root_adopted_with_an_empty_identity_gets_one_at_its_next_check() {
+        let (mut fixture, _, _) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            1
+        );
+        // The profile adopted a folder whose marker held an empty id, so
+        // its record holds an empty identity.
+        let marker = vapor_providers::root_marker::marker_path(&fixture.cloud_root);
+        std::fs::write(&marker, br#"{"rootId":"","createdAtMs":0,"createdBy":"x"}"#)
+            .expect("an empty id");
+        crate::root_identity::record_identity(
+            fixture.runtime.state_db_mut(),
+            crate::root_identity::RootSide::Cloud,
+            "",
+            SystemTime::now(),
+        )
+        .expect("record");
+
+        let recorded = |fixture: &BidirectionalFixture| {
+            crate::root_identity::recorded_identity(
+                fixture.runtime.state_db(),
+                crate::root_identity::RootSide::Cloud,
+            )
+            .expect("read")
+            .unwrap_or_default()
+        };
+        assert!(
+            fixture.tick_until(6_000, |fixture| !recorded(fixture).is_empty()),
+            "the next check of the root gives the root an identity"
+        );
+        let identity = recorded(&fixture);
+        assert_eq!(identity.len(), 32);
+        assert_eq!(
+            vapor_providers::root_marker::read_marker(&fixture.cloud_root)
+                .expect("read")
+                .map(|marker| marker.root_id),
+            Some(identity)
+        );
+        // Nothing said that the folder was the one that the index
+        // describes: the index starts empty, and nothing is deleted.
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            0
+        );
+        fixture.converge(12);
+        assert!(fixture.runtime.cloud_root_ready);
+        assert!(fixture.runtime.root_holds.any().is_none());
+        assert!(kept.is_file());
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+    }
+
+    #[test]
     fn a_take_that_lands_in_another_folder_is_another_folder() {
         use crate::root_identity::AdoptedCloudRoot;
         let temp = TempDir::new().expect("temp dir");
@@ -12527,10 +12646,12 @@ mod tests {
                 "identity {identity:?}"
             );
         }
-        // At its own place, a root with no identity is only present.
+        // At its own place, a root recorded with no identity, on a
+        // backend that gives one, gets the identity that the folder
+        // has: nothing told it from another folder at that place.
         assert!(matches!(
             probe("", false, CloudCreation::None),
-            CloudRootOutcome::Ready { adopted: None }
+            CloudRootOutcome::Ready { adopted: Some(ref found) } if *found == made
         ));
         // The adopted folder under a path that the user gave it is the
         // adopted folder.

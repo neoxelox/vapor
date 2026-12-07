@@ -55,10 +55,9 @@ impl RoomClaim {
     }
 }
 
-/// The room that an upload did not find: what the volume has free, and
-/// what of that the other uploads do not hold.
+/// The room that an upload did not find: what the volume has free less
+/// what the other uploads hold.
 struct Short {
-    free: u64,
     room: u64,
 }
 
@@ -94,7 +93,7 @@ impl TrashRoom {
                 .fold(0, u64::saturating_add);
             let room = free.saturating_sub(held);
             if size > room {
-                return Err(Short { free, room });
+                return Err(Short { room });
             }
         }
         let left = Arc::new(AtomicU64::new(size));
@@ -137,9 +136,10 @@ impl FilesystemProvider {
     /// this provider hold, from the trash of that folder when the
     /// volume is short. The claim holds the room until it drops.
     /// `StorageFull` when the file does not fit and the trash cannot
-    /// make it fit. A volume whose room cannot be read is not checked:
-    /// a write that finds no room is the guard. Runs on the worker of
-    /// the upload.
+    /// make it fit. `CloudRootUnavailable` when the folder at `root` is
+    /// not the root that the provider took: its trash gives nothing. A
+    /// volume whose room cannot be read is not checked: a write that
+    /// finds no room is the guard. Runs on the worker of the upload.
     pub(super) fn make_room_for(
         &self,
         root: &Path,
@@ -162,6 +162,12 @@ impl FilesystemProvider {
             Ok(claim) => return Ok(claim),
             Err(short) => short,
         };
+        if !self.holds_the_root_it_took(root) {
+            return Err(ProviderError::cloud_root_unavailable(format!(
+                "the folder at {} is not the cloud root that the profile took; its trash gives no room for {remote_path}",
+                root.display()
+            )));
+        }
         let need = size - short.room;
         let now = SystemTime::now();
         if self.trash_room.gave_no_room_lately(now) {
@@ -171,28 +177,32 @@ impl FilesystemProvider {
         let Some(count) = fewest_oldest_that_give(&days, need) else {
             return Err(cloud_full(remote_path));
         };
-        let bytes = days[..count]
+        let (gone, bytes) = days[..count]
             .iter()
             .filter(|day| fs::remove_dir_all(&day.folder).is_ok())
-            .fold(0u64, |bytes, day| bytes.saturating_add(day.bytes));
-        let after = read_free();
-        let claimed = self.trash_room.claim(after, size);
+            .fold((0usize, 0u64), |(gone, bytes), day| {
+                (gone + 1, bytes.saturating_add(day.bytes))
+            });
+        let claimed = self.trash_room.claim(read_free(), size);
         // A take whose room came back starts no pause, also when another
         // writer used that room first. A volume that did not get at least
         // half of it back (a snapshot keeps the blocks) does, and so does
-        // a take whose every removal failed.
-        let room_came = claimed.is_ok()
-            || bytes > 0
-                && after.is_none_or(|after| {
-                    after.saturating_sub(short.free) >= (bytes.min(need) / 2).max(1)
-                });
+        // a take whose every removal failed. The room is compared, not
+        // the free bytes: what the other uploads write meanwhile lowers
+        // both the free bytes and their claims.
+        let room_came = match &claimed {
+            Ok(_) => true,
+            Err(after) => {
+                bytes > 0 && after.room.saturating_sub(short.room) >= (bytes.min(need) / 2).max(1)
+            }
+        };
         if !room_came {
             *lock(&self.trash_room.no_room_since) = Some(now);
         }
         // Each take is told, also one whose every removal failed: the
         // pause that it starts is news.
         lock(&self.trash_room.gifts).push(TrashGift {
-            days: count,
+            days: gone,
             bytes,
             room_came,
         });
@@ -280,7 +290,8 @@ mod tests {
     }
 
     /// A cloud folder whose trash holds 30 000 bytes on each of `days`,
-    /// and a provider on it whose volume holds `capacity` bytes.
+    /// and a provider that took it as an adopted root, on a volume that
+    /// holds `capacity` bytes.
     fn cloud_with_trash(
         days: &[&str],
         capacity: u64,
@@ -290,6 +301,9 @@ mod tests {
         fs::create_dir_all(&cloud).expect("cloud");
         let provider = FilesystemProvider::with_root(&cloud).expect("root");
         let root = provider.canonical_root().expect("canonical root");
+        provider
+            .take_cloud_root(&root.to_string_lossy(), Some(&adopted(&root)))
+            .expect("taken");
         for day in days {
             let folder = cloud_trash_root(&root).join(day).join("docs");
             fs::create_dir_all(&folder).expect("day");
@@ -831,11 +845,142 @@ mod tests {
         assert_eq!(
             provider.take_trash_gifts(),
             vec![TrashGift {
-                days: 1,
+                days: 0,
                 bytes: 0,
                 room_came: false,
             }]
         );
+    }
+
+    #[test]
+    fn a_take_keeps_the_trash_of_a_folder_that_took_the_place_of_the_root() {
+        for stranger_has_a_marker in [false, true] {
+            // About 20 000 bytes are free.
+            let (dir, provider, root) = cloud_with_trash(&[], 50_000);
+            // Another folder, with an old day of its own, takes the path
+            // of the root between two checks of the root.
+            fs::rename(&root, dir.path().join("away")).expect("the root went away");
+            let stranger_day = cloud_trash_root(&root).join("2026-01-01");
+            fs::create_dir_all(&stranger_day).expect("day");
+            fs::write(stranger_day.join("f.bin"), vec![1u8; 30_000]).expect("file");
+            if stranger_has_a_marker {
+                adopted(&root);
+            }
+
+            let error = provider
+                .make_room_for(&root, 40_000, &new_file())
+                .expect_err("the trash of that folder gives nothing");
+            assert_eq!(error.kind, ProviderErrorKind::CloudRootUnavailable);
+            assert!(
+                stranger_day.join("f.bin").is_file(),
+                "{stranger_has_a_marker}"
+            );
+            assert!(provider.take_trash_gifts().is_empty());
+            assert!(
+                !provider.trash_room.gave_no_room_lately(SystemTime::now()),
+                "no pause"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_taken_with_no_identity_gives_nothing_from_its_trash() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let day = cloud_trash_root(&cloud).join("2026-01-01");
+        fs::create_dir_all(&day).expect("day");
+        fs::write(day.join("f.bin"), vec![1u8; 30_000]).expect("file");
+        // No marker: the provider holds the root with no identity.
+        let provider = FilesystemProvider::with_root(&cloud).expect("root");
+        let root = provider.canonical_root().expect("canonical root");
+        let provider = provider.with_volume_space(Arc::new(TreeVolume {
+            tree: root.clone(),
+            capacity: 50_000,
+        }));
+        provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+
+        assert_eq!(provider.purge_trash(now), 0);
+        let error = provider
+            .make_room_for(&root, 40_000, &new_file())
+            .expect_err("the trash gives nothing");
+        assert_eq!(error.kind, ProviderErrorKind::CloudRootUnavailable);
+        assert_eq!(days_left(&root), vec!["2026-01-01"]);
+    }
+
+    /// A volume whose readings give `free` bytes, one after the other,
+    /// where a running upload writes into its claim right before the
+    /// last reading: its claim then holds `left` bytes.
+    struct VolumeWithAWriter {
+        readings: ScriptedVolume,
+        writer: Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>,
+        left: u64,
+    }
+
+    impl VolumeSpace for VolumeWithAWriter {
+        fn reading(&self, path: &Path) -> std::io::Result<VolumeSpaceReading> {
+            if lock(&self.readings.0).len() == 1
+                && let Some(claim) = lock(&self.writer).take()
+            {
+                claim.store(self.left, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.readings.reading(path)
+        }
+    }
+
+    #[test]
+    fn a_take_while_another_upload_writes_starts_no_pause() {
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01", "2026-01-02"], 1_000_000);
+        // 50 000 bytes are free, and a first upload claims them all. A
+        // second one of 30 000 takes the oldest day. Meanwhile the first
+        // one writes 20 000, and another program 1 000: the free bytes
+        // grow by 9 000 only, and the room by 29 000.
+        let volume = Arc::new(VolumeWithAWriter {
+            readings: ScriptedVolume(Mutex::new(vec![50_000, 50_000, 50_000, 59_000])),
+            writer: Mutex::new(None),
+            left: 30_000,
+        });
+        let provider = provider.with_volume_space(volume.clone());
+        let first = provider
+            .make_room_for(&root, 50_000, &new_file())
+            .expect("the first upload fits");
+        *lock(&volume.writer) = Some(Arc::clone(&first.0));
+
+        provider
+            .make_room_for(&root, 30_000, &new_file())
+            .expect_err("the file is 1 000 short");
+        assert_eq!(
+            provider.take_trash_gifts(),
+            vec![TrashGift {
+                days: 1,
+                bytes: 30_000,
+                room_came: true,
+            }]
+        );
+        assert!(
+            !provider.trash_room.gave_no_room_lately(SystemTime::now()),
+            "the room came: no pause"
+        );
+        drop(first);
+    }
+
+    #[test]
+    fn an_aborted_upload_holds_no_room() {
+        // About 20 000 bytes are free, and the day of the trash holds
+        // 30 000.
+        let (dir, provider, root) = cloud_with_trash(&["2026-01-01"], 50_000);
+        let source = dir.path().join("first.bin");
+        fs::write(&source, vec![2u8; 15_000]).expect("source");
+        let mut first = provider
+            .begin_upload(upload_of(&source, crate::RemotePrecondition::Absent))
+            .expect("fits");
+
+        first.abort();
+        provider
+            .make_room_for(&root, 15_000, &new_file())
+            .expect("fits beside the aborted upload");
+        assert_eq!(days_left(&root), vec!["2026-01-01"], "no take");
+        drop(first);
     }
 
     #[cfg(unix)]

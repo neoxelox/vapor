@@ -996,3 +996,9 @@ is not counted as open work (`README.md`).
       leaves the name empty. Found by the review of the pull request
       that keeps a name from being empty while both versions are
       kept, 2026-12-06.
+- [ ] E-154 A local root that could hold no marker is known by its
+      path alone, so another folder at that path syncs as the same
+      folder. It takes an identity when its folder can hold a marker,
+      and starts from an empty index. A root that can never hold a
+      marker needs an identity that needs no write. Found by the
+      review of the empty identity of a root, 2026-12-07.

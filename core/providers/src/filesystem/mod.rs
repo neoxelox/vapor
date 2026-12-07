@@ -906,6 +906,22 @@ impl FilesystemProvider {
         true
     }
 
+    /// Whether the folder at `root` is the root that the provider took:
+    /// its marker holds the identity that the provider took it with. A
+    /// root taken with no identity is never that, because nothing tells
+    /// it from a folder that took its path. The purge and a take of the
+    /// trash remove nothing in any other folder.
+    pub(super) fn holds_the_root_it_took(&self, root: &Path) -> bool {
+        let held = self
+            .held_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        held.filter(|held| !held.is_empty()).is_some_and(|held| {
+            marker_identity(root).ok().flatten().as_deref() == Some(held.as_str())
+        })
+    }
+
     /// Where `path` is, also when it is missing: the deepest folder on
     /// the way to it that exists, with its links resolved, and the
     /// names below that folder.
@@ -1621,8 +1637,13 @@ impl Provider for FilesystemProvider {
                 request.local_source.display()
             ))
         })?;
-        // After the preconditions: an upload that cannot land takes no
-        // room from the trash.
+        // After the checks that read no content: an upload whose source
+        // is gone, or whose path must be free and is not, takes no room
+        // from the trash. The hash of a target that must hold a version
+        // is compared in the steps, after the take. When it differs,
+        // the engine still sends this version, as a conflict copy of the
+        // same size; the take is lost only when another device sent the
+        // same bytes.
         let room = self.make_room_for(&root, began_with.len, &request.remote_path)?;
 
         // The folders and the temp file come last: a call that fails
@@ -1889,9 +1910,10 @@ impl Provider for FilesystemProvider {
 
     /// Removes the days of the trash of the cloud root that are past
     /// the retention, but not a day that holds a file whose comparison
-    /// did not end, and only while the folder at the path of the root
-    /// holds the identity that the provider took it with: a folder that
-    /// took the place of the root keeps its trash. One day at a time,
+    /// did not end, and only while the provider holds the folder at the
+    /// path of the root ([`Self::holds_the_root_it_took`]): a folder
+    /// that took the place of the root keeps its trash, and so does a
+    /// root that the provider took with no identity. One day at a time,
     /// under the lock of the deletions and the takes, so a deletion or
     /// a take waits for the removal of one day at most. The marker is
     /// read again under the lock before each day; a folder that takes
@@ -1909,15 +1931,10 @@ impl Provider for FilesystemProvider {
         let Ok(root) = self.canonical_root() else {
             return 0;
         };
-        let held = self
-            .held_identity
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         let mut removed = 0;
         for day in days_past_the_retention(&root, retention, now) {
             let _purge = self.trash_room.no_deletion_runs();
-            if marker_identity(&root).ok() != Some(held.clone()) {
+            if !self.holds_the_root_it_took(&root) {
                 break;
             }
             if self.trash_days_in_use(&root).contains(&day) {
@@ -3143,6 +3160,7 @@ impl TransferSession for FilesystemUploadSession {
     }
 
     fn abort(&mut self) {
+        self.room.left(0);
         self.remove_staged_file();
     }
 }

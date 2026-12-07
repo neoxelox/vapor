@@ -212,9 +212,7 @@ impl DeviceRoom {
         let Some(giving) = crate::trash::days_that_give(&days, short.need()) else {
             return Err(short);
         };
-        let before = self.space.reading(&folder);
-        let bytes = crate::trash::remove_days(giving);
-        let after = self.space.reading(&folder);
+        let (gone, bytes) = crate::trash::remove_days(giving);
         self.forget_the_count_of(&volume);
         let claimed = self.claim(payload, size);
         // A take that made the download fit needs no pause, also when a
@@ -222,16 +220,17 @@ impl DeviceRoom {
         // download, or another program, can take the room that came
         // before the claim: that is no reason to pause either. A volume
         // that did not get the room back is, and so is a take whose
-        // every removal failed.
-        let room_came = claimed.is_ok()
-            || bytes > 0
-                && match (before, after) {
-                    (Ok(before), Ok(after)) => {
-                        after.available_bytes.saturating_sub(before.available_bytes)
-                            >= (bytes.min(short.need()) / 2).max(1)
-                    }
-                    _ => true,
-                };
+        // every removal failed. The room is compared, not the free
+        // bytes: what the other downloads write meanwhile lowers both
+        // the free bytes and their claims. A volume that cannot be read
+        // lets the claim through.
+        let room_came = match &claimed {
+            Ok(_) => true,
+            Err(after) => {
+                bytes > 0
+                    && after.free.saturating_sub(short.free) >= (bytes.min(short.need()) / 2).max(1)
+            }
+        };
         if !room_came {
             self.no_room_from_trash
                 .lock()
@@ -243,7 +242,7 @@ impl DeviceRoom {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(TrashGift {
                 profile_id: profile_id.to_string(),
-                days: giving.len(),
+                days: gone,
                 bytes,
                 room_came,
             });
@@ -898,6 +897,104 @@ mod tests {
         assert!(room.take_gifts_of("p").iter().all(|gift| gift.room_came));
     }
 
+    /// A volume as [`TreeVolume`] reads it, where a download that holds
+    /// a claim writes into it once the trash gave back room: its claim
+    /// then holds `left` bytes, and the volume `written` bytes less.
+    /// Another program writes `others` bytes at the same time.
+    struct WrittenVolume {
+        tree: TreeVolume,
+        used_at_start: u64,
+        written: u64,
+        others: u64,
+        claim: Mutex<Option<(Arc<AtomicU64>, u64)>>,
+    }
+
+    impl VolumeSpace for WrittenVolume {
+        fn reading(&self, path: &Path) -> std::io::Result<VolumeSpaceReading> {
+            let reading = self.tree.reading(path)?;
+            let used = reading.capacity_bytes - reading.available_bytes;
+            if self.used_at_start.saturating_sub(used) == 0 {
+                return Ok(reading);
+            }
+            if let Some((claim, left)) = self.claim.lock().expect("not poisoned").as_ref() {
+                claim.store(*left, Ordering::SeqCst);
+            }
+            Ok(VolumeSpaceReading {
+                available_bytes: reading.available_bytes - self.written - self.others,
+                capacity_bytes: reading.capacity_bytes,
+            })
+        }
+    }
+
+    #[test]
+    fn a_take_while_another_download_writes_starts_no_pause() {
+        const DAY: u64 = 24 * 60 * 60;
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let home = temp.path().join("trash");
+        let local = temp.path().join("local");
+        std::fs::create_dir_all(&local).expect("local");
+        let trash = crate::trash::LocalTrash::new(
+            "p",
+            home.join("p"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        );
+        let file = local.join("a.bin");
+        std::fs::write(&file, vec![1u8; 30_000]).expect("seed");
+        trash
+            .discard(
+                &file,
+                "cloud-delete",
+                std::time::UNIX_EPOCH + Duration::from_secs(3 * DAY),
+                &|| true,
+            )
+            .expect("discard");
+        // About 70 000 bytes are free of 100 000, and 5 000 stay free. A
+        // first download claims 60 000 of them. While the oldest day
+        // goes for a second one, the first writes 20 000, and another
+        // program 6 000: the free bytes grow by 4 000 only, and the room
+        // beside the first download by 24 000.
+        let tree = TreeVolume {
+            tree: temp.path().to_path_buf(),
+            capacity: 100_000,
+        };
+        let start = tree.reading(temp.path()).expect("a reading");
+        let volume = Arc::new(WrittenVolume {
+            tree,
+            used_at_start: start.capacity_bytes - start.available_bytes,
+            written: 20_000,
+            others: 6_000,
+            claim: Mutex::new(None),
+        });
+        let room = DeviceRoom::with_trash(volume.clone(), Some(home.clone()));
+        let first = room
+            .claim(&local.join(".vapor-tmp-dl-p-op1"), Some(60_000))
+            .expect("the first download fits")
+            .expect("a claim");
+        *volume.claim.lock().expect("not poisoned") = Some((Arc::clone(&first.left), 40_000));
+
+        room.claim_with_the_trash("p", &local.join(".vapor-tmp-dl-p-op2"), Some(30_000))
+            .expect_err("the second download is short of 1 000");
+        assert!(trash.list().is_empty(), "the day went");
+        assert_eq!(
+            room.take_gifts_of("p"),
+            vec![TrashGift {
+                profile_id: "p".to_string(),
+                days: 1,
+                bytes: 30_000,
+                room_came: true,
+            }]
+        );
+        assert!(
+            room.no_room_from_trash
+                .lock()
+                .expect("not poisoned")
+                .is_empty(),
+            "no pause"
+        );
+        drop(first);
+    }
+
     #[test]
     fn a_take_that_makes_the_download_fit_starts_no_pause() {
         const DAY: u64 = 24 * 60 * 60;
@@ -1018,7 +1115,7 @@ mod tests {
             gifts,
             vec![TrashGift {
                 profile_id: "p".to_string(),
-                days: 1,
+                days: 0,
                 bytes: 0,
                 room_came: false,
             }]

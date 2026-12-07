@@ -279,12 +279,13 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    The provider purges only while the marker of the folder at the
    path holds the identity that it took the root with, one day at a
    time under the lock of the deletions, so a deletion waits for the
-   removal of one day at most. For a disk profile with no runtime
-   (disabled, suspended, waiting for its local folder, or one whose
-   runtime still ends), the daemon purges the trash of its cloud
-   folder only when that folder is the cloud root that the profile
-   adopted: its marker holds the identity in the state database of
-   the profile. It keeps each day that holds the file of a record in
+   removal of one day at most. A root that the provider took with no
+   identity keeps its whole trash. For a disk profile with no runtime
+   (disabled, suspended, or waiting for its local folder), the daemon
+   purges the trash of its cloud folder only when that folder is the
+   cloud root that the profile adopted: its marker holds the identity
+   in the state database of the profile. A profile whose runtime
+   still ends waits for that end. It keeps each day that holds the file of a record in
    that database. A profile with no database or no adopted cloud
    root, a root adopted with no identity, another identity in the
    marker, and a database or a marker that cannot be read keep the
@@ -387,7 +388,11 @@ for, as when a local snapshot of APFS keeps the blocks of the removed
 files, the trash of that volume gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another download used first, starts no such
-pause. The trash of the OS (`trash.useSystem`) is never touched.
+pause. The room is what the volume has free less what the other
+downloads on it still have to write: what they write during a take
+lowers the free bytes and their claims alike. A take that could remove
+nothing says that instead of days and bytes. The trash of the OS
+(`trash.useSystem`) is never touched.
 
 ## Room in a cloud folder on a disk
 
@@ -400,16 +405,27 @@ make the file fit. A day that holds the file of a deletion whose
 comparison did not end stays and counts for nothing (§The end of a
 compared deletion). A take and a deletion never run at the same time,
 so a take never removes a file whose deletion has not yet noted where
-the file went. One upload at a time takes from the trash.
+the file went. One upload at a time takes from the trash. A take reads
+the marker of the folder at the path of the root first, under the same
+lock: a folder that took the place of the root between two checks of
+the root, and a root that the provider took with no identity, give
+nothing, and the upload fails as `CloudRootUnavailable`, so the engine
+checks the root at once.
 
 The uploads of one moment share the room. Each one holds a claim on
 the bytes that it still has to write, until it ends, and a new upload
 fits only beside all of them: two uploads never count the room of one
 take. The claims are those of the uploads of the profile. Another
 profile or another program that writes on the volume is not counted,
-and a write that finds no room is the guard. An upload checks its
-precondition (a file at the path, or another version there) before it
-takes anything: an upload that cannot land takes no room.
+and a write that finds no room is the guard. An upload makes the checks
+that read no content before it takes anything: an upload whose source
+is gone, or whose path must be free and holds a file, takes no room.
+The hash of a target that must hold a given version is compared in
+the steps of the upload, after the take. When it differs, the engine
+still sends this version, as a conflict copy of the same size, so the
+room is used; the take is lost only when another device sent the same
+bytes. A take compares the room before and after it, not the free
+bytes, because what the other uploads write meanwhile lowers both.
 
 When the other days together do not make the file fit, nothing goes,
 and the upload fails with `StorageFull` before it writes: it waits as
@@ -429,7 +445,9 @@ got back less than half of the room that the take was for, as under a
 snapshot, the trash of that cloud folder gives no room for 24 hours
 (`TRASH_ROOM_PAUSE_SECONDS`), and an INFO line says so. A take whose
 room came back, and that another writer used first, starts no such
-pause. A Google Drive profile has no such take: Google Drive keeps its
+pause. A take that could remove nothing says that instead ("The
+trash of the cloud folder could not give its oldest days to make room
+for an upload"). A Google Drive profile has no such take: Google Drive keeps its
 trash, and Vapor never empties it.
 
 ## Sync modes (directionality)
@@ -1710,7 +1728,11 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   offers through `Provider::root_identity`: the same marker on a
   filesystem-backed root, the folder id on Google Drive. A backend
   without one records an empty identity and is only checked for
-  presence.
+  presence. A marker with an empty id is no marker: adoption replaces
+  it. A cloud root that a profile recorded with an empty identity, on
+  a backend that gives one, gets an identity at its next check, and
+  the profile records it as another folder: its sync index starts
+  empty, and nothing is deleted on either side.
 - **Adoption.** On a profile's first contact with a root (nothing
   recorded in `state_entries` under `root_identity.local` /
   `root_identity.cloud`), the root is created when missing, the marker

@@ -1106,20 +1106,28 @@ pub fn days_that_give(days: &[TrashDay], need: u64) -> Option<&[TrashDay]> {
     None
 }
 
-/// Removes every entry of `days`. Returns the bytes of the entries that
-/// went. An entry whose item left after the walk (a restore took it)
-/// counts the size of its folder, not the size of the item.
-pub fn remove_days(days: &[TrashDay]) -> u64 {
-    days.iter()
-        .flat_map(|day| day.entries.iter())
-        .filter_map(|entry_dir| {
-            let bytes = match read_entry(entry_dir) {
-                Some(entry) if has_payload(entry_dir, &entry) => entry.size_bytes,
-                _ => tree_size(entry_dir),
-            };
-            remove_entry_dir(entry_dir).ok().map(|()| bytes)
-        })
-        .fold(0, u64::saturating_add)
+/// Removes every entry of `days`. Returns how many of the days gave an
+/// entry, and the bytes of the entries that went. An entry whose item
+/// left after the walk (a restore took it) counts the size of its
+/// folder, not the size of the item.
+pub fn remove_days(days: &[TrashDay]) -> (usize, u64) {
+    days.iter().fold((0, 0), |(gave, bytes), day| {
+        let removed = day
+            .entries
+            .iter()
+            .filter_map(|entry_dir| {
+                let bytes = match read_entry(entry_dir) {
+                    Some(entry) if has_payload(entry_dir, &entry) => entry.size_bytes,
+                    _ => tree_size(entry_dir),
+                };
+                remove_entry_dir(entry_dir).ok().map(|()| bytes)
+            })
+            .reduce(u64::saturating_add);
+        match removed {
+            Some(removed) => (gave + 1, bytes.saturating_add(removed)),
+            None => (gave, bytes),
+        }
+    })
 }
 
 fn read_entry(entry_dir: &Path) -> Option<TrashEntry> {
@@ -1736,7 +1744,7 @@ mod tests {
             vec![(10, 3, 1), (11, 12, 2)]
         );
 
-        assert_eq!(remove_days(&days[..1]), 3);
+        assert_eq!(remove_days(&days[..1]), (1, 3));
         let left = days_on_volume(&home, &root, &volume, &[], at(12 * DAY));
         assert_eq!(left.iter().map(|day| day.day).collect::<Vec<_>>(), vec![11]);
         let listed = |profile: &str| {
@@ -1865,7 +1873,7 @@ mod tests {
                 .iter()
                 .all(|entry| !entry.starts_with(on_volume.join("stranger")))
         );
-        assert_eq!(remove_days(&days), 20);
+        assert_eq!(remove_days(&days).1, 20);
         assert!(running.is_dir(), "the discard that runs keeps its entry");
         #[cfg(unix)]
         assert!(temp.path().join("photos/2019-0704").is_dir());
