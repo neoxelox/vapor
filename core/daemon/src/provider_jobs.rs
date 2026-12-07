@@ -448,6 +448,12 @@ pub(crate) enum ProviderJobOutcome {
     DownloadSourceMissing {
         cloud_root_identity: CloudRootIdentity,
     },
+    /// A move found its folder under the new name with the id that
+    /// the index holds, and nothing under the old name: the cloud had
+    /// made it before. `op_id` is the tag that the folder holds.
+    MoveMadeEarlier {
+        op_id: Option<String>,
+    },
     /// A move found no object under its old name, and its job asked
     /// for the identity of the cloud root in that case.
     MoveSourceMissing {
@@ -951,10 +957,10 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
             cloud_root_if_missing,
             source,
         } => match (
-            source_is_at(context.provider.as_ref(), &from, &source)
-                .and_then(|()| context.provider.move_object(&from, &to, &op_id)),
+            move_unless_made(context.provider.as_ref(), &from, &to, &op_id, &source),
             cloud_root_if_missing,
         ) {
+            (Ok(MoveDone::Earlier { op_id }), _) => ProviderJobOutcome::MoveMadeEarlier { op_id },
             (Err(error), Some(cloud_root))
                 if error.kind == vapor_shared::ProviderErrorKind::NotFound =>
             {
@@ -967,7 +973,7 @@ fn run_job(job: QueuedJob, gates: &TransferGates) -> CompletedJob {
                     ),
                 }
             }
-            (result, _) => ProviderJobOutcome::Move(result),
+            (result, _) => ProviderJobOutcome::Move(result.map(|_| ())),
         },
         ProviderJobKind::Hash(mut hasher) => loop {
             if gates.generation.load(Ordering::SeqCst) != generation {
@@ -1109,25 +1115,59 @@ fn with_displaced_hash(
     }
 }
 
-/// Whether the object at `from` is the one that the index holds, as a
-/// refusal for a move when it is not. An object that is not there
+/// What a move job did.
+enum MoveDone {
+    /// The cloud made the move now.
+    Now,
+    /// The cloud had made it before.
+    Earlier { op_id: Option<String> },
+}
+
+/// Moves the object at `from` to `to`. A folder that is not at `from`
+/// any more, and that the cloud holds at `to` with the id that the
+/// index holds, was moved before: by a daemon that stopped before it
+/// stored the answer, or by another device. Nothing is moved then.
+/// Only an id says so: a file at `to` can hold other content, and a
+/// folder with no id can be another folder.
+fn move_unless_made(
+    provider: &dyn Provider,
+    from: &RemotePath,
+    to: &RemotePath,
+    op_id: &str,
+    source: &MoveSource,
+) -> Result<MoveDone, ProviderError> {
+    if !source_is_at(provider, from, source)?
+        && let MoveSource::Id(id) = source
+        && let Some(found) = provider.stat(to)?
+        && found.kind == vapor_providers::RemoteEntryKind::Directory
+        && found.id.as_deref() == Some(id.as_str())
+    {
+        return Ok(MoveDone::Earlier { op_id: found.op_id });
+    }
+    provider
+        .move_object(from, to, op_id)
+        .map(|()| MoveDone::Now)
+}
+
+/// Whether an object is at `from`, with a refusal for a move when it
+/// is not the one that the index holds. An object that is not there
 /// passes: the move says so itself. The look and the move are two
 /// requests, so the cloud can change the object between them.
 fn source_is_at(
     provider: &dyn Provider,
     from: &RemotePath,
     source: &MoveSource,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     let Some(found) = provider.stat(from)? else {
-        return Ok(());
+        return Ok(false);
     };
     let refused = |why: &str| Err(ProviderError::precondition_failed(why.to_string()));
     match source {
-        MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(()),
+        MoveSource::Id(id) if found.id.as_deref() == Some(id.as_str()) => Ok(true),
         MoveSource::Id(_) => {
             refused("the cloud object at the old path is another one than the index holds")
         }
-        MoveSource::NoId if found.id.is_none() => Ok(()),
+        MoveSource::NoId if found.id.is_none() => Ok(true),
         MoveSource::NoId => refused("the index holds no id to compare the cloud object with"),
         MoveSource::Files(files) => {
             for (path, id) in files {
@@ -1138,7 +1178,7 @@ fn source_is_at(
                     );
                 }
             }
-            Ok(())
+            Ok(true)
         }
     }
 }

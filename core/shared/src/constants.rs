@@ -1497,6 +1497,14 @@ pub mod engine {
     /// that other due work leaves.
     pub const RENAME_HALF_WAIT_REASON: &str =
         "waits for a transfer of the same size, which can be this file under a new name";
+    /// The stored reason of the deletion of a synced file that waits
+    /// while a scan of the folders runs: the scan has not queued every
+    /// change on this device yet, and can still find the file at a new
+    /// place. The wait ends with the scan, or at
+    /// `RENAME_HALF_WAIT_MAX_SECONDS`, and the lease reads it as it
+    /// reads `RENAME_HALF_WAIT_REASON`.
+    pub const RENAME_HALF_SCAN_WAIT_REASON: &str =
+        "waits for the scan of the folders, which can find this file under a new name";
     /// How many cloud sizes of queued downloads the daemon keeps in
     /// memory for each profile, so that a deletion that the cloud made
     /// waits only for a download of its size. At this many the record
@@ -1509,6 +1517,12 @@ pub mod engine {
     /// on a disk for its changes feed. For the feed, each one must be
     /// unchanged.
     pub const SAME_FOLDER_EVIDENCE_ENTRIES: usize = 16;
+    /// How many of the newest queued deletions the upload gate reads
+    /// for the old place of a folder that this device moved. The
+    /// deletion of such a folder is queued with the intents of its new
+    /// place, so it is among the newest. An older one is not seen, and
+    /// the files under the new place go up one by one.
+    pub const QUEUED_FOLDER_DELETIONS_READ: usize = 256;
     /// How many of those first index rows must be unchanged (the size
     /// and the time) for the engine. Each other row must be a file at
     /// its place, with any content: a folder that was renamed after an
