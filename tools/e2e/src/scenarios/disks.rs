@@ -492,9 +492,11 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
         .mount_point
         .join(constants::runtime::VAPOR_DIRECTORY_NAME)
         .join(constants::runtime::TRASH_DIRECTORY_NAME);
+    // Each entry is a folder, with its lock file next to it.
     let mine: Vec<PathBuf> = fs::read_dir(on_disk.join(constants::profile::DEFAULT_PROFILE_ID))?
         .flatten()
         .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect();
     ensure!(
         mine.len() == 1,
@@ -534,6 +536,12 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.start_daemon_in(&home, kind, false)?;
 
     ctx.wait_absent(&entry, CONVERGE_TIMEOUT)?;
+    let mut lock = entry.clone().into_os_string();
+    lock.push(".lock");
+    ensure!(
+        !PathBuf::from(&lock).exists(),
+        "the lock file of a purged entry stayed"
+    );
     ensure!(
         stranger
             .join(constants::runtime::TRASH_ENTRY_META_FILE_NAME)

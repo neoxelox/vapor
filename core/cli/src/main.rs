@@ -256,8 +256,13 @@ enum DecisionsAction {
 
 #[derive(Subcommand, Debug)]
 enum TrashAction {
-    /// List what is in the trash, newest first.
+    /// List what is in the trash, newest first: the trash of this
+    /// device, and the trash that Vapor keeps in each cloud folder on a
+    /// disk.
     List {
+        /// Only this place.
+        #[arg(long, value_enum)]
+        location: Option<trash_cmd::Location>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -270,16 +275,24 @@ enum TrashAction {
         /// profiles have an item with this id.
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// The place of the item; needed only when the trash of this
+        /// device and the trash of a cloud folder have an item with
+        /// this id.
+        #[arg(long, value_enum)]
+        location: Option<trash_cmd::Location>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
     },
     /// Delete everything in the trash, for good. Asks first on a
-    /// terminal; anywhere else it needs `--yes`.
+    /// terminal, once for each place; anywhere else it needs `--yes`.
     Empty {
         /// Only this profile's trash (default: every profile).
         #[arg(long, value_name = "ID")]
         profile: Option<String>,
+        /// Only this place (default: every place).
+        #[arg(long, value_enum)]
+        location: Option<trash_cmd::Location>,
         /// Do not ask for a confirmation.
         #[arg(long)]
         yes: bool,
@@ -1280,9 +1293,12 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
         eprintln!("vapor: warning: {issue}");
     }
     let trash_root = vapor_shared::runtime_paths::trash_directory();
+    let state_directory = vapor_shared::runtime_paths::state_directory();
+    let mut daemon = trash_cmd::Daemon;
     match action {
-        TrashAction::List { json } => {
-            let report = trash_cmd::list_trash(&loaded.config, &trash_root);
+        TrashAction::List { location, json } => {
+            let report =
+                trash_cmd::list_trash(&loaded.config, &trash_root, &state_directory, location);
             if json {
                 println!(
                     "{}",
@@ -1293,8 +1309,21 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        TrashAction::Restore { id, profile, json } => {
-            let report = trash_cmd::restore(&loaded.config, &trash_root, &id, profile.as_deref())?;
+        TrashAction::Restore {
+            id,
+            profile,
+            location,
+            json,
+        } => {
+            let report = trash_cmd::restore(
+                &loaded.config,
+                &trash_root,
+                &state_directory,
+                &id,
+                profile.as_deref(),
+                location,
+                &mut daemon,
+            )?;
             if json {
                 println!(
                     "{}",
@@ -1305,10 +1334,16 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        TrashAction::Empty { profile, yes, json } => {
+        TrashAction::Empty {
+            profile,
+            location,
+            yes,
+            json,
+        } => {
             // The trash can be the last copy of a file. Emptying it is
             // the one command here that cannot be undone, so it never
-            // runs on a guess: a person confirms, or the caller says yes.
+            // runs on a guess: a person confirms each place, or the
+            // caller says yes.
             if !yes {
                 use std::io::IsTerminal;
                 if json || !std::io::stdin().is_terminal() {
@@ -1317,23 +1352,35 @@ fn dispatch_trash(action: TrashAction) -> Result<ExitCode, String> {
                             .to_string(),
                     );
                 }
-                let (count, size) =
-                    trash_cmd::empty_preview(&loaded.config, &trash_root, profile.as_deref());
-                if count == 0 {
-                    println!("The trash is empty.");
-                    return Ok(ExitCode::SUCCESS);
-                }
-                let confirmed = profiles_cmd::Prompter::confirm(
-                    &mut profiles_cmd::TerminalPrompter,
-                    &trash_cmd::empty_question(count, size),
-                )
-                .map_err(|e| e.to_string())?;
-                if !confirmed {
-                    println!("Nothing was removed.");
-                    return Ok(ExitCode::SUCCESS);
+            }
+            let places = trash_cmd::empty_places(
+                &loaded.config,
+                &trash_root,
+                &state_directory,
+                profile.as_deref(),
+                location,
+            );
+            if places.is_empty() && !json {
+                println!("The trash is empty.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut confirmed = Vec::new();
+            for place in places {
+                if yes
+                    || profiles_cmd::Prompter::confirm(
+                        &mut profiles_cmd::TerminalPrompter,
+                        &place.question(),
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    confirmed.push(place);
                 }
             }
-            let report = trash_cmd::empty(&loaded.config, &trash_root, profile.as_deref());
+            if confirmed.is_empty() && !yes {
+                println!("Nothing was removed.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let report = trash_cmd::empty(&loaded.config, &trash_root, confirmed, &mut daemon)?;
             if json {
                 println!(
                     "{}",

@@ -51,7 +51,7 @@ vapor reconcile [--json]                # scan now: any throttle state but suspe
 vapor profiles list|add|enable|disable|rename|set|remove   # the folders Vapor syncs; `init` runs the first add
 vapor decisions list|show|resolve       # conflicts and parked questions (resolve --choose <option>)
 vapor ignored [--profile <id>] [--json] # what the ignore rules keep out of sync, with the rule
-vapor trash list|restore|empty          # what Vapor removed from this device (empty asks, or --yes)
+vapor trash list|restore|empty          # what Vapor removed, on this device and in a cloud folder on a disk (empty asks, or --yes)
 vapor config get|set <key> [value]      # edits vapor.json
 vapor auth login [--profile <id>]       # signs the profile in to its provider (--token - reads stdin)
 vapor auth logout [--profile <id>]

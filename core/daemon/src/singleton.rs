@@ -18,8 +18,8 @@ use vapor_shared::{constants, runtime_paths};
 
 #[derive(Debug)]
 pub enum SingletonLockError {
-    /// Another live process holds the lock: a daemon is already
-    /// serving this `vapor_dir`.
+    /// Another live process holds the lock: a daemon that serves this
+    /// `vapor_dir`, or a `vapor` command for a moment.
     AlreadyRunning(PathBuf),
     Io(io::Error),
 }
@@ -27,11 +27,9 @@ pub enum SingletonLockError {
 impl Display for SingletonLockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AlreadyRunning(path) => write!(
-                f,
-                "another daemon already holds the lock at {}",
-                path.display()
-            ),
+            Self::AlreadyRunning(path) => {
+                write!(f, "another process holds the lock at {}", path.display())
+            }
             Self::Io(error) => write!(f, "singleton lock I/O error: {error}"),
         }
     }
@@ -56,8 +54,8 @@ impl From<io::Error> for SingletonLockError {
 /// whole daemon lifetime; dropping it releases the lock.
 #[derive(Debug)]
 pub struct SingletonLock {
-    // Held purely for its OS-level lock; never read.
-    _file: File,
+    // Held for its OS-level lock.
+    file: File,
     path: PathBuf,
 }
 
@@ -79,7 +77,7 @@ impl SingletonLock {
             .truncate(false)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => Ok(Self { file, path }),
             Err(TryLockError::WouldBlock) => Err(SingletonLockError::AlreadyRunning(path)),
             Err(TryLockError::Error(error)) => Err(SingletonLockError::Io(error)),
         }
@@ -87,6 +85,14 @@ impl SingletonLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for SingletonLock {
+    fn drop(&mut self) {
+        // A child that this process starts holds a copy of the open file
+        // until its exec, so only an explicit unlock frees the lock at once.
+        let _ = self.file.unlock();
     }
 }
 
@@ -108,29 +114,17 @@ mod tests {
             "second acquire must classify as AlreadyRunning, got: {second:?}"
         );
 
+        // A child that a parallel test starts holds a copy of the open
+        // lock file until its exec. This copy stands in for it.
+        let copy = first
+            .file
+            .try_clone()
+            .expect("a copy of the open lock file");
         drop(first);
-        // Dropping releases the flock immediately for THIS process, but
-        // a concurrently forked child (parallel tests spawn helper
-        // subprocesses) can briefly inherit the lock fd until its exec
-        // closes it via O_CLOEXEC. Poll with a bounded deadline: the
-        // production analogue (daemon restart) never depends on
-        // sub-millisecond same-process release, and without the fork
-        // window this succeeds on the first attempt.
-        let mut reacquired = None;
-        for _ in 0..500 {
-            match SingletonLock::acquire(&lock_path) {
-                Ok(lock) => {
-                    reacquired = Some(lock);
-                    break;
-                }
-                Err(SingletonLockError::AlreadyRunning(_)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(other) => panic!("unexpected reacquire failure: {other:?}"),
-            }
-        }
-        let reacquired = reacquired.expect("lock must become acquirable after release");
+        let reacquired = SingletonLock::acquire(&lock_path)
+            .expect("the lock is free once its holder is dropped, also while a copy is open");
         assert_eq!(reacquired.path(), lock_path.as_path());
+        drop(copy);
     }
 
     #[test]

@@ -11,7 +11,8 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   local directory as the cloud side, with a real changes feed, write
   preconditions, op-id tags (xattr, side-file on filesystems without
   them), atomic downloads, and a trash for deleted files inside the
-  cloud folder (`.vapor/cloud-trash`). It validated every provider-neutral
+  cloud folder (`.vapor/cloud-trash`), which `vapor trash` lists,
+  restores from, and empties. It validated every provider-neutral
   mechanic before an external provider shipped and is the reference
   implementation for the contract suite.
 - `GoogleDriveProvider` (`src/gdrive/`) is selected by

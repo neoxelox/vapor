@@ -11,7 +11,8 @@
 //! `vapor_daemon::bootstrap::run_daemon`, the same composition
 //! `vapord` uses (singleton lock → configuration → durable state DB →
 //! runtime → IPC → tick loop). Either way it exits non-zero when
-//! another daemon already holds the lock of this `VAPOR_DIR`.
+//! another daemon, or a `vapor` command for a moment, holds the lock of
+//! this `VAPOR_DIR`.
 //!
 
 use std::error::Error;

@@ -1049,6 +1049,11 @@ pub mod ipc {
     /// that connects and then goes silent for longer than this has its
     /// session reaped instead of holding a thread forever.
     pub const CONNECTION_IDLE_TIMEOUT_MILLIS: u64 = 300_000;
+    /// How long the CLI waits for the daemon to put back a file of the
+    /// trash of a cloud folder, or to empty that trash: an empty of a
+    /// large trash on a slow disk takes longer than a read of the
+    /// status.
+    pub const CLOUD_TRASH_CALL_TIMEOUT_SECONDS: u64 = 600;
 }
 
 pub mod self_write_cache {

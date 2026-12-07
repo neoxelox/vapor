@@ -309,8 +309,50 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    days of the trash on that volume first (§Room on this device). An entry is written
    `meta.json` first, so a crash between the two steps leaves an entry
    with no payload, which the listing hides and the purge removes after
-   one hour. `vapor trash empty` asks before it removes anything, or
-   takes `--yes`. `trash.enabled: false` unlinks.
+   one hour. Each entry has a lock file next to its folder
+   (`<entry>.lock`), held by its discard, a restore, an empty, the
+   purge, and a take of room, so `vapor trash` and the daemon never
+   act on one entry at once: a restore of an entry that another
+   process holds fails and says to try again, and an empty, the purge,
+   and a take pass over it. A removal (an empty, the purge, a take of
+   room, and the end of a restore) first claims its entry: one rename
+   gives the folder the name `<entry>.removing-<ms>`, with the time of
+   the claim, and only then is anything in it removed. A restore
+   before the claim took the item out, and a restore after it finds no
+   entry, so a removal never reaches an item that a restore put back.
+   A claim that fails leaves the entry for the next round. Windows
+   refuses to rename a folder while a handle under it is open, so
+   there an entry stays while any process holds a file or a folder of
+   it open (a restore with no lock that copies, an indexer, an
+   antivirus), and each round writes one WARNING until the handle
+   closes. A removal holds its entry until its walk ends, also when the walk stops and
+   gives the entry its name back. What a removal that stopped part way
+   left is listed by nothing. An empty and the purge remove it once
+   its claim is an hour old and no removal holds the entry, after one
+   rename to a claim of their own, so one walk at a time runs in a
+   folder. A link at the place of an entry, and a metadata file that
+   names a path in place of an item name, name no item, and nothing
+   out of the trash is moved or removed for them. A discard that
+   copies an item into the trash names it in its entry only when the
+   copy is whole, and a restore that copies an item out checks after
+   the copy that the item is still in its entry. A volume that takes
+   no file locks (a network volume with no lock service) works with no
+   lock, and so does a removal or a restore of an entry with no lock
+   file on a volume too full to make one: a take of room must free
+   that volume. A discard on such a full volume fails, and the item
+   stays at its path. With no lock, the claim, the whole item, and the
+   check after a copy keep the actions apart: no file is lost that no
+   action asked to remove, and two restores of one entry leave one
+   copy next to the other at most. Each restore that copies stages
+   under a name of its own, and the reconcile walk removes a staging
+   folder that a stopped restore left once it is 24 hours old. This
+   holds while a removal with no lock takes less than an hour by the
+   clock of the device; a clock that steps forward, or a lock file
+   that a hold with no lock removed, can let a cleaner walk next to
+   it. A restore never replaces what is at
+   the path: the item lands at its path only while the path is free,
+   and next to it otherwise. `vapor trash empty` asks before it
+   removes anything, or takes `--yes`. `trash.enabled: false` unlinks.
    What Vapor removes in the cloud goes to a trash too: Google Drive
    moves it to its own, and the filesystem provider moves it to the
    trash of the cloud folder (`.vapor/cloud-trash`, §Sync modes). The
@@ -323,7 +365,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    path holds the identity that it took the root with, one day at a
    time under the lock of the deletions, so a deletion waits for the
    removal of one day at most. A root that the provider took with no
-   identity keeps its whole trash. For a disk profile with no runtime
+   identity keeps its whole trash. A day that holds a disk mounted in
+   it stays, also past the retention: what is on the disk is not
+   Vapor's, and the removal of a day never enters a disk, also one
+   mounted while it runs. For a disk profile with no runtime
    (disabled, suspended, or waiting for its local folder), the daemon
    purges the trash of its cloud folder only when that folder is the
    cloud root that the profile adopted: its marker holds the identity
@@ -337,6 +382,62 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    them (`docs/tasks/core.md`). An upload that finds the volume of the cloud folder full
    takes the oldest days of that trash first (§Room in a cloud folder
    on a disk).
+   `vapor trash list|restore|empty` cover the trash of a cloud folder
+   on a disk too, for each disk profile in `vapor.json`, enabled or
+   not, whose folder is the cloud root it adopted with an identity.
+   Each entry has its
+   place (`location`: `device` or `cloud`). The id of a cloud entry is
+   its path in the trash (`2026-12-06/docs/a.txt`), its time the start
+   of its UTC day. A restore and an empty list the files of the trash
+   first, and then ask the daemon about the profile. For a profile
+   that the daemon runs, they go through the daemon (`CloudTrash`,
+   `ipc-contracts.md`), under the lock of the provider, so no deletion
+   runs between the move of a file and the note of its place, and only
+   while the marker of the folder holds the identity that the provider
+   took the root with. The provider empties one day at a time under
+   that lock, so a deletion waits for the removal of one day at most.
+   A runtime that ends during a restore or an empty stops it before
+   its next move or removal: the runtime that holds the profile after
+   it has records of its own. The command says how many files went,
+   and to try again. While a runtime of the profile still ends, the daemon refuses and
+   says to try again in a moment: that runtime can still move a file
+   into the trash. For any other profile, or with no daemon, the CLI
+   reads the records that the profile stored after the answer, and
+   acts only on the listed files that no record holds. A listed file
+   was in the trash before the ask, so the runtime that moved it had
+   ended and stored its records before the read; a file that comes
+   later is not in the list. With no daemon on the socket, a daemon
+   can still stop, or run with no IPC server, so the CLI reads the
+   records from the state database of the profile while it holds the
+   lock that a daemon holds on the runtime directory for its whole
+   life (`vapord.lock`). When another process holds it, the command
+   fails and says to try again in a moment. The hold covers that read
+   only: the trash on the disk of the cloud folder is read after it,
+   and the CLI acts after it. A daemon that starts in the moment of the
+   hold finds the lock held and exits; the supervisor counts one crash
+   and starts it again at once. When the record of a comparison is lost
+   (its write failed, or a crash came between the move and the
+   record), the file in the trash has no comparison to end, and an
+   empty and the purge take it as any other file of the trash. Only a
+   connection that fails says that no
+   daemon runs: when the daemon ends the connection before it answers,
+   the command fails and says to try again. Right before it restores
+   or removes a file, it checks that the path still names the file
+   that it read (the same node on the volume, where the host gives
+   one), and leaves another file there. A file whose deletion is still
+   compared is not listed, restored, or removed, also under another
+   path to the same node, or under another spelling of its path on a
+   volume that folds the case of names. Neither is a file on a disk
+   mounted in the trash: a walk of the trash never enters a disk. The
+   records are those of the profile: a restore or an empty can reach a
+   file whose comparison on another device, or in another profile on
+   the same cloud folder, did not end (`docs/tasks/core.md`). A restored file comes back at its
+   path, or next to it when the path is taken, with no op-id, and
+   syncs as a file that is new in the cloud. A restore makes no folder
+   on a disk mounted in the cloud folder: the file stays in the trash. `empty` asks once for this
+   device and once for each cloud folder. The trash of Google Drive is
+   not in reach: `vapor trash` covers the trash of this device only for
+   a Google Drive profile.
 
 ## Room on this device
 
@@ -455,7 +556,9 @@ oldest days of the trash of that cloud folder (`.vapor/cloud-trash`)
 give their room first: whole UTC days, oldest first, the fewest that
 make the file fit. A day that holds the file of a deletion whose
 comparison did not end stays and counts for nothing (§The end of a
-compared deletion). A take and a deletion never run at the same time,
+compared deletion). So does a day that holds a disk mounted in it:
+the disk is not Vapor's, and a take never enters a disk, also one
+mounted while it runs. A take and a deletion never run at the same time,
 so a take never removes a file whose deletion has not yet noted where
 the file went. One upload at a time takes from the trash. A take reads
 the marker of the folder at the path of the root first, under the same
@@ -486,8 +589,9 @@ profile), with no staged file left on the volume. Before this check,
 such an upload wrote until the volume was full and then failed. A file
 whose size cannot be read gets no check, and neither does a volume
 whose room cannot be read: a write that finds no room is the guard.
-A link at `.vapor` or at `.vapor/cloud-trash` is not followed: the take
-and the purge see no trash there.
+A link at `.vapor` or at `.vapor/cloud-trash` is not followed, and a
+disk mounted at either puts the trash on that disk, which is not
+Vapor's: the take, the purge, and `vapor trash` see no trash there.
 
 One INFO line and one `trash-room` timeline entry say how many days
 and bytes went ("The trash of the cloud folder gave its oldest day

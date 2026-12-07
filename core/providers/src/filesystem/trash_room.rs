@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
-use super::{FilesystemProvider, cloud_full, is_a_trash_day, trash_folder};
+use super::cloud_trash::TrashEdge;
+use super::{FilesystemProvider, cloud_full, is_a_trash_day};
 use crate::{ProviderError, RemotePath, TrashGift};
 
 /// The lock between a take, the purge, and the compared deletions, the
@@ -70,8 +71,8 @@ impl TrashRoom {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Held by a take, and by the purge for each day that it removes:
-    /// no deletion runs meanwhile.
+    /// Held by a take, by the purge for each day that it removes, and by
+    /// a restore or an empty of the trash: no deletion runs meanwhile.
     pub(super) fn no_deletion_runs(&self) -> RwLockWriteGuard<'_, ()> {
         self.lock
             .write()
@@ -173,13 +174,16 @@ impl FilesystemProvider {
         if self.trash_room.gave_no_room_lately(now) {
             return Err(cloud_full(remote_path));
         }
-        let days = trash_days(root, &self.trash_days_in_use(root));
+        let Some(edge) = self.trash_edge(root) else {
+            return Err(cloud_full(remote_path));
+        };
+        let days = trash_days(&edge, &self.trash_days_in_use(root));
         let Some(count) = fewest_oldest_that_give(&days, need) else {
             return Err(cloud_full(remote_path));
         };
         let (gone, bytes) = days[..count]
             .iter()
-            .filter(|day| fs::remove_dir_all(&day.folder).is_ok())
+            .filter(|day| edge.remove_counted_day(&day.folder))
             .fold((0usize, 0u64), |(gone, bytes), day| {
                 (gone + 1, bytes.saturating_add(day.bytes))
             });
@@ -210,11 +214,12 @@ impl FilesystemProvider {
     }
 }
 
-/// The days of the trash of the cloud folder `root`, oldest first,
-/// with the bytes that each holds. A day in `in_use` holds the file of
-/// a deletion whose comparison did not end: it is not one of them.
-fn trash_days(root: &Path, in_use: &std::collections::BTreeSet<String>) -> Vec<TrashDay> {
-    let Some(Ok(entries)) = trash_folder(root).map(fs::read_dir) else {
+/// The days of the trash that `edge` reads, oldest first, with the
+/// bytes that each holds. A day in `in_use` holds the file of a
+/// deletion whose comparison did not end, and a day that holds a disk
+/// is not Vapor's to give: neither is one of them.
+fn trash_days(edge: &TrashEdge, in_use: &std::collections::BTreeSet<String>) -> Vec<TrashDay> {
+    let Ok(entries) = fs::read_dir(edge.trash()) else {
         return Vec::new();
     };
     let mut days: Vec<(String, TrashDay)> = entries
@@ -222,29 +227,16 @@ fn trash_days(root: &Path, in_use: &std::collections::BTreeSet<String>) -> Vec<T
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| {
             let name = entry.file_name().to_str()?.to_string();
-            (is_a_trash_day(&name) && !in_use.contains(&name)).then(|| {
-                let folder = entry.path();
-                let bytes = tree_bytes(&folder);
-                (name, TrashDay { folder, bytes })
-            })
+            if !is_a_trash_day(&name) || in_use.contains(&name) {
+                return None;
+            }
+            let folder = entry.path();
+            let bytes = edge.bytes_of_day(&folder)?;
+            Some((name, TrashDay { folder, bytes }))
         })
         .collect();
     days.sort_by(|a, b| a.0.cmp(&b.0));
     days.into_iter().map(|(_, day)| day).collect()
-}
-
-/// The bytes of the files under `folder`. A link is not followed.
-fn tree_bytes(folder: &Path) -> u64 {
-    fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| match fs::symlink_metadata(entry.path()) {
-            Ok(metadata) if metadata.is_dir() => tree_bytes(&entry.path()),
-            Ok(metadata) => metadata.len(),
-            Err(_) => 0,
-        })
-        .fold(0, u64::saturating_add)
 }
 
 /// How many of `days`, from the oldest, together hold `need` bytes:
@@ -287,6 +279,20 @@ mod tests {
                 capacity_bytes: self.capacity,
             })
         }
+    }
+
+    /// The bytes of the files under `folder`. A link is not followed.
+    fn tree_bytes(folder: &Path) -> u64 {
+        fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) if metadata.is_dir() => tree_bytes(&entry.path()),
+                Ok(metadata) => metadata.len(),
+                Err(_) => 0,
+            })
+            .fold(0, u64::saturating_add)
     }
 
     /// A cloud folder whose trash holds 30 000 bytes on each of `days`,
@@ -411,6 +417,81 @@ mod tests {
             .make_room_for(&root, 20_000, &new_file())
             .expect("fits with the oldest day that is not in use gone");
         assert_eq!(days_left(&root), vec!["2026-01-01", "2026-01-03"]);
+    }
+
+    /// The provider of `cloud_with_trash` with a disk mounted at `disk`.
+    fn with_a_disk_at(provider: FilesystemProvider, disk: &Path) -> FilesystemProvider {
+        fs::create_dir_all(disk).expect("the mount point");
+        fs::write(disk.join("of-the-disk.bin"), vec![2u8; 30_000]).expect("a file of the disk");
+        provider.with_mounts(
+            Arc::new(vapor_platform::InMemoryMountTable::new([
+                PathBuf::from("/"),
+                disk.to_path_buf(),
+            ])),
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn a_day_that_holds_a_disk_gives_no_room_and_stays() {
+        let (_dir, provider, root) =
+            cloud_with_trash(&["2026-01-01", "2026-01-02", "2026-01-03"], 200_000);
+        let disk = cloud_trash_root(&root).join("2026-01-01/docs/disk");
+        let provider = with_a_disk_at(provider, &disk);
+
+        // About 80 000 bytes are free.
+        provider
+            .make_room_for(&root, 100_000, &new_file())
+            .expect("fits with the oldest day that holds no disk gone");
+        assert_eq!(days_left(&root), vec!["2026-01-01", "2026-01-03"]);
+        // The day of the disk would make it fit; the other day alone
+        // does not, so nothing goes.
+        let error = provider
+            .make_room_for(&root, 150_000, &new_file())
+            .expect_err("the day of the disk gives nothing");
+        assert_eq!(error.kind, ProviderErrorKind::StorageFull);
+        assert_eq!(days_left(&root), vec!["2026-01-01", "2026-01-03"]);
+        assert!(disk.join("of-the-disk.bin").is_file());
+    }
+
+    #[test]
+    fn the_purge_passes_over_a_day_that_holds_a_disk() {
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01", "2026-01-02"], 1_000_000);
+        let disk = cloud_trash_root(&root).join("2026-01-01/docs/disk");
+        let provider = with_a_disk_at(provider, &disk);
+        provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+
+        assert_eq!(provider.purge_trash(now), 1);
+        assert_eq!(days_left(&root), vec!["2026-01-01"]);
+
+        // The purge of a profile with no runtime, with the same mounts.
+        let day = cloud_trash_root(&root).join("2026-01-03");
+        fs::create_dir_all(&day).expect("day");
+        fs::write(day.join("f.bin"), b"f").expect("file");
+        let edge = crate::filesystem::cloud_trash::TrashEdge::read(
+            &root,
+            provider.mounts.as_ref(),
+            vapor_platform::mounts::NameRule::Exact,
+        )
+        .expect("the trash");
+        assert_eq!(
+            crate::filesystem::purge_cloud_trash(
+                &root,
+                &edge,
+                Duration::from_secs(7 * 86_400),
+                now,
+                &std::collections::BTreeSet::new(),
+            ),
+            1
+        );
+        assert_eq!(days_left(&root), vec!["2026-01-01"]);
+        assert!(disk.join("of-the-disk.bin").is_file());
+        assert!(
+            cloud_trash_root(&root)
+                .join("2026-01-01/docs/f.bin")
+                .is_file()
+        );
     }
 
     #[test]
@@ -1011,6 +1092,54 @@ mod tests {
             assert_eq!(error.kind, ProviderErrorKind::StorageFull);
             assert!(outside_day.join("f.bin").is_file(), "{link_at}");
         }
+    }
+
+    /// A root that the engine took with no identity holds the marker
+    /// that the folder at its path has, which can be the marker of
+    /// another profile or device. Nothing in its trash goes until the
+    /// engine takes the root with the identity that it adopted.
+    #[test]
+    fn a_root_taken_with_no_identity_gives_its_trash_to_nothing() {
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01", "2026-01-02"], 100_000);
+        let identity = crate::filesystem::marker_identity(&root)
+            .expect("marker")
+            .expect("an identity");
+        provider
+            .take_cloud_root(&root.to_string_lossy(), None)
+            .expect("taken");
+        provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+
+        assert_eq!(provider.purge_trash(now), 0);
+        assert_eq!(
+            provider
+                .make_room_for(&root, 50_000, &new_file())
+                .expect_err("no take")
+                .kind,
+            ProviderErrorKind::CloudRootUnavailable
+        );
+        assert_eq!(
+            provider.empty_trash(&|| true).expect_err("no empty").kind,
+            ProviderErrorKind::CloudRootUnavailable
+        );
+        assert_eq!(
+            provider
+                .restore_from_trash("2026-01-01/docs/f.bin", &|| true)
+                .expect_err("no restore")
+                .kind,
+            ProviderErrorKind::CloudRootUnavailable
+        );
+        assert_eq!(days_left(&root).len(), 2);
+
+        provider
+            .take_cloud_root(&root.to_string_lossy(), Some(&identity))
+            .expect("taken");
+        provider
+            .make_room_for(&root, 50_000, &new_file())
+            .expect("fits with the oldest day gone");
+        assert_eq!(days_left(&root), vec!["2026-01-02"]);
+        assert_eq!(provider.purge_trash(now), 1);
+        assert!(days_left(&root).is_empty());
     }
 
     #[test]

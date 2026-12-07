@@ -676,7 +676,9 @@ fn singleton_lock(ctx: &mut Ctx) -> Result<(), Failure> {
     );
     // Both daemons wrote to the same capture file; the refusal is
     // logged at ERROR by design.
-    ctx.allow_error("Refusing to start: another daemon already serves this vapor directory");
+    ctx.allow_error(
+        "Refusing to start: a daemon already serves this vapor directory, or a vapor command holds it for a moment",
+    );
     Ok(())
 }
 

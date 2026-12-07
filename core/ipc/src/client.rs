@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::framing::{FrameError, read_frame, write_frame};
 use crate::protocol::{
-    AckResponse, DiagnosticsResponse, ErrorBody, Hello, IncompatibleVersion, Method, Request,
-    Response, ResponseBody, StatusResponse, TimelineResponse, daemon_supported_versions,
+    AckResponse, CloudTrashRequest, CloudTrashResponse, DiagnosticsResponse, ErrorBody, Hello,
+    IncompatibleVersion, Method, Request, Response, ResponseBody, StatusResponse, TimelineResponse,
+    daemon_supported_versions,
 };
 use crate::transport::{StreamHandle, TransportError, connect_to_socket_with_timeout};
 
@@ -190,6 +191,25 @@ impl Client {
     pub fn timeline(&mut self) -> Result<TimelineResponse, ClientError> {
         match self.call(Method::Timeline)? {
             ResponseBody::Timeline(value) => Ok(value),
+            other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
+        }
+    }
+
+    /// Acts on the trash of the cloud folder of the disk profile
+    /// `profile`. The call waits up to `timeout`, which can be longer
+    /// than the one of the session: an empty of a large trash on a slow
+    /// disk takes longer than a read of the status.
+    pub fn cloud_trash(
+        &mut self,
+        profile: &str,
+        request: CloudTrashRequest,
+        timeout: Duration,
+    ) -> Result<CloudTrashResponse, ClientError> {
+        let usual = std::mem::replace(&mut self.timeout, timeout);
+        let answer = self.call_for(Method::CloudTrash(request), Some(profile));
+        self.timeout = usual;
+        match answer? {
+            ResponseBody::CloudTrash(value) => Ok(value),
             other => Err(ClientError::UnexpectedResponse(format!("{other:?}"))),
         }
     }

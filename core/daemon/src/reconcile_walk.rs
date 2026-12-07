@@ -182,6 +182,10 @@ pub struct ReconcileWalker {
     /// Local names this walk could not carry to the other side; the
     /// runtime asks about each once.
     unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
+    /// Staging folders of restores that stopped part way, found stale.
+    /// The walk removes none: a removal walks the folder, and the
+    /// runtime runs it on a worker.
+    stale_temp_folders: Vec<PathBuf>,
     /// Remote names that would alias an existing, differently-cased
     /// local file (`(wanted local path, existing local path)`); left
     /// untouched on both sides and surfaced on the timeline.
@@ -300,6 +304,7 @@ impl ReconcileWalker {
             type_mismatches: Vec::new(),
             type_mismatches_gone: Vec::new(),
             unsyncable_names: Vec::new(),
+            stale_temp_folders: Vec::new(),
             name_collisions: Vec::new(),
             renamed: Vec::new(),
             tags: None,
@@ -524,6 +529,11 @@ impl ReconcileWalker {
     /// report is known to be gone.
     pub fn is_whole_scope(&self) -> bool {
         self.subtree_root == self.scope_root
+    }
+
+    /// The stale staging folders this walk found since the last call.
+    pub fn take_stale_temp_folders(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.stale_temp_folders)
     }
 
     pub fn take_name_collisions(&mut self) -> Vec<(PathBuf, PathBuf)> {
@@ -1672,14 +1682,17 @@ impl ReconcileWalker {
                             }
                             continue;
                         }
-                        // Reap orphaned download-staging temps from unclean
-                        // crashes as we pass over them; in-flight (young)
-                        // temps are left alone.
-                        vapor_providers::filesystem::reap_if_stale_temp_file(
+                        // Reap orphaned staging temps (a download, a
+                        // restore from the trash) from unclean stops as we
+                        // pass over them; in-flight (young) temps are left
+                        // alone. A stale folder goes on a worker.
+                        if vapor_providers::filesystem::reap_if_stale_temp_file(
                             &entry.path(),
                             &name,
                             now,
-                        );
+                        ) {
+                            self.stale_temp_folders.push(entry.path());
+                        }
                         continue;
                     }
                     // An ignore file whose rules are not in force (it
@@ -2813,6 +2826,53 @@ mod tests {
 
     fn ts(ms: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_750_000_000_000 + ms)
+    }
+
+    #[test]
+    fn the_walk_removes_no_staging_folder_and_names_a_stale_one() {
+        let mut fx = Fixture::new();
+        let prefix = vapor_shared::constants::provider::TEMP_FILE_PREFIX;
+        let stale_file = fx.local_root.join(format!("{prefix}dl-old"));
+        std::fs::write(&stale_file, b"orphan").expect("stale file");
+        let staging = fx.local_root.join(format!("{prefix}restore-1"));
+        std::fs::create_dir_all(staging.join("inner")).expect("staging");
+        std::fs::write(staging.join("inner/part.txt"), b"part").expect("part");
+        let past = ts(0)
+            - std::time::Duration::from_millis(
+                vapor_shared::constants::provider::STALE_TEMP_FILE_MAX_AGE_MILLIS + 60_000,
+            );
+        for path in [&stale_file, &staging] {
+            crate::test_files::set_modified(path, past).expect("a day old");
+        }
+
+        let mut walker =
+            ReconcileWalker::new(&fx.local_root, &fx.local_root, None).with_volumes(fx.volumes());
+        let mut done = false;
+        for _ in 0..64 {
+            done = walker
+                .process(
+                    fx.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fx.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step");
+            if done {
+                break;
+            }
+        }
+        assert!(done);
+
+        assert!(!stale_file.exists(), "a stale file goes at once");
+        assert!(
+            staging.join("inner/part.txt").exists(),
+            "the walk on the tick thread removes no folder"
+        );
+        assert_eq!(walker.take_stale_temp_folders(), vec![staging]);
+        assert!(fx.queued_kinds().is_empty(), "a staging temp never syncs");
     }
 
     #[test]

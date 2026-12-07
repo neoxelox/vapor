@@ -28,10 +28,12 @@
 //!   [`OpIdTagStore`]; side-files and temp files are hidden from
 //!   enumeration and the changes feed.
 
+mod cloud_trash;
 mod deletions;
 mod feed;
 mod trash_room;
 
+pub use cloud_trash::{CloudTrashEntry, ListedCloudTrash, StoredCloudTrash, purge_trash_of_stored};
 pub use feed::ManualFeedHandle;
 
 use std::fs;
@@ -142,23 +144,75 @@ pub fn has_internal_segment(remote: &RemotePath) -> bool {
 /// file older than the stale-age threshold is crash residue (an
 /// interrupted upload/download stage): hidden from sync but never
 /// otherwise removed, so it would accumulate across unclean shutdowns.
-/// A young temp file (an in-flight, possibly throttle-paused transfer) is
-/// left alone. Errors are ignored: this is cleanup, never load-bearing.
-pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) {
+/// A young temp file (an in-flight, possibly throttle-paused transfer)
+/// is left alone. Errors are ignored: this is cleanup, never
+/// load-bearing.
+///
+/// A stale folder of that name is a restore from a trash on another
+/// volume that stopped part way: it holds a copy, and the item is still
+/// in the trash. Its removal walks the folder, so this leaves it and
+/// answers `true`, and the caller removes it on a worker with
+/// [`remove_stale_temp_folder`].
+#[must_use]
+pub fn reap_if_stale_temp_file(path: &Path, name: &str, now: SystemTime) -> bool {
     if !name.starts_with(constants::provider::TEMP_FILE_PREFIX) {
+        return false;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !is_stale_temp(&metadata, now) {
+        return false;
+    }
+    if metadata.is_dir() {
+        return true;
+    }
+    let _ = fs::remove_file(path);
+    false
+}
+
+/// Removes a staging folder that [`reap_if_stale_temp_file`] found
+/// stale. A walk of the folder: run it on a worker. A restore of the
+/// same entry removes such a folder and stages again under its name,
+/// at any moment, so the folder first moves to a name of its own, and
+/// goes only when the folder that moved is still stale. A young one
+/// moves back. A restore that copies into the folder while it is away
+/// fails and keeps its item in the trash: the copy makes each folder
+/// only in a folder that is there (`copy_on_volume`), so it never makes
+/// the staging folder again and never ends with a part of the item.
+/// Errors are ignored: this is cleanup.
+pub fn remove_stale_temp_folder(path: &Path, now: SystemTime) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let mut aside = name.to_os_string();
+    aside.push(".reap");
+    let aside = path.with_file_name(aside);
+    if fs_ops::atomic_noclobber_rename(path, &aside).is_err() {
         return;
     }
-    let stale = fs::symlink_metadata(path)
-        .and_then(|metadata| metadata.modified())
+    let stale = fs::symlink_metadata(&aside)
+        .is_ok_and(|metadata| metadata.is_dir() && is_stale_temp(&metadata, now));
+    let _ = if stale {
+        fs_ops::remove_on_one_volume(&aside)
+    } else {
+        fs_ops::atomic_noclobber_rename(&aside, path)
+    };
+}
+
+fn is_stale_temp(metadata: &fs::Metadata, now: SystemTime) -> bool {
+    metadata
+        .modified()
         .ok()
         .and_then(|modified| now.duration_since(modified).ok())
         .is_some_and(|age| {
             age.as_millis() as u64 >= constants::provider::STALE_TEMP_FILE_MAX_AGE_MILLIS
-        });
-    if stale {
-        let _ = fs::remove_file(path);
-    }
+        })
 }
+
+/// A test hook that runs before each day of an empty, with its name.
+#[cfg(test)]
+type DayHook = Box<dyn FnMut(&str)>;
 
 #[cfg(test)]
 thread_local! {
@@ -167,12 +221,27 @@ thread_local! {
     /// that holds another root at that moment.
     static AFTER_THE_ROOT_IS_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs before each day that an empty of the trash removes, with no
+    /// lock held: a deletion that runs between two days.
+    static BEFORE_A_DAY_IS_EMPTIED: std::cell::RefCell<Option<DayHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FeedMode {
     Native,
     Manual,
+}
+
+/// The identity in the marker of the root that the provider holds.
+#[derive(Clone, Debug, Default)]
+struct HeldIdentity {
+    found: Option<String>,
+    /// The engine took the root with this identity
+    /// ([`Provider::take_cloud_root`]). A root that was only ensured, or
+    /// taken with no identity, holds whatever marker the folder at its
+    /// path has, which can be the marker of another profile or device.
+    given: bool,
 }
 
 pub struct FilesystemProvider {
@@ -208,7 +277,7 @@ pub struct FilesystemProvider {
     /// The identity in the marker of the cloud root, as the provider
     /// found it when it took the root. A new spelling of the root is
     /// followed only to a folder with that identity.
-    held_identity: Mutex<Option<String>>,
+    held_identity: Mutex<HeldIdentity>,
     /// The compared deletions whose comparison has not ended
     /// ([`deletions`]). A deletion adds to it, and the changes poll
     /// works it off.
@@ -445,7 +514,7 @@ impl FilesystemProvider {
             mounts_max_age: Duration::from_millis(constants::provider::MOUNT_TABLE_MAX_AGE_MILLIS),
             mounts_seen: Mutex::new(None),
             root_names: Mutex::new(NameRule::Exact),
-            held_identity: Mutex::new(None),
+            held_identity: Mutex::new(HeldIdentity::default()),
             deletions: Arc::default(),
         }
     }
@@ -498,21 +567,31 @@ impl FilesystemProvider {
     fn move_to_trash(&self, root: &Path, resolved: &Path, now: SystemTime) -> io::Result<PathBuf> {
         let relative = resolved.strip_prefix(root).map_err(io::Error::other)?;
         let day = cloud_trash_root(root).join(cloud_trash_day(now));
-        let place = day.join(relative);
-        match place_in_trash(resolved, &place) {
-            // Something has the place. Every other error (no
-            // permission, a full volume) would fail in a folder of its
-            // own too, and is the answer.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::AlreadyExists
-                        | io::ErrorKind::NotADirectory
-                        | io::ErrorKind::IsADirectory
-                        | io::ErrorKind::DirectoryNotEmpty
-                ) => {}
-            placed => return placed.map(|()| place),
+        // A path whose first name has the form of a folder of its own
+        // always gets one, so the trash never reads that name as one.
+        let looks_own = relative
+            .components()
+            .next()
+            .and_then(|first| first.as_os_str().to_str())
+            .is_some_and(cloud_trash::is_own_folder);
+        if !looks_own {
+            let place = day.join(relative);
+            match place_in_trash(resolved, &place) {
+                // Something has the place. Every other error (no
+                // permission, a full volume) would fail in a folder of
+                // its own too, and is the answer.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::IsADirectory
+                            | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                placed => return placed.map(|()| place),
+            }
         }
+        fs::create_dir_all(&day).map_err(|error| no_place_in_trash(&error))?;
         let millis = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|since| since.as_millis())
@@ -593,6 +672,39 @@ impl FilesystemProvider {
             check.done();
         }
         Ok(outcome)
+    }
+
+    /// The cloud root that holds the trash that `vapor trash` acts on.
+    fn root_of_the_trash(&self) -> Result<PathBuf, ProviderError> {
+        self.canonical_root().map_err(|_| {
+            ProviderError::cloud_root_unavailable(
+                "the profile does not hold its cloud folder now; vapor status says why",
+            )
+        })
+    }
+
+    /// Asked under the lock of the deletions, before a restore or an
+    /// empty acts in the trash of `root`: only the root that the
+    /// provider took gives its trash ([`Self::holds_the_root_it_took`]).
+    fn still_holds_the_root_of_the_trash(&self, root: &Path) -> Result<(), ProviderError> {
+        if self.holds_the_root_it_took(root) {
+            Ok(())
+        } else {
+            Err(ProviderError::cloud_root_unavailable(format!(
+                "the folder at {} is not the cloud folder that the profile took; its trash is out of reach",
+                root.display()
+            )))
+        }
+    }
+
+    /// Where the volume of the trash of `root` ends, by the mounts of
+    /// this moment.
+    fn trash_edge(&self, root: &Path) -> Option<cloud_trash::TrashEdge> {
+        let names = *self
+            .root_names
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cloud_trash::TrashEdge::read(root, self.mounts.as_ref(), names)
     }
 
     fn canonical_root(&self) -> Result<PathBuf, ProviderError> {
@@ -828,7 +940,7 @@ impl FilesystemProvider {
     }
 
     /// Has the provider work in the folder at `canonical`, whose marker
-    /// holds `identity`. A root that is new to the provider gets the case
+    /// holds `identity.found`. A root that is new to the provider gets the case
     /// rule of its volume. With `in_place_of`, the folder is held only
     /// while the provider still holds that root: a call that read the
     /// root before another call held a newer one does not undo it.
@@ -836,7 +948,7 @@ impl FilesystemProvider {
     fn hold_root(
         &self,
         canonical: PathBuf,
-        identity: Option<String>,
+        identity: HeldIdentity,
         in_place_of: Option<&Path>,
     ) -> bool {
         loop {
@@ -899,18 +1011,18 @@ impl FilesystemProvider {
         if now == root || !now.is_dir() {
             return false;
         }
-        let Some(held) = self
+        let held = self
             .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
+            .clone();
+        let Some(found) = held.found.as_deref() else {
             return false;
         };
-        if marker_identity(&now).ok().flatten().as_deref() != Some(held.as_str()) {
+        if marker_identity(&now).ok().flatten().as_deref() != Some(found) {
             return false;
         }
-        if !self.hold_root(now.clone(), Some(held), Some(root)) {
+        if !self.hold_root(now.clone(), held, Some(root)) {
             return false;
         }
         crate::logging::info(
@@ -924,19 +1036,25 @@ impl FilesystemProvider {
     }
 
     /// Whether the folder at `root` is the root that the provider took:
-    /// its marker holds the identity that the provider took it with. A
+    /// its marker holds the identity that the engine took it with. A
     /// root taken with no identity is never that, because nothing tells
-    /// it from a folder that took its path. The purge and a take of the
-    /// trash remove nothing in any other folder.
+    /// it from a folder that took its path, and neither is a root whose
+    /// marker the provider found with no identity from the engine. The
+    /// purge, a take, a restore, and an empty of the trash act in no
+    /// other folder.
     pub(super) fn holds_the_root_it_took(&self, root: &Path) -> bool {
         let held = self
             .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        held.filter(|held| !held.is_empty()).is_some_and(|held| {
-            marker_identity(root).ok().flatten().as_deref() == Some(held.as_str())
-        })
+        held.given
+            && held
+                .found
+                .filter(|found| !found.is_empty())
+                .is_some_and(|found| {
+                    marker_identity(root).ok().flatten().as_deref() == Some(found.as_str())
+                })
     }
 
     /// Where `path` is, also when it is missing: the deepest folder on
@@ -1255,7 +1373,11 @@ impl FilesystemProvider {
                 // Opportunistically reap orphaned staging temp files left
                 // by an unclean crash so they cannot accumulate hidden in
                 // the cloud folder; in-flight (young) temps are untouched.
-                reap_if_stale_temp_file(&dir_entry.path(), name, SystemTime::now());
+                // A listing runs on a worker, so a stale folder goes here.
+                let now = SystemTime::now();
+                if reap_if_stale_temp_file(&dir_entry.path(), name, now) {
+                    remove_stale_temp_folder(&dir_entry.path(), now);
+                }
                 continue;
             }
             let Ok(child) = directory.join(name) else {
@@ -1474,8 +1596,15 @@ impl Provider for FilesystemProvider {
                 expanded.display()
             ))
         })?;
-        let identity = marker_identity(&canonical).ok().flatten();
-        self.hold_root(canonical, identity, None);
+        let found = marker_identity(&canonical).ok().flatten();
+        self.hold_root(
+            canonical,
+            HeldIdentity {
+                found,
+                given: false,
+            },
+            None,
+        );
         Ok(())
     }
 
@@ -1513,7 +1642,14 @@ impl Provider for FilesystemProvider {
         // the path could lead to another one by now.
         let found = marker_identity(&canonical)?;
         if identity.is_none_or(|identity| found.as_deref() == Some(identity)) {
-            self.hold_root(canonical, found.clone(), None);
+            self.hold_root(
+                canonical,
+                HeldIdentity {
+                    found: found.clone(),
+                    given: identity.is_some(),
+                },
+                None,
+            );
         }
         Ok(found)
     }
@@ -2232,10 +2368,11 @@ impl Provider for FilesystemProvider {
 
     /// Removes the days of the trash of the cloud root that are past
     /// the retention, but not a day that holds a file whose comparison
-    /// did not end, and only while the provider holds the folder at the
-    /// path of the root ([`Self::holds_the_root_it_took`]): a folder
-    /// that took the place of the root keeps its trash, and so does a
-    /// root that the provider took with no identity. One day at a time,
+    /// did not end or a disk ([`cloud_trash::TrashEdge`]), and only
+    /// while the provider holds the folder at the path of the root
+    /// ([`Self::holds_the_root_it_took`]): a folder that took the place
+    /// of the root keeps its trash, and so does a root that the
+    /// provider took with no identity. One day at a time,
     /// under the lock of the deletions and the takes, so a deletion or
     /// a take waits for the removal of one day at most. The marker is
     /// read again under the lock before each day; a folder that takes
@@ -2262,7 +2399,9 @@ impl Provider for FilesystemProvider {
             if self.trash_days_in_use(&root).contains(&day) {
                 continue;
             }
-            if trash_folder(&root).is_some_and(|trash| fs::remove_dir_all(trash.join(&day)).is_ok())
+            if self
+                .trash_edge(&root)
+                .is_some_and(|edge| edge.remove_day(&edge.trash().join(&day)))
             {
                 removed += 1;
             }
@@ -2272,6 +2411,67 @@ impl Provider for FilesystemProvider {
 
     fn take_trash_gifts(&self) -> Vec<TrashGift> {
         self.trash_room.take_gifts()
+    }
+
+    fn restore_from_trash(
+        &self,
+        id: &str,
+        still_held: &dyn Fn() -> bool,
+    ) -> Result<RemotePath, ProviderError> {
+        let root = self.root_of_the_trash()?;
+        let _alone = self.trash_room.no_deletion_runs();
+        self.still_holds_the_root_of_the_trash(&root)?;
+        let edge = self
+            .trash_edge(&root)
+            .ok_or_else(|| cloud_trash::no_edge(&root, id))?;
+        cloud_trash::restore(
+            &edge,
+            id,
+            &cloud_trash::InUse::new(self.trash_places_in_use(&root), edge.names()),
+            None,
+            still_held,
+            &self.tags,
+        )
+    }
+
+    /// One day at a time, under the lock of the deletions and the
+    /// takes, as the purge: a deletion or a take waits for the removal
+    /// of one day at most. A root that the provider stops holding
+    /// meanwhile ends the empty, and the files that went are counted.
+    /// `still_held` comes after the list of a day: a runtime that comes
+    /// after this one is shared before its first deletion, so the list
+    /// holds no file of it.
+    fn empty_trash(&self, still_held: &dyn Fn() -> bool) -> Result<usize, ProviderError> {
+        let root = self.root_of_the_trash()?;
+        {
+            let _alone = self.trash_room.no_deletion_runs();
+            self.still_holds_the_root_of_the_trash(&root)?;
+        }
+        let Some(trash) = trash_folder(&root) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for day in cloud_trash::days(&trash) {
+            #[cfg(test)]
+            BEFORE_A_DAY_IS_EMPTIED.with(|hook| hook.borrow_mut().as_mut().map(|hook| hook(&day)));
+            let _alone = self.trash_room.no_deletion_runs();
+            if !self.holds_the_root_it_took(&root) {
+                break;
+            }
+            let Some(edge) = self.trash_edge(&root) else {
+                break;
+            };
+            let in_use = cloud_trash::InUse::new(self.trash_places_in_use(&root), edge.names());
+            let files = cloud_trash::files_of_day_but(&edge, &day, &in_use);
+            if !still_held() {
+                return Err(ProviderError::transient(format!(
+                    "the runtime that held the cloud folder {} ended during the empty, after {removed} file(s) went; try again",
+                    root.display()
+                )));
+            }
+            removed += cloud_trash::remove_files(&edge, &files);
+        }
+        Ok(removed)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
@@ -2441,9 +2641,11 @@ fn days_past_the_retention(
 
 /// Removes each day folder of the trash whose day ended more than
 /// `retention` before `now` ([`days_past_the_retention`]), except the
-/// days `in_use`. Returns how many days went.
+/// days `in_use` and a day that holds a disk ([`cloud_trash::TrashEdge`]).
+/// Returns how many days went.
 fn purge_cloud_trash(
     root: &Path,
+    edge: &cloud_trash::TrashEdge,
     retention: std::time::Duration,
     now: SystemTime,
     in_use: &std::collections::BTreeSet<String>,
@@ -2452,38 +2654,10 @@ fn purge_cloud_trash(
         .iter()
         .filter(|day| !in_use.contains(*day))
         .filter(|day| {
-            trash_folder(root).is_some_and(|trash| fs::remove_dir_all(trash.join(day)).is_ok())
+            trash_folder(root).as_deref() == Some(edge.trash())
+                && edge.remove_day(&edge.trash().join(day))
         })
         .count()
-}
-
-/// Purges the trash of the cloud folder `root` of a profile that has
-/// no runtime, as [`Provider::purge_trash`] does. `adopted_identity` is
-/// the identity that the profile recorded for the root it adopted: a
-/// folder whose marker holds another identity, or none, is not the root
-/// of the profile, and keeps its trash, and so does a root that the
-/// profile adopted with no identity (empty). `records` are the
-/// follow-up records that the engine stored for the profile: a day
-/// that holds the file of one of them stays. Returns how many days
-/// went. A root or a root marker that cannot be read purges nothing.
-pub fn purge_trash_of_stored(
-    root: &Path,
-    adopted_identity: &str,
-    retention: std::time::Duration,
-    now: SystemTime,
-    records: &[String],
-) -> usize {
-    let Ok(root) = vapor_shared::paths::canonicalize(root) else {
-        return 0;
-    };
-    let Ok(identity) = marker_identity(&root) else {
-        return 0;
-    };
-    if adopted_identity.is_empty() || identity.as_deref() != Some(adopted_identity) {
-        return 0;
-    }
-    let in_use = deletions::trash_days_in_use_of_records(&root, identity.as_deref(), records);
-    purge_cloud_trash(&root, retention, now, &in_use)
 }
 
 /// Whether `name` is the name of a day folder of the trash:
@@ -4389,26 +4563,55 @@ mod tests {
             );
 
         // The stale temp is older than the threshold relative to `stale_age`.
-        reap_if_stale_temp_file(&stale, "dl-old", now); // name lacks prefix here
+        assert!(!reap_if_stale_temp_file(&stale, "dl-old", now)); // name lacks prefix here
         assert!(stale.exists(), "guard only reaps prefixed names");
 
-        reap_if_stale_temp_file(
+        assert!(!reap_if_stale_temp_file(
             &stale,
             &format!("{}dl-old", constants::provider::TEMP_FILE_PREFIX),
             stale_age,
-        );
+        ));
         assert!(!stale.exists(), "an aged staging temp must be reaped");
 
-        reap_if_stale_temp_file(
+        assert!(!reap_if_stale_temp_file(
             &fresh,
             &format!("{}dl-new", constants::provider::TEMP_FILE_PREFIX),
             now,
-        );
+        ));
         assert!(fresh.exists(), "a young in-flight temp must survive");
 
         // A real user file is never a candidate (no reserved prefix).
-        reap_if_stale_temp_file(&user_file, "keep.txt", stale_age);
+        assert!(!reap_if_stale_temp_file(&user_file, "keep.txt", stale_age));
         assert!(user_file.exists());
+
+        // A restore that stopped part way leaves a folder. The reap
+        // names an aged one and removes nothing: the removal of a
+        // folder runs on a worker.
+        let restore_name = format!("{}restore-1", constants::provider::TEMP_FILE_PREFIX);
+        let restore = dir.path().join(&restore_name);
+        let aside = dir.path().join(format!("{restore_name}.reap"));
+        std::fs::create_dir_all(restore.join("inner")).expect("seed folder");
+        std::fs::write(restore.join("inner/part.txt"), b"part").expect("seed part");
+        assert!(
+            !reap_if_stale_temp_file(&restore, &restore_name, now),
+            "a young staging folder is not named"
+        );
+        assert!(
+            reap_if_stale_temp_file(&restore, &restore_name, stale_age),
+            "an aged staging folder is named"
+        );
+        assert!(
+            restore.join("inner/part.txt").exists(),
+            "the reap itself removes no folder"
+        );
+        // A restore staged again under the name since: the folder is
+        // young when the worker comes, and it moves back whole.
+        remove_stale_temp_folder(&restore, now);
+        assert!(restore.join("inner/part.txt").exists());
+        assert!(!aside.exists());
+        remove_stale_temp_folder(&restore, stale_age);
+        assert!(!restore.exists(), "an aged staging folder must be removed");
+        assert!(!aside.exists());
     }
 
     #[test]
@@ -5716,8 +5919,20 @@ mod tests {
         fs::create_dir_all(&tomorrow).expect("tomorrow");
         fs::create_dir_all(trash.join("notes")).expect("another folder");
 
+        let edge = cloud_trash::TrashEdge::read(
+            root,
+            &vapor_platform::InMemoryMountTable::new([PathBuf::from("/")]),
+            NameRule::Exact,
+        )
+        .expect("the trash");
         assert_eq!(
-            purge_cloud_trash(root, day * 7, now, &std::collections::BTreeSet::new()),
+            purge_cloud_trash(
+                root,
+                &edge,
+                day * 7,
+                now,
+                &std::collections::BTreeSet::new()
+            ),
             2
         );
 

@@ -12,8 +12,9 @@ use std::io::{Read, Write};
 
 use crate::framing::{FrameError, read_frame, write_frame};
 use crate::protocol::{
-    AckResponse, DiagnosticsResponse, ErrorBody, Hello, HelloAck, IncompatibleVersion, Method,
-    Request, Response, ResponseBody, StatusResponse, TimelineResponse, daemon_supported_versions,
+    AckResponse, CloudTrashRequest, CloudTrashResponse, DiagnosticsResponse, ErrorBody, Hello,
+    HelloAck, IncompatibleVersion, Method, Request, Response, ResponseBody, StatusResponse,
+    TimelineResponse, daemon_supported_versions,
 };
 
 /// Implemented by the daemon to provide the data each method exposes.
@@ -54,6 +55,23 @@ pub trait Service: Send + Sync {
             schema_version: daemon_supported_versions().0,
             entries: Vec::new(),
             truncated: false,
+        }
+    }
+
+    /// Acts on the trash of the cloud folder of `profile`. The default
+    /// refuses: a build with no way to act under the lock of the
+    /// provider must not let the caller act on its own beside it.
+    fn cloud_trash(
+        &self,
+        _profile: Option<&str>,
+        _request: &CloudTrashRequest,
+    ) -> CloudTrashResponse {
+        CloudTrashResponse {
+            schema_version: daemon_supported_versions().0,
+            held: true,
+            restored_to: String::new(),
+            removed: 0,
+            error: "this daemon build cannot act on the trash of a cloud folder".to_string(),
         }
     }
 }
@@ -243,6 +261,9 @@ fn dispatch_method(service: &dyn Service, method: Method, profile: Option<&str>)
         Method::Reconcile => Response::Ok(ResponseBody::Ack(service.reconcile(profile))),
         Method::Timeline => Response::Ok(ResponseBody::Timeline(service.timeline())),
         Method::Diagnostics => Response::Ok(ResponseBody::Diagnostics(service.diagnostics())),
+        Method::CloudTrash(request) => Response::Ok(ResponseBody::CloudTrash(
+            service.cloud_trash(profile, &request),
+        )),
     }
 }
 
@@ -281,9 +302,12 @@ fn unknown_method_name(frame: &[u8]) -> Option<String> {
         _ => return None,
     };
     // A method this build knows whose frame still failed to parse is a
-    // malformed request, not a missing method.
-    let known = serde_json::from_value::<Method>(serde_json::Value::String(name.clone())).is_ok();
-    (!known).then_some(name)
+    // malformed request, not a missing method. A bare name of a method
+    // that takes a payload fails too, with another error than an
+    // unknown name.
+    let unknown = serde_json::from_value::<Method>(serde_json::Value::String(name.clone()))
+        .is_err_and(|error| error.to_string().starts_with("unknown variant"));
+    unknown.then_some(name)
 }
 
 /// Returns `Some(violation)` if the peer's announced version is
@@ -464,9 +488,14 @@ mod tests {
             }),
         );
         // A method the daemon does not know (a newer peer): hand-craft the
-        // frame since Method is a closed enum here.
-        let raw = br#"{"kind":"Call","payload":{"method":"FutureMethod"}}"#;
-        write_frame(&mut request_buf, raw).expect("write raw frame");
+        // frame since Method is a closed enum here. A method with a
+        // payload goes as an object with one key.
+        for raw in [
+            &br#"{"kind":"Call","payload":{"method":"FutureMethod"}}"#[..],
+            &br#"{"kind":"Call","payload":{"method":{"FutureMethod":{"action":"empty"}}}}"#[..],
+        ] {
+            write_frame(&mut request_buf, raw).expect("write raw frame");
+        }
 
         let mut reader = Cursor::new(request_buf);
         let mut response_buf = Vec::new();
@@ -474,10 +503,72 @@ mod tests {
 
         let mut response_reader = Cursor::new(response_buf);
         let _ack = read_response_frame(&mut response_reader);
-        match read_response_frame(&mut response_reader) {
-            Response::Err(ErrorBody::MethodNotFound(name)) => assert_eq!(name, "FutureMethod"),
-            other => panic!("expected MethodNotFound, got {other:?}"),
+        for _ in 0..2 {
+            match read_response_frame(&mut response_reader) {
+                Response::Err(ErrorBody::MethodNotFound(name)) => assert_eq!(name, "FutureMethod"),
+                other => panic!("expected MethodNotFound, got {other:?}"),
+            }
         }
+    }
+
+    #[test]
+    fn a_cloud_trash_call_reaches_the_service_with_its_profile() {
+        struct TrashService;
+        impl Service for TrashService {
+            fn status(&self) -> StatusResponse {
+                fixture_status()
+            }
+            fn cloud_trash(
+                &self,
+                profile: Option<&str>,
+                request: &CloudTrashRequest,
+            ) -> CloudTrashResponse {
+                let CloudTrashRequest::Restore { id } = request else {
+                    panic!("a restore was sent");
+                };
+                CloudTrashResponse {
+                    schema_version: daemon_supported_versions().0,
+                    held: true,
+                    restored_to: format!("{}:{id}", profile.unwrap_or_default()),
+                    removed: 0,
+                    error: String::new(),
+                }
+            }
+        }
+        let mut request_buf = Vec::new();
+        write_request_frame(
+            &mut request_buf,
+            &Request::Hello(Hello {
+                schema_version: vapor_shared::constants::ipc::SCHEMA_VERSION_CURRENT,
+                supported_min_version: vapor_shared::constants::ipc::SCHEMA_VERSION_CURRENT,
+                client_id: "vapor-cli/test".to_string(),
+            }),
+        );
+        let raw = br#"{"kind":"Call","payload":{"method":{"CloudTrash":{"action":"restore","id":"2026-12-06/a.txt"}},"profile":"work"}}"#;
+        write_frame(&mut request_buf, raw).expect("write raw frame");
+
+        let mut reader = Cursor::new(request_buf);
+        let mut response_buf = Vec::new();
+        serve_connection(&mut reader, &mut response_buf, &TrashService).expect("serve");
+
+        let mut response_reader = Cursor::new(response_buf);
+        let _ack = read_response_frame(&mut response_reader);
+        match read_response_frame(&mut response_reader) {
+            Response::Ok(ResponseBody::CloudTrash(answer)) => {
+                assert_eq!(answer.restored_to, "work:2026-12-06/a.txt");
+            }
+            other => panic!("expected a CloudTrash answer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_service_that_does_not_act_on_a_cloud_trash_refuses_and_holds_the_caller() {
+        let service = StaticService {
+            status: fixture_status(),
+        };
+        let answer = service.cloud_trash(Some("work"), &CloudTrashRequest::Empty);
+        assert!(answer.held, "the caller must not act beside the daemon");
+        assert!(!answer.error.is_empty());
     }
 
     #[test]
@@ -500,6 +591,8 @@ mod tests {
             &br#"{"kind":"Subscribe","payload":{"topic":"status"}}"#[..],
             &br#"{"kind":"Call","payload":{"method":"Status","extra":{"#[..],
             &br#"{"kind":"Call","payload":{"method":42}}"#[..],
+            &br#"{"kind":"Call","payload":{"method":{"CloudTrash":{"action":"rename"}}}}"#[..],
+            &br#"{"kind":"Call","payload":{"method":"CloudTrash"}}"#[..],
         ] {
             write_frame(&mut request_buf, raw).expect("write raw frame");
         }
@@ -510,7 +603,7 @@ mod tests {
 
         let mut response_reader = Cursor::new(response_buf);
         let _ack = read_response_frame(&mut response_reader);
-        for _ in 0..3 {
+        for _ in 0..5 {
             match read_response_frame(&mut response_reader) {
                 Response::Err(ErrorBody::Backend(message)) => {
                     assert!(message.contains("invalid request"), "{message}");

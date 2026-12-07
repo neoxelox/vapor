@@ -445,6 +445,23 @@ D22 is built as the coordinator approved it on 2026-12-05.
   root taken with no identity. A marker with an empty id is no marker.
   The three commands for the trash of a cloud folder come in a third
   pull request.
+  Built 2026-12-07 for the three commands. Choices of the build, not
+  rulings of the owner: each entry of `vapor trash list` has its place
+  (`location`: `device` or `cloud`), and `--location` narrows each
+  command to one place. A cloud entry is a file; its id is its path in
+  the trash, and its time is the start of its UTC day. For a profile
+  that the daemon runs, a restore and an empty go through the daemon
+  (one IPC method, inside version 5) under the lock of the provider.
+  With no daemon, or for a profile that no runtime holds, the CLI acts
+  with the records that the profile stored. A daemon that does not know
+  the method is an error that says to restart it, and a daemon that
+  does not answer is an error, never the direct path. `empty` asks once
+  for each place, this device first; `--yes` takes every place. An id
+  that more than one profile holds needs `--profile`. A day of the
+  trash of a cloud folder that holds a disk mounted in it stays: it
+  gives no room, the purge passes over it, and no walk of the trash
+  enters the disk. The commands act only in a root adopted with an
+  identity, as the purge and a take do.
 - D5: the provider reads where the file is at the time of the copy.
 - D6: the contract body is built as a test program that the Tier VM
   harness runs inside a guest.

@@ -166,6 +166,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: held_throttle_state_keeps_its_reason,
         },
+        Scenario {
+            id: "S172",
+            name: "trash-commands-reach-the-cloud-trash",
+            proves: "vapor trash lists what a deletion put in the trash of a cloud folder on a disk next to the trash of this device, each with its place; restore puts a file of the cloud trash back through the running daemon and with no daemon, and the file comes down again; empty --yes removes both places and counts each",
+            needs: &[Need::NativeWatcher, Need::Filesystem],
+            expect: Expect::Pass,
+            run: trash_commands_reach_the_cloud_trash,
+        },
     ]
 }
 
@@ -1838,5 +1846,139 @@ fn held_throttle_state_keeps_its_reason(ctx: &mut Ctx) -> Result<(), Failure> {
             .any(|(state, reason)| state == "throttled" && reason == USER_ACTIVITY_HELD_REASON),
         "vapor status never said that the state was held; it read {seen:?}"
     );
+    Ok(())
+}
+
+fn trash_commands_reach_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let cli = ctx.cli();
+    let mark = ctx.mark();
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+    for name in names {
+        write_file(&home.local.join("docs").join(name), format!("{name}\n"))?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, CONVERGE_TIMEOUT)?;
+    for name in names {
+        ctx.wait_exists(&home.cloud.join("docs").join(name), CONVERGE_TIMEOUT)?;
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The id of the entry of `name` in the trash at `location`.
+    let entry_of = |location: &str, name: &str| -> Option<String> {
+        let listed = cli.json(&["trash", "list", "--json"]).ok()?;
+        listed["entries"]
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry["location"] == location
+                    && entry["originalPath"].as_str().is_some_and(|path| {
+                        std::path::Path::new(path)
+                            .ends_with(std::path::Path::new("docs").join(name))
+                    })
+            })
+            .and_then(|entry| entry["id"].as_str().map(str::to_string))
+    };
+    let count = |location: &str| -> Result<usize, Failure> {
+        Ok(
+            cli.json(&["trash", "list", "--location", location, "--json"])?["entries"]
+                .as_array()
+                .map_or(0, Vec::len),
+        )
+    };
+
+    // Removed on this device: the cloud copies go to the trash of the
+    // cloud folder. Removed in the cloud folder: the copy on this
+    // device goes to the trash of this device.
+    fs::remove_file(home.local.join("docs/a.txt"))?;
+    fs::remove_file(home.local.join("docs/b.txt"))?;
+    fs::remove_file(home.cloud.join("docs/c.txt"))?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the two trashes to list the three files",
+        || {
+            entry_of("cloud", "a.txt").is_some()
+                && entry_of("cloud", "b.txt").is_some()
+                && entry_of("device", "c.txt").is_some()
+        },
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        count("cloud")? == 2 && count("device")? == 1,
+        "each place lists its own files: {}",
+        cli.ok(&["trash", "list", "--json"])?
+    );
+
+    // Through the daemon that runs the profile.
+    let a = entry_of("cloud", "a.txt").ok_or_else(|| Failure::new("a.txt left the trash"))?;
+    let restored = cli.json(&["trash", "restore", &a, "--json"])?;
+    ensure!(
+        restored["location"] == "cloud"
+            && restored["restoredTo"]
+                .as_str()
+                .is_some_and(|path| std::path::Path::new(path).ends_with("docs/a.txt")),
+        "a.txt must go back to its path in the cloud folder: {restored}"
+    );
+    ensure!(
+        read_string(&home.cloud.join("docs/a.txt"))? == "a.txt\n",
+        "the restored file must hold its bytes"
+    );
+    ctx.wait_same_content(
+        &home.cloud.join("docs/a.txt"),
+        &home.local.join("docs/a.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ensure!(
+        logs::contains(
+            &home.daemon_log(),
+            "Restored a file of the trash of the cloud folder"
+        ),
+        "the daemon must restore the file of a profile that it runs"
+    );
+
+    // With no daemon, the command acts on the stored records.
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ctx.stop_daemon(first)?;
+    let b = entry_of("cloud", "b.txt").ok_or_else(|| Failure::new("b.txt left the trash"))?;
+    let restored = cli.json(&["trash", "restore", &b, "--location", "cloud", "--json"])?;
+    ensure!(
+        restored["location"] == "cloud",
+        "b.txt comes from the trash of the cloud folder: {restored}"
+    );
+    ensure!(
+        read_string(&home.cloud.join("docs/b.txt"))? == "b.txt\n",
+        "a restore with no daemon must put b.txt back in the cloud folder"
+    );
+    ctx.start_daemon()?;
+    ctx.wait_same_content(
+        &home.cloud.join("docs/b.txt"),
+        &home.local.join("docs/b.txt"),
+        CONVERGE_TIMEOUT,
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // One more file in the cloud trash, then everything goes.
+    fs::remove_file(home.local.join("docs/d.txt"))?;
+    ctx.wait_until(
+        CONVERGE_TIMEOUT,
+        "the trash of the cloud folder to list d.txt",
+        || entry_of("cloud", "d.txt").is_some(),
+    )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let emptied = cli.json(&["trash", "empty", "--yes", "--json"])?;
+    ensure!(
+        emptied["removed"] == 2 && emptied["device"] == 1 && emptied["cloud"] == 1,
+        "empty must remove one file in each place: {emptied}"
+    );
+    ensure!(
+        logs::contains(&home.daemon_log(), "Emptied the trash of the cloud folder"),
+        "the daemon must empty the trash of the cloud folder of a profile that it runs"
+    );
+    ensure!(
+        count("cloud")? == 0 && count("device")? == 0,
+        "the trash must be empty: {}",
+        cli.ok(&["trash", "list", "--json"])?
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }
