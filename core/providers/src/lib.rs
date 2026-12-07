@@ -591,6 +591,8 @@ pub struct UnlistedRemoval {
     /// backend refuses to take it out, with the reason: no permission
     /// for it, or a disk mounted in it.
     pub refused: Vec<(UnlistedObject, String)>,
+    /// Not touched: the caller stopped the call before it came to them.
+    pub not_reached: Vec<UnlistedObject>,
 }
 
 /// Outcome of a changes poll.
@@ -932,14 +934,22 @@ pub trait Provider: Send + Sync {
     /// failure that can pass fails the call, and the caller tries it
     /// again.
     ///
+    /// The call asks `go_on` before each object, and never between the
+    /// request for an object and its record. When `go_on` says no, the
+    /// call returns at once, and the objects that it did not come to
+    /// are untouched ([`UnlistedRemoval::not_reached`]): the caller
+    /// stops a removal whose answer it withdrew, and a daemon that
+    /// stops waits for the object in work.
+    ///
     /// The default is for a backend that never answers
     /// [`DeleteOutcome::KeptFor`].
     fn remove_unlisted(
         &self,
         folder: &RemotePath,
         objects: &[UnlistedObject],
+        go_on: &dyn Fn() -> bool,
     ) -> Result<UnlistedRemoval, ProviderError> {
-        let _ = objects;
+        let _ = (objects, go_on);
         Err(ProviderError::permanent(format!(
             "this backend keeps no object that a listing leaves out, so {folder} holds none"
         )))

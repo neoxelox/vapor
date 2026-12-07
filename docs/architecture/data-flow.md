@@ -1572,7 +1572,7 @@ A record stays open when the answer of the trash request is lost, when the reque
 - **Another cloud folder.** The profile syncs another folder now, and Vapor writes nothing outside it. The record ends with one WARNING and no request. For the filesystem provider, a cloud folder whose name got other capitals since is the same folder: when the paths differ, the record is of the cloud folder of now if it holds the identity of that folder's root marker.
 - **No place.** The filesystem provider moved the file and did not note its place before the daemon stopped. The record ends with one WARNING, and the file stays in the trash of the cloud folder.
 
-The removal of an object that a `cloud-only-files` answer names leaves a record of the same kind before the object leaves its name. It holds the key, the kind, the size, and the modification time that the question named. The poll ends it in the same way: the object that the question named stays in the trash (with the trash off, the filesystem provider removes it now), and another version goes back to its name. The filesystem provider finds the object in the trash by the bytes of its name, which need not be text.
+The removal of an object that a `cloud-only-files` answer names leaves a record of the same kind before the object leaves its name. It holds the key, the kind, the size, and the modification time that the question named. The poll ends it in the same way: the object that the question named stays in the trash (with the trash off, the filesystem provider removes it now), and another version goes back to its name. The filesystem provider finds the object in the trash by the bytes of its name, which need not be text. Google Drive puts the other version back as it puts back the object of a compared deletion (**Another version**, above): into the folder that it was in while that folder is under the cloud root, and else into the folder of its path, which Drive makes again under the cloud root. An object that another act moved out of the folder that the question named comes out of the trash in the folder where it is now. When another object has the name, the version comes back as a `~conflict-replaced-<ms>` copy next to it, and nothing is replaced.
 
 On Google Drive, a compared deletion of a folder can end at a poll with the folder back at its path and with files in it that do not sync. A poll has no way to ask the user: one WARNING says so, the files and the folder stay in the cloud, and the next removal of the folder asks.
 
@@ -1698,7 +1698,7 @@ say which reading is right. The rules:
   holds then. The evidence holds the cloud folder and, for
   each object, the key of the provider, the name, the kind (`file` or
   `directory`), the modification time, and the size of a file where
-  the backend gives one (a Google Docs file has none). No provider
+  the backend gives one (a shortcut has none). No provider
   gives the number of items in such a folder without one more call,
   so the question gives none. `remove` moves each
   named object to the trash of the provider while it still has that
@@ -1707,7 +1707,8 @@ say which reading is right. The rules:
   cloud folder on a disk turned off, the object is removed for good,
   as a compared file is. An object that a listing shows by then is
   left to sync. An object that the backend refuses (Drive denies the
-  account, a disk is mounted in the folder) stays, the summary of the
+  account; on a disk, a disk is mounted in the object, or the volume
+  does not allow the move) stays, the summary of the
   answer names it, and the folder stays. The answer waits while a
   deletion waits: while a root is
   held, in a pause, while the cloud root is not ready or in question,
@@ -1719,13 +1720,22 @@ say which reading is right. The rules:
   object was gone already, the cloud root is checked before the
   answer is spent. `keep` leaves the
   folder and the files where they are. A second removal of the folder
-  while the question is open opens no second question: the folder
-  comes back, and the open question adds the objects that it did not
-  name. It keeps the version that it named of each other object, so
-  `remove` never takes a version that the user did not see. A removal
-  after an answer asks again. The question is one of `two-way`: when
-  the profile changes to `pull-only` or `push-only`, an open question
-  and an answer that was not applied yet are withdrawn. A `push-only`
+  while the question is open brings the folder back. When it finds
+  no object that the question does not name, the question stays as it
+  is. An answer covers only what the user saw, so when it finds one,
+  the open question is withdrawn and a new question names every
+  object; an answer to the old question fails and says that the
+  question changed. The new question keeps the version that the old
+  one named of each object, so `remove` never takes a version that
+  the user did not see. A removal after an answer asks again. The
+  question is one of `two-way`: when the profile changes to
+  `pull-only` or `push-only`, an open question and an answer that was
+  not applied yet are withdrawn. The worker of an answer stops before
+  its next object when its answer is withdrawn, when the cloud root
+  is another folder, and at a stop of the daemon. The object in work
+  ends with its record, the others are not touched, and a stop waits
+  for that within the wait of the compared deletions. The answer
+  that a stop left is applied again at the next start. A `push-only`
   mirror asks nothing (`sync-modes.md`). `conflict` (path scope, the conflicted file) for a
   file with keep-both copies, with one option per version keyed by its
   file name; the versions not kept go to the trash. Nothing waits for

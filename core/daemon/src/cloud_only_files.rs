@@ -32,17 +32,31 @@ const NAMES_IN_THE_QUESTION: usize = 10;
 pub struct Asked {
     pub local_path: PathBuf,
     pub decision_id: i64,
-    /// The question is new; else the deletion added to an open one.
-    pub new: bool,
+    pub asking: Asking,
     /// How many files and folders the question names now.
     pub objects: usize,
 }
 
+/// What a deletion did to the question about its folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    /// No question was open, and this one is new.
+    New,
+    /// The open question `withdrawn` did not name every object that the
+    /// deletion found. An answer covers only what the user saw, so that
+    /// question is withdrawn, and this one names every object.
+    Replaced { withdrawn: i64 },
+    /// The open question names every object already, and stays.
+    Open,
+}
+
 /// Asks about the cloud folder `remote_path`, which a deletion of
-/// `local_path` kept for `objects`. A folder with an open question gets
-/// no second one: the question takes in what this deletion found. The
-/// deletion asks before it completes, so a stop between the two leaves
-/// the question.
+/// `local_path` kept for `objects`. A folder with an open question that
+/// names every object keeps that question. When the deletion found an
+/// object that the open question does not name, a new question names
+/// them all, and the open one is withdrawn in the same write: an answer
+/// to it fails and says that the question changed. The deletion asks
+/// before it completes, so a stop between the two leaves the question.
 pub fn ask(
     state_db: &mut DurableStateDb,
     local_path: &Path,
@@ -50,29 +64,36 @@ pub fn ask(
     objects: &[UnlistedObject],
     now: SystemTime,
 ) -> Result<Asked, StateDbError> {
-    if let Some(open) = state_db.open_decision(DECISION_KIND, Some(local_path))? {
-        let known = from_evidence(&open.evidence)
-            .map(|(_, objects)| objects)
-            .unwrap_or_default();
-        let objects = merged(known, objects);
-        state_db.update_open_decision(
-            open.id,
-            &question(local_path, &objects),
-            &options(&objects),
-            &evidence(remote_path, &objects),
-        )?;
+    let Some(open) = state_db.open_decision(DECISION_KIND, Some(local_path))? else {
+        let decision_id = create(state_db, local_path, remote_path, objects, now)?;
+        return Ok(Asked {
+            local_path: local_path.to_path_buf(),
+            decision_id,
+            asking: Asking::New,
+            objects: objects.len(),
+        });
+    };
+    let known = from_evidence(&open.evidence)
+        .map(|(_, objects)| objects)
+        .unwrap_or_default();
+    let named = known.len();
+    let objects = merged(known, objects);
+    if objects.len() == named {
         return Ok(Asked {
             local_path: local_path.to_path_buf(),
             decision_id: open.id,
-            new: false,
-            objects: objects.len(),
+            asking: Asking::Open,
+            objects: named,
         });
     }
-    let decision_id = create(state_db, local_path, remote_path, objects, now)?;
+    let decision_id = state_db.in_one_write(|state_db| {
+        state_db.withdraw_decision(open.id, now)?;
+        create(state_db, local_path, remote_path, &objects, now)
+    })?;
     Ok(Asked {
         local_path: local_path.to_path_buf(),
         decision_id,
-        new: true,
+        asking: Asking::Replaced { withdrawn: open.id },
         objects: objects.len(),
     })
 }

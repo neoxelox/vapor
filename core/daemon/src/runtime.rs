@@ -667,9 +667,16 @@ impl FsEventRecording for NotifyingRecorder {
 enum CloudOnlyRemoval {
     /// A worker moves the files that the question names to the trash of
     /// the cloud.
-    Moving(crate::provider_jobs::ProviderCall<UnlistedRemovalDone>),
+    Moving(RemovalWorker),
     /// The files went; the folder is next. `removed` counts them.
     FolderNext { removed: usize },
+}
+
+/// The worker of a `remove` answer, and the flag that stops it before
+/// the next file. A file in work ends with its record either way.
+struct RemovalWorker {
+    call: crate::provider_jobs::ProviderCall<UnlistedRemovalDone>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the worker of a `remove` answer gives back: what became of
@@ -1115,6 +1122,13 @@ pub struct DaemonRuntime {
     /// The `remove` answers about files that do not sync, by decision
     /// id, while a worker moves the files or the folder is next.
     cloud_only_removals: std::collections::HashMap<i64, CloudOnlyRemoval>,
+    /// The workers of `remove` answers that were stopped and may still
+    /// end the file in work. A stop of the runtime waits for them.
+    stopped_removals: Vec<RemovalWorker>,
+    /// Tests run code in the worker of a `remove` answer before each
+    /// file.
+    #[cfg(test)]
+    before_each_unlisted_object: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Deadline of the reconcile boost (monotonic). `vapor reconcile`
     /// starts it; while it runs, deferred reconciles release at once,
     /// whatever their not-before time.
@@ -2927,6 +2941,9 @@ impl DaemonRuntime {
             decision_retries: std::collections::HashMap::new(),
             decision_discards: std::collections::HashMap::new(),
             cloud_only_removals: std::collections::HashMap::new(),
+            stopped_removals: Vec::new(),
+            #[cfg(test)]
+            before_each_unlisted_object: None,
             reconcile_boost_until_inst: None,
         };
         if cloud_root_is_another_folder {
@@ -3952,6 +3969,7 @@ impl DaemonRuntime {
                 self.withdraw_root_questions(crate::root_identity::RootSide::Cloud, now)?;
                 if another_folder {
                     // The adoption withdrew the questions about paths.
+                    self.stop_cloud_only_removals(|_| false);
                     self.decision_changes += 1;
                     self.ask_for_the_mirror_again(crate::root_identity::RootSide::Cloud, now);
                 }
@@ -6564,6 +6582,7 @@ impl DaemonRuntime {
     ) -> Result<usize, DaemonRuntimeError> {
         // Before the flush, whose failure ends the stop here.
         self.staged_executor.stop_compared_deletions();
+        self.stop_cloud_only_removals(|_| false);
         self.stabilize_events_with(now, true);
         self.drain_pending_intents();
         let flushed = self.flush_scheduler_to_durable_queue()?;
@@ -6587,12 +6606,23 @@ impl DaemonRuntime {
     /// comparison.
     pub fn end_compared_deletions(&mut self, deadline: Instant) -> Result<(), DaemonRuntimeError> {
         let still_running = self.staged_executor.wait_for_compared_deletions(deadline);
-        if still_running > 0 {
+        self.stop_cloud_only_removals(|_| false);
+        for worker in &mut self.stopped_removals {
+            worker.call.wait_until(deadline);
+        }
+        // Forgets, and logs, each worker that ended.
+        self.stop_cloud_only_removals(|_| false);
+        let removals_running = self.stopped_removals.len();
+        if still_running > 0 || removals_running > 0 {
             logging::info(
                 "A deletion in the cloud still ran at the end of the wait of the stop; a record that it reported is stored, and the next start ends its comparison",
                 &[
                     ("profile_id", self.profile_id.clone()),
                     ("deletions", still_running.to_string()),
+                    (
+                        "removals_of_files_that_do_not_sync",
+                        removals_running.to_string(),
+                    ),
                 ],
             );
         }
@@ -6771,31 +6801,44 @@ impl DaemonRuntime {
     }
 
     /// Tells of each question that a deletion from this device opened,
-    /// or added to, about a cloud folder that it kept for files that do
+    /// or kept open, about a cloud folder that it kept for files that do
     /// not sync.
     fn tell_about_kept_cloud_folders(
         &mut self,
         asked: &[crate::cloud_only_files::Asked],
         now: SystemTime,
     ) {
+        use crate::cloud_only_files::Asking;
         for asked in asked {
             let fields = [
                 ("path", asked.local_path.display().to_string()),
                 ("files", asked.objects.to_string()),
                 ("decision_id", asked.decision_id.to_string()),
             ];
-            if asked.new {
-                logging::warning(
-                    "A removed folder holds files in the cloud that do not sync; it stays, and the user is asked",
+            match asked.asking {
+                Asking::New => {
+                    logging::warning(
+                        "A removed folder holds files in the cloud that do not sync; it stays, and the user is asked",
+                        &fields,
+                    );
+                    self.announce_decisions(&[asked.decision_id], now);
+                }
+                Asking::Replaced { withdrawn } => {
+                    logging::info(
+                        "A folder with an open question about files that do not sync was removed again and holds more; it is back, and a new question names every file",
+                        &[
+                            fields[0].clone(),
+                            fields[1].clone(),
+                            fields[2].clone(),
+                            ("withdrawn_decision_id", withdrawn.to_string()),
+                        ],
+                    );
+                    self.announce_decisions(&[asked.decision_id], now);
+                }
+                Asking::Open => logging::info(
+                    "A folder with an open question about files that do not sync was removed again; it is back, and the question stays",
                     &fields,
-                );
-                self.announce_decisions(&[asked.decision_id], now);
-            } else {
-                self.decision_changes += 1;
-                logging::info(
-                    "A folder with an open question about files that do not sync was removed again; it is back, and the question names what it holds now",
-                    &fields,
-                );
+                ),
             }
         }
     }
@@ -6858,18 +6901,29 @@ impl DaemonRuntime {
             .ok_or_else(|| "the question names no folder and no files".to_string())?;
         let done = match self.cloud_only_removals.remove(&decision.id) {
             Some(CloudOnlyRemoval::FolderNext { removed }) => Some(MovedOut::All(removed)),
-            Some(CloudOnlyRemoval::Moving(call)) => {
-                self.files_moved(decision.id, call, &path, &folder, now)?
+            Some(CloudOnlyRemoval::Moving(worker)) => {
+                self.files_moved(decision.id, worker, &path, &folder, now)?
             }
             None => {
                 let provider = self.app.provider_handle();
                 let named = folder.clone();
                 let cloud_root = self.sync_scope.cloud_root.clone();
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stopped = stop.clone();
+                #[cfg(test)]
+                let hook = self.before_each_unlisted_object.clone();
                 let call = crate::provider_jobs::ProviderCall::start(
                     &self.provider_call_mode,
                     "remove-cloud-only-files",
                     move || {
-                        let removal = provider.remove_unlisted(&named, &objects)?;
+                        let go_on = || {
+                            #[cfg(test)]
+                            if let Some(hook) = &hook {
+                                hook();
+                            }
+                            !stopped.load(std::sync::atomic::Ordering::SeqCst)
+                        };
+                        let removal = provider.remove_unlisted(&named, &objects, &go_on)?;
                         // The worker logs what it moved: the runtime can
                         // drop its answer, after a withdraw or a stop.
                         logging::info(
@@ -6880,6 +6934,7 @@ impl DaemonRuntime {
                                 ("changed", removal.changed.len().to_string()),
                                 ("gone", removal.gone.len().to_string()),
                                 ("refused", removal.refused.len().to_string()),
+                                ("not_reached", removal.not_reached.len().to_string()),
                             ],
                         );
                         let all_gone = removal.gone.len() == objects.len();
@@ -6889,7 +6944,13 @@ impl DaemonRuntime {
                         ))
                     },
                 );
-                self.files_moved(decision.id, call, &path, &folder, now)?
+                self.files_moved(
+                    decision.id,
+                    RemovalWorker { call, stop },
+                    &path,
+                    &folder,
+                    now,
+                )?
             }
         };
         let removed = match done {
@@ -6952,14 +7013,14 @@ impl DaemonRuntime {
     fn files_moved(
         &mut self,
         decision_id: i64,
-        mut call: crate::provider_jobs::ProviderCall<UnlistedRemovalDone>,
+        mut worker: RemovalWorker,
         path: &Path,
         folder: &vapor_providers::RemotePath,
         now: SystemTime,
     ) -> Result<Option<MovedOut>, String> {
-        let Some(done) = call.take() else {
+        let Some(done) = worker.call.take() else {
             self.cloud_only_removals
-                .insert(decision_id, CloudOnlyRemoval::Moving(call));
+                .insert(decision_id, CloudOnlyRemoval::Moving(worker));
             return Ok(None);
         };
         let (removal, root_identity) = done?.map_err(|error| {
@@ -6979,6 +7040,14 @@ impl DaemonRuntime {
                 "every file is gone from the cloud folder, and the cloud root is not confirmed as the folder this profile adopted"
                     .to_string(),
             );
+        }
+        // Only a stop gives such files, and a stopped worker has no
+        // answer to give: the answer is applied again from the start.
+        if !removal.not_reached.is_empty() {
+            return Err(format!(
+                "the move of the files of {folder} stopped before {} of them",
+                removal.not_reached.len()
+            ));
         }
         if !removal.changed.is_empty() {
             self.open_cloud_only_question(path, folder, &removal.changed, now)
@@ -7013,6 +7082,46 @@ impl DaemonRuntime {
         }))
     }
 
+    /// Drops each `remove` answer whose id `keep` refuses, and stops its
+    /// worker before the next file: an answer that was withdrawn, or one
+    /// that a stop leaves for the next start. A worker ends the file in
+    /// work with its record, and a stop waits for that
+    /// ([`Self::end_compared_deletions`]). Forgets the stopped workers
+    /// that ended. No wait here.
+    fn stop_cloud_only_removals(&mut self, keep: impl Fn(i64) -> bool) {
+        let dropped = self
+            .cloud_only_removals
+            .keys()
+            .copied()
+            .filter(|id| !keep(*id))
+            .collect::<Vec<_>>();
+        for id in dropped {
+            if let Some(CloudOnlyRemoval::Moving(worker)) = self.cloud_only_removals.remove(&id) {
+                worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.stopped_removals.push(worker);
+            }
+        }
+        self.stopped_removals.retain_mut(|worker| {
+            let Some(done) = worker.call.take() else {
+                return true;
+            };
+            // The worker logged what it moved. An error returns before
+            // that line, so it is logged here.
+            match done {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => logging::info(
+                    "A stopped move of files that do not sync ended with an error; each file that it moved has its record",
+                    &[("error", error.message)],
+                ),
+                Err(panic) => logging::error(
+                    "A stopped move of files that do not sync panicked; each file that it moved has its record",
+                    &[("error", panic)],
+                ),
+            }
+            false
+        });
+    }
+
     /// Acts on decisions the user answered through the CLI since the
     /// last tick, and marks each one applied.
     fn apply_resolved_decisions(&mut self, now: SystemTime) -> Result<(), DaemonRuntimeError> {
@@ -7021,8 +7130,7 @@ impl DaemonRuntime {
             .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
         self.decision_discards
             .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
-        self.cloud_only_removals
-            .retain(|id, _| resolved.iter().any(|decision| decision.id == *id));
+        self.stop_cloud_only_removals(|id| resolved.iter().any(|decision| decision.id == id));
         for decision in resolved {
             if self
                 .decision_retries
@@ -8524,6 +8632,7 @@ impl DaemonRuntime {
     /// other profiles' uploads/hashing/reconciles on the shared workgate.
     pub fn abort_and_release(&mut self, now: SystemTime) {
         self.staged_executor.abort_all(&mut self.app);
+        self.stop_cloud_only_removals(|_| false);
         if self.running_reconcile_intent_id.take().is_some() {
             self.app.abort_reconcile(&mut self.scheduler, now);
         }
@@ -10344,6 +10453,16 @@ mod tests {
             self,
             wrap: impl FnOnce(vapor_providers::FilesystemProvider) -> Box<dyn Provider>,
         ) -> Self {
+            let sync_mode = self.runtime.sync_scope().sync_mode;
+            self.restarted_in_mode(sync_mode, wrap)
+        }
+
+        /// The same profile started again in `sync_mode`.
+        fn restarted_in_mode(
+            self,
+            sync_mode: vapor_shared::SyncMode,
+            wrap: impl FnOnce(vapor_providers::FilesystemProvider) -> Box<dyn Provider>,
+        ) -> Self {
             let Self {
                 _temp: temp,
                 watch_root,
@@ -10353,7 +10472,6 @@ mod tests {
                 now_ms,
                 ..
             } = self;
-            let sync_mode = runtime.sync_scope().sync_mode;
             drop(runtime);
             let caps: Arc<dyn vapor_platform::fs_caps::FilesystemCapabilities> =
                 Arc::new(vapor_platform::fs_caps::NativeFilesystemCapabilities::for_current_host());
@@ -24789,6 +24907,22 @@ mod tests {
         PathBuf,
         crate::state_db::DecisionRecord,
     ) {
+        let (fixture, plans, mut odd, question) =
+            a_folder_kept_for_files_that_do_not_sync(&["odd\\name"]);
+        (fixture, plans, odd.remove(0), question)
+    }
+
+    /// The same, with a file of each name in `names` in the cloud
+    /// folder, in the order of the question.
+    #[cfg(unix)]
+    fn a_folder_kept_for_files_that_do_not_sync(
+        names: &[&str],
+    ) -> (
+        BidirectionalFixture,
+        PathBuf,
+        Vec<PathBuf>,
+        crate::state_db::DecisionRecord,
+    ) {
         let mut fixture =
             BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
                 provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
@@ -24803,15 +24937,16 @@ mod tests {
         fixture.converge(24);
         let cloud_plans = fixture.cloud_root.join("plans");
         assert!(cloud_plans.join("a.txt").is_file());
-        let odd = cloud_plans.join("odd\\name");
-        std::fs::write(&odd, b"cloud only").expect("a file that does not sync");
+        for name in names {
+            std::fs::write(cloud_plans.join(name), b"cloud only")
+                .expect("a file that does not sync");
+        }
 
         std::fs::remove_dir_all(&plans).expect("removed here");
         fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
         fixture.converge(40);
 
         assert!(!cloud_plans.join("a.txt").exists(), "the synced file goes");
-        assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
         assert!(
             plans.is_dir() && std::fs::read_dir(&plans).expect("folder").next().is_none(),
             "the folder is back here, empty"
@@ -24819,6 +24954,16 @@ mod tests {
         let question = cloud_only_questions(&fixture.runtime, false)
             .pop()
             .expect("asked");
+        let odd = question.evidence["objects"]
+            .as_array()
+            .expect("objects")
+            .iter()
+            .map(|object| cloud_plans.join(object["name"].as_str().expect("a name")))
+            .collect::<Vec<_>>();
+        assert_eq!(odd.len(), names.len());
+        for file in &odd {
+            assert_eq!(std::fs::read(file).expect("kept"), b"cloud only");
+        }
         (fixture, plans, odd, question)
     }
 
@@ -24888,6 +25033,288 @@ mod tests {
         let history = cloud_only_questions(&fixture.runtime, true);
         assert_eq!(history.len(), 1);
         assert!(history[0].applied_at.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_removal_that_finds_more_replaces_the_question_and_the_old_answer_removes_nothing() {
+        let (mut fixture, plans, odd, question) = a_folder_kept_for_a_file_that_does_not_sync();
+        let second = fixture.cloud_root.join("plans").join("odd\\two");
+        std::fs::write(&second, b"also cloud only").expect("one more that does not sync");
+        std::fs::remove_dir(&plans).expect("removed again");
+        fixture.record_local_event(&plans, FsEventKind::Removed, fixture.now_ms);
+        fixture.converge(40);
+        assert!(plans.is_dir(), "back again");
+
+        let open = cloud_only_questions(&fixture.runtime, false);
+        assert_eq!(open.len(), 1, "{open:?}");
+        let replacement = open[0].clone();
+        assert_ne!(replacement.id, question.id, "a new question");
+        assert!(
+            replacement.question.contains("\"odd\\name\", \"odd\\two\""),
+            "it names every file: {}",
+            replacement.question
+        );
+        let old = fixture
+            .runtime
+            .state_db()
+            .decision(question.id)
+            .expect("read")
+            .expect("the old question");
+        assert_eq!(old.choice.as_deref(), Some("withdrawn"));
+
+        let error = fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "remove", timestamp_ms(fixture.now_ms))
+            .expect_err("the old question takes no answer");
+        assert!(
+            error.to_string().contains(&format!(
+                "changed after it was asked, and decision {}",
+                replacement.id
+            )),
+            "{error}"
+        );
+        fixture.converge(40);
+        assert_eq!(std::fs::read(&odd).expect("stays"), b"cloud only");
+        assert_eq!(std::fs::read(&second).expect("stays"), b"also cloud only");
+
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(replacement.id, "remove", timestamp_ms(fixture.now_ms))
+            .expect("the new question takes the answer");
+        fixture.converge(40);
+        assert!(!odd.exists() && !second.exists(), "both go");
+        assert!(!fixture.cloud_root.join("plans").exists());
+        assert!(!plans.exists());
+    }
+
+    /// Holds the worker of a `remove` answer before its second file,
+    /// after the first file went with its record, until the test lets
+    /// it go.
+    #[derive(Default)]
+    struct HoldBeforeTheSecondFile {
+        /// The looks before a file so far, and whether the hold is off.
+        state: std::sync::Mutex<(usize, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl HoldBeforeTheSecondFile {
+        fn hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+            let hold = self.clone();
+            Arc::new(move || {
+                let mut state = hold.state.lock().expect("hold");
+                state.0 += 1;
+                hold.changed.notify_all();
+                if state.0 == 2 {
+                    drop(
+                        hold.changed
+                            .wait_while(state, |state| !state.1)
+                            .expect("hold"),
+                    );
+                }
+            })
+        }
+
+        fn wait_for_the_second_file(&self) {
+            let state = self.state.lock().expect("hold");
+            drop(
+                self.changed
+                    .wait_while(state, |state| state.0 < 2)
+                    .expect("hold"),
+            );
+        }
+
+        fn release(&self) {
+            self.state.lock().expect("hold").1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// A kept folder with two files that do not sync, and a `remove`
+    /// answer whose worker runs on a thread and is held before the
+    /// second file.
+    #[cfg(unix)]
+    fn a_remove_answer_held_before_its_second_file() -> (
+        BidirectionalFixture,
+        Vec<PathBuf>,
+        crate::state_db::DecisionRecord,
+        Arc<HoldBeforeTheSecondFile>,
+    ) {
+        let (mut fixture, _plans, odd, question) =
+            a_folder_kept_for_files_that_do_not_sync(&["odd\\one", "odd\\two"]);
+        let hold = Arc::new(HoldBeforeTheSecondFile::default());
+        fixture.runtime.before_each_unlisted_object = Some(hold.hook());
+        fixture.runtime.provider_call_mode =
+            crate::provider_jobs::ProviderCallMode::Threaded { waker: None };
+        let now = timestamp_ms(fixture.now_ms);
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(question.id, "remove", now)
+            .expect("resolve");
+        fixture
+            .runtime
+            .apply_resolved_decisions(now)
+            .expect("the worker starts");
+        hold.wait_for_the_second_file();
+        assert!(!odd[0].exists(), "the first file went");
+        assert!(odd[1].exists(), "the second waits");
+        (fixture, odd, question, hold)
+    }
+
+    /// Whether `file` is in the trash of the cloud folder of `fixture`.
+    #[cfg(unix)]
+    fn in_the_cloud_trash(fixture: &BidirectionalFixture, file: &Path) -> bool {
+        let name = file.file_name().expect("a name");
+        let trash = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        std::fs::read_dir(&trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|day| day.path().join("plans").join(name).is_file())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_or_a_change_of_mode_lets_a_remove_answer_end_its_file_and_reach_no_other() {
+        let (mut fixture, odd, question, hold) = a_remove_answer_held_before_its_second_file();
+        // A stop, and the end of a runtime for a change of mode, are
+        // this: no deletion starts from now on, then the wait.
+        let deadline = fixture.runtime.deadline_of_the_stop();
+        fixture
+            .runtime
+            .flush_and_stop_deletions(timestamp_ms(fixture.now_ms))
+            .expect("the flush of the stop");
+        hold.release();
+        fixture
+            .runtime
+            .end_compared_deletions(deadline)
+            .expect("the end of the stop");
+
+        assert!(in_the_cloud_trash(&fixture, &odd[0]), "the first file went");
+        assert_eq!(std::fs::read(&odd[1]).expect("not touched"), b"cloud only");
+        assert!(!in_the_cloud_trash(&fixture, &odd[1]));
+        // The removal of the first file ended with its record: no record
+        // is stored, and the provider owes nothing more.
+        assert!(
+            fixture
+                .runtime
+                .state_db()
+                .states_with_prefix(constants::provider::FOLLOW_UP_STATE_KEY_PREFIX)
+                .expect("read")
+                .is_empty()
+        );
+        assert!(
+            fixture
+                .runtime
+                .app()
+                .provider()
+                .take_follow_up_changes()
+                .is_empty()
+        );
+        let answer = fixture
+            .runtime
+            .state_db()
+            .decision(question.id)
+            .expect("read")
+            .expect("the answer");
+        assert!(answer.waits_to_be_applied(), "{answer:?}");
+
+        // The profile comes back as a mirror: the answer is withdrawn,
+        // and the second file stays.
+        let mut fixture = fixture.restarted_in_mode(vapor_shared::SyncMode::PullOnly, |provider| {
+            Box::new(provider)
+        });
+        for _ in 0..10 {
+            fixture.tick(6_000);
+        }
+        let answer = fixture
+            .runtime
+            .state_db()
+            .decision(question.id)
+            .expect("read")
+            .expect("the answer");
+        assert_eq!(answer.choice.as_deref(), Some("withdrawn"));
+        assert_eq!(std::fs::read(&odd[1]).expect("stays"), b"cloud only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_cloud_folder_stops_a_remove_answer_before_its_next_file() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        let (mut fixture, odd, question, hold) = a_remove_answer_held_before_its_second_file();
+        // The cloud root is replaced by another folder that holds a file
+        // with the name, the size, and the time of the second file.
+        let parked = fixture._temp.path().join("parked");
+        std::fs::rename(&fixture.cloud_root, &parked).expect("unplug");
+        let twin = odd[1].clone();
+        std::fs::create_dir_all(twin.parent().expect("a folder")).expect("another folder");
+        std::fs::write(&twin, b"cloud only").expect("the twin");
+        let modified =
+            std::fs::metadata(parked.join("plans").join(twin.file_name().expect("a name")))
+                .expect("the second file")
+                .modified()
+                .expect("a time");
+        std::fs::File::options()
+            .write(true)
+            .open(&twin)
+            .expect("open")
+            .set_modified(modified)
+            .expect("the same time");
+        assert!(
+            fixture.tick_until(6_000, |fixture| fixture
+                .open_root_question(DECISION_KIND, RootSide::Cloud)
+                .is_some()),
+            "the root question opens"
+        );
+        let root_question = fixture
+            .open_root_question(DECISION_KIND, RootSide::Cloud)
+            .expect("question");
+        fixture
+            .runtime
+            .state_db_mut()
+            .resolve_decision(
+                root_question.id,
+                constants::decision::OPTION_REATTACH,
+                timestamp_ms(fixture.now_ms),
+            )
+            .expect("adopt the other folder");
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture
+                .runtime
+                .state_db()
+                .decision(root_question.id)
+                .expect("read")
+                .is_some_and(|decision| decision.applied_at.is_some())),
+            "the answer lands"
+        );
+        let withdrawn = fixture
+            .runtime
+            .state_db()
+            .decision(question.id)
+            .expect("read")
+            .expect("the answer");
+        assert_eq!(withdrawn.choice.as_deref(), Some("withdrawn"));
+
+        hold.release();
+        assert!(
+            fixture.tick_until(1_000, |fixture| fixture.runtime.stopped_removals.is_empty()),
+            "the worker ends"
+        );
+        assert_eq!(
+            std::fs::read(&twin).expect("the file of the other folder stays"),
+            b"cloud only"
+        );
+        let second = parked.join("plans").join(twin.file_name().expect("a name"));
+        assert_eq!(std::fs::read(&second).expect("not touched"), b"cloud only");
+        assert!(
+            !parked
+                .join("plans")
+                .join(odd[0].file_name().expect("a name"))
+                .exists()
+        );
     }
 
     #[cfg(unix)]

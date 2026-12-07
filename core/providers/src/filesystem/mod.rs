@@ -671,6 +671,14 @@ impl FilesystemProvider {
         reading
     }
 
+    /// Whether a disk is mounted at or under `folder`, by a reading of
+    /// the mounts of this moment. A reading that fails says yes: a
+    /// wrong "no" would take the disk with the folder.
+    fn holds_a_disk_now(&self, root: &Path, folder: &Path) -> bool {
+        let seen = self.mounts_inside(root, Duration::ZERO);
+        !seen.read || mounts::holds_a_mount(&seen.inside, folder, seen.names)
+    }
+
     /// The mount point inside `root` that `path` is at or under, at
     /// this moment. "None" can come from a reading that is as old as
     /// [`Self::mounts_max_age`]: a disk that came since is found by
@@ -1047,7 +1055,14 @@ impl FilesystemProvider {
                 found.object.name
             )));
         }
-        for FoundUnlisted { place, .. } in unlisted {
+        for FoundUnlisted { place, object, .. } in unlisted {
+            // A disk can come between the look and this move.
+            if object.folder && self.holds_a_disk_now(root, place) {
+                return Err(ProviderError::transient(format!(
+                    "cannot delete remote directory {path}: a disk is mounted in {}, and the folder waits for it to leave",
+                    object.name
+                )));
+            }
             self.take_out_unlisted(root, place, keep).map_err(|error| {
                 ProviderError::transient(format!(
                     "cannot take {} out of the cloud folder: {error}",
@@ -1075,7 +1090,8 @@ impl FilesystemProvider {
     /// date by the time of the rename, so what left is compared with
     /// `named` again, and an object that is not the one named goes
     /// back to its name. A record stays until that comparison ends,
-    /// so a put-back that fails is made by a later poll.
+    /// so a put-back or a removal that fails after the rename is made
+    /// by a later poll.
     fn take_named_out(
         &self,
         root: &Path,
@@ -1084,16 +1100,25 @@ impl FilesystemProvider {
         named: &crate::UnlistedObject,
         keep: bool,
     ) -> io::Result<Taken> {
+        // A disk can come between the look and this move: it stays,
+        // and the folder with it.
+        if named.folder && self.holds_a_disk_now(root, place) {
+            return Ok(Taken::Refused(
+                "a disk is mounted in it, and it stays with the disk".to_string(),
+            ));
+        }
         let mut check = self.open_unlisted_check(root, folder, named, keep)?;
         let taken = match self.move_to_trash(root, place, SystemTime::now()) {
             Ok(taken) => taken,
             Err(error) => {
                 // The rename did not happen: nothing is in the trash.
                 check.done();
-                return if error.kind() == io::ErrorKind::NotFound {
-                    Ok(Taken::Gone)
-                } else {
-                    Err(error)
+                return match error.kind() {
+                    io::ErrorKind::NotFound => Ok(Taken::Gone),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                        Ok(Taken::Refused(error.to_string()))
+                    }
+                    _ => Err(error),
                 };
             }
         };
@@ -1101,7 +1126,17 @@ impl FilesystemProvider {
         let left = fs::symlink_metadata(&taken)?;
         let now = unlisted_object(taken.file_name().unwrap_or_default(), &left);
         if now != *named {
-            self.put_back(&taken, place, deletions::When::InTheDeletion)?;
+            if let Err(error) = self.put_back(&taken, place, deletions::When::InTheDeletion) {
+                // The record stays, and a later poll puts it back.
+                crate::logging::info(
+                    "Could not put back at once an object that changed after the question that named it; a later poll puts it back",
+                    &[
+                        ("folder", folder.as_str().to_string()),
+                        ("error", error.to_string()),
+                    ],
+                );
+                return Ok(Taken::Changed(now));
+            }
             if !keep {
                 remove_empty_trash_folders(root, &taken);
             }
@@ -1112,7 +1147,18 @@ impl FilesystemProvider {
             // A disk mounted in the object since the look stays, with
             // the folders on the way to it.
             match fs_ops::remove_on_one_volume(&taken) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    // The object left its name, as the answer named it.
+                    // The record stays, and a later poll removes the rest.
+                    crate::logging::info(
+                        "Could not remove at once an object that left for the trash, which is off; a later poll removes it",
+                        &[
+                            ("folder", folder.as_str().to_string()),
+                            ("error", error.to_string()),
+                        ],
+                    );
+                    return Ok(Taken::Removed);
+                }
                 _ => {}
             }
             remove_empty_trash_folders(root, &taken);
@@ -2112,6 +2158,7 @@ impl Provider for FilesystemProvider {
         &self,
         folder: &RemotePath,
         objects: &[crate::UnlistedObject],
+        go_on: &dyn Fn() -> bool,
     ) -> Result<crate::UnlistedRemoval, ProviderError> {
         let (resolved, root) = self.resolve_with_root(folder)?;
         let mut removal = crate::UnlistedRemoval::default();
@@ -2129,7 +2176,11 @@ impl Provider for FilesystemProvider {
             .lock()
             .expect("filesystem provider retention mutex poisoned")
             .is_some();
-        for named in objects {
+        for (at, named) in objects.iter().enumerate() {
+            if !go_on() {
+                removal.not_reached = objects[at..].to_vec();
+                break;
+            }
             // The key is the bytes of the name, so an object under
             // another name is not found here, and neither is one that
             // a listing shows now: it syncs, or it is gone, and nothing
@@ -2142,20 +2193,11 @@ impl Provider for FilesystemProvider {
                 removal.changed.push(found.object.clone());
                 continue;
             }
-            if found.holds_a_disk {
-                removal.refused.push((
-                    named.clone(),
-                    "a disk is mounted in it, and it stays with the disk".to_string(),
-                ));
-                continue;
-            }
             match self.take_named_out(&root, folder, &found.place, named, keep) {
                 Ok(Taken::Removed) => removal.removed.push(named.clone()),
                 Ok(Taken::Changed(now)) => removal.changed.push(now),
                 Ok(Taken::Gone) => removal.gone.push(named.clone()),
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    removal.refused.push((named.clone(), error.to_string()));
-                }
+                Ok(Taken::Refused(why)) => removal.refused.push((named.clone(), why)),
                 Err(error) => {
                     return Err(ProviderError::transient(format!(
                         "cannot take {} out of the cloud folder: {error}",
@@ -2309,6 +2351,9 @@ enum Taken {
     Changed(crate::UnlistedObject),
     /// Gone from its name before the rename.
     Gone,
+    /// Still at its name: the volume does not let it go, or a disk is
+    /// mounted in it.
+    Refused(String),
 }
 
 /// The object `name` whose metadata is `metadata`, as a deletion names
@@ -5236,7 +5281,9 @@ mod tests {
         assert!(named[0].folder, "named as a folder: {named:?}");
         assert_eq!(named[0].id, hex_of(b"back\\slash"));
 
-        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        let removal = provider
+            .remove_unlisted(&path, &named, &|| true)
+            .expect("removal");
         assert_eq!(removal.removed, named);
         assert!(!odd.exists(), "the folder left the cloud folder");
         assert_eq!(
@@ -5272,7 +5319,9 @@ mod tests {
         set_modified_ms(&cloud.join("docs/a\\2"), 2_500);
         fs::rename(cloud.join("docs/a\\3"), cloud.join("docs/three")).expect("renamed");
 
-        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        let removal = provider
+            .remove_unlisted(&path, &named, &|| true)
+            .expect("removal");
         assert_eq!(removal.removed, vec![named[0].clone()]);
         assert_eq!(
             removal.changed,
@@ -5300,13 +5349,17 @@ mod tests {
         assert_eq!(held, Vec::<String>::new());
 
         // Asked again, nothing more goes: the removed one is gone.
-        let again = provider.remove_unlisted(&path, &named[..1]).expect("again");
+        let again = provider
+            .remove_unlisted(&path, &named[..1], &|| true)
+            .expect("again");
         assert_eq!(again.gone, vec![named[0].clone()]);
         assert!(again.removed.is_empty());
 
         // With the folder gone, every object is gone from it.
         fs::remove_dir_all(cloud.join("docs")).expect("folder gone");
-        let none = provider.remove_unlisted(&path, &named).expect("no folder");
+        let none = provider
+            .remove_unlisted(&path, &named, &|| true)
+            .expect("no folder");
         assert_eq!(none.gone, named);
     }
 
@@ -5333,7 +5386,9 @@ mod tests {
         fs::write(&odd, b"a longer version").expect("another version");
         set_modified_ms(&odd, 1_000);
 
-        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        let removal = provider
+            .remove_unlisted(&path, &named, &|| true)
+            .expect("removal");
         assert!(removal.removed.is_empty(), "{removal:?}");
         assert_eq!(removal.changed.len(), 1, "{removal:?}");
         assert_eq!(removal.changed[0].size, Some(16));
@@ -5375,11 +5430,71 @@ mod tests {
             .set_modified(mtime)
             .expect("time");
 
-        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        let removal = provider
+            .remove_unlisted(&path, &named, &|| true)
+            .expect("removal");
         assert_eq!(removal.gone, named, "{removal:?}");
         assert!(removal.removed.is_empty());
         assert!(link.is_file(), "the file stays");
         assert!(trashed_by_name_bytes(&cloud).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_object_that_the_volume_does_not_let_go_is_refused_and_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("docs").expect("path");
+        let odd = cloud.join("docs/a\\1");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        fs::write(&odd, b"kept").expect("seed");
+        let seen = seen_at(&provider, &path);
+        let DeleteOutcome::KeptFor(named) =
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete")
+        else {
+            panic!("the folder is kept for what no listing shows");
+        };
+        let _ = provider.take_follow_up_changes();
+
+        let writable = fs::metadata(cloud.join("docs"))
+            .expect("stat")
+            .permissions();
+        fs::set_permissions(cloud.join("docs"), fs::Permissions::from_mode(0o555))
+            .expect("lock the folder");
+        // Root writes into a folder whatever its mode says: then
+        // nothing is refused, and there is nothing to see.
+        let probe = cloud.join("docs/probe");
+        let writable_anyway = fs::write(&probe, b"").is_ok();
+        let _ = fs::remove_file(&probe);
+        let removal = (!writable_anyway).then(|| provider.remove_unlisted(&path, &named, &|| true));
+        fs::set_permissions(cloud.join("docs"), writable).expect("unlock");
+        let Some(removal) = removal else {
+            return;
+        };
+
+        // A refusal ends the answer for this object: it is no error
+        // that passes, which would try the answer again for ever.
+        let removal = removal.expect("an answer");
+        assert_eq!(removal.refused.len(), 1, "{removal:?}");
+        assert_eq!(removal.refused[0].0, named[0]);
+        assert!(removal.removed.is_empty());
+        assert_eq!(fs::read(&odd).expect("stays"), b"kept");
+        assert!(trashed_by_name_bytes(&cloud).is_empty());
+        let mut held = Vec::new();
+        for change in provider.take_follow_up_changes() {
+            match change {
+                crate::FollowUpChange::Started(record) => held.push(record),
+                crate::FollowUpChange::Finished(record) => held.retain(|kept| kept != &record),
+            }
+        }
+        assert_eq!(
+            held,
+            Vec::<String>::new(),
+            "nothing moved, so no record stays"
+        );
     }
 
     #[cfg(unix)]
@@ -5402,7 +5517,9 @@ mod tests {
             };
             assert_eq!(named.len(), 1, "{named:?}");
             assert!(named[0].folder);
-            let removal = provider.remove_unlisted(&path, &named).expect("removal");
+            let removal = provider
+                .remove_unlisted(&path, &named, &|| true)
+                .expect("removal");
             assert!(removal.removed.is_empty(), "{removal:?}");
             assert_eq!(removal.refused.len(), 1, "{removal:?}");
             assert_eq!(removal.refused[0].0, named[0]);

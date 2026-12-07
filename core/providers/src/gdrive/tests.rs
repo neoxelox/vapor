@@ -2418,16 +2418,22 @@ fn a_folder_stays_with_what_no_listing_shows_the_engine() {
     // A Google Doc and names with a slash are in no listing, so the
     // engine never compared them, and they do not go with the folder.
     let unseen = r#"{"files":[
-            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:00:00.000Z"},
-            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:05:00.000Z"},
+            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","size":"1024","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:00:00.000Z"},
+            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","size":"4","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:05:00.000Z"},
             {"id":"g3","name":"Old/New","mimeType":"application/vnd.google-apps.folder","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:05:00.000Z"}
         ]}"#;
     let (outcome, transport) = delete_the_folder_seen_empty(&[(200, unseen.to_string())]);
     assert_eq!(
         outcome.expect("delete"),
         DeleteOutcome::KeptFor(vec![
-            unlisted("g1", "Plan", 1_796_119_200_000),
-            unlisted("g2", "a/b.txt", 1_796_119_500_000),
+            crate::UnlistedObject {
+                size: Some(1024),
+                ..unlisted("g1", "Plan", 1_796_119_200_000)
+            },
+            crate::UnlistedObject {
+                size: Some(4),
+                ..unlisted("g2", "a/b.txt", 1_796_119_500_000)
+            },
             crate::UnlistedObject {
                 folder: true,
                 ..unlisted("g3", "Old/New", 1_796_119_500_000)
@@ -2436,6 +2442,18 @@ fn a_folder_stays_with_what_no_listing_shows_the_engine() {
     );
     assert_eq!(trash_requests(&transport), Vec::<bool>::new());
     assert_eq!(moves(&transport), Vec::<String>::new());
+    // The read before a removal asks for the size, so the listing
+    // that names the objects asks for it too.
+    let listings: Vec<String> = transport
+        .recorded_requests()
+        .iter()
+        .filter(|request| request.method == "GET" && request.url.contains("explicitlyTrashed"))
+        .map(|request| request.url.clone())
+        .collect();
+    assert!(!listings.is_empty());
+    for url in listings {
+        assert!(url.contains("mimeType,size,"), "{url}");
+    }
 }
 
 #[test]
@@ -2497,7 +2515,7 @@ fn only_a_named_object_as_it_was_named_goes_to_the_trash() {
     ];
 
     let removal = provider
-        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &|| true)
         .expect("removal");
 
     assert_eq!(removal.removed, vec![named[0].clone()]);
@@ -2512,11 +2530,20 @@ fn only_a_named_object_as_it_was_named_goes_to_the_trash() {
     assert_eq!(trash_requests(&transport), vec![true, true, false]);
 }
 
+/// The Google Docs file `id` named `name`, as the listing of its
+/// folder names it: Drive gives a size for such a file.
+fn named_doc(id: &str, name: &str, modified_at_ms: u64) -> crate::UnlistedObject {
+    crate::UnlistedObject {
+        size: Some(1024),
+        ..unlisted(id, name, modified_at_ms)
+    }
+}
+
 /// The Google Docs file `id` named `name` in the folder `parent`,
 /// last saved at `at`.
 fn doc(id: &str, name: &str, parent: &str, at: &str, trashed: bool) -> String {
     format!(
-        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.document","parents":["{parent}"],"trashed":{trashed},"explicitlyTrashed":{trashed},"modifiedTime":"{at}"}}"#
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.document","size":"1024","parents":["{parent}"],"trashed":{trashed},"explicitlyTrashed":{trashed},"modifiedTime":"{at}"}}"#
     )
 }
 
@@ -2534,13 +2561,97 @@ fn a_named_object_that_a_listing_shows_now_is_gone_and_stays() {
     let named = [unlisted("g2", "a/b.txt", 1_796_119_500_000)];
 
     let removal = provider
-        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &|| true)
         .expect("removal");
 
     assert_eq!(removal.gone, named.to_vec());
     assert!(removal.removed.is_empty() && removal.changed.is_empty());
     assert_eq!(trash_requests(&transport), Vec::<bool>::new());
     assert!(started_records(&provider).is_empty());
+}
+
+/// The script, with each entry of a listing cut down to the fields
+/// that the request names, as Drive answers.
+struct SelectsFields(Arc<ScriptedHttpTransport>);
+
+impl HttpTransport for SelectsFields {
+    fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, crate::http::HttpTransportError> {
+        let named: Option<Vec<String>> = request
+            .url
+            .split("files(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .map(|fields| fields.split(',').map(str::to_string).collect());
+        let mut response = self.0.execute(request)?;
+        if let Some(named) = named
+            && let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body)
+            && let Some(files) = body.get_mut("files").and_then(|files| files.as_array_mut())
+        {
+            for file in files.iter_mut().filter_map(|file| file.as_object_mut()) {
+                file.retain(|key, _| named.contains(key));
+            }
+            response.body = serde_json::to_vec(&body).expect("a listing");
+        }
+        Ok(response)
+    }
+}
+
+#[test]
+fn a_first_remove_takes_a_file_with_a_size_as_its_folder_listed_it() {
+    let pdf = |trashed: bool| {
+        format!(
+            r#"{{"id":"g2","name":"a/b.pdf","mimeType":"application/pdf","size":"4096","parents":["d1"],"trashed":{trashed},"explicitlyTrashed":{trashed},"modifiedTime":"2026-12-01T10:05:00.000Z"}}"#
+        )
+    };
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let selects = || -> Arc<dyn HttpTransport> { Arc::new(SelectsFields(transport.clone())) };
+    let ensured = |transport: Arc<dyn HttpTransport>, scripted: &ScriptedHttpTransport| {
+        scripted.push_response(
+            200,
+            r#"{"files":[{"id":"root-folder","name":"Vapor","mimeType":"application/vnd.google-apps.folder"}]}"#,
+        );
+        let provider = provider_with(transport);
+        provider.ensure_cloud_root("/Vapor").expect("ensure");
+        provider
+    };
+    let reports = RemotePath::new("Reports").expect("path");
+
+    // The deletion of the folder lists it and names the file.
+    let provider = ensured(selects(), &transport);
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, entries(&[&pdf(false)]));
+    let look = RemoteEntry {
+        path: reports.clone(),
+        kind: RemoteEntryKind::Directory,
+        size_bytes: 0,
+        modified_at: SystemTime::UNIX_EPOCH,
+        content_hash: None,
+        op_id: None,
+        id: Some("d1".to_string()),
+    };
+    let DeleteOutcome::KeptFor(named) = provider
+        .delete(&reports, "op-del", Some(&look))
+        .expect("delete")
+    else {
+        panic!("the folder stays for the file");
+    };
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].size, Some(4096));
+
+    // The answer, from the next start: the file goes at once, and no
+    // second question opens for it.
+    let provider = ensured(selects(), &transport);
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, pdf(false));
+    transport.push_response(200, pdf(true));
+    let removal = provider
+        .remove_unlisted(&reports, &named, &|| true)
+        .expect("removal");
+    assert_eq!(removal.removed, named, "{removal:?}");
+    assert!(removal.changed.is_empty());
 }
 
 #[test]
@@ -2557,12 +2668,12 @@ fn an_object_that_the_account_may_not_remove_stays_and_the_others_go() {
     transport.push_response(200, doc("g2", "Notes", "d1", at, false));
     transport.push_response(200, doc("g2", "Notes", "d1", at, true));
     let named = [
-        unlisted("g1", "Plan", 1_796_119_200_000),
-        unlisted("g2", "Notes", 1_796_119_200_000),
+        named_doc("g1", "Plan", 1_796_119_200_000),
+        named_doc("g2", "Notes", 1_796_119_200_000),
     ];
 
     let removal = provider
-        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &|| true)
         .expect("removal");
 
     assert_eq!(removal.removed, vec![named[1].clone()]);
@@ -2570,6 +2681,64 @@ fn an_object_that_the_account_may_not_remove_stays_and_the_others_go() {
     assert_eq!(removal.refused[0].0, named[0]);
     assert_eq!(trash_requests(&transport), vec![true, true]);
     assert!(started_records(&provider).is_empty(), "each check ended");
+}
+
+#[test]
+fn a_removal_that_the_caller_stops_ends_the_object_in_work_and_reads_no_other() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let at = "2026-12-01T10:00:00.000Z";
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, doc("g1", "Plan", "d1", at, false));
+    transport.push_response(200, doc("g1", "Plan", "d1", at, true));
+    let named = [
+        named_doc("g1", "Plan", 1_796_119_200_000),
+        named_doc("g2", "Notes", 1_796_119_200_000),
+    ];
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    // The caller stops the call while it removes the first object: the
+    // call asks before the read of an object and after it.
+    let go_on = || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2;
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &go_on)
+        .expect("removal");
+
+    assert_eq!(removal.removed, vec![named[0].clone()]);
+    assert_eq!(removal.not_reached, vec![named[1].clone()]);
+    assert_eq!(trash_requests(&transport), vec![true], "one request");
+    assert!(started_records(&provider).is_empty(), "the check ended");
+    assert!(
+        transport
+            .recorded_requests()
+            .iter()
+            .all(|request| !request.url.contains("/files/g2")),
+        "the second object was not read"
+    );
+}
+
+#[test]
+fn a_removal_stopped_during_the_read_of_an_object_sends_no_request_for_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T10:00:00.000Z", false),
+    );
+    let named = [named_doc("g1", "Plan", 1_796_119_200_000)];
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    // The stop comes while the object is read.
+    let go_on = || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &go_on)
+        .expect("removal");
+
+    assert_eq!(removal.not_reached, named.to_vec());
+    assert!(removal.removed.is_empty());
+    assert!(trash_requests(&transport).is_empty(), "no request");
+    assert!(provider.take_follow_up_changes().is_empty(), "no record");
 }
 
 /// Sends `Plan` (`g1`) to the trash as the answer to a question, and
@@ -2583,9 +2752,9 @@ fn a_removal_whose_answer_is_lost(transport: &Arc<ScriptedHttpTransport>) -> Str
         doc("g1", "Plan", "d1", "2026-12-01T10:00:00.000Z", false),
     );
     transport.push_response(500, "{}");
-    let named = [unlisted("g1", "Plan", 1_796_119_200_000)];
+    let named = [named_doc("g1", "Plan", 1_796_119_200_000)];
     provider
-        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &|| true)
         .expect_err("the answer of the request is lost");
     let mut records = started_records(&provider);
     assert_eq!(records.len(), 1, "the removal leaves a record");
@@ -2602,12 +2771,150 @@ fn a_lost_removal_takes_back_an_object_that_is_not_the_named_one() {
         200,
         doc("g1", "Plan", "d1", "2026-12-01T11:00:00.000Z", true),
     );
+    // Its folder is under the cloud root, and the name is free there.
+    transport.push_response(200, FOLDER_OBJECT);
+    transport.push_response(200, NO_ENTRY);
     transport.push_response(200, r#"{"id":"g1"}"#);
     transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
 
     provider.poll_changes(Some("t1"), 100).expect("poll");
 
     assert_eq!(trash_requests(&transport), vec![true, false]);
+    assert!(moves(&transport).is_empty(), "it stays in its folder");
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_lost_removal_of_an_object_that_left_its_folder_takes_it_out_of_the_trash_where_it_is() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    // A person moved it into a folder outside the cloud root, and it is
+    // in the trash there.
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "f9", "2026-12-01T10:00:00.000Z", true),
+    );
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    assert_eq!(trash_requests(&transport), vec![true, false]);
+    assert!(moves(&transport).is_empty(), "it stays in its folder");
+    assert!(
+        transport
+            .recorded_requests()
+            .iter()
+            .all(|request| request.method != "POST" && !request.url.contains("/files/f9")),
+        "no folder is made or read"
+    );
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_lost_removal_puts_the_object_into_the_folder_of_its_path_when_its_folder_is_in_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T11:00:00.000Z", true),
+    );
+    // Its folder went to the trash since, and no folder of the name is
+    // outside the trash: the folder is made again under the cloud root.
+    transport.push_response(
+        200,
+        r#"{"id":"d1","name":"Reports","mimeType":"application/vnd.google-apps.folder","parents":["root-folder"],"trashed":true}"#,
+    );
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"d2"}"#);
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let requests = transport.recorded_requests();
+    let made: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .filter_map(|request| serde_json::from_slice(&request.body).ok())
+        .collect();
+    assert_eq!(made.len(), 1, "one new folder");
+    assert_eq!(made[0]["name"], "Reports");
+    assert_eq!(made[0]["parents"][0], "root-folder");
+    assert_eq!(
+        moves(&transport),
+        vec!["g1?fields=id&addParents=d2&removeParents=d1"]
+    );
+    assert_eq!(
+        what_the_moves_set_for_the_trash(&transport),
+        vec![Some(false)]
+    );
+    // The new folder has a record of its own.
+    assert!(
+        provider
+            .take_follow_up_changes()
+            .contains(&FollowUpChange::Finished(record))
+    );
+}
+
+#[test]
+fn a_lost_removal_keeps_both_when_another_object_has_the_name_now() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T11:00:00.000Z", true),
+    );
+    transport.push_response(200, FOLDER_OBJECT);
+    // A new file that syncs has the name in the folder now.
+    transport.push_response(
+        200,
+        entries(&[
+            r#"{"id":"g7","name":"Plan","mimeType":"application/pdf","size":"4","parents":["d1"],"trashed":false,"modifiedTime":"2026-12-01T12:00:00.000Z"}"#,
+        ]),
+    );
+    transport.push_response(200, NO_ENTRY);
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    let copy = vapor_shared::conflict::copy_name(
+        "Plan",
+        vapor_shared::constants::conflict::REPLACED_VERSION,
+        1_796_122_800_000,
+        None,
+    );
+    let requests = transport.recorded_requests();
+    let writes: Vec<&HttpRequest> = requests
+        .iter()
+        .filter(|request| request.method != "GET")
+        .collect();
+    assert_eq!(
+        writes.len(),
+        2,
+        "the lost removal and the way back: {writes:?}"
+    );
+    assert!(writes[1].url.contains("/files/g1?"), "{}", writes[1].url);
+    let change: serde_json::Value = serde_json::from_slice(&writes[1].body).expect("a body");
+    assert_eq!(change["trashed"], false);
+    assert_eq!(change["name"], copy.as_str(), "under the name of a copy");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == "GET" || !request.url.contains("g7")),
+        "the new file is not touched"
+    );
     assert_eq!(
         provider.take_follow_up_changes(),
         vec![FollowUpChange::Finished(record)]
@@ -2642,7 +2949,7 @@ fn a_removal_in_a_folder_that_is_gone_removes_nothing() {
     let named = [unlisted("g1", "Plan", 1_796_119_200_000)];
 
     let removal = provider
-        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named, &|| true)
         .expect("removal");
 
     assert_eq!(removal.gone, named.to_vec());

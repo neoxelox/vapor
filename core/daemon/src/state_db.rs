@@ -3751,6 +3751,20 @@ impl DurableStateDb {
             )));
         };
         if !record.is_open() {
+            // A question withdrawn for a newer one about the same thing
+            // changed after the user read it: the answer goes to the
+            // newer one, which names what changed.
+            if record.choice.as_deref() == Some("withdrawn")
+                && let Some(newer) = self
+                    .open_decision(&record.kind, record.path.as_deref())?
+                    .filter(|open| open.id > id)
+            {
+                return Err(StateDbError::InvalidStateValue(format!(
+                    "decision {id} changed after it was asked, and decision {} asks it now; \
+                     nothing was applied, read decision {} and answer it",
+                    newer.id, newer.id
+                )));
+            }
             return Err(StateDbError::InvalidStateValue(format!(
                 "decision {id} was already resolved as {:?}",
                 record.choice.as_deref().unwrap_or("")

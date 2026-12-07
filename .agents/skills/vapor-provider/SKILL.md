@@ -113,13 +113,15 @@ Full checklist with acceptance criteria:
   that cannot be a sync path) stays with them, and the answer is
   `DeleteOutcome::KeptFor` with each object, its key, name,
   modification time, size where the backend has one, and whether it
-  is a folder. `remove_unlisted(folder, objects)` removes them
+  is a folder. `remove_unlisted(folder, objects, go_on)` removes them
   into the trash when the user said that they go, each one only while
   it is still in that folder with that key, name, size, and time, and
   with a follow-up record until its comparison ends; it reports the
   others as `changed`, `gone` (also one that a listing shows now), or
   `refused` (the backend will not remove it), and one refusal does not
-  stop the others. Know what the
+  stop the others. It asks `go_on` before each object, never between
+  a request and its record, and reports the objects it did not come to
+  as `not_reached`. Know what the
   way back of a folder does before a backend uses it: Google Drive
   brings a folder back from its trash with every entry in it, also the
   ones that a deletion removed before, so the Drive provider moves a

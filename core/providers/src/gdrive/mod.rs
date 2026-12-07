@@ -204,7 +204,8 @@ fn unlisted_object(entry: &GdFile) -> crate::UnlistedObject {
         id: entry.id.clone(),
         name: entry.name.clone(),
         modified_at_ms: modified_at_ms(entry),
-        // A Google Doc and a shortcut have no size.
+        // A shortcut and a folder have no size. The listing that finds
+        // the object and the read before its removal both ask for it.
         size: entry
             .size
             .as_deref()
@@ -3906,30 +3907,41 @@ impl GoogleDriveProvider {
         &self,
         path: &RemotePath,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
+        match path.parent() {
+            Some(parent) => self.ensure_folders(&parent),
+            None => Ok((self.require_root_id()?, Vec::new())),
+        }
+    }
+
+    /// Resolves the id of the folder at `folder`, under the cloud root,
+    /// and makes each folder on the way that is not there. A folder in
+    /// the trash is not on the way. Gives the folders that it resolved
+    /// too, as [`Self::ensure_parent_folders`] does.
+    fn ensure_folders(
+        &self,
+        folder: &RemotePath,
+    ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         let root_id = self.require_root_id()?;
-        let Some(parent) = path.parent() else {
-            return Ok((root_id, Vec::new()));
-        };
-        if parent.is_root() {
+        if folder.is_root() {
             return Ok((root_id, Vec::new()));
         }
-        let only_the_parent = |id: String| (id.clone(), vec![(parent.as_str().to_string(), id)]);
+        let only_the_folder = |id: String| (id.clone(), vec![(folder.as_str().to_string(), id)]);
         // The common case: another upload into this folder a moment ago.
-        if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(only_the_parent(id));
+        if let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST) {
+            return Ok(only_the_folder(id));
         }
         // One walk at a time: the second one finds what the first made.
         let _creating = self
             .folder_creation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(only_the_parent(id));
+        if let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST) {
+            return Ok(only_the_folder(id));
         }
         let mut parent_id = root_id;
         let mut walked = String::new();
         let mut folders = Vec::new();
-        for segment in parent.as_str().split('/') {
+        for segment in folder.as_str().split('/') {
             if !walked.is_empty() {
                 walked.push('/');
             }
@@ -4024,7 +4036,7 @@ impl GoogleDriveProvider {
         page_token: Option<&str>,
     ) -> Result<GdFileList, ProviderError> {
         let mut url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed,modifiedTime)&pageSize=1000",
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,size,explicitlyTrashed,modifiedTime)&pageSize=1000",
             oauth::url_encode(query)
         );
         if let Some(token) = page_token {
@@ -5025,6 +5037,7 @@ impl Provider for GoogleDriveProvider {
         &self,
         folder: &RemotePath,
         objects: &[crate::UnlistedObject],
+        go_on: &dyn Fn() -> bool,
     ) -> Result<crate::UnlistedRemoval, ProviderError> {
         self.no_merge_is_under_way_at(folder.as_str())?;
         let mut removal = crate::UnlistedRemoval::default();
@@ -5033,7 +5046,11 @@ impl Provider for GoogleDriveProvider {
             removal.gone = objects.to_vec();
             return Ok(removal);
         };
-        for named in objects {
+        for (at, named) in objects.iter().enumerate() {
+            if !go_on() {
+                removal.not_reached = objects[at..].to_vec();
+                break;
+            }
             let now = match self.read_object(&named.id)? {
                 // A listing shows it now: it syncs, and nothing here
                 // removes it.
@@ -5052,6 +5069,13 @@ impl Provider for GoogleDriveProvider {
             if !is_the_named_object(&now, &home.id, named) {
                 removal.changed.push(unlisted_object(&now));
                 continue;
+            }
+            // The read is a request that can outlast the wait of a stop:
+            // no removal starts after it unless the caller still goes
+            // on.
+            if !go_on() {
+                removal.not_reached = objects[at..].to_vec();
+                break;
             }
             // A request whose answer does not come can still have
             // landed: the record stays until the comparison ends, and a

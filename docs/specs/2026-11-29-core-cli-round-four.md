@@ -208,7 +208,7 @@ D24 is built as the coordinator approved it on 2026-12-07. Built
   ready or in question, and under `Suspended`, and then goes.
 - A second removal of the folder while its question is open joins that
   question. A removal after an answer asks again (coordinator,
-  2026-12-07).
+  2026-12-07). Changed by the notes of the second review, below.
 - `keep` leaves the folder and its files in the cloud. The folder
   stays on this device, empty.
 - A `push-only` mirror asks nothing: the folder leaves the cloud with
@@ -231,7 +231,7 @@ The review of the build gave these notes (coordinator, 2026-12-07):
 - The question names ten objects, counts the rest, and says that the
   evidence in `vapor decisions list --json` names each one.
 - The evidence and the match hold the size of a file where the backend
-  gives one. A Google Docs file and a folder have none.
+  gives one. A shortcut and a folder have none.
 - An open question, and an answer that was not applied yet, are
   withdrawn when the profile leaves `two-way`, to `pull-only` or to
   `push-only`.
@@ -239,6 +239,7 @@ The review of the build gave these notes (coordinator, 2026-12-07):
 - A second removal adds only the objects that the open question did
   not name. The question keeps the version that it named of the
   others, so `remove` never takes a version that the user did not see.
+  Changed by the notes of the second review, below.
 - Each provider keeps a follow-up record of each removal until its
   comparison ends, so a lost answer leaves no changed object in a
   trash. An object that a listing shows by then is left to sync. An
@@ -250,6 +251,29 @@ The review of the build gave these notes (coordinator, 2026-12-07):
   poll, and a poll cannot ask the user. A warning says so, the folder
   and its files stay in the cloud, and the next removal asks
   (BACKLOG E-155 in `docs/tasks/core.md`).
+
+The second review of the build gave these notes (coordinator,
+2026-12-07):
+
+- An answer covers only what the user saw. A second removal that
+  finds an object that the open question does not name withdraws that
+  question and opens a new one that names every object. An answer to
+  the old question fails, says that the question changed, and removes
+  nothing. A second removal that finds nothing new opens no second
+  question. This replaces the two notes above about a second removal.
+- The worker of a `remove` answer checks a stop flag before each
+  object, and never between the request for an object and its record.
+  A withdrawal for a change of mode or for another cloud folder sets
+  the flag, and so does a stop of the daemon. A stop and the end of a
+  profile wait for the object in work, within the wait of the compared
+  deletions.
+- On Google Drive, a lost removal whose object is another version puts
+  it back as a compared deletion does: into the folder of its path,
+  made again under the cloud root when its folder is in the trash or
+  out of the root, and under the name of a `~conflict-replaced-<ms>`
+  copy when another object has the name.
+- The listing that finds such objects on Google Drive asks for the
+  size, so the first removal compares the size that the question named.
 
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the

@@ -473,6 +473,7 @@ fn contract_a_folder_with_objects_that_no_listing_shows_goes_only_with_them_name
                         size: None,
                         folder: false,
                     }],
+                    &|| true,
                 )
                 .expect_err("no such object");
             assert_eq!(error.kind, ProviderErrorKind::Permanent, "{name}");
@@ -501,7 +502,7 @@ fn contract_a_folder_with_objects_that_no_listing_shows_goes_only_with_them_name
             );
 
             let removal = provider
-                .remove_unlisted(&folder, &named)
+                .remove_unlisted(&folder, &named, &|| true)
                 .unwrap_or_else(|error| panic!("{name}: removal failed: {error}"));
             assert_eq!(removal.removed, named, "{name}");
             assert_eq!(

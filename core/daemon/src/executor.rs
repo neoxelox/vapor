@@ -11851,7 +11851,10 @@ mod tests {
         let report = fixture.run_to_quiescence(8);
         assert_eq!(report.completed, 1, "{report:?}");
         assert_eq!(report.kept_cloud_folders.len(), 1);
-        assert!(report.kept_cloud_folders[0].new);
+        assert_eq!(
+            report.kept_cloud_folders[0].asking,
+            crate::cloud_only_files::Asking::New
+        );
 
         let open: Vec<_> = fixture
             .state_db
