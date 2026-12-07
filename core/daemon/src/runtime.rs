@@ -745,11 +745,11 @@ impl WorkersOfAnEnd {
     }
 
     /// Waits for the workers until the deadline, and stores what the
-    /// provider reported. When a worker still runs, waits on until each
-    /// one ended, and stores after each end, so a worker that never
-    /// ends holds back no record of another one. A worker that stopped
-    /// acts on one object at most, and it reports its record before it
-    /// acts.
+    /// provider reported. When a worker still runs, waits on with no
+    /// deadline, first for the compared deletions, then for each move
+    /// of files that do not sync, and stores after each end. A worker
+    /// that stopped acts on one object at most, and it reports its
+    /// record before it acts.
     pub(crate) fn end(mut self, profile_id: &str) {
         let (mut deletions, removals) = self.wait(self.deadline);
         self.store(profile_id);
@@ -6758,7 +6758,11 @@ impl DaemonRuntime {
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
         let changes = self.follow_ups_to_store();
-        crate::follow_ups::store(&mut self.state_db, changes, now)?;
+        if let Err(error) = crate::follow_ups::store(&mut self.state_db, changes.clone(), now) {
+            // The end of the runtime stores them once more.
+            self.unsaved_follow_ups = changes;
+            return Err(error.into());
+        }
         if self.nothing_is_in_memory_only() {
             self.state_db
                 .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;

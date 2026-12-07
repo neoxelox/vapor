@@ -1556,7 +1556,7 @@ impl MultiProfileRuntime {
             Ok(handle) => self.retiring.push((profile, handle)),
             // The runtime ended on this thread, with the closure.
             Err(error) => logging::warning(
-                "Could not start a thread to end a profile; it ended on the tick thread",
+                "Could not start a thread to end a profile; it ended on the tick thread, and what its workers report from now on is not stored",
                 &[("profile_id", profile_id), ("error", error.to_string())],
             ),
         }
@@ -8657,17 +8657,6 @@ mod tests {
         }
     }
 
-    /// Opens each [`WorkGate`] when the test ends, also when it fails.
-    struct ReleaseAtTheEnd(Vec<Arc<WorkGate>>);
-
-    impl Drop for ReleaseAtTheEnd {
-        fn drop(&mut self) {
-            for gate in &self.0 {
-                gate.release();
-            }
-        }
-    }
-
     /// What every provider of [`HeldProfile`] shares: each runtime of
     /// the profile gets a provider of its own.
     #[derive(Clone, Default)]
@@ -8835,7 +8824,6 @@ mod tests {
     /// files of [`held_profile_with`], and the workers on. Its providers
     /// are [`HeldWorkProvider`]s.
     struct HeldProfile {
-        _release: ReleaseAtTheEnd,
         temp: TempDir,
         clock: Arc<ManualClock>,
         multi: MultiProfileRuntime,
@@ -8897,7 +8885,6 @@ mod tests {
         let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
         multi.enable_transfer_workers();
         let mut fixture = HeldProfile {
-            _release: ReleaseAtTheEnd(vec![work.gate.clone(), work.last.clone()]),
             temp,
             clock,
             multi,
@@ -8919,6 +8906,24 @@ mod tests {
             "the files are synced"
         );
         fixture
+    }
+
+    impl Drop for HeldProfile {
+        /// Opens the gates, also when the test fails, and waits for the
+        /// threads that end the workers: one that outlived the test
+        /// would make its folder again.
+        fn drop(&mut self) {
+            self.work.gate.release();
+            self.work.last.release();
+            for slot in &mut self.multi.slots {
+                if let Some(end) = slot.workers_end.take() {
+                    let _ = end.join();
+                }
+            }
+            for (_, retire) in self.multi.retiring.drain(..) {
+                let _ = retire.join();
+            }
+        }
     }
 
     impl HeldProfile {
@@ -9099,6 +9104,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_whose_flush_could_not_store_a_record_stores_it_at_its_end() {
+        let mut fixture = held_profile();
+        fixture.delete_and_hold();
+        fixture.work.gate.release();
+        assert!(
+            fixture.wait_until(|fixture| !fixture.work.changes.lock().expect("lock").is_empty()),
+            "the deletion reports its record"
+        );
+
+        let now = fixture.clock.now_system();
+        let runtime = fixture.multi.runtime_for("only").expect("runtime");
+        runtime.state_db_mut().fail_writes(
+            "INSERT",
+            "state_entries",
+            &format!(
+                "NEW.key LIKE '{}%'",
+                constants::provider::FOLLOW_UP_STATE_KEY_PREFIX
+            ),
+        );
+        assert!(
+            runtime.flush_and_stop_deletions(now).is_err(),
+            "the flush cannot store the record"
+        );
+        runtime.state_db_mut().clear_write_faults();
+        runtime
+            .end_compared_deletions(Instant::now())
+            .expect("the end of the stop");
+        assert_eq!(fixture.stored_records(), [RECORD_OF_THE_DELETION]);
+    }
+
+    #[test]
     fn a_suspended_profile_stores_the_record_of_the_file_that_its_move_of_files_that_do_not_sync_ends()
      {
         let mut fixture = held_profile();
@@ -9188,8 +9224,13 @@ mod tests {
             &held_profile_config(&fixture.local, &fixture.cloud, "push-only"),
             5,
         );
+        assert!(
+            fixture.tick_until(5, |fixture| fixture.multi.runtime_for("only").is_none()),
+            "the runtime of the profile ends"
+        );
         let wait_of_the_stop = Instant::now() + Duration::from_millis(200);
-        fixture.tick_until(5, |_| Instant::now() >= wait_of_the_stop);
+        fixture.wait_until(|_| Instant::now() >= wait_of_the_stop);
+        fixture.tick_until(2, |_| false);
         assert!(
             fixture.multi.runtime_for("only").is_none(),
             "the deletion outlasted the wait of the stop, and still acts"
