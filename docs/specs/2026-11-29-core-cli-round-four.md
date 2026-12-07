@@ -328,10 +328,15 @@ D22 is built as the coordinator approved it on 2026-12-05.
   cloud deletion (`docs/architecture/data-flow.md` §Remote to local).
   Its two numbers are design values of the build, not decisions of
   the owner. The quiet is 3 seconds: three reads of a watched feed,
-  which is read each second, and for a feed that is a network call
-  one read more that the engine makes when the quiet is over. The
-  bound is 60 seconds, so a cloud that never stops removing slows a
-  deletion and does not stop it. Two cases stay outside the rule, and
+  which is read each second. Then every feed gets one read more that
+  starts after the quiet, and the removal waits for its answer
+  (coordinator, 2026-12-07). The bound is 60 seconds, so a cloud that
+  never stops removing slows a deletion and does not stop it. It
+  counts from the moment this run of the daemon took the removal from
+  the feed, or read the feed again after a pause, and not from the
+  time of the change in the cloud. The daemon keeps that moment in
+  memory, so a restart starts the count again (coordinator,
+  2026-12-07). Two cases stay outside the rule, and
   in both the files go to the trash of the device: a remover that
   pauses for more than 3 seconds between two files of a root, and the
   removal of a root that takes more than 60 seconds.
