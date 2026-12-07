@@ -27,7 +27,9 @@ use vapor_providers::gdrive::{GdriveConfig, GoogleDriveProvider, oauth};
 use vapor_providers::http::{
     HttpRequest, HttpResponse, HttpTransport, HttpTransportError, NativeHttpTransport,
 };
-use vapor_providers::{Provider, ProviderError, RemoteEntry, RemotePath};
+use vapor_providers::{
+    Provider, ProviderError, RemoteEntry, RemotePath, RequestCount, RequestCounter,
+};
 use vapor_shared::ProviderErrorKind;
 
 use crate::Failure;
@@ -302,12 +304,22 @@ pub fn load_sign_in(repo_root: &Path) -> Result<SignIn, Failure> {
 struct CountedTransport {
     inner: NativeHttpTransport,
     requests: Arc<AtomicU64>,
+    /// The requests to Drive by kind and answer, counted as a provider
+    /// counts its own.
+    counts: Arc<RequestCounter>,
 }
 
 impl HttpTransport for CountedTransport {
     fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        self.inner.execute(request)
+        let (method, url) = (request.method, request.url.clone());
+        let result = self.inner.execute(request);
+        // A refresh of the sign-in goes to Google's sign-in, not to
+        // Drive, as in the count of a provider.
+        if url != oauth::TOKEN_URL {
+            vapor_providers::gdrive::count_request(&self.counts, method, &url, &result);
+        }
+        result
     }
 }
 
@@ -379,6 +391,8 @@ pub struct DriveRun {
     device_id: String,
     /// The requests that the harness itself sent to Google.
     requests: Arc<AtomicU64>,
+    /// Of those, the requests to Drive by kind and answer.
+    counts: Arc<RequestCounter>,
     /// The calls of its own that the harness gave up while Google was
     /// busy, and those of them that may have landed.
     gave_up_busy: AtomicU64,
@@ -578,6 +592,7 @@ impl DriveRun {
             store: Arc::new(InMemorySecretStore::new()),
             device_id: place.device_id,
             requests: Arc::default(),
+            counts: Arc::default(),
             gave_up_busy: AtomicU64::new(0),
             gave_up_maybe_landed: AtomicU64::new(0),
             guard,
@@ -646,6 +661,7 @@ impl DriveRun {
             Arc::new(CountedTransport {
                 inner: NativeHttpTransport::default(),
                 requests: self.requests.clone(),
+                counts: self.counts.clone(),
             }),
         )
     }
@@ -759,6 +775,7 @@ impl DriveRun {
         let transport = CountedTransport {
             inner: NativeHttpTransport::default(),
             requests: self.requests.clone(),
+            counts: self.counts.clone(),
         };
         let tokens = oauth::refresh_tokens(
             &transport,
@@ -800,6 +817,7 @@ impl DriveRun {
         let transport = CountedTransport {
             inner: NativeHttpTransport::default(),
             requests: self.requests.clone(),
+            counts: self.counts.clone(),
         };
         let mut refused = false;
         loop {
@@ -989,6 +1007,11 @@ impl DriveRun {
     /// The requests that the harness itself sent to Google so far.
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
+    }
+
+    /// Of those, the requests to Drive so far, by kind and answer.
+    pub fn request_counts(&self) -> Vec<RequestCount> {
+        self.counts.counts()
     }
 
     /// Leaves the run folder in the account, with its record, for a

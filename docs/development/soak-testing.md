@@ -370,6 +370,36 @@ folder through the provider crate, as the e2e harness does.
   count is a lower bound. Each phase of the report holds its own
   requests too (`drive_requests`: the driver's, the daemon's, and both
   in a minute of the phase).
+- **Quota units, minute by minute.** Each phase of the report holds
+  `drive_minutes`: for each minute from the start of the phase, the
+  quota units, the rate-limited answers, and the requests by kind, of
+  the daemon and of the driver. The console names the busiest minute
+  of each. The last minute of a phase can be short.
+  - The daemon's figures come from the request counts of
+    `vapor status --json`, which the driver reads every 10 s: the
+    figure of a minute is exact to one read. A daemon that a crash
+    restarts counts from zero. What its old process sent after its
+    last read is lost, and the minute says `daemon_lower_bound`.
+  - The driver counts each request to Drive that it sends, as a
+    provider counts its own (`vapor_providers::gdrive::count_request`),
+    so its figure is exact. A refresh of the sign-in is not counted.
+  - The units count every request sent, whatever its answer. A
+    rate-limited answer is a request that Google refused for its rate
+    limit or its quota, as the provider classes it. A request that
+    never reached Google, as in a cut of the network, counts as sent
+    and costs no quota, so a minute with a cut says `network_cut`.
+  - A minute in which the driver alone uses more than 81 250 units is
+    a `request-budget` violation: a quarter of the 325 000 units that
+    one user of a project may use in a minute. The daemon has no cap
+    (coordinator, 2026-12-07).
+  - The limit and the costs are Google's figures, and Google can
+    change them. They were read on 2026-12-07 from the page of the
+    Drive API quotas, and live in one table for every dev tool,
+    `tools/e2e/src/drive_quota.rs`. A list and a read of the changes
+    feed cost 100 units, a download 200, a create, an update, a
+    deletion, and an upload request 50, a get and any other request 5.
+    That a part sent to an upload session costs 50 is an assumption:
+    the page names no cost for it.
 - **The cut of the network.** With `network-cut`, the daemon reaches
   Google Drive through a proxy that the driver runs on loopback.
   `HTTPS_PROXY` names the proxy in the environment of the daemon

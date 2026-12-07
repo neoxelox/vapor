@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vapor_shared::{constants, logging::sanitize_diagnostic_text, runtime_paths};
@@ -4343,23 +4343,46 @@ fn configure_connection(connection: &mut Connection) -> Result<(), StateDbError>
     Ok(())
 }
 
-/// How many times a connection asks again for a lock that another
-/// connection holds, one millisecond apart: about five seconds.
-const LOCK_TRIES: i32 = 5_000;
+/// How long a connection asks again for a lock that another connection
+/// holds. A deadline, not a count of tries: a sleep of one millisecond
+/// lasts up to about 16 ms on Windows.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// When the wait for a lock on this thread began. SQLite calls the
+    /// busy handler on the thread that runs the statement, with a count
+    /// of tries that starts at 0 for each wait.
+    static LOCK_WAIT_BEGAN: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// The wait for a lock that another connection holds. SQLite's own
 /// wait grows to a tenth of a second between two tries. A daemon in a
 /// burst holds the write lock for the length of each tick and frees it
-/// for an instant between two ticks, so a command that asked ten times
-/// a second waited up to three seconds for its turn (measured, with a
-/// burst of 12 000 files). At one try each millisecond the longest
-/// wait was a third of a second.
+/// for an instant between two ticks, so a command that asks ten times
+/// a second waits up to three seconds for its turn (measured with a
+/// burst of 12 000 files). At one try each millisecond, the longest
+/// wait is a third of a second.
 fn wait_for_the_lock(tries: i32) -> bool {
-    if tries >= LOCK_TRIES {
+    if !lock_wait_goes_on(tries, Instant::now()) {
         return false;
     }
     std::thread::sleep(Duration::from_millis(1));
     true
+}
+
+/// Whether the wait for a lock goes on at `now`. Try 0 starts a wait.
+fn lock_wait_goes_on(tries: i32, now: Instant) -> bool {
+    LOCK_WAIT_BEGAN.with(|began| {
+        let start = match began.get() {
+            Some(start) if tries > 0 => start,
+            _ => {
+                began.set(Some(now));
+                now
+            }
+        };
+        now.saturating_duration_since(start) < LOCK_WAIT
+    })
 }
 
 fn ensure_schema(connection: &mut Connection) -> Result<(), StateDbError> {
@@ -6849,6 +6872,23 @@ mod tests {
             .expect("writer thread")
             .expect("the write waited for the lock and landed");
         assert_eq!(daemon.pending_depth().expect("count"), 1);
+    }
+
+    #[test]
+    fn the_wait_for_a_lock_ends_at_its_deadline_whatever_the_count_of_tries() {
+        use crate::clock::{Clock, ManualClock};
+        let clock = ManualClock::at_now();
+        assert!(lock_wait_goes_on(0, clock.now()));
+        // Each try of a slow host sleeps longer than it asked: the
+        // count of tries says nothing of the time.
+        clock.advance(LOCK_WAIT - Duration::from_millis(1));
+        assert!(lock_wait_goes_on(100_000, clock.now()));
+        clock.advance(Duration::from_millis(1));
+        assert!(!lock_wait_goes_on(100_001, clock.now()));
+        // The next wait has a deadline of its own.
+        assert!(lock_wait_goes_on(0, clock.now()));
+        clock.advance(LOCK_WAIT - Duration::from_millis(1));
+        assert!(lock_wait_goes_on(1, clock.now()));
     }
 
     #[test]

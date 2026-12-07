@@ -19,6 +19,7 @@ pub mod daemon;
 pub mod db;
 pub mod diskimage;
 pub mod drive;
+pub mod drive_quota;
 pub mod failure;
 pub mod host;
 pub mod logs;

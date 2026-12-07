@@ -19,6 +19,7 @@ pub mod perf;
 pub mod proxy;
 pub mod reaper;
 pub mod report;
+pub mod request_minutes;
 pub mod rng;
 pub mod throttle_file;
 pub mod workload;

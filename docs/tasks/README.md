@@ -291,9 +291,9 @@ under `assets/linux/`; see `assets/README.md`.
 ## Runs continuously: tests, tools, operations
 
 Not a wave. `core.md` "Tests and tools" holds work
-that lands when its trigger comes: the rest of the Drive leg of the
-soak and of the perf gate, and the first release gate with Google
-Drive (TR-8, TR-12). The standing invariants that
+that lands when its trigger comes: the Drive budgets from the daemon
+of the release, and the first release gate with Google Drive (TR-8,
+TR-12). The standing invariants that
 every change must keep (crash and restart recovery, throttle
 discipline, a light watcher callback, echo suppression, the conflict
 policy, scope safety) are rules, not tasks: `AGENTS.md` §9.2 and §11

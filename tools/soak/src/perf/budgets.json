@@ -2076,6 +2076,143 @@
           }
         ]
       }
+    },
+    {
+      "id": "maintainer-mac-gdrive",
+      "host": "the maintainer's Mac with the Google Drive test account: Apple silicon, 12 CPUs",
+      "cpus": 12,
+      "runs": [
+        {
+          "id": "maintainer-mac-2026-12-07",
+          "url": "https://github.com/neoxelox/vapor/blob/main/docs/performance/acceptance-budgets-and-benchmark-harness.md#the-budgets-of-maintainer-mac-gdrive",
+          "date": "2026-12-07",
+          "commit": "34807c85",
+          "rounds": 3,
+          "note": "Three rounds with no other build or test on the host; one idle Tier VM guest ran."
+        }
+      ],
+      "figures": {
+        "drive-delete-down": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              7.413,
+              7.514,
+              7.577
+            ]
+          }
+        ],
+        "drive-delete-up": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              2.793,
+              2.74,
+              2.744
+            ]
+          }
+        ],
+        "drive-edit-down": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              7.102,
+              7.213,
+              6.998
+            ]
+          }
+        ],
+        "drive-edit-up": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              3.328,
+              3.324,
+              3.282
+            ]
+          }
+        ],
+        "drive-file-5mb-down": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              7.042,
+              7.109,
+              6.989
+            ]
+          }
+        ],
+        "drive-file-5mb-up": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              4.061,
+              4.143,
+              4.063
+            ]
+          }
+        ],
+        "drive-new-file-down": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              7.348,
+              6.277,
+              6.896
+            ]
+          }
+        ],
+        "drive-new-file-up": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              3.564,
+              3.728,
+              4.074
+            ]
+          }
+        ],
+        "drive-rename-down": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              7.413,
+              7.182,
+              7.445
+            ]
+          }
+        ],
+        "drive-rename-up": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              4.051,
+              4.065,
+              4.105
+            ]
+          }
+        ],
+        "host-fsync": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              5.766,
+              5.344,
+              5.475
+            ]
+          }
+        ],
+        "host-timer-delay": [
+          {
+            "run": "maintainer-mac-2026-12-07",
+            "values": [
+              10.023,
+              9.992,
+              5.028
+            ]
+          }
+        ]
+      }
     }
   ]
 }

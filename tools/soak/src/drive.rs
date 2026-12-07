@@ -428,6 +428,11 @@ impl DriveCloud {
         self.run.requests()
     }
 
+    /// Of those, the requests to Drive so far, by kind and answer.
+    pub fn request_counts(&self) -> Vec<vapor_providers::RequestCount> {
+        self.run.request_counts()
+    }
+
     /// Adds the tokens of `document`, a sign-in that the store of the
     /// sandbox holds, to what [`Self::leaks`] looks for.
     pub fn watch_sign_in(&self, document: &str) -> Result<(), Failure> {

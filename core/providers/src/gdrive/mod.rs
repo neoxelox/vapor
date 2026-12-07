@@ -6309,13 +6309,13 @@ fn execute_authed_with(
         );
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
-        let kind = request_kind(method, &url);
         let result = tokens.transport.execute(HttpRequest {
             method,
             url: url.clone(),
             headers: all_headers,
             body: body.clone(),
         });
+        let (kind, answer) = count_request(&tokens.requests, method, &url, &result);
         if let Some(outcome) = failed_attempt(&result) {
             logging::debug(
                 FAILED_REQUEST_LOG_LINE,
@@ -6327,7 +6327,6 @@ fn execute_authed_with(
             );
         }
         let response = result.map_err(|error| {
-            tokens.requests.record(kind, RequestAnswer::Failed);
             logging::info(
                 "Google Drive did not answer a request",
                 &[
@@ -6338,8 +6337,6 @@ fn execute_authed_with(
             );
             error.provider_error("Drive API unreachable")
         })?;
-        let answer = request_answer(method, &response);
-        tokens.requests.record(kind, answer);
         match answer {
             RequestAnswer::Done => {}
             RequestAnswer::RateLimited => tokens.account.record(),
@@ -6361,6 +6358,26 @@ fn execute_authed_with(
         }
         return Ok(response);
     }
+}
+
+/// Counts one request to Drive in `requests`: what it did, from its
+/// method and its address, and how Drive answered. Gives both. The
+/// provider counts each of its requests here. A program that sends
+/// requests to Drive of its own counts them the same way, so that its
+/// counts and those of `vapor status` compare.
+pub fn count_request(
+    requests: &RequestCounter,
+    method: &str,
+    url: &str,
+    result: &Result<HttpResponse, HttpTransportError>,
+) -> (RequestKind, RequestAnswer) {
+    let kind = request_kind(method, url);
+    let answer = match result {
+        Err(_) => RequestAnswer::Failed,
+        Ok(response) => request_answer(method, response),
+    };
+    requests.record(kind, answer);
+    (kind, answer)
 }
 
 /// What a request to Drive does, from its method and its address.
