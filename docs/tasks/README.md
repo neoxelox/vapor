@@ -103,14 +103,17 @@ decides the order; this is the order by what a user loses.
   walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
   Windows host).
 - Left by the profile change with no restart (2026-11-29): `core.md`
-  P-23 (the trash of a cloud folder on a disk holds its room).
+  P-23 (`vapor trash` does not cover the trash of a cloud folder on a
+  disk).
 - Left by the review of that pull request (2026-11-29): `core.md`
-  P-24 (the purge
-  of the trash of a cloud folder runs only with the changes poll),
   C6-14 (`vapor run` on Windows).
 - Left by the review of the oldest days of the trash that give room
   to a download (2026-12-06): `core.md` E-146 (the trash folder of a
   volume has no scope for each install).
+- Left by the review of the oldest days of the trash of a cloud folder
+  that give room to an upload (2026-12-07): `core.md` E-152 (two
+  devices or two profiles on one cloud folder on a disk do not see the
+  days that hold the files of each other's open comparisons).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
   P-25 (two devices that make one new Google Drive folder at the same
   moment).

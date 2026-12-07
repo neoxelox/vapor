@@ -27,6 +27,17 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
+- [ ] E-152 Two devices, or two profiles of one device, that sync one
+      cloud folder on a disk can make a deletion final that was not
+      compared. The purge and the take of room of one remove a day of
+      the trash of the cloud folder (`.vapor/cloud-trash`) that holds a
+      file whose comparison on the other did not end. A version that
+      another writer put at the path just before the deletion then
+      does not come back. Each provider keeps the days of its own
+      deletions only. Two triggers reach such a day: `retentionDays: 0`,
+      where the purge after a UTC midnight removes the day before, and
+      a take that needs the day of today. A fix needs a lock in the
+      trash of the cloud folder that every device sees.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -373,25 +384,9 @@ a task costs a user.
       record, and let the device of the later folder take the first
       one as its root when its own folder is empty. Read from the
       code; no run showed it.
-- [ ] P-23 The trash of a cloud folder on a disk holds its room until
-      the retention ends. A deletion there moves the file into
-      `.vapor/cloud-trash` of the cloud folder since 2026-11-29, so it
-      frees no room on that volume for `trash.retentionDays` (7 by
-      default). On a small volume an upload then waits for room that
-      the user thinks was freed. The trash of a device gives its
-      oldest days up to a download that finds no room; the trash of
-      the cloud folder does not do that for an upload yet. `vapor
-      trash` does not list or restore what is in the trash of the
-      cloud folder; the user moves a file out by hand.
-- [ ] P-24 The purge of the trash of a cloud folder on a disk runs
-      only as a part of the changes poll of the `filesystem` provider.
-      A profile that does not poll (paused, held behind a question,
-      disabled) keeps the days that are past the retention until it
-      polls again, and the purge shares the worker of the poll, so a
-      trash with many files makes one poll late. The local trash is
-      purged by the daemon for the profiles that do not run; the cloud
-      trash has no such caller. Found by the review of the pull
-      request, 2026-11-29.
+- [ ] P-23 `vapor trash` does not list, restore, or empty what is in
+      the trash of a cloud folder on a disk (`.vapor/cloud-trash` of
+      the cloud folder); the user moves a file out by hand.
 - [ ] E-146 Give the trash folder of a volume a scope for each
       install. The trash of a local folder on another volume is
       `<volume>/.vapor/trash/<profile id>`, so two installs (two users
@@ -1001,3 +996,9 @@ is not counted as open work (`README.md`).
       leaves the name empty. Found by the review of the pull request
       that keeps a name from being empty while both versions are
       kept, 2026-12-06.
+- [ ] E-154 A local root that could hold no marker is known by its
+      path alone, so another folder at that path syncs as the same
+      folder. It takes an identity when its folder can hold a marker,
+      and starts from an empty index. A root that can never hold a
+      marker needs an identity that needs no write. Found by the
+      review of the empty identity of a root, 2026-12-07.

@@ -536,6 +536,20 @@ pub enum FollowUpChange {
     Finished(String),
 }
 
+/// One entry of [`Provider::take_trash_gifts`]: the oldest days of the
+/// trash that a backend keeps for Vapor went to make room for an
+/// upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashGift {
+    pub days: usize,
+    pub bytes: u64,
+    /// Whether the upload fitted after the take, or the volume got back
+    /// at least half of the room that the take was for. When neither,
+    /// the trash gives no room for a while: something such as a
+    /// snapshot keeps the blocks of what went.
+    pub room_came: bool,
+}
+
 /// The provider trait every cloud backend implements.
 ///
 /// Path vocabulary: all remote paths are [`RemotePath`]s; relative to
@@ -841,6 +855,28 @@ pub trait Provider: Send + Sync {
     /// a trash of its own (Google Drive), or a stand-in.
     fn set_deleted_retention(&self, retention: Option<std::time::Duration>) {
         let _ = retention;
+    }
+
+    /// Removes what the trash that the backend keeps for Vapor holds
+    /// past the retention of [`Self::set_deleted_retention`], and
+    /// keeps what a deletion whose comparison did not end needs.
+    /// Returns how many days went. The engine calls it on a worker,
+    /// one time in `trash::PURGE_INTERVAL_SECONDS`, for each profile
+    /// with a runtime, also a paused one.
+    ///
+    /// The default is for a backend that keeps no such trash.
+    fn purge_trash(&self, now: SystemTime) -> usize {
+        let _ = now;
+        0
+    }
+
+    /// What the trash that the backend keeps for Vapor gave to uploads
+    /// since the last call. The engine calls it on its tick thread, so
+    /// it reads memory only, and logs each one with a timeline entry.
+    ///
+    /// The default is for a backend whose trash never gives room.
+    fn take_trash_gifts(&self) -> Vec<TrashGift> {
+        Vec::new()
     }
 
     /// Moves a remote file from `from` to `to` in one call, keeping its

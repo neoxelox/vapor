@@ -483,6 +483,25 @@ fn probe_cloud_root(
         },
         probe => classify_cloud_probe(&adopted.identity, probe),
     };
+    // A root adopted with an empty identity, under a backend that gives
+    // one: a marker that held an empty id. Nothing told that folder from
+    // another one at its place, so it gets an identity now, and the
+    // profile records it as another folder: its index starts empty, and
+    // nothing is deleted on either side.
+    if matches!(status, RootStatus::Ready) && adopted.identity.is_empty() {
+        match provider.adopt_root(cloud_root, device_id) {
+            Ok(Some(identity)) if !identity.is_empty() => {
+                return match adopt(false, Some(&identity)) {
+                    Ok(identity) => CloudRootOutcome::Ready {
+                        adopted: Some(identity),
+                    },
+                    Err(failed) => failed.outcome,
+                };
+            }
+            Ok(_) => {}
+            Err(error) => return unreachable(error),
+        }
+    }
     match status {
         RootStatus::Ready if holds_the_root => CloudRootOutcome::Ready { adopted: None },
         RootStatus::Ready => {
@@ -1015,8 +1034,9 @@ pub struct DaemonRuntime {
     /// the profile runtime attaches one; the bare fixtures unlink.
     trash: Option<Arc<crate::trash::LocalTrash>>,
     last_trash_purge_inst: Option<Instant>,
+    last_cloud_trash_purge_inst: Option<Instant>,
     /// The trash purge in flight, if any.
-    trash_purge: Option<crate::provider_jobs::ProviderCall<usize>>,
+    trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     last_conflict_sync_inst: Option<Instant>,
     /// Bumped whenever this runtime opens or closes a decision, so the
     /// status publisher knows the open count moved without querying it
@@ -2152,19 +2172,25 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// Drops managed-trash entries past their retention, at startup and
-    /// then on a slow cadence. A directory scan of the trash, cheap at
-    /// the cadence and only while the daemon is otherwise ticking.
+    /// Drops managed-trash entries past their retention, and the days
+    /// of the trash that the provider keeps for Vapor, at startup and
+    /// then on a slow cadence. A directory scan of each trash, cheap at
+    /// the cadence and only while the daemon is otherwise ticking. A
+    /// paused profile, and one held behind a question, purge too. The
+    /// trash of the cloud root waits for the root: before its first take
+    /// and while it is held behind a question about it, the folder at
+    /// its path can be another one.
     fn purge_trash_if_due(&mut self, now: SystemTime) {
         if let Some(purged) = self.trash_purge.as_mut().and_then(|call| call.take()) {
             self.trash_purge = None;
             match purged {
-                Ok(0) => {}
-                Ok(purged) => logging::info(
+                Ok((0, 0)) => {}
+                Ok((purged, cloud_days)) => logging::info(
                     "Purged expired trash entries",
                     &[
                         ("profile_id", self.profile_id.clone()),
                         ("purged", purged.to_string()),
+                        ("cloud_days", cloud_days.to_string()),
                     ],
                 ),
                 Err(panic) => logging::warning(
@@ -2176,22 +2202,38 @@ impl DaemonRuntime {
         let Some(trash) = &self.trash else {
             return;
         };
-        let now_inst = self.clock.now();
-        let interval = Duration::from_secs(constants::trash::PURGE_INTERVAL_SECONDS);
-        let due = self
-            .last_trash_purge_inst
-            .map(|last| now_inst.saturating_duration_since(last) >= interval)
-            .unwrap_or(true);
-        if !due || self.trash_purge.is_some() {
+        if self.trash_purge.is_some() {
             return;
         }
-        self.last_trash_purge_inst = Some(now_inst);
+        let now_inst = self.clock.now();
+        let interval = Duration::from_secs(constants::trash::PURGE_INTERVAL_SECONDS);
+        let due = |last: Option<Instant>| {
+            last.is_none_or(|last| now_inst.saturating_duration_since(last) >= interval)
+        };
+        let local_due = due(self.last_trash_purge_inst);
+        let cloud_due = self.cloud_root_ready && due(self.last_cloud_trash_purge_inst);
+        if local_due {
+            self.last_trash_purge_inst = Some(now_inst);
+        }
+        if cloud_due {
+            self.last_cloud_trash_purge_inst = Some(now_inst);
+        }
+        if !local_due && !cloud_due {
+            return;
+        }
         // Removing a discarded tree is disk work that grows with the
         // tree: it runs on a worker, and a later tick logs the count.
+        let local = local_due.then(|| trash.purge_job(now));
+        let provider = cloud_due.then(|| self.app.provider_arc());
         self.trash_purge = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "trash-purge",
-            trash.purge_job(now),
+            move || {
+                (
+                    local.map_or(0, |purge| purge()),
+                    provider.map_or(0, |provider| provider.purge_trash(now)),
+                )
+            },
         ));
     }
 
@@ -2770,6 +2812,7 @@ impl DaemonRuntime {
             device_id,
             trash: None,
             last_trash_purge_inst: None,
+            last_cloud_trash_purge_inst: None,
             trash_purge: None,
             last_conflict_sync_inst: None,
             decision_changes: 0,
@@ -4916,7 +4959,13 @@ impl DaemonRuntime {
         {
             self.note_store_answer(&outcome);
             match outcome {
-                CloudRootOutcome::Ready { .. } => {
+                // A root recorded with an empty identity got one. The
+                // retry records it with the profile held, as another
+                // folder.
+                CloudRootOutcome::Ready { adopted: Some(_) } => {
+                    self.mark_cloud_root_unavailable("the cloud root got an identity", now);
+                }
+                CloudRootOutcome::Ready { adopted: None } => {
                     if self.release_sign_in_hold(now) {
                         self.restore_run_state_after_root_recovery("signed in again");
                     }
@@ -5446,28 +5495,79 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// Tells the room that the trash gave to the downloads of this
-    /// profile: an INFO line and a timeline entry for each time. Nobody
-    /// has to act, and the download went on.
+    /// Tells the room that a trash gave to the transfers of this
+    /// profile: the trash of this device to a download, the trash of
+    /// the cloud folder to an upload. An INFO line and a timeline entry
+    /// for each time. Nobody has to act, and the transfer went on.
     fn tell_what_the_trash_gave(&mut self, now: SystemTime) {
-        let Some(room) = &self.device_room else {
-            return;
-        };
-        for gift in room.take_gifts_of(&self.profile_id) {
-            logging::info(
-                "Removed the oldest days of the trash to make room for a download",
-                &[
-                    ("profile_id", self.profile_id.clone()),
-                    ("days", gift.days.to_string()),
-                    ("bytes", gift.bytes.to_string()),
-                ],
+        let mut gifts: Vec<(bool, usize, u64, bool)> = Vec::new();
+        if let Some(room) = &self.device_room {
+            gifts.extend(
+                room.take_gifts_of(&self.profile_id)
+                    .into_iter()
+                    .map(|gift| (false, gift.days, gift.bytes, gift.room_came)),
             );
-            if !gift.room_came {
+        }
+        gifts.extend(
+            self.app
+                .provider()
+                .take_trash_gifts()
+                .into_iter()
+                .map(|gift| (true, gift.days, gift.bytes, gift.room_came)),
+        );
+        for (cloud, days, bytes, room_came) in gifts {
+            let (trash, the_trash, transfer) = if cloud {
+                (
+                    "The trash of the cloud folder",
+                    "the trash of the cloud folder",
+                    "an upload",
+                )
+            } else {
+                ("The trash", "the trash", "a download")
+            };
+            if days == 0 {
+                // Every removal failed: the pause that the take started
+                // is the news.
                 logging::info(
-                    "The trash gave its oldest days and the room did not come, as under a local snapshot; downloads take no room from the trash of that volume for a while",
+                    &format!(
+                        "Could not remove the oldest days of {the_trash} to make room for {transfer}; it gives no room for a while"
+                    ),
                     &[
                         ("profile_id", self.profile_id.clone()),
-                        ("bytes", gift.bytes.to_string()),
+                        (
+                            "pause_seconds",
+                            constants::engine::TRASH_ROOM_PAUSE_SECONDS.to_string(),
+                        ),
+                    ],
+                );
+                if let Some(timeline) = &self.timeline {
+                    timeline.push(
+                        constants::timeline::KIND_TRASH_ROOM,
+                        self.profile_id.clone(),
+                        format!(
+                            "{trash} could not give its oldest days to make room for {transfer}"
+                        ),
+                        now,
+                    );
+                }
+                continue;
+            }
+            logging::info(
+                &format!("Removed the oldest days of {the_trash} to make room for {transfer}"),
+                &[
+                    ("profile_id", self.profile_id.clone()),
+                    ("days", days.to_string()),
+                    ("bytes", bytes.to_string()),
+                ],
+            );
+            if !room_came {
+                logging::info(
+                    &format!(
+                        "{trash} gave its oldest days and the room did not come, as under a snapshot; it gives no room for a while"
+                    ),
+                    &[
+                        ("profile_id", self.profile_id.clone()),
+                        ("bytes", bytes.to_string()),
                         (
                             "pause_seconds",
                             constants::engine::TRASH_ROOM_PAUSE_SECONDS.to_string(),
@@ -5480,13 +5580,13 @@ impl DaemonRuntime {
                     constants::timeline::KIND_TRASH_ROOM,
                     self.profile_id.clone(),
                     format!(
-                        "The trash gave its oldest {} ({}) to make room for a download",
-                        if gift.days == 1 {
+                        "{trash} gave its oldest {} ({}) to make room for {transfer}",
+                        if days == 1 {
                             "day".to_string()
                         } else {
-                            format!("{} days", gift.days)
+                            format!("{days} days")
                         },
-                        vapor_shared::size_text(gift.bytes)
+                        vapor_shared::size_text(bytes)
                     ),
                     now,
                 );
@@ -12269,6 +12369,73 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_root_adopted_with_an_empty_identity_gets_one_at_its_next_check() {
+        let (mut fixture, _, _) =
+            BidirectionalFixture::new_with_root_calls(vapor_shared::SyncMode::TwoWay);
+        fixture.tick(6_000);
+        let kept = fixture.watch_root.join("kept.txt");
+        std::fs::write(&kept, b"kept").expect("seed");
+        fixture.record_local_event(&kept, FsEventKind::Created, fixture.now_ms);
+        fixture.converge(12);
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            1
+        );
+        // The profile adopted a folder whose marker held an empty id, so
+        // its record holds an empty identity.
+        let marker = vapor_providers::root_marker::marker_path(&fixture.cloud_root);
+        std::fs::write(&marker, br#"{"rootId":"","createdAtMs":0,"createdBy":"x"}"#)
+            .expect("an empty id");
+        crate::root_identity::record_identity(
+            fixture.runtime.state_db_mut(),
+            crate::root_identity::RootSide::Cloud,
+            "",
+            SystemTime::now(),
+        )
+        .expect("record");
+
+        let recorded = |fixture: &BidirectionalFixture| {
+            crate::root_identity::recorded_identity(
+                fixture.runtime.state_db(),
+                crate::root_identity::RootSide::Cloud,
+            )
+            .expect("read")
+            .unwrap_or_default()
+        };
+        assert!(
+            fixture.tick_until(6_000, |fixture| !recorded(fixture).is_empty()),
+            "the next check of the root gives the root an identity"
+        );
+        let identity = recorded(&fixture);
+        assert_eq!(identity.len(), 32);
+        assert_eq!(
+            vapor_providers::root_marker::read_marker(&fixture.cloud_root)
+                .expect("read")
+                .map(|marker| marker.root_id),
+            Some(identity)
+        );
+        // Nothing said that the folder was the one that the index
+        // describes: the index starts empty, and nothing is deleted.
+        assert_eq!(
+            fixture
+                .runtime
+                .state_db()
+                .sync_index_count()
+                .expect("count"),
+            0
+        );
+        fixture.converge(12);
+        assert!(fixture.runtime.cloud_root_ready);
+        assert!(fixture.runtime.root_holds.any().is_none());
+        assert!(kept.is_file());
+        assert!(fixture.cloud_root.join("kept.txt").is_file());
+    }
+
+    #[test]
     fn a_take_that_lands_in_another_folder_is_another_folder() {
         use crate::root_identity::AdoptedCloudRoot;
         let temp = TempDir::new().expect("temp dir");
@@ -12479,10 +12646,12 @@ mod tests {
                 "identity {identity:?}"
             );
         }
-        // At its own place, a root with no identity is only present.
+        // At its own place, a root recorded with no identity, on a
+        // backend that gives one, gets the identity that the folder
+        // has: nothing told it from another folder at that place.
         assert!(matches!(
             probe("", false, CloudCreation::None),
-            CloudRootOutcome::Ready { adopted: None }
+            CloudRootOutcome::Ready { adopted: Some(ref found) } if *found == made
         ));
         // The adopted folder under a path that the user gave it is the
         // adopted folder.
@@ -22974,6 +23143,161 @@ mod tests {
         attach(&mut fixture, false);
         sync_then_delete(&mut fixture, "gone.txt");
         assert_eq!(trashed(&fixture), vec![b"kept.txt".to_vec()]);
+    }
+
+    /// A volume of `capacity` bytes that holds the files under the
+    /// folder it is read for and `others` bytes of other programs.
+    struct FolderVolume {
+        capacity: u64,
+        others: u64,
+    }
+
+    impl vapor_platform::VolumeSpace for FolderVolume {
+        fn reading(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
+            let tree: u64 = local_tree_state(path)
+                .into_values()
+                .filter(|(is_dir, _, _)| !is_dir)
+                .map(|(_, size, _)| size)
+                .sum();
+            Ok(vapor_platform::VolumeSpaceReading {
+                available_bytes: self.capacity.saturating_sub(tree + self.others),
+                capacity_bytes: self.capacity,
+            })
+        }
+    }
+
+    #[test]
+    fn an_upload_that_does_not_fit_takes_room_from_the_oldest_day_of_the_trash_of_the_cloud_folder()
+    {
+        // 80 000 bytes hold 30 000 of other programs and a day of the
+        // trash of 30 000: a file of 30 000 bytes is 10 000 short.
+        let mut fixture =
+            BidirectionalFixture::new_with_provider(vapor_shared::SyncMode::TwoWay, |provider| {
+                Box::new(provider.with_volume_space(Arc::new(FolderVolume {
+                    capacity: 80_000,
+                    others: 30_000,
+                })))
+            });
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        let day =
+            vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root).join("1970-01-01");
+        std::fs::create_dir_all(&day).expect("day");
+        std::fs::write(day.join("old.bin"), vec![1u8; 30_000]).expect("old");
+        fixture.tick(6_000);
+
+        fixture.write_local("new.bin", &[2u8; 30_000]);
+        fixture.converge(24);
+
+        assert_eq!(
+            std::fs::metadata(fixture.cloud_root.join("new.bin"))
+                .map(|metadata| metadata.len())
+                .ok(),
+            Some(30_000)
+        );
+        assert!(!day.exists(), "the day of the trash went");
+        let entries: Vec<_> = timeline
+            .snapshot(None)
+            .into_iter()
+            .filter(|entry| entry.kind == constants::timeline::KIND_TRASH_ROOM)
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].message,
+            "The trash of the cloud folder gave its oldest day (29.3 KiB) to make room for an upload"
+        );
+    }
+
+    #[test]
+    fn the_purge_of_the_trash_takes_the_old_days_of_the_trash_of_the_cloud_folder() {
+        let mut fixture = BidirectionalFixture::new();
+        let trash_root = vapor_providers::filesystem::cloud_trash_root(&fixture.cloud_root);
+        for day in ["1969-11-01", "1970-01-01"] {
+            std::fs::create_dir_all(trash_root.join(day)).expect("day");
+            std::fs::write(trash_root.join(day).join("f.bin"), b"f").expect("file");
+        }
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        // The clock of the fixture starts at 1970-01-01.
+        fixture.converge(4);
+
+        assert!(
+            !trash_root.join("1969-11-01").exists(),
+            "past the retention"
+        );
+        assert!(
+            trash_root.join("1970-01-01").exists(),
+            "inside the retention"
+        );
+    }
+
+    #[test]
+    fn the_trash_of_the_cloud_folder_is_purged_once_the_start_took_the_root() {
+        let BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            ..
+        } = BidirectionalFixture::new();
+        drop(runtime);
+        let old_day = vapor_providers::filesystem::cloud_trash_root(&cloud_root).join("1969-11-01");
+        std::fs::create_dir_all(&old_day).expect("day");
+        std::fs::write(old_day.join("f.bin"), b"f").expect("file");
+
+        // The next start, as a profile of the daemon: the cloud root is
+        // taken after the first tick, which purges the trash of this
+        // device.
+        let app = DaemonApp::new_with_clock(
+            Box::new(vapor_providers::FilesystemProvider::new()),
+            clock.clone(),
+        );
+        let runtime = DaemonRuntime::build_with_app(
+            SyncScope {
+                local_root: Some(watch_root.clone()),
+                cloud_root: cloud_root.to_string_lossy().into_owned(),
+                sync_mode: vapor_shared::SyncMode::TwoWay,
+            },
+            EventPathFilterOptions::default(),
+            DurableStateDb::open(_temp.path().join("state/vapor.sqlite")).expect("open"),
+            app,
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            Startup::DaemonProfile,
+        )
+        .expect("runtime");
+        let mut fixture = BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            watched_tree: None,
+        };
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+
+        // Far less than the interval of the purge.
+        assert!(
+            fixture.tick_until(100, |_| !old_day.exists()),
+            "the old day waited for the next interval"
+        );
     }
 
     #[test]

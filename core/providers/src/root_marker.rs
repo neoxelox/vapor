@@ -28,11 +28,14 @@ pub fn marker_path(root: &Path) -> PathBuf {
 }
 
 /// The marker in `root`, `Ok(None)` when there is none or it is
-/// unreadable as a marker (a foreign file of that name is not an
-/// identity).
+/// unreadable as a marker. A foreign file of that name is not an
+/// identity, and neither is a marker with an empty id: any folder with
+/// no marker would pass for its root.
 pub fn read_marker(root: &Path) -> io::Result<Option<RootMarker>> {
     match std::fs::read(marker_path(root)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Ok(bytes) => Ok(serde_json::from_slice::<RootMarker>(&bytes)
+            .ok()
+            .filter(|marker| !marker.root_id.is_empty())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -225,6 +228,20 @@ mod tests {
         let temp = tempfile::TempDir::new().expect("temp");
         std::fs::write(marker_path(temp.path()), b"not json").expect("seed");
         let marker = adopt(temp.path(), "dev", SystemTime::UNIX_EPOCH).expect("adopt");
+        assert_eq!(read_marker(temp.path()).expect("read"), Some(marker));
+    }
+
+    #[test]
+    fn a_marker_with_an_empty_id_is_no_identity_and_adoption_replaces_it() {
+        let temp = tempfile::TempDir::new().expect("temp");
+        std::fs::write(
+            marker_path(temp.path()),
+            br#"{"rootId":"","createdAtMs":0,"createdBy":"x"}"#,
+        )
+        .expect("seed");
+        assert_eq!(read_marker(temp.path()).expect("read"), None);
+        let marker = adopt(temp.path(), "dev", SystemTime::UNIX_EPOCH).expect("adopt");
+        assert_eq!(marker.root_id.len(), 32);
         assert_eq!(read_marker(temp.path()).expect("read"), Some(marker));
     }
 

@@ -72,6 +72,14 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: purge_reaches_the_trash_on_a_disk,
         },
+        Scenario {
+            id: "S166",
+            name: "upload-takes-room-from-the-cloud-trash",
+            proves: "an upload that the volume of a cloud folder on a disk cannot hold takes the room of the oldest day of the trash of that cloud folder and lands with no wait, and the daemon log and vapor timeline --json say how many days and bytes went",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::DiskImage],
+            expect: Expect::Pass,
+            run: upload_takes_room_from_the_cloud_trash,
+        },
     ]
 }
 
@@ -523,6 +531,89 @@ fn purge_reaches_the_trash_on_a_disk(ctx: &mut Ctx) -> Result<(), Failure> {
                 && line.contains("purged=1")
         }),
         "the daemon log must say that the purge removed one entry"
+    );
+    ctx.keep_alive(Box::new(image));
+    Ok(())
+}
+
+fn upload_takes_room_from_the_cloud_trash(ctx: &mut Ctx) -> Result<(), Failure> {
+    // The cloud folder is on a volume of 64 MiB, so the trash of the
+    // cloud folder is on that volume too.
+    let mut home = ctx.primary.clone();
+    let image = DiskImage::create(&ctx.sandbox.root, "cloud-volume", 64, ImageFs::Apfs)?;
+    home.cloud = image.mount_point.join("cloud");
+    ctx.register_home(home.clone());
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    ctx.settle_home(&home, Duration::from_secs(3), Duration::from_secs(60))?;
+
+    // A file goes up and is removed on this device, so the cloud copy
+    // goes to the trash of the cloud folder and keeps its room.
+    let old = home.local.join("docs/old.bin");
+    let old_cloud = home.cloud.join("docs/old.bin");
+    write_file(&old, vec![0x11u8; 24 * MIB])?;
+    ctx.wait_same_content(&old, &old_cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    fs::remove_file(&old)?;
+    ctx.wait_absent(&old_cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let trash = vapor_providers::filesystem::cloud_trash_root(&home.cloud);
+    let days = || -> Vec<String> {
+        fs::read_dir(&trash)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    ensure!(
+        days().len() == 1,
+        "expected one day in the trash of the cloud folder, got {:?}",
+        days()
+    );
+
+    // At most 6 MiB stay free (APFS can show less): a 12 MiB upload
+    // fits only with the room of the trash.
+    fill_volume_but(&image, 6 * MIB as u64)?;
+    let new = home.local.join("docs/new.bin");
+    let new_cloud = home.cloud.join("docs/new.bin");
+    write_file(&new, vec![0x22u8; 12 * MIB])?;
+    ctx.wait_same_content(&new, &new_cloud, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let cli = ctx.cli();
+    cli.wait_run_state("running", CONVERGE_TIMEOUT)?;
+
+    ensure!(
+        days().is_empty(),
+        "the oldest day of the trash of the cloud folder must go to make room: {:?}",
+        days()
+    );
+    let timeline = cli.json(&["timeline", "--json"])?;
+    let gave = timeline["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["kind"] == constants::timeline::KIND_TRASH_ROOM)
+        .map(|entry| entry["message"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    ensure!(
+        gave.len() == 1
+            && gave[0]
+                == "The trash of the cloud folder gave its oldest day (24.0 MiB) to make room for an upload",
+        "expected one trash-room entry that names one day and its bytes: {gave:?}"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.lines().any(|line| {
+            line.contains("Removed the oldest days of the trash of the cloud folder")
+                && line.contains("days=1")
+                && line.contains(&format!("bytes={}", 24 * MIB))
+        }),
+        "the daemon log must name the days and the bytes that the trash of the cloud folder gave"
+    );
+    ensure!(
+        ctx.db().failed_intents().unwrap_or(0) == 0,
+        "no room in the cloud must not fail an upload"
     );
     ctx.keep_alive(Box::new(image));
     Ok(())

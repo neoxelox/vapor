@@ -179,7 +179,7 @@ The Applies column says when a change takes effect: **live** within a few second
 | `idleBoost.rampUpSeconds` | `30` | live | Time to climb to the boosted ceilings. |
 | `idleBoost.rampDownSeconds` | `10` | live | Time to drop back when you return. |
 | `trash.enabled` | `true` | live | Keep what Vapor removes from this device, and from a cloud folder on a disk; `false` deletes for good. |
-| `trash.retentionDays` | `7` | live | Days an item stays in the trash at most: a download that finds the disk full takes the oldest days first. |
+| `trash.retentionDays` | `7` | live | Days an item stays in the trash at most: a transfer that finds its disk full takes the oldest days first. |
 | `trash.useSystem` | `false` | live | Try the system trash (the Finder's Trash) first. |
 | `userActivity` | `"auto"` | live | Who counts as someone at the device when Vapor has no keyboard and pointer signal to read, such as on a Linux server: `always` (sync runs slower, as for someone typing, and the idle boost stays off), `never` (the idle boost may run), or `auto` (a device with no desktop counts nobody, a Linux desktop counts someone). On a Mac, Vapor runs in your login session and reads your keyboard and pointer, so the key changes nothing there. |
 

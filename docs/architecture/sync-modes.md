@@ -172,8 +172,9 @@ needs its room (`data-flow.md` §Room on this device). An overwrite, on
 either side, has no undo. A removal in the cloud has an undo on both
 providers: Google Drive moves the file to its trash, and the
 filesystem provider moves it to the trash of the cloud folder
-(`.vapor/cloud-trash`), for `trash.retentionDays`, unless the user
-turned the trash off. The rules:
+(`.vapor/cloud-trash`), for `trash.retentionDays` or until an upload
+needs its room (`data-flow.md` §Room in a cloud folder on a disk),
+unless the user turned the trash off. The rules:
 
 - **Opt-in, per profile.** A profile is `two-way` unless the user explicitly
   sets `syncMode` to `pull-only` or `push-only`. The mode is never inferred,
