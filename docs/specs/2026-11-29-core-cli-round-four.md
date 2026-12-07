@@ -259,8 +259,12 @@ D22 is built as the coordinator approved it on 2026-12-05.
   of the local trash: through the provider for a profile with a
   runtime, and from the records in its state database for a disk
   profile with no runtime, only in the cloud root that the profile
-  adopted. The three commands for the trash of a cloud
-  folder come in a third pull request.
+  adopted. After the review of the pull request: the uploads of a
+  profile hold claims on their room, as the downloads do; an upload
+  checks its precondition before it takes; the purge removes one day
+  for each hold of the lock, and only while the marker of the folder
+  holds the identity that the provider took. The three commands for
+  the trash of a cloud folder come in a third pull request.
 - D5: the provider reads where the file is at the time of the copy.
 - D6: the contract body is built as a test program that the Tier VM
   harness runs inside a guest.

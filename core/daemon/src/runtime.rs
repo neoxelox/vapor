@@ -1015,6 +1015,7 @@ pub struct DaemonRuntime {
     /// the profile runtime attaches one; the bare fixtures unlink.
     trash: Option<Arc<crate::trash::LocalTrash>>,
     last_trash_purge_inst: Option<Instant>,
+    last_cloud_trash_purge_inst: Option<Instant>,
     /// The trash purge in flight, if any.
     trash_purge: Option<crate::provider_jobs::ProviderCall<(usize, usize)>>,
     last_conflict_sync_inst: Option<Instant>,
@@ -2156,7 +2157,10 @@ impl DaemonRuntime {
     /// of the trash that the provider keeps for Vapor, at startup and
     /// then on a slow cadence. A directory scan of each trash, cheap at
     /// the cadence and only while the daemon is otherwise ticking. A
-    /// paused profile, and one held behind a question, purge too.
+    /// paused profile, and one held behind a question, purge too. The
+    /// trash of the cloud root waits for the root: before its first take
+    /// and while it is held behind a question about it, the folder at
+    /// its path can be another one.
     fn purge_trash_if_due(&mut self, now: SystemTime) {
         if let Some(purged) = self.trash_purge.as_mut().and_then(|call| call.take()) {
             self.trash_purge = None;
@@ -2179,24 +2183,38 @@ impl DaemonRuntime {
         let Some(trash) = &self.trash else {
             return;
         };
-        let now_inst = self.clock.now();
-        let interval = Duration::from_secs(constants::trash::PURGE_INTERVAL_SECONDS);
-        let due = self
-            .last_trash_purge_inst
-            .map(|last| now_inst.saturating_duration_since(last) >= interval)
-            .unwrap_or(true);
-        if !due || self.trash_purge.is_some() {
+        if self.trash_purge.is_some() {
             return;
         }
-        self.last_trash_purge_inst = Some(now_inst);
+        let now_inst = self.clock.now();
+        let interval = Duration::from_secs(constants::trash::PURGE_INTERVAL_SECONDS);
+        let due = |last: Option<Instant>| {
+            last.is_none_or(|last| now_inst.saturating_duration_since(last) >= interval)
+        };
+        let local_due = due(self.last_trash_purge_inst);
+        let cloud_due = self.cloud_root_ready && due(self.last_cloud_trash_purge_inst);
+        if local_due {
+            self.last_trash_purge_inst = Some(now_inst);
+        }
+        if cloud_due {
+            self.last_cloud_trash_purge_inst = Some(now_inst);
+        }
+        if !local_due && !cloud_due {
+            return;
+        }
         // Removing a discarded tree is disk work that grows with the
         // tree: it runs on a worker, and a later tick logs the count.
-        let local = trash.purge_job(now);
-        let provider = self.app.provider_arc();
+        let local = local_due.then(|| trash.purge_job(now));
+        let provider = cloud_due.then(|| self.app.provider_arc());
         self.trash_purge = Some(crate::provider_jobs::ProviderCall::start(
             &self.provider_call_mode,
             "trash-purge",
-            move || (local(), provider.purge_trash(now)),
+            move || {
+                (
+                    local.map_or(0, |purge| purge()),
+                    provider.map_or(0, |provider| provider.purge_trash(now)),
+                )
+            },
         ));
     }
 
@@ -2775,6 +2793,7 @@ impl DaemonRuntime {
             device_id,
             trash: None,
             last_trash_purge_inst: None,
+            last_cloud_trash_purge_inst: None,
             trash_purge: None,
             last_conflict_sync_inst: None,
             decision_changes: 0,
@@ -23095,6 +23114,68 @@ mod tests {
         assert!(
             trash_root.join("1970-01-01").exists(),
             "inside the retention"
+        );
+    }
+
+    #[test]
+    fn the_trash_of_the_cloud_folder_is_purged_once_the_start_took_the_root() {
+        let BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            ..
+        } = BidirectionalFixture::new();
+        drop(runtime);
+        let old_day = vapor_providers::filesystem::cloud_trash_root(&cloud_root).join("1969-11-01");
+        std::fs::create_dir_all(&old_day).expect("day");
+        std::fs::write(old_day.join("f.bin"), b"f").expect("file");
+
+        // The next start, as a profile of the daemon: the cloud root is
+        // taken after the first tick, which purges the trash of this
+        // device.
+        let app = DaemonApp::new_with_clock(
+            Box::new(vapor_providers::FilesystemProvider::new()),
+            clock.clone(),
+        );
+        let runtime = DaemonRuntime::build_with_app(
+            SyncScope {
+                local_root: Some(watch_root.clone()),
+                cloud_root: cloud_root.to_string_lossy().into_owned(),
+                sync_mode: vapor_shared::SyncMode::TwoWay,
+            },
+            EventPathFilterOptions::default(),
+            DurableStateDb::open(_temp.path().join("state/vapor.sqlite")).expect("open"),
+            app,
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            Startup::DaemonProfile,
+        )
+        .expect("runtime");
+        let mut fixture = BidirectionalFixture {
+            _temp,
+            watch_root,
+            cloud_root,
+            runtime,
+            feed,
+            clock,
+            now_ms,
+            watched_tree: None,
+        };
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+
+        // Far less than the interval of the purge.
+        assert!(
+            fixture.tick_until(100, |_| !old_day.exists()),
+            "the old day waited for the next interval"
         );
     }
 

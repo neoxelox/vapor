@@ -1547,9 +1547,6 @@ impl Provider for FilesystemProvider {
             }
         })?;
 
-        if let Ok(metadata) = source.metadata() {
-            self.make_room_for(&root, metadata.len(), &request.remote_path)?;
-        }
         // The folder of the target, and the same folder under the root.
         let (folder, parent) = target
             .parent()
@@ -1624,6 +1621,9 @@ impl Provider for FilesystemProvider {
                 request.local_source.display()
             ))
         })?;
+        // After the preconditions: an upload that cannot land takes no
+        // room from the trash.
+        let room = self.make_room_for(&root, began_with.len, &request.remote_path)?;
 
         // The folders and the temp file come last: a call that fails
         // before them leaves nothing. They are made through the open
@@ -1688,6 +1688,7 @@ impl Provider for FilesystemProvider {
             bytes_total: 0,
             began_with,
             planned_hash: request.planned_hash,
+            room,
             finished: false,
         }))
     }
@@ -1888,8 +1889,15 @@ impl Provider for FilesystemProvider {
 
     /// Removes the days of the trash of the cloud root that are past
     /// the retention, but not a day that holds a file whose comparison
-    /// did not end. Best effort: a day that cannot be removed is tried
-    /// again at the next purge.
+    /// did not end, and only while the folder at the path of the root
+    /// holds the identity that the provider took it with: a folder that
+    /// took the place of the root keeps its trash. One day at a time,
+    /// under the lock of the deletions and the takes, so a deletion or
+    /// a take waits for the removal of one day at most. The marker is
+    /// read again under the lock before each day; a folder that takes
+    /// the path between that read and the removal of the day loses that
+    /// day. Best effort: a day that cannot be removed is tried again at
+    /// the next purge.
     fn purge_trash(&self, now: SystemTime) -> usize {
         let Some(retention) = *self
             .deleted_retention
@@ -1901,7 +1909,26 @@ impl Provider for FilesystemProvider {
         let Ok(root) = self.canonical_root() else {
             return 0;
         };
-        purge_cloud_trash(&root, retention, now, &self.trash_days_in_use(&root))
+        let held = self
+            .held_identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut removed = 0;
+        for day in days_past_the_retention(&root, retention, now) {
+            let _purge = self.trash_room.no_deletion_runs();
+            if marker_identity(&root).ok() != Some(held.clone()) {
+                break;
+            }
+            if self.trash_days_in_use(&root).contains(&day) {
+                continue;
+            }
+            if trash_folder(&root).is_some_and(|trash| fs::remove_dir_all(trash.join(&day)).is_ok())
+            {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn take_trash_gifts(&self) -> Vec<TrashGift> {
@@ -1926,6 +1953,15 @@ impl Provider for FilesystemProvider {
 pub fn cloud_trash_root(root: &Path) -> PathBuf {
     root.join(constants::filtering::INTERNAL_IGNORE_DIRECTORY_NAMES[0])
         .join(constants::provider::CLOUD_TRASH_DIRECTORY)
+}
+
+/// The trash of the cloud root at `root`, when `.vapor` and the trash
+/// in it are folders and no link, as they were at this look: a removal
+/// in the trash never leaves the cloud folder through a link there.
+fn trash_folder(root: &Path) -> Option<PathBuf> {
+    let trash = cloud_trash_root(root);
+    let is_a_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|kind| kind.is_dir());
+    (trash.parent().is_some_and(is_a_folder) && is_a_folder(&trash)).then_some(trash)
 }
 
 /// Puts `source` at `destination` in the trash and replaces nothing.
@@ -1987,42 +2023,59 @@ fn cloud_trash_day(at: SystemTime) -> String {
     format!("{:04}-{:02}-{:02}", day.year, day.month, day.day)
 }
 
+/// The day folders of the trash of the cloud root at `root` whose day
+/// ended more than `retention` before `now`, oldest first. A folder
+/// that is no day of this trash is not one, and neither is a day after
+/// `now`: a wall clock that went back says nothing about the age of
+/// what is in it.
+fn days_past_the_retention(
+    root: &Path,
+    retention: std::time::Duration,
+    now: SystemTime,
+) -> Vec<String> {
+    // The oldest day that may still hold a file inside the retention.
+    let Some(oldest_kept) = now.checked_sub(retention).map(cloud_trash_day) else {
+        return Vec::new();
+    };
+    let Some(Ok(days)) = trash_folder(root).map(fs::read_dir) else {
+        return Vec::new();
+    };
+    let mut days: Vec<String> = days
+        .flatten()
+        .filter_map(|day| day.file_name().to_str().map(str::to_string))
+        .filter(|name| is_a_trash_day(name) && *name < oldest_kept)
+        .collect();
+    days.sort();
+    days
+}
+
 /// Removes each day folder of the trash whose day ended more than
-/// `retention` before `now`, except the days `in_use`. A folder that
-/// is no day of this trash is left alone, and so is a day after `now`:
-/// a wall clock that went back says nothing about the age of what is
-/// in it. Returns how many days went.
+/// `retention` before `now` ([`days_past_the_retention`]), except the
+/// days `in_use`. Returns how many days went.
 fn purge_cloud_trash(
     root: &Path,
     retention: std::time::Duration,
     now: SystemTime,
     in_use: &std::collections::BTreeSet<String>,
 ) -> usize {
-    // The oldest day that may still hold a file inside the retention.
-    let Some(oldest_kept) = now.checked_sub(retention).map(cloud_trash_day) else {
-        return 0;
-    };
-    let Ok(days) = fs::read_dir(cloud_trash_root(root)) else {
-        return 0;
-    };
-    days.flatten()
+    days_past_the_retention(root, retention, now)
+        .iter()
+        .filter(|day| !in_use.contains(*day))
         .filter(|day| {
-            let name = day.file_name().to_string_lossy().into_owned();
-            is_a_trash_day(&name) && name < oldest_kept && !in_use.contains(&name)
+            trash_folder(root).is_some_and(|trash| fs::remove_dir_all(trash.join(day)).is_ok())
         })
-        .filter(|day| fs::remove_dir_all(day.path()).is_ok())
         .count()
 }
 
 /// Purges the trash of the cloud folder `root` of a profile that has
 /// no runtime, as [`Provider::purge_trash`] does. `adopted_identity` is
-/// the identity that the profile recorded for the root it adopted,
-/// empty for a root known by its place alone: a folder whose marker
-/// holds another identity is not the root of the profile, and keeps
-/// its trash. `records` are the follow-up records that the engine
-/// stored for the profile: a day that holds the file of one of them
-/// stays. Returns how many days went. A root or a root marker that
-/// cannot be read purges nothing.
+/// the identity that the profile recorded for the root it adopted: a
+/// folder whose marker holds another identity, or none, is not the root
+/// of the profile, and keeps its trash, and so does a root that the
+/// profile adopted with no identity (empty). `records` are the
+/// follow-up records that the engine stored for the profile: a day
+/// that holds the file of one of them stays. Returns how many days
+/// went. A root or a root marker that cannot be read purges nothing.
 pub fn purge_trash_of_stored(
     root: &Path,
     adopted_identity: &str,
@@ -2036,7 +2089,7 @@ pub fn purge_trash_of_stored(
     let Ok(identity) = marker_identity(&root) else {
         return 0;
     };
-    if !adopted_identity.is_empty() && identity.as_deref() != Some(adopted_identity) {
+    if adopted_identity.is_empty() || identity.as_deref() != Some(adopted_identity) {
         return 0;
     }
     let in_use = deletions::trash_days_in_use_of_records(&root, identity.as_deref(), records);
@@ -2475,6 +2528,9 @@ struct FilesystemUploadSession {
     /// What the file held when the engine planned the upload. The
     /// upload commits only bytes with this hash.
     planned_hash: crate::PlannedHash,
+    /// The room on the volume that the upload holds until it ends: the
+    /// bytes that it still has to write.
+    room: trash_room::RoomClaim,
     finished: bool,
 }
 
@@ -3056,6 +3112,8 @@ impl TransferSession for FilesystemUploadSession {
                 .map_err(|error| upload_write_error(&self.remote_path, "write", &error))?;
             self.hasher.update(&buffer[..read]);
             self.bytes_total += read as u64;
+            self.room
+                .left(self.began_with.len.saturating_sub(self.bytes_total));
             transferred += read as u64;
             remaining -= read as u64;
         }

@@ -8,30 +8,58 @@
 //! file fit, nothing goes, and the upload is refused before it writes.
 //!
 //! A deletion holds the read side of a lock from before it opens its
-//! record to the end of its comparison, and a take holds the write
-//! side, so a deletion that has not noted where its file went yet never
-//! loses the file to a take. A take after which the file still does not
-//! fit stops the takes for a while: a snapshot of the volume can keep
-//! the blocks of what went.
+//! record to the end of its comparison, and a take and the purge of
+//! each day hold the write side, so a deletion that has not noted where
+//! its file went yet never loses the file to a take or to the purge. A
+//! take after which the file still does not fit stops the takes for a
+//! while: a snapshot of the volume can keep the blocks of what went.
+//!
+//! The uploads of one moment share the room. Each one holds a claim on
+//! the bytes that it still has to write, and a new one fits only beside
+//! all of them, so two uploads never count the room of one take. The
+//! claims are those of the uploads of this provider: another profile or
+//! another program that writes on the volume is not counted.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, SystemTime};
 
 use vapor_shared::constants;
 
-use super::{FilesystemProvider, cloud_full, cloud_trash_root, is_a_trash_day};
+use super::{FilesystemProvider, cloud_full, is_a_trash_day, trash_folder};
 use crate::{ProviderError, RemotePath, TrashGift};
 
-/// The lock between a take and the compared deletions, and what the
-/// trash gave.
+/// The lock between a take, the purge, and the compared deletions, the
+/// room that the uploads hold, and what the trash gave.
 #[derive(Default)]
 pub(super) struct TrashRoom {
     lock: RwLock<()>,
+    /// The bytes that each upload that runs still has to write.
+    claims: Mutex<Vec<Weak<AtomicU64>>>,
     gifts: Mutex<Vec<TrashGift>>,
     /// When a take last got back less than half of its room.
     no_room_since: Mutex<Option<SystemTime>>,
+}
+
+/// The room that an upload holds on the volume of the cloud folder: the
+/// bytes that it still has to write. It holds until it drops.
+#[derive(Debug)]
+pub(super) struct RoomClaim(Arc<AtomicU64>);
+
+impl RoomClaim {
+    /// Says that `bytes` are still to be written.
+    pub(super) fn left(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::SeqCst);
+    }
+}
+
+/// The room that an upload did not find: what the volume has free, and
+/// what of that the other uploads do not hold.
+struct Short {
+    free: u64,
+    room: u64,
 }
 
 impl TrashRoom {
@@ -41,6 +69,37 @@ impl TrashRoom {
         self.lock
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Held by a take, and by the purge for each day that it removes:
+    /// no deletion runs meanwhile.
+    pub(super) fn no_deletion_runs(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Claims `size` bytes when they fit in `free` beside the room that
+    /// the other uploads hold. A volume whose room cannot be read
+    /// (`None`) is not checked, and the claim still counts for the
+    /// uploads whose reads work.
+    fn claim(&self, free: Option<u64>, size: u64) -> Result<RoomClaim, Short> {
+        let mut claims = lock(&self.claims);
+        claims.retain(|claim| claim.strong_count() > 0);
+        if let Some(free) = free {
+            let held = claims
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|left| left.load(Ordering::SeqCst))
+                .fold(0, u64::saturating_add);
+            let room = free.saturating_sub(held);
+            if size > room {
+                return Err(Short { free, room });
+            }
+        }
+        let left = Arc::new(AtomicU64::new(size));
+        claims.push(Arc::downgrade(&left));
+        Ok(RoomClaim(left))
     }
 
     pub(super) fn take_gifts(&self) -> Vec<TrashGift> {
@@ -74,75 +133,70 @@ struct TrashDay {
 
 impl FilesystemProvider {
     /// Makes room for an upload of `size` bytes to `remote_path` in the
-    /// cloud folder `root`, from the trash of that folder when the
-    /// volume is short. `StorageFull` when the file does not fit and
-    /// the trash cannot make it fit. A volume whose room cannot be read
-    /// is not checked: a write that finds no room is the guard. Runs on
-    /// the worker of the upload.
+    /// cloud folder `root`, beside the room that the other uploads of
+    /// this provider hold, from the trash of that folder when the
+    /// volume is short. The claim holds the room until it drops.
+    /// `StorageFull` when the file does not fit and the trash cannot
+    /// make it fit. A volume whose room cannot be read is not checked:
+    /// a write that finds no room is the guard. Runs on the worker of
+    /// the upload.
     pub(super) fn make_room_for(
         &self,
         root: &Path,
         size: u64,
         remote_path: &RemotePath,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<RoomClaim, ProviderError> {
         let read_free = || {
             self.space
                 .reading(root)
                 .ok()
                 .map(|reading| reading.available_bytes)
         };
-        if read_free().is_none_or(|free| size <= free) {
-            return Ok(());
+        if let Ok(claim) = self.trash_room.claim(read_free(), size) {
+            return Ok(claim);
         }
-        let _take = self
-            .trash_room
-            .lock
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Another take can have made the room since.
-        let Some(free) = read_free().filter(|free| size > *free) else {
-            return Ok(());
+        let _take = self.trash_room.no_deletion_runs();
+        // Another take, or the end of another upload, can have made the
+        // room since.
+        let short = match self.trash_room.claim(read_free(), size) {
+            Ok(claim) => return Ok(claim),
+            Err(short) => short,
         };
+        let need = size - short.room;
         let now = SystemTime::now();
         if self.trash_room.gave_no_room_lately(now) {
             return Err(cloud_full(remote_path));
         }
         let days = trash_days(root, &self.trash_days_in_use(root));
-        let Some(count) = fewest_oldest_that_give(&days, size - free) else {
+        let Some(count) = fewest_oldest_that_give(&days, need) else {
             return Err(cloud_full(remote_path));
         };
-        let (removed, bytes) = days[..count]
+        let bytes = days[..count]
             .iter()
             .filter(|day| fs::remove_dir_all(&day.folder).is_ok())
-            .fold((0, 0u64), |(removed, bytes), day| {
-                (removed + 1, bytes.saturating_add(day.bytes))
-            });
+            .fold(0u64, |bytes, day| bytes.saturating_add(day.bytes));
         let after = read_free();
-        let fits = after.is_some_and(|after| size <= after);
+        let claimed = self.trash_room.claim(after, size);
         // A take whose room came back starts no pause, also when another
         // writer used that room first. A volume that did not get at least
         // half of it back (a snapshot keeps the blocks) does, and so does
         // a take whose every removal failed.
-        let room_came = fits
+        let room_came = claimed.is_ok()
             || bytes > 0
                 && after.is_none_or(|after| {
-                    after.saturating_sub(free) >= (bytes.min(size - free) / 2).max(1)
+                    after.saturating_sub(short.free) >= (bytes.min(need) / 2).max(1)
                 });
         if !room_came {
             *lock(&self.trash_room.no_room_since) = Some(now);
         }
-        if removed > 0 {
-            lock(&self.trash_room.gifts).push(TrashGift {
-                days: removed,
-                bytes,
-                room_came,
-            });
-        }
-        if fits {
-            Ok(())
-        } else {
-            Err(cloud_full(remote_path))
-        }
+        // Each take is told, also one whose every removal failed: the
+        // pause that it starts is news.
+        lock(&self.trash_room.gifts).push(TrashGift {
+            days: count,
+            bytes,
+            room_came,
+        });
+        claimed.map_err(|_| cloud_full(remote_path))
     }
 }
 
@@ -150,7 +204,7 @@ impl FilesystemProvider {
 /// with the bytes that each holds. A day in `in_use` holds the file of
 /// a deletion whose comparison did not end: it is not one of them.
 fn trash_days(root: &Path, in_use: &std::collections::BTreeSet<String>) -> Vec<TrashDay> {
-    let Ok(entries) = fs::read_dir(cloud_trash_root(root)) else {
+    let Some(Ok(entries)) = trash_folder(root).map(fs::read_dir) else {
         return Vec::new();
     };
     let mut days: Vec<(String, TrashDay)> = entries
@@ -207,6 +261,7 @@ mod tests {
 
     use super::*;
     use crate::Provider;
+    use crate::filesystem::cloud_trash_root;
 
     /// A volume of `capacity` bytes whose used room is what the files
     /// under `tree` hold.
@@ -621,12 +676,14 @@ mod tests {
         // a folder with one.
         assert_eq!(purge("the-adopted-folder"), 0);
         // A folder whose marker holds another identity.
-        adopted(&root);
+        let identity = adopted(&root);
         assert_eq!(purge("the-adopted-folder"), 0);
+        // A root that the profile adopted with no identity: nothing
+        // tells that the folder at the path is that root.
+        assert_eq!(purge(""), 0);
         assert_eq!(days_left(&root), vec!["2026-01-01", "2026-01-02"]);
 
-        // A root that the profile knows by its place alone.
-        assert_eq!(purge(""), 2);
+        assert_eq!(purge(&identity), 2);
         assert!(days_left(&root).is_empty());
     }
 
@@ -677,5 +734,203 @@ mod tests {
         );
         assert_eq!(provider.purge_trash(now), 2);
         assert_eq!(days_left(&root), vec!["2026-01-03"]);
+    }
+
+    /// An upload of the file at `source` to `docs/new.bin`.
+    fn upload_of(source: &Path, precondition: crate::RemotePrecondition) -> crate::UploadRequest {
+        crate::UploadRequest {
+            planned_hash: crate::PlannedHash::new(super::super::hash_hex_of_bytes(
+                &fs::read(source).expect("read"),
+            ))
+            .expect("a hash"),
+            local_source: source.to_path_buf(),
+            remote_path: new_file(),
+            op_id: "op-1".to_string(),
+            precondition,
+        }
+    }
+
+    #[test]
+    fn an_upload_finds_room_only_beside_the_room_that_another_upload_holds() {
+        // 100 000 bytes hold three days of 30 000: about 10 000 are free.
+        let (dir, provider, root) =
+            cloud_with_trash(&["2026-01-01", "2026-01-02", "2026-01-03"], 100_000);
+        let source = dir.path().join("first.bin");
+        fs::write(&source, vec![2u8; 25_000]).expect("source");
+
+        let mut first = provider
+            .begin_upload(upload_of(&source, crate::RemotePrecondition::Absent))
+            .expect("fits with the oldest day gone");
+        assert_eq!(days_left(&root), vec!["2026-01-02", "2026-01-03"]);
+        // The first upload wrote nothing yet: the room that its take
+        // made is its own.
+        let second = provider
+            .make_room_for(&root, 25_000, &new_file())
+            .expect("fits with the next day gone");
+        assert_eq!(days_left(&root), vec!["2026-01-03"]);
+        drop(second);
+
+        // What the first upload wrote is on the volume, and no longer in
+        // its claim: the room beside it is free.
+        while !matches!(
+            first.step(u64::MAX).expect("a step"),
+            crate::TransferStep::Completed(_)
+        ) {}
+        provider
+            .make_room_for(&root, 25_000, &new_file())
+            .expect("fits beside what is there");
+        assert_eq!(days_left(&root), vec!["2026-01-03"], "no take");
+        drop(first);
+    }
+
+    #[test]
+    fn an_upload_whose_precondition_fails_takes_no_day() {
+        // About 20 000 bytes are free, and the day of the trash holds
+        // 30 000.
+        let (dir, provider, root) = cloud_with_trash(&["2026-01-01"], 50_000);
+        fs::create_dir_all(root.join("docs")).expect("folder");
+        fs::write(root.join("docs/new.bin"), b"there").expect("a file at the path");
+        let source = dir.path().join("big.bin");
+        fs::write(&source, vec![2u8; 40_000]).expect("source");
+
+        let error =
+            match provider.begin_upload(upload_of(&source, crate::RemotePrecondition::Absent)) {
+                Err(error) => error,
+                Ok(_) => panic!("the upload began over a file that is there"),
+            };
+        assert_eq!(error.kind, ProviderErrorKind::PreconditionFailed);
+        assert_eq!(days_left(&root), vec!["2026-01-01"]);
+        assert!(provider.take_trash_gifts().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_take_whose_every_removal_fails_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        // About 20 000 bytes are free, and the day of the trash holds
+        // 30 000.
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01"], 50_000);
+        let docs = cloud_trash_root(&root).join("2026-01-01/docs");
+        let writable = fs::metadata(&docs).expect("stat").permissions();
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o555)).expect("lock the folder");
+        // Root removes from a folder whatever its mode says: then
+        // nothing fails, and there is nothing to see.
+        let probe = docs.join("probe");
+        let writable_anyway = fs::write(&probe, b"").is_ok();
+        let _ = fs::remove_file(&probe);
+        if writable_anyway {
+            fs::set_permissions(&docs, writable).expect("unlock");
+            return;
+        }
+
+        let outcome = provider.make_room_for(&root, 40_000, &new_file());
+        fs::set_permissions(&docs, writable).expect("unlock");
+
+        let error = outcome.expect_err("nothing went");
+        assert_eq!(error.kind, ProviderErrorKind::StorageFull);
+        assert_eq!(
+            provider.take_trash_gifts(),
+            vec![TrashGift {
+                days: 1,
+                bytes: 0,
+                room_came: false,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neither_the_purge_nor_a_take_leaves_the_cloud_folder_through_a_link() {
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+        for link_at in [".vapor", ".vapor/cloud-trash"] {
+            let (dir, provider, root) = cloud_with_trash(&[], 50_000);
+            provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+            // Outside the cloud folder, a folder with the form of the
+            // trash, and an old day in it.
+            let outside = dir.path().join("outside");
+            let outside_day = if link_at == ".vapor" {
+                outside.join("cloud-trash/2026-01-01")
+            } else {
+                outside.join("2026-01-01")
+            };
+            fs::create_dir_all(&outside_day).expect("day");
+            fs::write(outside_day.join("f.bin"), vec![1u8; 30_000]).expect("file");
+            let link = root.join(link_at);
+            fs::create_dir_all(link.parent().expect("a folder")).expect("folder");
+            std::os::unix::fs::symlink(&outside, &link).expect("link");
+
+            assert_eq!(provider.purge_trash(now), 0, "{link_at}");
+            let error = provider
+                .make_room_for(&root, 60_000, &new_file())
+                .expect_err("the trash in the cloud folder holds nothing");
+            assert_eq!(error.kind, ProviderErrorKind::StorageFull);
+            assert!(outside_day.join("f.bin").is_file(), "{link_at}");
+        }
+    }
+
+    #[test]
+    fn the_purge_waits_for_a_deletion_that_runs() {
+        let (_dir, provider, root) = cloud_with_trash(&["2026-01-01"], 1_000_000);
+        provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+        // A deletion runs: its file is in a day past the retention, and
+        // its record does not have the place yet.
+        let deletion = provider.trash_room.deletion_runs();
+        let taken = cloud_trash_root(&root).join("2026-01-01/docs/taken.bin");
+        fs::write(&taken, b"the version that may go back").expect("taken out");
+
+        std::thread::scope(|scope| {
+            let (ended, purge_ended) = std::sync::mpsc::channel();
+            let (provider, root) = (&provider, &root);
+            let purge = scope.spawn(move || {
+                let purged = provider.purge_trash(now);
+                let _ = ended.send(());
+                purged
+            });
+            // With the deletion running the purge cannot end, however
+            // long it is given: this wait does not decide the result.
+            assert!(
+                purge_ended
+                    .recv_timeout(Duration::from_millis(200))
+                    .is_err(),
+                "the purge ran while a deletion ran"
+            );
+            // The deletion notes where its file is, and ends.
+            assert!(
+                provider
+                    .resume_follow_ups(vec![open_record(root, "2026-01-01")])
+                    .is_empty()
+            );
+            drop(deletion);
+            assert_eq!(purge.join().expect("the purge"), 0, "the day is in use");
+        });
+        assert!(taken.is_file(), "the purge removed the file of a deletion");
+    }
+
+    #[test]
+    fn the_purge_of_the_provider_keeps_the_trash_of_a_folder_that_took_the_place_of_the_root() {
+        let (dir, provider, root) = cloud_with_trash(&["2026-01-01"], 1_000_000);
+        let identity = adopted(&root);
+        provider
+            .take_cloud_root(&root.to_string_lossy(), Some(&identity))
+            .expect("taken");
+        provider.set_deleted_retention(Some(Duration::from_secs(7 * 86_400)));
+        let now = UNIX_EPOCH + Duration::from_secs(20_600 * 86_400);
+
+        // Another folder, with another identity and an old day of its
+        // own, takes the path of the root.
+        fs::rename(&root, dir.path().join("away")).expect("the root went away");
+        let stranger_day = cloud_trash_root(&root).join("2026-01-01");
+        fs::create_dir_all(&stranger_day).expect("day");
+        fs::write(stranger_day.join("f.bin"), b"f").expect("file");
+        adopted(&root);
+        assert_eq!(provider.purge_trash(now), 0);
+        assert!(stranger_day.join("f.bin").is_file());
+
+        // The root comes back.
+        fs::rename(&root, dir.path().join("stranger")).expect("the stranger went");
+        fs::rename(dir.path().join("away"), &root).expect("the root is back");
+        assert_eq!(provider.purge_trash(now), 1);
+        assert!(days_left(&root).is_empty());
     }
 }

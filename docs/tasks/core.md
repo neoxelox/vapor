@@ -27,6 +27,17 @@ are never reused.
       The owner put this off (2026-11-22), because no shipping setup
       reaches it; when it is built, the question is the one a name that
       cannot be synced gets today.
+- [ ] E-152 Two devices, or two profiles of one device, that sync one
+      cloud folder on a disk can make a deletion final that was not
+      compared. The purge and the take of room of one remove a day of
+      the trash of the cloud folder (`.vapor/cloud-trash`) that holds a
+      file whose comparison on the other did not end. A version that
+      another writer put at the path just before the deletion then
+      does not come back. Each provider keeps the days of its own
+      deletions only. Two triggers reach such a day: `retentionDays: 0`,
+      where the purge after a UTC midnight removes the day before, and
+      a take that needs the day of today. A fix needs a lock in the
+      trash of the cloud folder that every device sees.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one

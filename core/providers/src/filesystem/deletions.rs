@@ -686,7 +686,10 @@ mod tests {
             take_out_on_and_stop(&cloud, name, &look, three_days_ago);
         }
 
+        // The first poll ends all the comparisons but one, whose file
+        // is still in the day.
         poll(&cloud.provider);
+        assert_eq!(cloud.provider.purge_trash(SystemTime::now()), 0);
         poll(&cloud.provider);
 
         for name in &names {

@@ -1773,11 +1773,20 @@ impl MultiProfileRuntime {
             return;
         }
         self.last_other_trash_purge_inst = Some(now_inst);
+        // A runtime that still ends can still discard, delete, or take
+        // room in its trash.
+        let ending: Vec<String> = self
+            .retiring
+            .iter()
+            .filter(|(_, handle)| !handle.is_finished())
+            .map(|(profile, _)| profile.id.clone())
+            .collect();
         let running: Vec<String> = self
             .slots
             .iter()
             .filter(|slot| slot.failed.is_none())
             .map(|slot| slot.profile.id.clone())
+            .chain(ending.iter().cloned())
             .collect();
         // A slot that waits for its local folder can run an inert
         // runtime, whose provider purges nothing.
@@ -1785,9 +1794,12 @@ impl MultiProfileRuntime {
             .cloud_folders
             .iter()
             .filter(|(id, _)| {
-                !self.slots.iter().any(|slot| {
-                    slot.profile.id == *id && slot.failed.is_none() && slot.missing_root.is_none()
-                })
+                !ending.contains(id)
+                    && !self.slots.iter().any(|slot| {
+                        slot.profile.id == *id
+                            && slot.failed.is_none()
+                            && slot.missing_root.is_none()
+                    })
             })
             .map(|(id, cloud_folder)| (cloud_folder.clone(), self.composer.database_path(id)))
             .collect();
@@ -8297,6 +8309,89 @@ mod tests {
     }
 
     #[test]
+    fn the_trash_of_a_profile_whose_runtime_still_ends_waits_for_its_end() {
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let cloud = temp.path().join("off-cloud");
+        let old_day = vapor_providers::filesystem::cloud_trash_root(&cloud).join("2000-01-01");
+        std::fs::create_dir_all(&old_day).expect("day");
+        std::fs::write(old_day.join("f.bin"), b"f").expect("file");
+        let identity = vapor_providers::root_marker::adopt(&cloud, "testdev", SystemTime::now())
+            .expect("marker")
+            .root_id;
+        let mut db =
+            DurableStateDb::open(temp.path().join("state/profiles/off/vapor.sqlite")).expect("db");
+        crate::root_identity::adopt_cloud(
+            &mut db,
+            constants::provider::FILESYSTEM,
+            &cloud.to_string_lossy(),
+            &identity,
+            SystemTime::now(),
+        )
+        .expect("adopted");
+        drop(db);
+        // An entry of the trash of this device, with no metadata: its
+        // age is the age of its folder.
+        let entry = temp.path().join("state/trash/off/100000-0001");
+        std::fs::create_dir_all(&entry).expect("entry");
+        let profile = ResolvedProfile {
+            id: "off".to_string(),
+            name: "off".to_string(),
+            provider_kind: constants::provider::FILESYSTEM.to_string(),
+            scope: SyncScope {
+                local_root: Some(temp.path().join("off-local")),
+                cloud_root: cloud.to_string_lossy().into_owned(),
+                sync_mode: SyncMode::TwoWay,
+            },
+            enabled: false,
+            invalid: None,
+        };
+        let mut multi = MultiProfileRuntime::start_with_state_root(
+            vec![profile.clone()],
+            EventPathFilterOptions::default(),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            "testdev",
+            false,
+            Some(temp.path().join("state")),
+            crate::resource_budget::EffectiveBudgetConfig::resolve(
+                &vapor_shared::config::VaporConfig::default(),
+            ),
+        )
+        .expect("multi runtime");
+        // The runtime of the profile, turned off a moment ago, still
+        // ends: its thread waits for a call in flight. Both trashes are
+        // past the retention.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
+        multi.retiring.push((profile, handle));
+        clock.advance_system(Duration::from_secs(8 * 86_400));
+
+        multi.tick_all(clock.now_system());
+        multi.tick_all(clock.now_system());
+        assert!(old_day.exists(), "the cloud trash of a runtime that ends");
+        assert!(entry.exists(), "the trash of a runtime that ends");
+
+        drop(release);
+        while !multi
+            .retiring
+            .iter()
+            .all(|(_, handle)| handle.is_finished())
+        {
+            std::thread::yield_now();
+        }
+        clock.advance(Duration::from_secs(
+            constants::trash::PURGE_INTERVAL_SECONDS,
+        ));
+        multi.tick_all(clock.now_system());
+        multi.tick_all(clock.now_system());
+        assert!(!old_day.exists(), "the cloud trash after the end");
+        assert!(!entry.exists(), "the trash after the end");
+    }
+
+    #[test]
     fn the_cloud_trash_of_a_profile_with_no_runtime_is_purged_only_in_the_folder_that_it_adopted() {
         use crate::root_identity::{RootSide, record_identity};
         let temp = TempDir::new().expect("temp dir");
@@ -8379,7 +8474,8 @@ mod tests {
         let unreadable = cloud_with_days("unreadable");
         let unreadable_db = temp.path().join("unreadable.sqlite");
         std::fs::write(&unreadable_db, b"not a database").expect("damaged");
-        // A root that the profile knows by its place alone.
+        // A root that the profile adopted with no identity: nothing
+        // tells that the folder at the path is that root.
         let by_place = cloud_with_days("by-place");
         let by_place_db = database("by-place", Some(""), &[]);
 
@@ -8396,10 +8492,9 @@ mod tests {
             now,
         );
 
-        assert_eq!(purged, 3);
+        assert_eq!(purged, 1);
         assert_eq!(days_left(&stored), vec!["2026-01-01"]);
-        assert!(days_left(&by_place).is_empty());
-        for kept in [&replaced, &never_ran, &not_adopted, &unreadable] {
+        for kept in [&replaced, &never_ran, &not_adopted, &unreadable, &by_place] {
             assert_eq!(
                 days_left(kept),
                 vec!["2026-01-01", "2026-01-02"],

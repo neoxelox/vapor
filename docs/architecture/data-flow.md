@@ -259,7 +259,8 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    profile directory on disk in the runtime directory, and on the
    volume of each local folder that the configuration names, for each
    profile that it names: the trash of a profile that does not run
-   (disabled, removed, suspended) ages out too. On a volume, the folder
+   (disabled, removed, suspended) ages out too, once a runtime of it
+   that still ends has ended. On a volume, the folder
    of a profile id that the configuration does not name can belong to
    another install, and stays as it is (`docs/tasks/core.md`). A download that finds its volume full takes the oldest
    days of the trash on that volume first (§Room on this device). An entry is written
@@ -273,16 +274,23 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    daemon purges the days of that trash that are past
    `trash.retentionDays` on the same cadence, on a worker. The
    runtime of a profile asks its provider (`purge_trash`), also for a
-   paused profile and one held behind a question. For a disk profile
-   with no runtime (disabled, suspended, waiting for its local
-   folder), the daemon purges the trash of its cloud folder only when
-   that folder is the cloud root that the profile adopted: its marker
-   holds the identity in the state database of the profile, or the
-   profile knows the root by its place alone. It keeps each day that
-   holds the file of a record in that database. A profile with no
-   database or no adopted cloud root, another identity in the marker,
-   and a database or a marker that cannot be read keep the whole
-   trash. An upload that finds the volume of the cloud folder full
+   paused profile and one held behind a question, once its cloud root
+   is taken and while it holds it: not while it asks about the root.
+   The provider purges only while the marker of the folder at the
+   path holds the identity that it took the root with, one day at a
+   time under the lock of the deletions, so a deletion waits for the
+   removal of one day at most. For a disk profile with no runtime
+   (disabled, suspended, waiting for its local folder, or one whose
+   runtime still ends), the daemon purges the trash of its cloud
+   folder only when that folder is the cloud root that the profile
+   adopted: its marker holds the identity in the state database of
+   the profile. It keeps each day that holds the file of a record in
+   that database. A profile with no database or no adopted cloud
+   root, a root adopted with no identity, another identity in the
+   marker, and a database or a marker that cannot be read keep the
+   whole trash. The days in use are those of the profile: another
+   profile or another device on the same cloud folder does not see
+   them (`docs/tasks/core.md`). An upload that finds the volume of the cloud folder full
    takes the oldest days of that trash first (§Room in a cloud folder
    on a disk).
 
@@ -394,6 +402,15 @@ compared deletion). A take and a deletion never run at the same time,
 so a take never removes a file whose deletion has not yet noted where
 the file went. One upload at a time takes from the trash.
 
+The uploads of one moment share the room. Each one holds a claim on
+the bytes that it still has to write, until it ends, and a new upload
+fits only beside all of them: two uploads never count the room of one
+take. The claims are those of the uploads of the profile. Another
+profile or another program that writes on the volume is not counted,
+and a write that finds no room is the guard. An upload checks its
+precondition (a file at the path, or another version there) before it
+takes anything: an upload that cannot land takes no room.
+
 When the other days together do not make the file fit, nothing goes,
 and the upload fails with `StorageFull` before it writes: it waits as
 an upload that the cloud has no room for (§What stops a whole
@@ -401,6 +418,8 @@ profile), with no staged file left on the volume. Before this check,
 such an upload wrote until the volume was full and then failed. A file
 whose size cannot be read gets no check, and neither does a volume
 whose room cannot be read: a write that finds no room is the guard.
+A link at `.vapor` or at `.vapor/cloud-trash` is not followed: the take
+and the purge see no trash there.
 
 One INFO line and one `trash-room` timeline entry say how many days
 and bytes went ("The trash of the cloud folder gave its oldest day
