@@ -125,14 +125,6 @@ decides the order; this is the order by what a user loses.
   `macos.md` MT-9 (work with the lock of the tier that has no time
   limit), MT-10 (the cause of Tart's internal error).
 
-### Before the next wave: findings of the perf gate, 2026-11-29
-
-Status: open. The first runs of the latency suite found these, by
-what a user loses:
-
-- Waits: `core.md` P-37 (a rename made in a cloud folder on a disk,
-  4 s for some starts of the daemon).
-
 ### Before the next wave: left open by the rename in one step, 2026-11-25
 
 Status: open. A file or a folder that gets another name or place in
@@ -143,7 +135,7 @@ and did not build, by what a user loses:
 - A name that both sides changed and that can still end as two
   folders: P-56 in the backlog (the `filesystem` provider, for a
   rename made while the daemon is stopped).
-- The rest: `core.md` E-50, E-52.
+- The rest: `core.md` E-50.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
 

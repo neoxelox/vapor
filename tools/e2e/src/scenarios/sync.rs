@@ -17,6 +17,7 @@ use crate::scenario::{
     CONVERGE_TIMEOUT, Ctx, Expect, Scenario, conflict_copy_exists, read_string,
     tree_contains_content, write_file,
 };
+use crate::scenarios::structure::inode_of;
 use crate::{Failure, ensure};
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -148,6 +149,14 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem],
             expect: Expect::Pass,
             run: cloud_copy_keeps_the_original,
+        },
+        Scenario {
+            id: "S189",
+            name: "cloud-renames-among-files-of-one-size",
+            proves: "eight files of one size and one modification time that get other names in the cloud folder, one at a time, are each renamed on this device (same inode): none comes down again, and none goes to the trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_renames_among_files_of_one_size,
         },
         Scenario {
             id: "S78",
@@ -813,6 +822,61 @@ fn cloud_copy_keeps_the_original(ctx: &mut Ctx) -> Result<(), Failure> {
     ensure!(
         read_string(&home.local.join("copy.bin"))? == "one body, two names\n",
         "the copy holds other bytes"
+    );
+    Ok(())
+}
+
+fn cloud_renames_among_files_of_one_size(ctx: &mut Ctx) -> Result<(), Failure> {
+    // Each synced file has the size and the time of the new name. The
+    // one to rename on this device is the file whose old name the cloud
+    // removed, whatever the order of the index rows.
+    const FILES: usize = 8;
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let name = |index: usize| format!("page{index}.txt");
+    let renamed = |index: usize| format!("page{index}-final.txt");
+    let one_time = std::time::UNIX_EPOCH
+        + Duration::from_secs(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| Failure::new(format!("the clock: {error}")))?
+                .as_secs()
+                - 3_600,
+        );
+    for index in 0..FILES {
+        let path = home.cloud.join(name(index));
+        write_file(&path, format!("page {index} of a report\n"))?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(one_time)?;
+    }
+    ctx.wait_until(CONVERGE_TIMEOUT, "the files on this device", || {
+        (0..FILES).all(|index| home.local.join(name(index)).is_file())
+    })?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    // The last file written goes first, so that no order of writing
+    // puts the right row first by chance.
+    for index in (0..FILES).rev() {
+        let inode = inode_of(&home.local.join(name(index)))?;
+        fs::rename(
+            home.cloud.join(name(index)),
+            home.cloud.join(renamed(index)),
+        )?;
+        ctx.wait_exists(&home.local.join(renamed(index)), Duration::from_secs(60))?;
+        ctx.wait_absent(&home.local.join(name(index)), Duration::from_secs(60))?;
+        ensure!(
+            inode_of(&home.local.join(renamed(index)))? == inode,
+            "{} came down again: the cloud rename was not a rename on this device",
+            renamed(index)
+        );
+    }
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let trash = ctx.cli().json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "a cloud rename put the old name in the trash of this device: {trash}"
     );
     Ok(())
 }

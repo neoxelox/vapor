@@ -23,6 +23,9 @@ use vapor_providers::{
 };
 use vapor_shared::SyncMode;
 
+#[path = "runtime_cloud_rename_down_tests.rs"]
+mod down;
+
 /// What the cloud keeps: the id of each object, the changes feed, and
 /// a count of what a daemon asked of it.
 #[derive(Default)]

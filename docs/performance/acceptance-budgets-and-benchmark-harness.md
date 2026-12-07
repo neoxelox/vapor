@@ -526,9 +526,13 @@ most samples: 38 of its 42 samples read 8.2 to 9.2 s, and 4 read 1.9
 to 2.1 s. In the slow way the old name goes to the trash as a cloud
 deletion, with the waits of `delete-down`, and the new name comes down
 as a new file. In the fast way the daemon renames the file on this
-device. Which way a start of the daemon takes is open work
-(`docs/tasks/core.md`). When every start takes the fast way,
-`rename-down` is measured again.
+device. The slow starts walked the whole scope after the feed of the
+cloud folder lost its place, and the walk wrote the index rows of the
+seed files in the order of their names, so the planner asked about a
+file of `delete-down` with the same size and time. The planner now
+asks first about the file whose old name waits for its removal from
+the cloud, so every start takes the fast way. The budget stays until
+a measuring run on the class adopts the figures again.
 
 `remote-apply-growth` is left out of the two runs of 2026-12-06, and
 its budget rests on the two runs before them. Its six new rounds read

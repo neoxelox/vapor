@@ -1056,6 +1056,12 @@ pub mod self_write_cache {
     pub const MIN_TTL_MILLIS: u64 = 5_000;
     pub const MAX_ENTRIES: usize = 10_000;
     pub const MIN_ENTRIES: usize = 1_000;
+    /// The longest that the daemon remembers a rename that it made on
+    /// this device. A record ends one debounce window after the watcher
+    /// reported both paths of the rename; this cap ends a record whose
+    /// report never comes. A watcher that folds a burst into a scan can
+    /// report a rename minutes late.
+    pub const OWN_RENAME_MAX_MILLIS: u64 = 300_000;
 }
 
 pub mod filtering {

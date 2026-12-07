@@ -6328,7 +6328,7 @@ impl DaemonRuntime {
         };
         let mut accepted = 0;
         let mut suppressed = 0;
-        for event in stabilized {
+        for mut event in stabilized {
             // The watcher bridge let this event through under the rules
             // of its moment; the rules in force now decide.
             if path_filter
@@ -6361,26 +6361,36 @@ impl DaemonRuntime {
             }
             match own_rename_echo(&mut self.local_echoes, &self.state_db, &event, now) {
                 OwnRenameEcho::No => {}
-                OwnRenameEcho::Yes { changed_file } => {
-                    // The event names a path that the daemon renamed.
-                    // A file that the user changed under the old path
-                    // is under the new one now, and its change syncs
-                    // from there.
-                    if let Some(changed_file) = changed_file
-                        && self.sync_scope.sync_mode != vapor_shared::SyncMode::PullOnly
-                    {
-                        self.scheduler.upsert_intent(
-                            changed_file,
-                            PendingIntentKind::Upload,
-                            event.last_observed_at,
-                        );
-                    }
+                OwnRenameEcho::Yes => {
                     suppressed += 1;
                     logging::debug(
                         "Suppressed stabilized event as the report of a rename the daemon made",
                         &[("path", event.path.display().to_string())],
                     );
                     continue;
+                }
+                OwnRenameEcho::Moved(new_path) => {
+                    // What the event reported went along with a rename
+                    // of the daemon, and is judged where it is now.
+                    logging::debug(
+                        "Took a stabilized event to the path that a rename of the daemon gave it",
+                        &[
+                            ("path", event.path.display().to_string()),
+                            ("new_path", new_path.display().to_string()),
+                        ],
+                    );
+                    // The new path meets the rules of every event.
+                    event.path = new_path;
+                    if path_filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.should_ignore(&event.path))
+                        || !crate::fs_events::resolve_event_path_within_watch_root(
+                            watch_root,
+                            &event.path,
+                        )
+                    {
+                        continue;
+                    }
                 }
             }
             let intent_kind = crate::scheduler::intent_kind_for_stabilized_event(&event);
@@ -9112,13 +9122,12 @@ fn is_local_self_write_echo(
 /// daemon made on this device.
 enum OwnRenameEcho {
     No,
-    /// `changed_file` is a file under the new path that is not what
-    /// the sync index holds for it: the user changed it, or added it,
-    /// around the moment of the rename, and the event that said so
-    /// named the old path.
-    Yes {
-        changed_file: Option<PathBuf>,
-    },
+    Yes,
+    /// The event named a path that the rename took away, and what is
+    /// under the new path now is not what the rename put there: the
+    /// user changed, removed, or added it around the moment of the
+    /// rename. The event goes on for the new path.
+    Moved(PathBuf),
 }
 
 /// Loop prevention for a rename the daemon made (a file or a folder
@@ -9127,7 +9136,11 @@ enum OwnRenameEcho {
 /// file in it.
 ///
 /// - An event for a path that is gone, at or under the old path of the
-///   rename, is the daemon's own.
+///   rename, is judged at the path that the rename gave it. It is the
+///   daemon's own when what is there is what the rename put there, or
+///   when nothing that synced was there. Otherwise it goes on for the
+///   new path: a file that the user removed or changed, or a folder
+///   that the user moved in, as the rename took them along.
 /// - An event at or under the new path is the daemon's own when it
 ///   names the renamed folder, a synced folder in it, or a file that
 ///   still has the size and the time of its index row. A file that
@@ -9143,51 +9156,57 @@ fn own_rename_echo(
     if !local_echoes.remembers_a_rename() {
         return OwnRenameEcho::No;
     }
-    // A file is as the rename left it while it has the size and the
-    // time of its index row.
-    let file_as_synced =
-        |path: &Path| {
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+    local_echoes.note_reported(&event.path, now);
+    // What a rename of the daemon put at `path`: the renamed folder, a
+    // synced folder in it, or a file that still has the size and the
+    // time of its index row. A folder that is new to the index came
+    // after the rename.
+    let as_the_rename_left_it =
+        |path: &Path, renamed_to: &Path| match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
+                path == renamed_to
+                    || state_db.sync_index_has_rows_under(path).unwrap_or(false)
+                    || matches!(state_db.synced_folder_id(path), Ok(Some(_)))
+            }
+            Ok(metadata) => {
                 metadata.is_file()
                     && state_db.sync_index(path).ok().flatten().is_some_and(|row| {
                         row.matches_local(metadata.len(), metadata.modified().ok())
                     })
-            })
+            }
+            Err(_) => false,
         };
     if !crate::name_collision::exactly_present(&event.path) {
         let Some(new_path) = local_echoes.new_path_after_own_rename(&event.path, now) else {
             return OwnRenameEcho::No;
         };
+        let the_daemons_own = if std::fs::symlink_metadata(&new_path).is_err() {
+            // Nothing is there. A file or a folder that the index knows
+            // was removed around the moment of the rename.
+            matches!(state_db.sync_index(&new_path), Ok(None))
+                && !state_db
+                    .sync_index_has_rows_under(&new_path)
+                    .unwrap_or(true)
+                && matches!(state_db.synced_folder_id(&new_path), Ok(None))
+        } else {
+            local_echoes
+                .own_rename_that_made(&new_path, now)
+                .is_some_and(|renamed_to| as_the_rename_left_it(&new_path, renamed_to))
+        };
+        if !the_daemons_own {
+            return OwnRenameEcho::Moved(new_path);
+        }
         local_echoes.note_suppressed();
-        // What the event was about is under the new path now.
-        let changed_file = (std::fs::symlink_metadata(&new_path)
-            .is_ok_and(|metadata| metadata.is_file())
-            && !file_as_synced(&new_path))
-        .then_some(new_path);
-        return OwnRenameEcho::Yes { changed_file };
+        return OwnRenameEcho::Yes;
     }
     let Some(renamed_to) = local_echoes.own_rename_that_made(&event.path, now) else {
         return OwnRenameEcho::No;
     };
-    let is_the_daemons_own = match std::fs::symlink_metadata(&event.path) {
-        // The folder that was renamed, or a synced folder in it. A
-        // folder that is new to the index came after the rename, and
-        // its files are reported as those of any new folder.
-        Ok(metadata) if metadata.is_dir() => {
-            event.path == renamed_to
-                || state_db
-                    .sync_index_has_rows_under(&event.path)
-                    .unwrap_or(false)
-                || matches!(state_db.synced_folder_id(&event.path), Ok(Some(_)))
-        }
-        Ok(_) => file_as_synced(&event.path),
-        Err(_) => false,
-    };
-    if !is_the_daemons_own {
+    if !as_the_rename_left_it(&event.path, renamed_to) {
         return OwnRenameEcho::No;
     }
     local_echoes.note_suppressed();
-    OwnRenameEcho::Yes { changed_file: None }
+    OwnRenameEcho::Yes
 }
 
 /// Resident size as a whole-number share of device memory, rounded up so
