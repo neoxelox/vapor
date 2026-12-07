@@ -7274,7 +7274,12 @@ fn local_move_candidate(
     remote: &vapor_providers::RemoteEntry,
 ) -> Option<crate::state_db::MoveCandidate> {
     let candidates = state_db
-        .move_candidates(remote.size_bytes, remote.modified_at, remote.id.as_deref())
+        .move_candidates(
+            remote.size_bytes,
+            remote.modified_at,
+            remote.id.as_deref(),
+            target.file_name().and_then(|name| name.to_str()),
+        )
         .ok()?;
     candidates.into_iter().find(|candidate| {
         let entry = &candidate.entry;

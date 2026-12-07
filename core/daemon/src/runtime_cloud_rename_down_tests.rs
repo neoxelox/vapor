@@ -219,3 +219,67 @@ fn a_file_changed_under_the_old_name_at_the_rename_is_restored_in_pull_only() {
         vec!["papers/a.txt", "papers/b.txt"]
     );
 }
+
+/// Another device saves `notes.txt` the safe way: the old version gets
+/// another name, and a new file takes the name. This device renames its
+/// file and downloads the new one, with no report of the watcher.
+fn safe_save_unwatched(device: &mut Device) {
+    device.cloud.rename("notes.txt", "notes-old.txt");
+    device
+        .cloud
+        .create("notes.txt", b"the new notes, a longer text");
+    for _ in 0..120 {
+        if device.local("notes-old.txt").exists()
+            && std::fs::read(device.local("notes.txt")).ok().as_deref()
+                == Some(b"the new notes, a longer text".as_slice())
+            && device.has_row("notes.txt")
+        {
+            return;
+        }
+        device.tick_unwatched(500);
+    }
+    panic!("this device did not follow the safe save");
+}
+
+#[test]
+fn a_file_that_took_the_old_name_after_a_rename_leaves_the_cloud_when_removed() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("notes.txt", b"the first notes")]);
+    device.start();
+    device.converge();
+    safe_save_unwatched(&mut device);
+
+    // The user removes the new file more than 30 seconds later, while
+    // the record of the rename still waits for its report.
+    for _ in 0..7 {
+        device.tick_unwatched(5_000);
+    }
+    std::fs::remove_file(device.local("notes.txt")).expect("remove");
+    device.report(&[("notes.txt", FsEventKind::Removed)]);
+    device.converge();
+
+    assert_eq!(files_under(&device.cloud.root), vec!["notes-old.txt"]);
+    assert_eq!(files_under(&device.watch_root), vec!["notes-old.txt"]);
+}
+
+#[test]
+fn a_rename_report_that_was_the_echo_of_a_download_still_ends_the_record() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("notes.txt", b"the first notes")]);
+    device.start();
+    device.converge();
+    safe_save_unwatched(&mut device);
+
+    // The watcher reports the old name, where the download landed, and
+    // the new name.
+    device.report(&[
+        ("notes.txt", FsEventKind::Modified),
+        ("notes-old.txt", FsEventKind::Renamed),
+    ]);
+    let mut suppressed = 0;
+    for _ in 0..16 {
+        suppressed += device.tick_unwatched(1_000).suppressed_local_echoes;
+    }
+
+    // Both reports are echoes, and together they end the record.
+    assert_eq!(suppressed, 2);
+    assert!(!device.runtime().local_echoes.remembers_a_rename());
+}

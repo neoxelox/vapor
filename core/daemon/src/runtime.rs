@@ -6351,6 +6351,9 @@ impl DaemonRuntime {
                 );
                 continue;
             }
+            // Any report counts towards the end of a rename record, also
+            // one that is the echo of a write at the same path.
+            self.local_echoes.note_reported(&event.path, now);
             if is_local_self_write_echo(&mut self.local_echoes, &event, now) {
                 suppressed += 1;
                 logging::debug(
@@ -9136,7 +9139,9 @@ enum OwnRenameEcho {
 /// file in it.
 ///
 /// - An event for a path that is gone, at or under the old path of the
-///   rename, is judged at the path that the rename gave it. It is the
+///   rename, is about an entry that synced there later when the index
+///   holds that path. Otherwise it is judged at the path that the
+///   rename gave it. It is the
 ///   daemon's own when what is there is what the rename put there, or
 ///   when nothing that synced was there. Otherwise it goes on for the
 ///   new path: a file that the user removed or changed, or a folder
@@ -9156,7 +9161,14 @@ fn own_rename_echo(
     if !local_echoes.remembers_a_rename() {
         return OwnRenameEcho::No;
     }
-    local_echoes.note_reported(&event.path, now);
+    // Whether the index holds `path`: a synced file, or a folder with
+    // synced files or an id. A failed read counts as held, so the event
+    // goes on and the planners decide with the index.
+    let index_holds = |path: &Path| {
+        !matches!(state_db.sync_index(path), Ok(None))
+            || state_db.sync_index_has_rows_under(path).unwrap_or(true)
+            || !matches!(state_db.synced_folder_id(path), Ok(None))
+    };
     // What a rename of the daemon put at `path`: the renamed folder, a
     // synced folder in it, or a file that still has the size and the
     // time of its index row. A folder that is new to the index came
@@ -9180,14 +9192,16 @@ fn own_rename_echo(
         let Some(new_path) = local_echoes.new_path_after_own_rename(&event.path, now) else {
             return OwnRenameEcho::No;
         };
+        // A rename takes the rows of what it renamed along. A row at or
+        // under the old path is of an entry that synced there after the
+        // rename, and the event is about that entry.
+        if index_holds(&event.path) {
+            return OwnRenameEcho::No;
+        }
         let the_daemons_own = if std::fs::symlink_metadata(&new_path).is_err() {
             // Nothing is there. A file or a folder that the index knows
             // was removed around the moment of the rename.
-            matches!(state_db.sync_index(&new_path), Ok(None))
-                && !state_db
-                    .sync_index_has_rows_under(&new_path)
-                    .unwrap_or(true)
-                && matches!(state_db.synced_folder_id(&new_path), Ok(None))
+            !index_holds(&new_path)
         } else {
             local_echoes
                 .own_rename_that_made(&new_path, now)
