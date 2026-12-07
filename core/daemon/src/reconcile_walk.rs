@@ -137,6 +137,8 @@ struct PendingEnumeration {
     /// When the listing was asked for. A sync index row written after
     /// this is newer than what the listing shows.
     requested_at: SystemTime,
+    /// The order ticket of the moment the listing was asked for.
+    requested_ticket: u64,
 }
 
 pub struct ReconcileWalker {
@@ -329,9 +331,10 @@ impl ReconcileWalker {
 
     /// Whether the walk lists `folder` when it goes on: a folder that
     /// it has still to list holds it, or is it. A listing on its way
-    /// counts when it was asked for at `since` or later: one asked
-    /// before can be older than the folder.
-    pub fn will_list(&self, folder: &Path, since: SystemTime) -> bool {
+    /// counts when it was asked for after the order ticket `since`, the
+    /// landing of the page that named the folder: one asked before can
+    /// read the cloud before the change.
+    pub fn will_list(&self, folder: &Path, since: u64) -> bool {
         let covers = |directory: &Path| {
             let Ok(rest) = folder.strip_prefix(directory) else {
                 return false;
@@ -349,7 +352,7 @@ impl ReconcileWalker {
             || self
                 .pending_enumerations
                 .iter()
-                .any(|listing| listing.requested_at >= since && covers(&listing.directory))
+                .any(|listing| listing.requested_ticket > since && covers(&listing.directory))
     }
 
     /// The folded name that the holder pass compares in `directory`,
@@ -1482,6 +1485,7 @@ impl ReconcileWalker {
                 }
             };
             let provider = provider.clone();
+            let requested_ticket = crate::provider_jobs::order_ticket();
             let call = ProviderCall::start(mode, "enumerate", move || {
                 provider.enumerate_with_left_out(&remote_dir)
             });
@@ -1489,6 +1493,7 @@ impl ReconcileWalker {
                 directory,
                 call,
                 requested_at: now,
+                requested_ticket,
             });
         }
     }
@@ -4343,6 +4348,52 @@ mod tests {
                 ))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_listing_on_its_way_counts_for_a_change_only_when_it_was_asked_for_after_the_page() {
+        use std::sync::atomic::Ordering;
+        let mut fixture = Fixture::new();
+        for index in 0..6 {
+            std::fs::create_dir_all(fixture.local_root.join(format!("d{index}"))).expect("folder");
+        }
+        let gated = Arc::new(GatedListings::default());
+        let provider: Arc<dyn Provider> = gated.clone();
+        let mode = ProviderCallMode::Threaded { waker: None };
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None);
+        walker.set_listings_in_flight(4);
+        let step = |walker: &mut ReconcileWalker, fixture: &mut Fixture| {
+            walker
+                .process(
+                    provider.clone(),
+                    &mode,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+        };
+        let page_before = crate::provider_jobs::order_ticket();
+        crate::test_wait::until("four listings at the gate", || {
+            assert!(!step(&mut walker, &mut fixture));
+            gated.waiting.load(Ordering::SeqCst) == 4
+        });
+        let page_after = crate::provider_jobs::order_ticket();
+
+        // The listing of `d0` is on its way. It reads the cloud after a
+        // page that landed before it was asked for, and can read it
+        // before the change of a page that landed after.
+        let inside = fixture.local_root.join("d0/new");
+        assert!(walker.will_list(&inside, page_before));
+        assert!(!walker.will_list(&inside, page_after));
+        // The walk has still to ask for the listing of `d5`.
+        assert!(walker.will_list(&fixture.local_root.join("d5/new"), page_after));
+
+        *gated.open.lock().expect("gate") = true;
+        gated.opened.notify_all();
+        crate::test_wait::until("the end of the walk", || step(&mut walker, &mut fixture));
     }
 
     fn remote_file(name: &str, size: u64) -> RemoteEntry {

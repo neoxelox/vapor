@@ -14,6 +14,8 @@
 //! cloud provider needs when its server-side cursor lapses.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_providers::tags::OpIdTagStore;
@@ -28,7 +30,7 @@ use crate::clock::SharedClock;
 use crate::event_intents::PendingIntentKind;
 use crate::fs_events::SharedEventPathFilter;
 use crate::logging;
-use crate::provider_jobs::{ProviderCall, ProviderCallMode};
+use crate::provider_jobs::{ProviderCall, ProviderCallMode, order_ticket};
 use crate::remote_move::{CloudMove, DeviceRenames};
 use crate::self_write_cache::SelfWriteCache;
 use crate::state_db::{DurableStateDb, StateDbError};
@@ -69,6 +71,11 @@ pub struct RemotePollReport {
     /// walk for. The walk of each starts with the holder pass
     /// ([`crate::reconcile_walk::ReconcileWalker::with_holder_pass`]).
     pub walks_with_holder_pass: Vec<PathBuf>,
+    /// The folder of the walk under way, when this poll asks for its
+    /// walk again, and whether that walk starts with the holder pass.
+    /// The walk under way listed the folder before the change, and the
+    /// request joins the queue row of that walk, which ends with it.
+    pub walk_under_way_again: Option<(PathBuf, bool)>,
 }
 
 /// What a poll works with beyond the provider and the state database.
@@ -149,9 +156,11 @@ pub struct RemotePoller {
     last_activity_inst: Option<Instant>,
     /// The cadence that the poll in flight kept.
     in_flight_cadence: Option<Duration>,
-    /// When the poll whose answer comes next was asked for. Every
-    /// change of its page is older.
-    page_asked_at: Option<SystemTime>,
+    /// The order ticket of the moment the page of the last poll landed,
+    /// 0 until it lands. Every change of the page is older than a
+    /// listing asked for after it. Each poll has its own, so the answer
+    /// of an earlier poll never marks the page of a later one.
+    page_landed: Arc<AtomicU64>,
     /// When the last page landed, and the cadence that its poll kept.
     last_page: Option<(Instant, Duration)>,
     /// The last poll failed, or the provider refused it.
@@ -213,7 +222,7 @@ impl RemotePoller {
             more_pages: false,
             last_activity_inst: None,
             in_flight_cadence: None,
-            page_asked_at: None,
+            page_landed: Arc::default(),
             last_page: None,
             last_poll_failed: false,
             cursor_origin: None,
@@ -505,12 +514,15 @@ impl RemotePoller {
 
         let provider = app.provider_handle();
         let cursor = self.cursor.clone();
-        self.page_asked_at = Some(now);
+        self.page_landed = Arc::default();
+        let page_landed = Arc::clone(&self.page_landed);
         let mut call = ProviderCall::start(mode, "poll-changes", move || {
-            provider.poll_changes(
+            let page = provider.poll_changes(
                 cursor.as_deref(),
                 constants::engine::REMOTE_CHANGES_PAGE_MAX,
-            )
+            );
+            page_landed.store(order_ticket(), Ordering::SeqCst);
+            page
         });
         let Some(result) = call.take() else {
             self.in_flight = Some(call);
@@ -721,6 +733,25 @@ impl RemotePoller {
                         // device looks there for work under the old
                         // path.
                         enqueue_remote_changes(state_db, &mut batch, report)?;
+                        if *entry_kind == RemoteEntryKind::Directory {
+                            // A folder that this page named before goes
+                            // with the folder that holds it: its walk is
+                            // of the place that the cloud gives it at the
+                            // end of the page, whatever this device makes
+                            // of the move.
+                            follow_the_move(
+                                &mut moved_folders,
+                                &from.to_local(local_root),
+                                &change.path.to_local(local_root),
+                            );
+                            if let Some(filter) = path_filter {
+                                let before = moved_folders.len();
+                                moved_folders.retain(|moved| {
+                                    !filter.should_ignore_kind(&moved.folder, true)
+                                });
+                                report.ignored_changes += before - moved_folders.len();
+                            }
+                        }
                         // One object under another name or in another
                         // place. A move that is not settled here is
                         // worked as the changes it stands for.
@@ -742,10 +773,16 @@ impl RemotePoller {
                         Some((alias, _)) => alias,
                         None => change.path.to_local(local_root),
                     };
-                    if path_filter
-                        .map(|filter| filter.should_ignore(&local_target))
-                        .unwrap_or(false)
-                    {
+                    // A folder that moved names a folder, also when this
+                    // device does not have it yet.
+                    let hidden = path_filter.is_some_and(|filter| {
+                        if change.kind == RemoteChangeKind::FolderMoved {
+                            filter.should_ignore_kind(&local_target, true)
+                        } else {
+                            filter.should_ignore(&local_target)
+                        }
+                    });
+                    if hidden {
                         // A name that does not sync leaves with a root
                         // that is removed, as every other name does.
                         cloud_removed |= change.kind == RemoteChangeKind::Removed;
@@ -944,16 +981,19 @@ impl RemotePoller {
                         }
                     }
                 }
-                // A page that comes from elsewhere has no time of its
-                // own: `now` is later than its request, and counts
-                // fewer listings as newer than the page.
-                let asked_at = self.page_asked_at.unwrap_or(now);
+                // A page with no ticket of its own takes one now, later
+                // than its landing: fewer listings count as newer than
+                // the page.
+                let landed = match self.page_landed.swap(0, Ordering::SeqCst) {
+                    0 => order_ticket(),
+                    ticket => ticket,
+                };
                 for (folder, event_time, holder_pass) in folders_to_walk(
                     state_db,
                     env.running_walk,
                     local_root,
                     moved_folders,
-                    (now, asked_at),
+                    (now, landed),
                 )? {
                     // A walk is due at once, also when the clock of
                     // the change is ahead of this device.
@@ -962,7 +1002,20 @@ impl RemotePoller {
                         PendingIntentKind::ReconcileSubtree,
                         event_time.min(now),
                     ));
-                    if holder_pass && folder != local_root {
+                    // The root has no folder above it to compare.
+                    let holder_pass = holder_pass && folder != local_root;
+                    if env
+                        .running_walk
+                        .is_some_and(|walk| walk.subtree_root() == folder)
+                    {
+                        let earlier = report
+                            .walk_under_way_again
+                            .take()
+                            .is_some_and(|(_, holder_pass)| holder_pass);
+                        report.walk_under_way_again =
+                            Some((folder.clone(), holder_pass || earlier));
+                    }
+                    if holder_pass {
                         report.walks_with_holder_pass.push(folder);
                     }
                 }
@@ -1016,6 +1069,20 @@ struct MovedFolder {
     id: Option<String>,
 }
 
+/// Moves each folder of `moved` that is at or under `from` to the same
+/// place under `to`.
+fn follow_the_move(moved: &mut [MovedFolder], from: &Path, to: &Path) {
+    for entry in moved {
+        if let Ok(rest) = entry.folder.strip_prefix(from) {
+            entry.folder = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+        }
+    }
+}
+
 /// The folders of a page that moved in the cloud and get a walk, each
 /// with whether its walk starts with the holder pass. One walk lists
 /// each folder at most one time. A folder gets none when a walk lists
@@ -1028,13 +1095,14 @@ struct MovedFolder {
 /// the holder pass of the first compares the name in each spelling.
 /// The root as the path (the provider could not read where a change
 /// is) asks for the walk of everything, which covers the rest. `times`
-/// is the time of the tick and when the page was asked for.
+/// is the time of the tick and the order ticket of the landing of the
+/// page.
 fn folders_to_walk(
     state_db: &DurableStateDb,
     running_walk: Option<&crate::reconcile_walk::ReconcileWalker>,
     local_root: &Path,
     mut moved: Vec<MovedFolder>,
-    (now, asked_at): (SystemTime, SystemTime),
+    (now, landed): (SystemTime, u64),
 ) -> Result<Vec<(PathBuf, SystemTime, bool)>, StateDbError> {
     // A folder above comes first.
     moved.sort_by_key(|moved| moved.folder.components().count());
@@ -1067,8 +1135,7 @@ fn folders_to_walk(
             .due_walks_above(&folder, local_root, now)?
             .iter()
             .any(|above| Some(above.as_path()) != under_way);
-        if queued_walk_lists_it
-            || running_walk.is_some_and(|walk| walk.will_list(&folder, asked_at))
+        if queued_walk_lists_it || running_walk.is_some_and(|walk| walk.will_list(&folder, landed))
         {
             continue;
         }

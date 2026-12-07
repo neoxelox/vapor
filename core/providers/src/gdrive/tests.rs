@@ -2631,14 +2631,44 @@ fn poll_the_feed(
     changes: &str,
     lookups: &[(u16, &str)],
 ) -> Vec<(String, RemoteChangeKind)> {
+    poll_the_feed_from(
+        provider,
+        transport,
+        &next_cursor(provider),
+        changes,
+        lookups,
+    )
+}
+
+/// The cursor of an engine that takes each page: the one after the
+/// cursor of the last read that gave a page, as
+/// [`poll_the_feed_from`] answers.
+fn next_cursor(provider: &GoogleDriveProvider) -> String {
+    provider
+        .last_read
+        .lock()
+        .expect("last read")
+        .as_ref()
+        .map_or_else(|| "token".to_string(), |read| format!("{}+", read.from))
+}
+
+/// [`poll_the_feed`] from `cursor`. A page moves the cursor to
+/// `cursor` with a `+` after it.
+fn poll_the_feed_from(
+    provider: &GoogleDriveProvider,
+    transport: &ScriptedHttpTransport,
+    cursor: &str,
+    changes: &str,
+    lookups: &[(u16, &str)],
+) -> Vec<(String, RemoteChangeKind)> {
     transport.push_response(
         200,
-        format!(r#"{{"newStartPageToken":"next","changes":[{changes}]}}"#),
+        format!(r#"{{"newStartPageToken":"{cursor}+","changes":[{changes}]}}"#),
     );
     for (status, lookup) in lookups {
         transport.push_response(*status, lookup.to_string());
     }
-    match provider.poll_changes(Some("token"), 100).expect("poll") {
+    match provider.poll_changes(Some(cursor), 100).expect("poll") {
         ChangesPoll::Page(page) => page
             .changes
             .into_iter()
@@ -10915,4 +10945,71 @@ fn every_note_of_the_trash_goes_at_the_cap() {
         TrashNote::Reported,
     );
     assert_eq!(count(), 1);
+}
+
+#[test]
+fn a_read_that_gave_no_cursor_leaves_the_walk_of_its_folders_owed() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let entry = folder_entry_made("trip", "Trip", "root-folder", SystemTime::now());
+    // Drive answers with the entry of `Trip` and no cursor: the poll
+    // fails, and the engine keeps its cursor.
+    transport.push_response(200, format!(r#"{{"changes":[{entry}]}}"#));
+    assert!(provider.poll_changes(Some("token"), 100).is_err());
+    // The engine reads from the same cursor again. Nothing walked
+    // `Trip` yet.
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token", &entry, &[]),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+}
+
+#[test]
+fn a_page_that_the_engine_did_not_take_gives_the_walk_of_its_folders_again() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let entry = folder_entry_made("trip", "Trip", "root-folder", SystemTime::now());
+    let walk_of_trip = vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)];
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token", &entry, &[]),
+        walk_of_trip
+    );
+    // The engine did not take the page (a write of its state failed
+    // before it saved the cursor): it reads from the same cursor again.
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token", &entry, &[]),
+        walk_of_trip
+    );
+    // It took that page: the entry from the cursor that the page gave
+    // is the echo of a folder that the engine has.
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token+", &entry, &[]),
+        Vec::<(String, RemoteChangeKind)>::new()
+    );
+}
+
+#[test]
+fn a_quiet_read_that_keeps_the_cursor_drops_no_record_of_a_page_the_engine_took() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let entry = folder_entry_made("trip", "Trip", "root-folder", SystemTime::now());
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token", &entry, &[]),
+        vec![("Trip".to_string(), RemoteChangeKind::FolderMoved)]
+    );
+    // The engine took the page and reads from `token+`. Nothing changed
+    // in Drive, so the feed gives the same cursor back, two times.
+    for _ in 0..2 {
+        transport.push_response(200, r#"{"newStartPageToken":"token+","changes":[]}"#);
+        match provider.poll_changes(Some("token+"), 100).expect("poll") {
+            ChangesPoll::Page(page) => assert!(page.changes.is_empty()),
+            other => panic!("expected a page, got {other:?}"),
+        }
+    }
+    // The entry that comes late is still the echo of a folder that the
+    // engine has.
+    assert_eq!(
+        poll_the_feed_from(&provider, &transport, "token+", &entry, &[]),
+        Vec::<(String, RemoteChangeKind)>::new()
+    );
 }

@@ -1000,6 +1000,11 @@ pub struct DaemonRuntime {
     /// folder goes without it, and the scan at start compares the folder
     /// that holds it.
     walks_with_holder_pass: std::collections::BTreeSet<PathBuf>,
+    /// The folder of the walk in memory, when a poll asked for its walk
+    /// after the walk listed it, and whether that walk starts with the
+    /// holder pass. The request joined the queue row of the walk, which
+    /// ends with it, so the folder is walked once more after it.
+    walk_once_more: Option<(PathBuf, bool)>,
     /// A whole-scope reconcile was asked for while a whole-scope walk
     /// was under way. That walk passed some folders before the request,
     /// so one more runs after it.
@@ -1453,6 +1458,13 @@ impl DaemonRuntime {
                     self.walks_with_holder_pass.insert(folder);
                 }
             }
+            if let Some((folder, holder_pass)) = report.remote_poll.walk_under_way_again.take() {
+                let earlier = self
+                    .walk_once_more
+                    .take()
+                    .is_some_and(|(_, holder_pass)| holder_pass);
+                self.walk_once_more = Some((folder, holder_pass || earlier));
+            }
             report.mirror_reverts += report.remote_poll.mirror_reverts;
             report.mirror_deletes += report.remote_poll.mirror_deletes;
             report.moves += report.remote_poll.renamed_on_device;
@@ -1746,11 +1758,30 @@ impl DaemonRuntime {
                                 .as_mut()
                                 .map(|walker| walker.take_set_aside_dirs_listed())
                                 .unwrap_or_default();
+                            let once_more = self
+                                .walk_once_more
+                                .take()
+                                .filter(|(folder, _)| *folder == completed_root);
                             self.forget_the_walk();
                             self.state_db.complete_leased(reconcile_intent_id)?;
                             self.running_reconcile_intent_id = None;
                             self.walks_with_holder_pass
                                 .retain(|folder| !folder.starts_with(&completed_root));
+                            if let Some((folder, holder_pass)) = once_more {
+                                if holder_pass
+                                    && self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT
+                                {
+                                    self.walks_with_holder_pass.insert(folder.clone());
+                                }
+                                self.state_db.enqueue_intents_coalesced(
+                                    &[(folder.clone(), PendingIntentKind::ReconcileSubtree, now)],
+                                    crate::safeguards::IntentSource::Fresh,
+                                )?;
+                                logging::info(
+                                    "The cloud named a folder again while its walk was under way; walking it once more",
+                                    &[("folder", folder.display().to_string())],
+                                );
+                            }
                             let seen = std::mem::take(&mut self.unsyncable_seen_by_walk);
                             self.settle_other_volume_folders(&completed_root);
                             // The walk of a folder that was set aside
@@ -2818,6 +2849,7 @@ impl DaemonRuntime {
             sign_in_hold: false,
             reconcile_walker: None,
             walks_with_holder_pass: std::collections::BTreeSet::new(),
+            walk_once_more: None,
             whole_scope_rescan_wanted: false,
             folders_waiting_for_rules: Vec::new(),
             walks_waiting_for_rules: Vec::new(),
@@ -8204,6 +8236,7 @@ impl DaemonRuntime {
         self.reconcile_walker = None;
         self.scan_that_stopped = None;
         self.walk_intent_id = None;
+        self.walk_once_more = None;
     }
 
     /// When another walk may start while the walk in memory waits

@@ -120,7 +120,10 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    at start compares it. An entry for a folder that is where it was
    says nothing and costs no request when the engine has the folder
    there: this device made or moved it, an entry gave it to the
-   engine, or the index had it at the start. Every other such entry
+   engine, or the index had it at the start. An entry gives the folder
+   to the engine only when the engine takes its page. A read from the
+   same cursor again means that it did not: the provider forgets what
+   that page gave, and the walks of that page are owed again. Every other such entry
    gets the walk, because a lookup, or a listing for another name in
    the folder above, can learn the place of a folder before its entry
    comes. What the cache holds under a folder that a lookup found at a
@@ -139,11 +142,18 @@ Within one durable flush batch, key-config and code paths enqueue ahead of lockf
    find their folder, and the echo of a folder that this device made
    says nothing. An object in a folder above the cloud root is outside,
    with no request.
+   A folder that a later entry of the same page moves goes with that
+   move: its walk is of the place that the cloud gives it at the end
+   of the page, whatever this device makes of the move. A folder that
+   goes to a name that an ignore rule hides gets no walk.
    A signal costs at most one listing of each folder. A folder gets no
    walk of its own when a walk lists it already: a walk from the queue
    above it that is due or under way, or the walk in memory, which
    still has the folder to list or asked for its listing after the
-   page was asked for. Two signals for one name in one holder are one
+   page landed. A listing asked for before can read the cloud before
+   the change. A signal for the folder of the walk under way, which
+   listed the folder before the change, walks that folder once more
+   when the walk ends. Two signals for one name in one holder are one
    walk. A walk from the feed is due at once and starts in every
    throttle state but `Suspended`; its listings run on workers at the
    caps of the state, never on the tick thread.

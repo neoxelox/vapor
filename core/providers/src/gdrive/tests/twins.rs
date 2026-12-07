@@ -137,14 +137,15 @@ fn poll(
     for (status, answer) in answers {
         transport.push_response(*status, answer.clone());
     }
+    let cursor = next_cursor(provider);
     transport.push_response(
         200,
-        format!(r#"{{"newStartPageToken":"next","changes":[{feed}]}}"#),
+        format!(r#"{{"newStartPageToken":"{cursor}+","changes":[{feed}]}}"#),
     );
     for answer in after {
         transport.push_response(200, answer.clone());
     }
-    let changes = match provider.poll_changes(Some("token"), 100).expect("poll") {
+    let changes = match provider.poll_changes(Some(&cursor), 100).expect("poll") {
         ChangesPoll::Page(page) => page
             .changes
             .into_iter()
