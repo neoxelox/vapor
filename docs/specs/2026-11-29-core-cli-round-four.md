@@ -293,6 +293,18 @@ The review of those notes gave these (coordinator, 2026-12-07):
   suspension is not stored. Its compared deletions have the same gap.
   The fix touches the end, the stop, and the new start of a suspended
   profile, so it is TODO E-161 in `docs/tasks/core.md`.
+- A file that took the name of the folder here (a swap) stays, and no
+  folder is made at its path. The question has a second text that
+  says so. One question at a time: while the question is open, or
+  its answer is not applied, the walk asks no `type-mismatch`
+  question at that path. After `remove`, the cloud folder goes
+  through the compared removal of a folder, and the file goes up in
+  its place; a folder that holds anything then stays, and the walk
+  asks. After `keep`, a walk of the path at once asks the
+  `type-mismatch` question.
+- The grace before a second `type-mismatch` question clamps its time
+  to the epoch: on Unix a time before the epoch is valid, and the
+  state database refuses it.
 
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the

@@ -1692,7 +1692,14 @@ say which reading is right. The rules:
   question names the files, ten at most, counts the rest, and says
   that the evidence of the question in `vapor decisions list --json`
   names each one. The deletion writes the question before its intent
-  completes, so a stop between the two keeps the question. Such an
+  completes, so a stop between the two keeps the question. A file
+  that took the name of the folder here stays, and no folder is made
+  at its path. The question then says that the file stays, and what
+  each answer does to it. After `remove`, the folder goes from the
+  cloud when it holds nothing more, and the file goes up in its place.
+  After `keep`, a walk of the path at once asks the `type-mismatch`
+  question. While the question is open, or its answer is not applied
+  yet, no `type-mismatch` question opens at that path. Such an
   object can be a folder (a name that cannot be a sync path): the
   question and its options call it a folder that goes with all that
   it holds, never a file. Only the folder itself is compared: a change

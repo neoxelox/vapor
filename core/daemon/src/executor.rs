@@ -2722,13 +2722,24 @@ impl StagedExecutor {
                             // they stay in the cloud, and so does the
                             // folder. It comes back here, empty, so
                             // both sides hold it, and the user says
-                            // what becomes of the files. The index
+                            // what becomes of the files. A file that
+                            // took its name here stays. The index
                             // keeps its rows.
                             if local_root_is_in_doubt(env, state_db) {
                                 self.hold_for_local_root(state_db, &intent, now, report)?;
                                 return Ok(None);
                             }
-                            make_kept_folder_again(env.local_root, &plan.local_path);
+                            if let Err(error) =
+                                make_kept_folder_again(env.local_root, &plan.local_path)
+                            {
+                                crate::logging::warning(
+                                    "Could not make a folder again that the cloud kept",
+                                    &[
+                                        ("path", plan.local_path.display().to_string()),
+                                        ("error", error),
+                                    ],
+                                );
+                            }
                             crate::logging::info(
                                 "Kept a cloud folder: it holds files that do not sync",
                                 &[
@@ -7563,19 +7574,21 @@ pub(crate) fn holds_nothing_of_the_user(path: &Path) -> bool {
 /// Makes the folder at `local_path` again, empty, after the cloud kept
 /// it. Only inside a local root that is there: a missing root is never
 /// made again here, and a folder that cannot be made stays out until
-/// the next walk.
-fn make_kept_folder_again(local_root: Option<&Path>, local_path: &Path) {
-    let made = match local_root {
-        Some(root) if root.is_dir() => verify_within_local_root(root, local_path)
-            .and_then(|()| fs::create_dir_all(local_path).map_err(|error| error.to_string())),
-        _ => Err("the local root is not there".to_string()),
+/// the next walk. A file or a link that took the name of the folder,
+/// or of a folder on the way, stays as it is, and no folder is made.
+fn make_kept_folder_again(local_root: Option<&Path>, local_path: &Path) -> Result<(), String> {
+    let Some(root) = local_root.filter(|root| root.is_dir()) else {
+        return Err("the local root is not there".to_string());
     };
-    if let Err(error) = made {
-        crate::logging::warning(
-            "Could not make a folder again that the cloud kept",
-            &[("path", local_path.display().to_string()), ("error", error)],
-        );
+    let taken = local_path
+        .ancestors()
+        .take_while(|path| *path != root)
+        .any(|path| fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir()));
+    if taken {
+        return Ok(());
     }
+    verify_within_local_root(root, local_path)?;
+    fs::create_dir_all(local_path).map_err(|error| error.to_string())
 }
 
 /// A cloud-side move or removal just took `gone` out of its folder, or
@@ -11868,6 +11881,41 @@ mod tests {
         assert_eq!(open[0].evidence["objects"][0]["name"], "odd\\name");
         assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
         assert!(dir.is_dir(), "the folder is back here");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_cloud_folder_is_not_made_where_a_file_or_a_link_has_a_name_on_its_way() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let outside = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let file = root.join("plans");
+        std::fs::write(&file, b"a file now").expect("file");
+        let link = root.join("linked");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
+
+        for path in [&file, &file.join("inner"), &link, &link.join("inner")] {
+            assert_eq!(
+                make_kept_folder_again(Some(&root), path),
+                Ok(()),
+                "{path:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&file).expect("untouched"), b"a file now");
+        assert!(link.is_symlink());
+        assert!(
+            std::fs::read_dir(outside.path())
+                .expect("outside")
+                .next()
+                .is_none()
+        );
+
+        let gone = root.join("gone/inner");
+        assert_eq!(make_kept_folder_again(Some(&root), &gone), Ok(()));
+        assert!(
+            gone.is_dir(),
+            "a folder with nothing at its path comes back"
+        );
     }
 
     #[test]

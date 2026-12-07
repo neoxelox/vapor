@@ -492,6 +492,14 @@ impl Provider for IdProvider {
         }
         Ok(outcome)
     }
+    fn remove_unlisted(
+        &self,
+        folder: &RemotePath,
+        objects: &[vapor_providers::UnlistedObject],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<vapor_providers::UnlistedRemoval, ProviderError> {
+        self.inner.remove_unlisted(folder, objects, go_on)
+    }
     fn move_object(
         &self,
         from: &RemotePath,
@@ -4819,6 +4827,140 @@ fn a_file_that_took_the_name_of_a_synced_folder_in_one_burst_replaces_it_in_the_
         "no question"
     );
     assert!(device.trash_is_empty());
+}
+
+/// The user replaces the synced folder `Top` with a file of its name,
+/// while the cloud folder also holds `odd\name`, a name that no
+/// listing shows. Returns the device, that file in the cloud, the
+/// timeline, and the question about it, which is the one question.
+#[cfg(unix)]
+fn a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync() -> (
+    Device,
+    PathBuf,
+    Arc<crate::timeline::TimelineBuffer>,
+    crate::state_db::DecisionRecord,
+) {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    let timeline = crate::timeline::TimelineBuffer::new(64);
+    device.running().runtime.attach_timeline(timeline.clone());
+    device.converge();
+    let odd = device.cloud.root.join("Top").join("odd\\name");
+    std::fs::write(&odd, b"cloud only").expect("a file that does not sync");
+
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.walk_after_a_storm("Top");
+
+    // The synced files leave the cloud. The folder stays there for the
+    // file that no deletion compared, and nothing is made here.
+    assert_eq!(
+        std::fs::read(device.local("Top")).expect("the file here"),
+        b"a file now"
+    );
+    assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
+    assert_eq!(folders_under(&device.cloud.root), vec!["Top"]);
+    assert!(!device.cloud.root.join("Top/c.txt").exists());
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    let question = open[0].clone();
+    assert_eq!(question.kind, crate::cloud_only_files::DECISION_KIND);
+    assert_eq!(
+        question.path.as_deref(),
+        Some(device.local("Top").as_path())
+    );
+    assert!(
+        question.question.contains("You replaced the folder")
+            && question
+                .question
+                .contains("Vapor then asks whether the file or the folder stays.")
+            && !question.question.contains("back on this device"),
+        "{}",
+        question.question
+    );
+
+    // A walk of the path asks nothing more while that question is open.
+    device.scan();
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "one question at a time: {open:?}");
+    assert_eq!(open[0].id, question.id);
+    (device, odd, timeline, question)
+}
+
+/// What the timeline says of the answer to `decision`.
+#[cfg(unix)]
+fn applied(timeline: &crate::timeline::TimelineBuffer, decision: i64) -> String {
+    timeline
+        .snapshot(None)
+        .into_iter()
+        .find(|entry| entry.message.starts_with(&format!("Decision {decision} ")))
+        .expect("the answer is applied")
+        .message
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remove_answer_lets_a_file_that_took_the_name_of_a_folder_take_its_place_in_the_cloud() {
+    let (mut device, odd, timeline, question) =
+        a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync();
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(question.id, "remove", now)
+        .expect("answer");
+    device.converge();
+
+    assert!(!odd.exists(), "the file that does not sync went");
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+        b"a file now"
+    );
+    for side in [&device.watch_root, &device.cloud.root] {
+        assert_eq!(files_under(side), vec!["Top", "next.txt"]);
+        assert!(folders_under(side).is_empty());
+    }
+    assert!(open_questions(&device).is_empty());
+    assert!(device.trash_is_empty());
+    let summary = applied(&timeline, question.id);
+    assert!(
+        summary.ends_with(
+            "the folder goes when the cloud folder holds nothing more, and the file on this device takes its place"
+        ),
+        "{summary}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_keep_answer_asks_at_once_whether_the_file_that_took_the_name_of_a_folder_or_the_folder_stays()
+{
+    let (mut device, odd, timeline, question) =
+        a_folder_replaced_by_a_file_while_the_cloud_folder_holds_a_file_that_does_not_sync();
+    let now = timestamp_ms(device.now_ms);
+    device
+        .running()
+        .runtime
+        .state_db_mut()
+        .resolve_decision(question.id, "keep", now)
+        .expect("answer");
+    device.converge();
+
+    assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
+    assert_eq!(
+        std::fs::read(device.local("Top")).expect("the file here"),
+        b"a file now"
+    );
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, crate::type_mismatch::DECISION_KIND);
+    assert_eq!(open[0].path.as_deref(), Some(device.local("Top").as_path()));
+    let summary = applied(&timeline, question.id);
+    assert!(
+        summary.ends_with("Vapor asks whether the file on this device or the folder stays"),
+        "{summary}"
+    );
 }
 
 /// Another device moves the folder `X`, with a file that no feed entry

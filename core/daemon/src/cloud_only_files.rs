@@ -3,13 +3,18 @@
 //! no listing shows them (a Google Docs file, a shortcut, a name that
 //! cannot be a sync path). No deletion compared them, so they do not
 //! go with the folder. The folder stays in the cloud, it is back on
-//! this device empty, and the question names what it holds.
+//! this device empty, and the question names what it holds. A file
+//! that took the name of the folder here stays, and the question says
+//! so.
 //!
 //! `remove` moves the named files to the trash of the cloud, each one
 //! only while it is still what the question names. A file that changed
 //! since stays and gets a question of its own. Then the folder goes on
-//! both sides, when neither side holds anything more. `keep` leaves
-//! both as they are. A later removal of the folder asks again.
+//! both sides, when neither side holds anything more, and a file that
+//! took its name here goes up in its place. `keep` leaves both as they
+//! are, and a file that took the name of the folder gets a walk that
+//! asks whether the file or the folder stays. A later removal of the
+//! folder asks again.
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
 use std::path::{Path, PathBuf};
@@ -107,11 +112,13 @@ pub fn create(
     objects: &[UnlistedObject],
     now: SystemTime,
 ) -> Result<i64, StateDbError> {
+    let a_file_here =
+        std::fs::symlink_metadata(local_path).is_ok_and(|metadata| metadata.is_file());
     state_db.create_decision(
         DECISION_KIND,
         DecisionScope::Path,
         Some(local_path),
-        &question(local_path, objects),
+        &question(local_path, objects, a_file_here),
         &options(objects),
         &evidence(remote_path, objects),
         now,
@@ -120,7 +127,7 @@ pub fn create(
 
 /// The question names each object as a file or a folder: an answer
 /// removes only what it names, under the word that fits it.
-pub fn question(local_path: &Path, objects: &[UnlistedObject]) -> String {
+pub fn question(local_path: &Path, objects: &[UnlistedObject], a_file_here: bool) -> String {
     let mut names = objects
         .iter()
         .take(NAMES_IN_THE_QUESTION)
@@ -145,13 +152,24 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject]) -> String {
         1 => " The folder among them goes with all that it holds.",
         _ => " Each folder among them goes with all that it holds.",
     };
+    let what = counted(objects.len() - folders, folders);
+    if a_file_here {
+        return format!(
+            "You replaced the folder {} with a file on this device. In the cloud the folder holds \
+             {what} that Vapor does not sync: {names}. They stay in the cloud with the folder, and \
+             the file stays on this device. Choose remove to move them to the trash of the cloud. \
+             The folder then leaves the cloud when it holds nothing more, and the file takes its \
+             place there. Choose keep to keep the folder and them in the cloud. Vapor then asks \
+             whether the file or the folder stays.{with_all}",
+            local_path.display(),
+        );
+    }
     format!(
-        "You removed the folder {} on this device. In the cloud it holds {} that Vapor does not \
-         sync: {names}. They stay in the cloud with the folder, and the folder is back on this \
+        "You removed the folder {} on this device. In the cloud it holds {what} that Vapor does \
+         not sync: {names}. They stay in the cloud with the folder, and the folder is back on this \
          device, empty. Choose remove to move them to the trash of the cloud and remove the \
          folder, or keep to keep them.{with_all}",
         local_path.display(),
-        counted(objects.len() - folders, folders),
     )
 }
 
@@ -216,6 +234,20 @@ pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::
             })
             .collect::<Vec<_>>(),
     })
+}
+
+/// Whether the question about the folder `local_path` waits for an
+/// answer, or its answer is not applied yet.
+pub fn is_in_question(state_db: &DurableStateDb, local_path: &Path) -> Result<bool, StateDbError> {
+    Ok(state_db
+        .open_decision(DECISION_KIND, Some(local_path))?
+        .is_some()
+        || state_db
+            .resolved_unapplied_decisions()?
+            .iter()
+            .any(|decision| {
+                decision.kind == DECISION_KIND && decision.path.as_deref() == Some(local_path)
+            }))
 }
 
 /// Reads back what [`evidence`] wrote. `None` for evidence that does
@@ -325,7 +357,7 @@ mod tests {
         let many = (0..12)
             .map(|n| object(&format!("id-{n}"), &format!("Doc {n}"), 0))
             .collect::<Vec<_>>();
-        let text = question(Path::new("/home/ana/Plans"), &many);
+        let text = question(Path::new("/home/ana/Plans"), &many, false);
         assert!(text.contains("/home/ana/Plans"), "{text}");
         assert!(text.contains("12 files"), "{text}");
         assert!(
@@ -333,7 +365,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Doc 10"), "{text}");
-        let one = question(Path::new("/home/ana/Plans"), &many[..1]);
+        let one = question(Path::new("/home/ana/Plans"), &many[..1], false);
         assert!(one.contains("holds a file that"), "{one}");
         assert!(!one.contains("folder among"), "{one}");
         assert_eq!(
@@ -345,7 +377,7 @@ mod tests {
     #[test]
     fn the_question_names_a_folder_as_a_folder_that_goes_with_all_it_holds() {
         let both = [object("id-1", "Budget", 0), a_folder("id-2", "a\\b")];
-        let text = question(Path::new("/home/ana/Plans"), &both);
+        let text = question(Path::new("/home/ana/Plans"), &both, false);
         assert!(text.contains("holds a file and a folder that"), "{text}");
         assert!(text.contains("\"Budget\", the folder \"a\\b\""), "{text}");
         assert!(
@@ -362,7 +394,7 @@ mod tests {
             "Keep the folder and these files and folders in the cloud"
         );
 
-        let one = question(Path::new("/home/ana/Plans"), &both[1..]);
+        let one = question(Path::new("/home/ana/Plans"), &both[1..], false);
         assert!(one.contains("holds a folder that"), "{one}");
         assert!(
             !one.contains("file"),

@@ -6888,7 +6888,9 @@ impl DaemonRuntime {
     /// and the folder on this device holds nothing of the user, the
     /// folder goes here, and its deletion compares the cloud folder as
     /// any deletion does: it goes when it holds nothing, and what came
-    /// into it since is kept. `Ok(None)` while a worker runs.
+    /// into it since is kept. A file that took the name of the folder
+    /// here stays, and the same deletion frees the name in the cloud
+    /// for it. `Ok(None)` while a worker runs.
     ///
     /// While a root is held, an answer about a path waits in
     /// [`Self::apply_resolved_decisions`]. This one goes to the cloud,
@@ -6975,19 +6977,20 @@ impl DaemonRuntime {
         if let Some(root) = self.sync_scope.local_root.as_deref() {
             crate::executor::verify_within_local_root(root, &path)?;
         }
-        let present = match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        let (present, a_file_here) = match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
             Ok(metadata) if metadata.is_dir() => {
                 if !crate::executor::holds_nothing_of_the_user(&path) {
                     return Ok(Some(format!(
                         "moved {removed} named items to the trash of the cloud; the folder stays: it holds something on this device"
                     )));
                 }
-                true
+                (true, false)
             }
+            Ok(metadata) if metadata.is_file() => (false, true),
             Ok(_) => {
                 return Ok(Some(format!(
-                    "moved {removed} named items to the trash of the cloud; the folder stays: a file has its name on this device"
+                    "moved {removed} named items to the trash of the cloud; the folder stays: a link or a special file has its name on this device"
                 )));
             }
             Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
@@ -7013,9 +7016,45 @@ impl DaemonRuntime {
                 crate::safeguards::IntentSource::Fresh,
             )
             .map_err(|error| error.to_string())?;
+        let file_here = if a_file_here {
+            ", and the file on this device takes its place"
+        } else {
+            ""
+        };
         Ok(Some(format!(
-            "moved {removed} named items to the trash of the cloud; the folder goes when the cloud folder holds nothing more"
+            "moved {removed} named items to the trash of the cloud; the folder goes when the cloud folder holds nothing more{file_here}"
         )))
+    }
+
+    /// Applies a `keep` answer about files that do not sync. The folder
+    /// and the files stay in the cloud. A file that took the name of
+    /// the folder here gets a walk of its path at once, which asks
+    /// whether the file or the folder stays. The walk compares the path
+    /// by its name in the folder that holds it: no folder is here to
+    /// read.
+    fn keep_cloud_only_files(
+        &mut self,
+        decision: &crate::state_db::DecisionRecord,
+        now: SystemTime,
+    ) -> Result<String, String> {
+        let kept = "kept: the folder and the files that do not sync stay in the cloud";
+        let Some(path) = decision.path.as_deref().filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        }) else {
+            return Ok(kept.to_string());
+        };
+        if self.walks_with_holder_pass.len() < HOLDER_PASSES_KEPT {
+            self.walks_with_holder_pass.insert(path.to_path_buf());
+        }
+        self.state_db
+            .enqueue_intents_coalesced(
+                &[(path.to_path_buf(), PendingIntentKind::ReconcileSubtree, now)],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "{kept}; Vapor asks whether the file on this device or the folder stays"
+        ))
     }
 
     /// Takes the answer of the worker that moves the files of a
@@ -7241,7 +7280,13 @@ impl DaemonRuntime {
                     "skipped: the file stays on this device only".to_string()
                 }
                 (crate::cloud_only_files::DECISION_KIND, crate::cloud_only_files::OPTION_KEEP) => {
-                    "kept: the folder and the files that do not sync stay in the cloud".to_string()
+                    match self.keep_cloud_only_files(&decision, now) {
+                        Ok(summary) => summary,
+                        Err(message) => {
+                            self.retry_decision_later(&decision, message, now);
+                            continue;
+                        }
+                    }
                 }
                 (
                     crate::cloud_only_files::DECISION_KIND,
@@ -7402,6 +7447,11 @@ impl DaemonRuntime {
                     &question(path, local_is_dir, Some(unvouched), trash_enabled),
                 )?;
             }
+            return Ok(());
+        }
+        // One question at a time: the answer about the files that do
+        // not sync decides whether the cloud folder stays at all.
+        if crate::cloud_only_files::is_in_question(&self.state_db, path)? {
             return Ok(());
         }
         let grace = Duration::from_secs(constants::engine::DECISION_APPLY_GRACE_SECONDS);
