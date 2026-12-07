@@ -686,6 +686,23 @@ is not counted as open work (`README.md`).
       the calls like it), so a path that leads to another folder writes
       nothing there. Found by the review of the pull request that takes
       a cloud root by its identity, 2026-12-06.
+- [ ] P-61 Check the count of the Google Drive cache by path. A walk
+      or a listing keeps nothing that it found when any trust of a
+      folder was dropped while one of its requests ran, wherever that
+      was. So while deletions, removals of the feed, or moves run next
+      to writes, a write walks from the root (up to 3 lists in place of
+      1), and a read by path walks in place of one read by id. The
+      idea: keep a short list of the paths that changed after the
+      count that the walk noted, and refuse only a write at or under
+      such a path, or every write when the list ran over. The count
+      also moves for objects outside the cloud folder (a removal of an
+      id that was never mapped, a new folder anywhere in the account),
+      because the feed is for the whole account and the count comes
+      before the place is known. In one burst, the download phase of
+      the receiving device sent 0.77 lists for each file against 0.44
+      before the count covered new objects and listings: one run, and
+      the cause is not proven. Found by the review of the pull request
+      for small files, 2026-12-07.
 - [ ] E-131 Read the ignore files inside a folder that a machine
       fills (`node_modules`, `build`, `target`, and the others that the
       walk for ignore files skips) when the rules let that folder sync.
