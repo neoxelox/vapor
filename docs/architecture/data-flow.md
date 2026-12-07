@@ -485,7 +485,11 @@ Directory *deletions* do propagate
 cloud-side move or removal leaves empty on this device in `two-way` is
 asked about like any cloud deletion: it goes when the cloud has no such
 folder any more (it was renamed or removed there), and it stays when the
-cloud still has it. A folder that holds only files which an OS writes into a folder
+cloud still has it. So is the folder of a download that ends because
+its cloud object is gone. The staging file of the download has no index
+row, so a removal of the folder that ran while it was there (after a
+crash cut the download, or while the download was in flight) kept the
+folder for it. A folder that holds only files which an OS writes into a folder
 by itself (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `.directory`; the
 list is `OS_FOLDER_FILES` in `core/shared/src/constants.rs`) is asked
 about like an empty one. When the cloud has no such folder, those
