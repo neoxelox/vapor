@@ -67,6 +67,10 @@ Full checklist with acceptance criteria:
   stay the same before it reports it lists the files it holds for
   longer than the longest quiet window in `files_waiting_for_writer`,
   from memory, for `vapor status`. The default lists none.
+- **Count the requests.** A backend whose calls are requests to a
+  cloud counts them in `request_counts`, by kind and by answer (a rate
+  limit, another failure), with atomics where it sends, for `vapor
+  status --json`. The default counts none.
 - **Capabilities.** Four flags, all honest: `supports_remote_changes_feed`,
   `supports_server_side_move`, `changes_feed_is_watched` (a poll costs
   no request), and `small_transfers_share_a_commit` (one flush of a

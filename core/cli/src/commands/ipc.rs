@@ -846,6 +846,30 @@ mod tests {
     }
 
     #[test]
+    fn the_json_shape_of_the_requests_of_a_profile_is_stable() {
+        let profile = vapor_ipc::ProfileStatus {
+            id: "default".to_string(),
+            requests: vec![vapor_ipc::RequestCount {
+                kind: "download".to_string(),
+                sent: 400,
+                rate_limited: 2,
+                failed: 1,
+            }],
+            ..vapor_ipc::ProfileStatus::default()
+        };
+        let value = serde_json::to_value(&profile).expect("json");
+        assert_eq!(
+            value["requests"],
+            serde_json::json!([
+                { "kind": "download", "sent": 400, "rateLimited": 2, "failed": 1 }
+            ])
+        );
+        // A provider whose calls are no requests lists none.
+        let none = serde_json::to_value(vapor_ipc::ProfileStatus::default()).expect("json");
+        assert!(none.get("requests").is_none());
+    }
+
+    #[test]
     fn status_names_the_files_still_written_and_the_folders_on_another_disk() {
         let status = StatusResponse {
             schema_version: 5,

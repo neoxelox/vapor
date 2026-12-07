@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use vapor_platform::SecretStore;
 
 use crate::http::{HttpRequest, HttpResponse, HttpTransport};
+use crate::requests::{RequestAnswer, RequestCount, RequestCounter, RequestKind};
 use crate::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FollowUpChange, HashAlgorithm, PlannedHash,
     Provider, ProviderCapabilities, ProviderError, RemoteChange, RemoteChangeKind,
@@ -261,6 +262,8 @@ struct TokenManager {
     rejected_refresh_token: Mutex<Option<String>>,
     /// Held for the length of a token refresh, so only one runs.
     refreshing: Mutex<()>,
+    /// The requests sent to Drive, by the provider and its sessions.
+    requests: RequestCounter,
 }
 
 impl TokenManager {
@@ -1890,6 +1893,7 @@ impl GoogleDriveProvider {
                 }),
                 rejected_refresh_token: Mutex::new(None),
                 refreshing: Mutex::new(()),
+                requests: RequestCounter::default(),
             }),
             root_id: Mutex::new(None),
             root_chain: Mutex::new(RootChain::default()),
@@ -4099,6 +4103,10 @@ impl Provider for GoogleDriveProvider {
         Ok(Some(parent_id))
     }
 
+    fn request_counts(&self) -> Vec<RequestCount> {
+        self.tokens.requests.counts()
+    }
+
     fn root_ancestry(&self) -> Vec<String> {
         self.root_chain
             .lock()
@@ -5336,6 +5344,7 @@ fn execute_authed_with(
         );
         let mut all_headers = headers.clone();
         all_headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        let kind = request_kind(method, &url);
         let response = tokens
             .transport
             .execute(HttpRequest {
@@ -5345,14 +5354,54 @@ fn execute_authed_with(
                 body: body.clone(),
             })
             .map_err(|error| {
+                tokens.requests.record(kind, RequestAnswer::Failed);
                 ProviderError::transient(format!("Drive API unreachable: {}", error.message))
             })?;
+        tokens.requests.record(kind, request_answer(&response));
         if response.status == 401 && attempt == 0 {
             attempt += 1;
             tokens.refresh_after_rejection(&token)?;
             continue;
         }
         return Ok(response);
+    }
+}
+
+/// What a request to Drive does, from its method and its address.
+fn request_kind(method: &str, url: &str) -> RequestKind {
+    if url.starts_with(UPLOAD_BASE) {
+        return RequestKind::Upload;
+    }
+    let (address, query) = url.split_once('?').unwrap_or((url, ""));
+    if query.split('&').any(|pair| pair == "alt=media") {
+        return RequestKind::Download;
+    }
+    let Some(path) = address.strip_prefix(API_BASE) else {
+        return RequestKind::Other;
+    };
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match (method, segments.as_slice()) {
+        (_, ["changes", ..]) => RequestKind::Changes,
+        ("GET", ["files"]) => RequestKind::List,
+        ("GET", ["files", _]) => RequestKind::Get,
+        ("POST", ["files"] | ["files", _, "copy"]) => RequestKind::Create,
+        ("PATCH", ["files", _]) => RequestKind::Update,
+        ("DELETE", ["files", _]) => RequestKind::Delete,
+        _ => RequestKind::Other,
+    }
+}
+
+/// How Drive answered a request, for its count.
+fn request_answer(response: &HttpResponse) -> RequestAnswer {
+    if response.status < 400 {
+        return RequestAnswer::Done;
+    }
+    match classify_api_failure(response).kind {
+        vapor_shared::ProviderErrorKind::RateLimited { .. } => RequestAnswer::RateLimited,
+        _ => RequestAnswer::Failed,
     }
 }
 

@@ -1,0 +1,119 @@
+//! The requests that a provider sent to its cloud since the daemon
+//! started, by what each one did and how the cloud answered. A worker
+//! counts as it sends; status reads the counts from memory.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vapor_shared::constants::request_kind;
+
+/// What a request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RequestKind {
+    List,
+    Get,
+    Download,
+    Upload,
+    Create,
+    Update,
+    Delete,
+    Changes,
+    Other,
+}
+
+impl RequestKind {
+    pub const ALL: [RequestKind; 9] = [
+        RequestKind::List,
+        RequestKind::Get,
+        RequestKind::Download,
+        RequestKind::Upload,
+        RequestKind::Create,
+        RequestKind::Update,
+        RequestKind::Delete,
+        RequestKind::Changes,
+        RequestKind::Other,
+    ];
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            RequestKind::List => request_kind::LIST,
+            RequestKind::Get => request_kind::GET,
+            RequestKind::Download => request_kind::DOWNLOAD,
+            RequestKind::Upload => request_kind::UPLOAD,
+            RequestKind::Create => request_kind::CREATE,
+            RequestKind::Update => request_kind::UPDATE,
+            RequestKind::Delete => request_kind::DELETE,
+            RequestKind::Changes => request_kind::CHANGES,
+            RequestKind::Other => request_kind::OTHER,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// How the cloud answered a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAnswer {
+    /// Any answer that is no failure.
+    Done,
+    /// The cloud refused the request for its rate limit or its quota.
+    RateLimited,
+    /// Another failure, or no answer.
+    Failed,
+}
+
+/// The requests of one kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCount {
+    pub kind: RequestKind,
+    /// Every request sent, whatever the answer.
+    pub sent: u64,
+    pub rate_limited: u64,
+    pub failed: u64,
+}
+
+/// The counts of one provider, shared by the threads that send.
+#[derive(Debug, Default)]
+pub struct RequestCounter {
+    sent: [AtomicU64; RequestKind::ALL.len()],
+    rate_limited: [AtomicU64; RequestKind::ALL.len()],
+    failed: [AtomicU64; RequestKind::ALL.len()],
+}
+
+impl RequestCounter {
+    pub fn record(&self, kind: RequestKind, answer: RequestAnswer) {
+        let index = kind.index();
+        self.sent[index].fetch_add(1, Ordering::Relaxed);
+        match answer {
+            RequestAnswer::Done => {}
+            RequestAnswer::RateLimited => {
+                self.rate_limited[index].fetch_add(1, Ordering::Relaxed);
+            }
+            RequestAnswer::Failed => {
+                self.failed[index].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The kinds with a request sent, in the order of [`RequestKind::ALL`].
+    pub fn counts(&self) -> Vec<RequestCount> {
+        RequestKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let index = kind.index();
+                // The answers first: a request counts as sent before
+                // its answer does.
+                let rate_limited = self.rate_limited[index].load(Ordering::Relaxed);
+                let failed = self.failed[index].load(Ordering::Relaxed);
+                let sent = self.sent[index].load(Ordering::Relaxed);
+                (sent > 0).then_some(RequestCount {
+                    kind,
+                    sent,
+                    rate_limited,
+                    failed,
+                })
+            })
+            .collect()
+    }
+}

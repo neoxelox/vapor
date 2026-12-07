@@ -2301,6 +2301,19 @@ impl MultiProfileRuntime {
                 other_volume_folder_count,
                 other_volume_folders,
                 waiting_for_writer: writer_wait.clone(),
+                requests: slot
+                    .runtime
+                    .app()
+                    .provider()
+                    .request_counts()
+                    .into_iter()
+                    .map(|count| vapor_ipc::RequestCount {
+                        kind: count.kind.wire_name().to_string(),
+                        sent: count.sent,
+                        rate_limited: count.rate_limited,
+                        failed: count.failed,
+                    })
+                    .collect(),
             });
             daemon_reconcile = daemon_reconcile.more_active(reconcile);
             snapshot.queued += queued;

@@ -23,11 +23,13 @@ pub mod gdrive;
 pub mod http;
 pub mod logging;
 mod paths;
+pub mod requests;
 pub mod root_marker;
 pub mod tags;
 
 pub use bandwidth::BandwidthShaper;
 pub use paths::{RemotePath, RemotePathError};
+pub use requests::{RequestCount, RequestKind};
 
 /// Typed provider failure carrying the provider-neutral taxonomy from
 /// `core/shared`. The engine maps `kind.retry_classification`
@@ -720,6 +722,20 @@ pub trait Provider: Send + Sync {
     /// The default is for a backend whose feed reports only a version
     /// that its writer finished.
     fn files_waiting_for_writer(&self) -> Vec<RemotePath> {
+        Vec::new()
+    }
+
+    /// The requests sent to the cloud since the provider was made, by
+    /// kind, with the answers that were a rate limit or a failure: the
+    /// kinds with a request, in the order of [`RequestKind::ALL`]. A
+    /// request sent again after a refresh of the sign-in counts twice.
+    ///
+    /// Status reads this on the tick thread: memory only, no request
+    /// and no lock that a request is made under.
+    ///
+    /// The default is for a backend whose calls are no requests to a
+    /// cloud.
+    fn request_counts(&self) -> Vec<RequestCount> {
         Vec::new()
     }
 

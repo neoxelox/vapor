@@ -11,6 +11,7 @@ in its pull request and in the documents under `docs/`.
 
 ### Added
 
+- `vapor status --json` counts the requests that each profile sent to its cloud since Vapor started, by kind, with the answers that were a rate limit or another failure.
 - Two-way sync between a folder on this device and a folder in the cloud, with two providers: any mounted folder (`filesystem`) and Google Drive (`gdrive`, `vapor auth login`).
 - One-way modes for each profile: `pull-only` (a read-only local mirror) and `push-only` (a read-only cloud backup). A one-way profile syncs nothing until you confirm what the mode overwrites and removes.
 - Several sync profiles at once, each with its own state. `vapor profiles list|add|enable|disable|rename|remove` manages them, and the first `add` sets a fresh install up with no restart.
