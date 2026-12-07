@@ -216,20 +216,48 @@ What you do to keep a stage short. What the worker does is in
   diff again.
 - After a merge, run `git fetch origin`, then test each open branch
   against the new `main`: `git merge-tree --write-tree --name-only
-  origin/main origin/<branch>`. A PR with no conflict needs nothing
-  from its worker and no update on GitHub: a PR merges with its nine
-  checks green on its own head, and it does not have to hold the
-  newest `main` (owner, 2026-12-07). A worker with a conflict rebases
-  with its next push, and makes no push for the conflict alone.
+  origin/main origin/<branch>`. Read the exit code, not the output: 1
+  is a conflict, and the command prints a tree id then too. A PR with
+  no conflict needs nothing from its worker and no update on GitHub: a
+  PR merges with its nine checks green on its own head, and it does
+  not have to hold the newest `main` (owner, 2026-12-07). A worker
+  with a conflict rebases with its next push, and makes no push for
+  the conflict alone.
 - Before each merge, read the run of `main` for the merge before it.
-  A red `main` gets its fix before the next merge. When `main` did
-  not move after the checks of a PR ran, its nine checks on its own
-  head are enough for the merge. When `main` moved, merge the newest
-  `main` and the PRs that go together on this machine, on a detached
-  `HEAD` with no push, and run `./scripts/lint.sh` and
-  `./scripts/test.sh` on the result. Then the nine checks of each PR
-  on its own head and that run are enough for the merge (owner,
-  2026-12-07).
+  A red `main` gets its fix before the next merge. That run can still
+  wait when the next PR is ready, because the runs of `main` go one
+  after the other: checks that ran on that `main`, or a local run on
+  it, test the same code. When `main` did not move after the push
+  that started the checks of a PR, its nine checks on its own head
+  are enough for the merge: CI tested the merge of that head with
+  that `main`. This is always so when `behindBy` is 0. For a branch
+  that is behind, compare the time of the newest commit of `main`
+  with the time that the checks were created; when in doubt, make the
+  local run. When `main` moved, its nine checks on its own head and
+  one green local run (below) are enough (owner, 2026-12-07).
+- **The local run.** Make it in a worktree of your own, never in the
+  main clone:
+  1. Run `git fetch origin`, and note the SHA of `origin/main`.
+  2. Run `git switch --detach <main SHA>`. Start from `main` itself,
+     never from the head of a PR from before its squash: a merge with
+     such a commit takes an old merge base and shows conflicts that
+     are not real.
+  3. For each PR that is ready, in the merge order (the line under the
+     status table), run `git merge --no-edit <head SHA>`. Note each
+     head, and the tree of each merge (`git rev-parse 'HEAD^{tree}'`).
+     A PR whose last checks still run can be in the run.
+  4. Run `./scripts/lint.sh` and `./scripts/test.sh` on the result.
+
+  A conflict between the PRs, or a red run, sends the workers back
+  ("Conflict or red checks"). The run holds for the heads that it
+  merged and for that `main`: a PR with another head, or a PR outside
+  the run that merged in between, needs a new run. A PR of the run
+  merges only at nine green checks. The PRs of one run merge one
+  after the other, with no new run between them ("Merge with the
+  owner's permission", step 4). After each merge, run `git fetch
+  origin` and compare `git rev-parse 'origin/main^{tree}'` with the
+  tree of the matching merge of step 3. When they differ, stop and
+  find out why before the next merge.
 - GitHub gives the repository a small number of macOS runners at a
   time (five on 2026-12-05), and each push takes three of them. In a
   fleet, the macOS queue is the longest wait, so each worker puts
@@ -449,7 +477,8 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   the call. On red checks, fix them. Report "ready" when vapor-pr step 7 holds: no
   conflict, nine green checks, every long run green, every review finding fixed or
   declined, every human comment answered. A branch that is only behind main needs
-  nothing from you: it merges as it is (owner, 2026-12-07).
+  nothing from you: it merges as it is, and the coordinator makes the local run of
+  step 7 (owner, 2026-12-07).
 - Before you report "ready", write your **final report** as a message in your own
   thread, in Simplified Technical English. The owner, or the coordinator before a
   merge, reads it with no other context. Sections:
@@ -564,9 +593,9 @@ worker's claim is not evidence. Check it.
   1. Check that `main` stays green for that commit (`gh run list
      --branch main --limit 5`). If the merge broke something, start a
      fix stage at once.
-  2. Test each open branch against the new `main`, and update each
-     PR or call its worker as "Keep a stage short" says. A worker with
-     no PR yet rebases when it opens one.
+  2. Test each open branch for a conflict with the new `main` ("Keep
+     a stage short"). Call a worker only when its PR has a conflict. A
+     worker with no PR yet rebases when it opens one.
   3. Start the stages that the merge unblocks. Tell each worker that
      builds on the merged PR that it merged, so that it rebases and
      opens its PR. When a small stage follows in the thread of the
@@ -588,9 +617,11 @@ worker's claim is not evidence. Check it.
      thread. If not, ask for it. Check the PR again ("Check it again
      when it is ready"). Check it on GitHub. Mark the stage **Ready to
      merge** only when there is no conflict with `main`, the nine
-     checks are green on its head, each long run that the stage needs
-     is green, and no changes are requested. A branch that is only
-     behind `main` needs no update ("Keep a stage short").
+     checks are green on its head, the local run on the newest `main`
+     is green when `main` moved after those checks, each long run that
+     the stage needs is green, and no changes are requested. A branch
+     that is only behind `main` needs no update ("Keep a stage
+     short").
      Do not add an owner item for it. With the owner's permission to
      merge, merge it ("Merge with the owner's permission").
    - **Conflict or red checks:** send the worker back.
@@ -626,13 +657,13 @@ With the permission:
    open, no conflict, nine green checks on the head, no open review
    thread, no human comment without an answer, and no changes
    requested. Read the run of `main` for the merge before too. When
-   `behindBy` is not 0, the local run on the newest `main` ("Keep a
-   stage short") is green too.
+   `main` moved after its checks, the local run ("Keep a stage short")
+   is green too, and it merged the head that you read.
 3. Merge as a squash, with the head that you read:
    `pull_request_merge({number, repository, method:"squash",
    expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
-   a check that is red or still runs, or with a branch behind `main`
-   whose local run on the newest `main` is not green. The merge goes
+   a check that is red or still runs, or with a PR whose `main` moved
+   after its checks and whose local run is not green. The merge goes
    through the admin bypass, so GitHub does not
    stop a merge that the ruleset would refuse: your check is the only
    gate.
@@ -773,7 +804,7 @@ that unblocks the most stages.
 | Question | Waiting for the coordinator's answer |
 | **Blocked** | Cannot continue because of something external, not the owner: the merge of another stage, an account, a usage limit. Never use it for a queue. |
 | In review | PR open. Checks or the review are running. |
-| **Ready to merge** | Work finished. Final report written. Each long run that the stage needs is green. GitHub: no conflict, nine green checks on the head, no changes requested. No owner card. |
+| **Ready to merge** | Work finished. Final report written. Each long run that the stage needs is green. GitHub: no conflict, nine green checks on the head, no changes requested. When `main` moved after those checks, the local run is green. No owner card. |
 
 ### Next and Done
 

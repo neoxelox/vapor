@@ -71,7 +71,8 @@ The ruleset targets the default branch and enforces:
   and Tier 1 on the result, with no push. A conflict still needs a
   rebase and a new CI run; a rebase that changed no code of the pull
   request does not run the tests and the build again. `main` runs them
-  on the tree that lands at the merge.
+  on the tree that lands at the merge. A release pull request merges
+  only while it holds the newest `main` (`release-process.md`).
 - **No force pushes** (`non_fast_forward`) and **no deletion** of `main`.
 - **Bypass**: the *Repository admin* role, mode *pull requests only*
   (`bypass_mode: pull_request`). It does one job: with a single
