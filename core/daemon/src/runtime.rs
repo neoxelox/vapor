@@ -9095,6 +9095,7 @@ mod tests {
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
                         owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -9120,9 +9121,40 @@ mod tests {
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
                         owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle)
+        }
+
+        /// A fixture whose provider holds the next upload while the
+        /// returned hold is armed, and then refuses it the way a full
+        /// cloud does. Provider calls run on worker threads, as in the
+        /// daemon, so the ticks go on while the upload waits. Every
+        /// upload finds the cloud full while the returned switch is set.
+        fn new_with_upload_hold() -> (Self, Arc<CallHold>, Arc<std::sync::atomic::AtomicBool>) {
+            let hold = Arc::new(CallHold::default());
+            let handle = hold.clone();
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let switch = flag.clone();
+            let mut fixture =
+                Self::new_with_provider(vapor_shared::SyncMode::TwoWay, move |provider| {
+                    Box::new(SwitchedProvider {
+                        inner: provider,
+                        signed_out: Arc::default(),
+                        downloads_fail: Arc::default(),
+                        device_full: Arc::default(),
+                        cloud_full: flag,
+                        offline: Arc::default(),
+                        listings_held: Arc::default(),
+                        root_calls: Arc::default(),
+                        owed_copies: Arc::default(),
+                        held_upload: hold,
+                    })
+                });
+            let waker = fixture.runtime.tick_waker.clone();
+            fixture.runtime.enable_transfer_workers(Some(waker));
+            (fixture, handle, switch)
         }
 
         /// A fixture whose provider owes one copy after a write, which
@@ -9149,6 +9181,7 @@ mod tests {
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
                         owed_copies: owed,
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle, owed_handle)
@@ -9171,6 +9204,7 @@ mod tests {
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
                         owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -9184,6 +9218,7 @@ mod tests {
                 trees: vec![self.watch_root.clone()],
                 capacity: std::sync::atomic::AtomicU64::new(capacity),
                 others: std::sync::atomic::AtomicU64::new(others),
+                held_reading: CallHold::default(),
             });
             self.runtime
                 .attach_device_room(crate::device_room::DeviceRoom::new(volume.clone()));
@@ -9207,6 +9242,7 @@ mod tests {
                         listings_held: hold,
                         root_calls: Arc::default(),
                         owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -9232,6 +9268,7 @@ mod tests {
                     listings_held: hold,
                     root_calls: calls,
                     owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
                 })
             });
             if sync_mode != vapor_shared::SyncMode::TwoWay {
@@ -9297,6 +9334,7 @@ mod tests {
                         listings_held: Arc::default(),
                         root_calls: Arc::default(),
                         owed_copies: Arc::default(),
+                        held_upload: Arc::default(),
                     })
                 });
             (fixture, handle)
@@ -9548,6 +9586,10 @@ mod tests {
         trees: Vec<PathBuf>,
         capacity: std::sync::atomic::AtomicU64,
         others: std::sync::atomic::AtomicU64,
+        /// While armed, the next reading waits until the test releases
+        /// it: a download that read the size of its file and has not
+        /// read the room yet.
+        held_reading: CallHold,
     }
 
     impl vapor_platform::VolumeSpace for FixtureVolume {
@@ -9555,6 +9597,7 @@ mod tests {
             &self,
             _path: &std::path::Path,
         ) -> std::io::Result<vapor_platform::VolumeSpaceReading> {
+            self.held_reading.wait_if_armed();
             let tree: u64 = self
                 .trees
                 .iter()
@@ -9608,6 +9651,10 @@ mod tests {
         /// The copies that the provider owes after a write. Each finds
         /// the cloud full while `cloud_full` is set, and is owed again.
         owed_copies: Arc<std::sync::atomic::AtomicUsize>,
+        /// While armed, the next upload waits at its start until the
+        /// test releases it, and then finds the cloud full: the try of
+        /// a version that the user replaced while it ran.
+        held_upload: Arc<CallHold>,
     }
 
     /// A copy that [`SwitchedProvider`] owes, as the copy of a replaced
@@ -9745,6 +9792,76 @@ mod tests {
             while *held {
                 held = self.released.wait(held).expect("hold");
             }
+        }
+    }
+
+    /// One call on a worker that waits until the test lets it go on, so
+    /// that the test changes a file while the work of that file runs.
+    #[derive(Default)]
+    struct CallHold {
+        state: Mutex<HoldState>,
+        changed: Condvar,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    enum HoldState {
+        #[default]
+        Off,
+        /// The next call waits.
+        Armed,
+        /// A call waits.
+        Holding,
+        /// The call that waited goes on.
+        Released,
+    }
+
+    /// Lets a call that waits in `0` go on when it drops. Declared after
+    /// the fixture, it drops first: a test that fails while a worker
+    /// waits in the hold ends with its assertion, and the pool of the
+    /// fixture can join the worker.
+    struct ReleaseOnDrop<'a>(&'a CallHold);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *state = HoldState::Released;
+            self.0.changed.notify_all();
+        }
+    }
+
+    impl CallHold {
+        fn arm(&self) {
+            *self.state.lock().expect("hold") = HoldState::Armed;
+        }
+
+        fn is_holding(&self) -> bool {
+            *self.state.lock().expect("hold") == HoldState::Holding
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().expect("hold");
+            assert_eq!(*state, HoldState::Holding, "no call waits");
+            *state = HoldState::Released;
+            self.changed.notify_all();
+        }
+
+        /// In the call: waits until the release when the hold is armed.
+        /// Returns whether it waited.
+        fn wait_if_armed(&self) -> bool {
+            let mut state = self.state.lock().expect("hold");
+            if *state != HoldState::Armed {
+                return false;
+            }
+            *state = HoldState::Holding;
+            while *state == HoldState::Holding {
+                state = self.changed.wait(state).expect("hold");
+            }
+            *state = HoldState::Off;
+            true
         }
     }
 
@@ -9897,7 +10014,9 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
             self.gate()?;
-            if self.cloud_full.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.held_upload.wait_if_armed()
+                || self.cloud_full.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(vapor_providers::ProviderError::storage_full(
                     "the cloud storage is full; free space, then uploads resume",
                 ));
@@ -10851,6 +10970,7 @@ mod tests {
                     listings_held: Arc::default(),
                     root_calls: Arc::default(),
                     owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
                 })
             },
         );
@@ -10943,6 +11063,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: calls,
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             })
         });
         assert!(
@@ -10998,6 +11119,7 @@ mod tests {
                     listings_held: Arc::default(),
                     root_calls: calls,
                     owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
                 })
             },
         );
@@ -11155,6 +11277,7 @@ mod tests {
                     listings_held: Arc::default(),
                     root_calls: calls,
                     owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
                 })
             },
         );
@@ -12743,6 +12866,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: Arc::default(),
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             })
         });
         for _ in 0..10 {
@@ -12986,6 +13110,7 @@ mod tests {
                     listings_held: Arc::default(),
                     root_calls: Arc::default(),
                     owed_copies: Arc::default(),
+                    held_upload: Arc::default(),
                 })
             },
         );
@@ -14057,6 +14182,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: removal,
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             })
         });
         assert!(RootCalls::count(&calls.takes) > 0);
@@ -14136,6 +14262,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: handle,
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             })
         });
         assert_eq!(
@@ -17580,6 +17707,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: Arc::default(),
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             }),
             clock.clone(),
         );
@@ -21553,6 +21681,183 @@ mod tests {
         assert_eq!(snapshot.run_state, RunState::Running, "{snapshot:?}");
     }
 
+    /// The upload of a version of `movie.bin`, queued by an event of
+    /// `first`, finds the cloud full while a newer version, queued by an
+    /// event of `second`, waits in the queue: the queued one carries the
+    /// file, and nothing waits for room. `queued` are the kinds of the
+    /// two intents.
+    fn a_newer_version_carries_the_upload(
+        first: FsEventKind,
+        second: FsEventKind,
+        queued: [PendingIntentKind; 2],
+    ) {
+        let (mut fixture, held_upload, _) = BidirectionalFixture::new_with_upload_hold();
+        let _release = ReleaseOnDrop(&held_upload);
+        fixture.tick(6_000);
+        held_upload.arm();
+        let local = fixture.watch_root.join("movie.bin");
+        std::fs::write(&local, vec![1u8; 4_000]).expect("first version");
+        fixture.record_local_event(&local, first, fixture.now_ms);
+        assert!(fixture.tick_until(100, |_| held_upload.is_holding()));
+
+        std::fs::write(&local, vec![2u8; 400]).expect("second version");
+        fixture.record_local_event(&local, second, fixture.now_ms);
+        assert!(fixture.tick_until(100, |fixture| {
+            fixture.runtime.state_db().queue_depth().expect("depth") == 2
+        }));
+        let mut kinds: Vec<PendingIntentKind> = fixture
+            .runtime
+            .state_db()
+            .list_queue_intents(4)
+            .expect("rows")
+            .iter()
+            .map(|row| row.kind)
+            .collect();
+        kinds.sort_by_key(|kind| format!("{kind:?}"));
+        let mut expected = queued.to_vec();
+        expected.sort_by_key(|kind| format!("{kind:?}"));
+        assert_eq!(kinds, expected);
+
+        // The upload of the first version finds the cloud full, and the
+        // cloud has room for the second. Steps of 100 ms keep the clock
+        // far below the 15 minutes of a wait for room.
+        held_upload.release();
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                std::fs::read(fixture.cloud_root.join("movie.bin"))
+                    .is_ok_and(|bytes| bytes == vec![2u8; 400])
+                    && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+                    && fixture.runtime.app().snapshot().run_state == RunState::Running
+            }),
+            "{:?}",
+            fixture.runtime.state_db().list_queue_intents(4)
+        );
+        assert_eq!(
+            fixture.runtime.state_db().failed_depth().expect("failed"),
+            0
+        );
+    }
+
+    /// A file that the user replaces while its upload runs has two
+    /// intents: the one in work, and the one that the event queued. The
+    /// one in work read the old version. When it finds the cloud full,
+    /// the queued one carries the file, and nothing waits for room.
+    #[test]
+    fn an_upload_that_finds_no_room_while_a_newer_version_is_queued_leaves_no_wait() {
+        a_newer_version_carries_the_upload(
+            FsEventKind::Created,
+            FsEventKind::Modified,
+            [PendingIntentKind::Upload, PendingIntentKind::Upload],
+        );
+    }
+
+    /// An editor that saves by a rename over the file queues a rename of
+    /// the path, which sends the file at the path as an upload does. An
+    /// upload in work gives way to a queued rename, and a rename in work
+    /// to a queued upload.
+    #[test]
+    fn an_upload_and_a_rename_of_one_path_carry_each_other_past_a_full_cloud() {
+        a_newer_version_carries_the_upload(
+            FsEventKind::Created,
+            FsEventKind::Renamed,
+            [PendingIntentKind::Upload, PendingIntentKind::Rename],
+        );
+        a_newer_version_carries_the_upload(
+            FsEventKind::Renamed,
+            FsEventKind::Modified,
+            [PendingIntentKind::Rename, PendingIntentKind::Upload],
+        );
+    }
+
+    /// An upload that waits for room in the cloud, that a change of its
+    /// file wakes, and that finds the cloud full again while a newer
+    /// version waits in the queue. The queued one carries the wait: the
+    /// status says that uploads wait until one of them lands, with no
+    /// "room again" and no second "no room" before.
+    #[test]
+    fn a_waiting_upload_that_gives_way_to_a_newer_version_hands_over_its_wait_for_room() {
+        let (mut fixture, held_upload, cloud_full) = BidirectionalFixture::new_with_upload_hold();
+        let _release = ReleaseOnDrop(&held_upload);
+        let timeline = crate::timeline::TimelineBuffer::new(64);
+        fixture.runtime.attach_timeline(timeline.clone());
+        let said = |text: &str| {
+            timeline
+                .snapshot(None)
+                .iter()
+                .filter(|entry| {
+                    entry.kind == constants::timeline::KIND_CLOUD_FULL
+                        && entry.message.contains(text)
+                })
+                .count()
+        };
+        let waits = |fixture: &BidirectionalFixture| {
+            fixture.runtime.cloud_full.is_some()
+                && fixture
+                    .runtime
+                    .app()
+                    .snapshot()
+                    .reason
+                    .contains("uploads wait")
+        };
+        fixture.tick(6_000);
+        cloud_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let local = fixture.watch_root.join("movie.bin");
+        std::fs::write(&local, vec![1u8; 4_000]).expect("first version");
+        fixture.record_local_event(&local, FsEventKind::Created, fixture.now_ms);
+        assert!(fixture.tick_until(100, |fixture| {
+            waits(fixture)
+                && fixture.runtime.state_db().queue_depth().expect("depth") == 1
+                && fixture.runtime.state_db().leased_depth().expect("leased") == 0
+        }));
+
+        // A change wakes the upload that waits. Its try waits in the hold
+        // while a newer version is queued.
+        held_upload.arm();
+        std::fs::write(&local, vec![2u8; 3_000]).expect("second version");
+        fixture.record_local_event(&local, FsEventKind::Modified, fixture.now_ms);
+        assert!(fixture.tick_until(100, |_| held_upload.is_holding()));
+        std::fs::write(&local, vec![3u8; 2_000]).expect("third version");
+        fixture.record_local_event(&local, FsEventKind::Modified, fixture.now_ms);
+        assert!(fixture.tick_until(100, |fixture| {
+            fixture.runtime.state_db().queue_depth().expect("depth") == 2
+        }));
+
+        // Both tries find the cloud full: the one in the hold, and then
+        // the queued one, which waits for room on its own.
+        held_upload.release();
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                assert!(waits(fixture), "{:?}", fixture.runtime.app().snapshot());
+                let rows = fixture
+                    .runtime
+                    .state_db()
+                    .list_queue_intents(4)
+                    .expect("rows");
+                rows.len() == 1
+                    && rows[0].leased_at.is_none()
+                    && rows[0].available_at > timestamp_ms(fixture.now_ms + 60_000)
+            }),
+            "{:?}",
+            fixture.runtime.state_db().list_queue_intents(4)
+        );
+        assert_eq!(said("has no room"), 1);
+        assert_eq!(said("room again"), 0);
+
+        // The cloud has room. The wait of the queued version ends, it
+        // lands, and only then the cloud has room again.
+        cloud_full.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture.tick_until(30_000, |fixture| {
+            let landed = std::fs::read(fixture.cloud_root.join("movie.bin"))
+                .is_ok_and(|bytes| bytes == vec![3u8; 2_000]);
+            if !landed {
+                assert!(waits(fixture), "{:?}", fixture.runtime.app().snapshot());
+            }
+            landed && fixture.runtime.cloud_full.is_none()
+        }));
+        assert_eq!(said("has no room"), 1);
+        assert_eq!(said("room again"), 1);
+    }
+
     #[test]
     fn a_copy_that_the_provider_owes_keeps_the_wait_for_room_in_the_cloud_until_it_lands() {
         let (mut fixture, cloud_full, owed) =
@@ -21715,6 +22020,45 @@ mod tests {
             .map(|bytes| bytes.len())
     }
 
+    /// The download twin of an upload that finds no room: the cloud
+    /// gets a smaller version while the download of the first one reads
+    /// the room. The queued download carries the file, and nothing
+    /// waits for room.
+    #[test]
+    fn a_download_that_finds_no_room_while_a_newer_version_is_queued_leaves_no_wait() {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.tick(6_000);
+        // 1 000 bytes keep a reserve of 50: the first version does not
+        // fit, and the second does.
+        let volume = fixture.with_device_room(1_000, 0);
+        let _release = ReleaseOnDrop(&volume.held_reading);
+        let waker = fixture.runtime.tick_waker.clone();
+        fixture.runtime.enable_transfer_workers(Some(waker));
+        volume.held_reading.arm();
+        emit_cloud_file(&fixture, "movie.bin", 2_000);
+        assert!(fixture.tick_until(100, |_| volume.held_reading.is_holding()));
+
+        let cloud = fixture.cloud_root.join("movie.bin");
+        std::fs::write(&cloud, vec![8u8; 100]).expect("second version");
+        fixture
+            .feed
+            .emit_modified(cloud, timestamp_ms(fixture.now_ms));
+        assert!(fixture.tick_until(100, |fixture| {
+            fixture.runtime.state_db().queue_depth().expect("depth") == 2
+        }));
+
+        volume.held_reading.release();
+        assert!(
+            fixture.tick_until(100, |fixture| {
+                landed_size(fixture, "movie.bin") == Some(100)
+                    && fixture.runtime.state_db().queue_depth().expect("depth") == 0
+                    && fixture.runtime.app().snapshot().run_state == RunState::Running
+            }),
+            "{:?}",
+            fixture.runtime.state_db().list_queue_intents(4)
+        );
+    }
+
     #[test]
     fn a_download_with_no_room_on_this_device_waits_while_the_next_one_lands() {
         let mut fixture = BidirectionalFixture::new();
@@ -21819,6 +22163,7 @@ mod tests {
             trees: vec![fixture.watch_root.clone(), trash_home.clone()],
             capacity: std::sync::atomic::AtomicU64::new(80_000),
             others: std::sync::atomic::AtomicU64::new(30_000),
+            held_reading: CallHold::default(),
         });
         fixture
             .runtime
@@ -24129,6 +24474,7 @@ mod tests {
                 listings_held: Arc::default(),
                 root_calls: handle,
                 owed_copies: Arc::default(),
+                held_upload: Arc::default(),
             })
         });
         // The first probe of the cloud root is on its way, and slow.

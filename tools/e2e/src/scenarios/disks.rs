@@ -350,8 +350,24 @@ fn smaller_version_of_a_waiting_upload(ctx: &mut Ctx) -> Result<(), Failure> {
     // try of the wait is 15 minutes away, and nothing asks for a sync.
     fs::remove_file(&local)?;
     write_file(&local, vec![0x3Cu8; 2 * MIB])?;
-    ctx.wait_same_content(&local, &cloud, Duration::from_secs(60))?;
-    cli.wait_run_state("running", Duration::from_secs(30))?;
+    let landed = ctx
+        .wait_same_content(&local, &cloud, Duration::from_secs(60))
+        .and_then(|()| cli.wait_run_state("running", Duration::from_secs(30)));
+    if let Err(failure) = landed {
+        // The free room of the cloud volume at the end shows whether
+        // the volume kept the room of a removed file. The queue rows of
+        // the diagnostics show which upload waits, and until when.
+        use vapor_platform::VolumeSpace;
+        let free = vapor_platform::NativeVolumeSpace
+            .reading(&image.mount_point)
+            .map_or_else(
+                |error| format!("an unread number of bytes ({error})"),
+                |reading| format!("{} bytes", reading.available_bytes),
+            );
+        return Err(Failure::new(format!(
+            "{failure}; the cloud volume had {free} free"
+        )));
+    }
     let db = ctx.db();
     let waiting = db
         .rows("SELECT last_error FROM queue_intents WHERE last_error IS NOT NULL")

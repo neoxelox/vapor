@@ -4351,6 +4351,9 @@ impl StagedExecutor {
             report.cloud_root_unavailable += 1;
         }
         if error.kind == vapor_shared::ProviderErrorKind::StorageFull {
+            if gives_way_to_a_queued_twin(state_db, intent, report)? {
+                return Ok(());
+            }
             // Nothing is wrong with the file, and no retry helps until
             // someone frees space: the upload waits with no attempt
             // spent, and comes back on its own.
@@ -9168,6 +9171,35 @@ fn probe_saw_cloud_root_unavailable(probe: &ProbeResult) -> bool {
     }) || probe.content_hash.as_ref().is_some_and(unavailable)
 }
 
+/// One intent of a path waits for room, in the cloud or on this device,
+/// never two. A leased intent takes no event, so an event that came
+/// while this try ran queued another intent of the same path and cloud
+/// path: an upload or a rename for an upload, which both send the file
+/// at the path, or a download for a download. That one reads the file
+/// as it is now, which can be a smaller version, and the wake of a
+/// later event reaches it and not this one. When the queue holds one,
+/// this try ends and that intent carries on
+/// ([`DurableStateDb::hand_over_leased_to_queued`]). Returns whether
+/// this try ended.
+fn gives_way_to_a_queued_twin(
+    state_db: &mut DurableStateDb,
+    intent: &DurableIntentRecord,
+    report: &mut StagedExecutorReport,
+) -> Result<bool, StateDbError> {
+    if !state_db.hand_over_leased_to_queued(intent.id)? {
+        return Ok(false);
+    }
+    crate::logging::debug(
+        "A transfer that found no room ends; a newer intent of its path is queued",
+        &[
+            ("intent_id", intent.id.to_string()),
+            ("kind", format!("{:?}", intent.kind)),
+        ],
+    );
+    report.retried += 1;
+    Ok(true)
+}
+
 /// A download that this device has no room for waits in the queue with
 /// no try spent, and does not count as blocked: nothing is wrong with
 /// the file. `size` is its payload; the runtime reads the room until it
@@ -9180,6 +9212,9 @@ fn wait_for_device_room(
     now: SystemTime,
     report: &mut StagedExecutorReport,
 ) -> Result<(), StateDbError> {
+    if gives_way_to_a_queued_twin(state_db, intent, report)? {
+        return Ok(());
+    }
     state_db.requeue_leased(
         intent.id,
         now + Duration::from_secs(constants::engine::DEVICE_FULL_RETRY_SECONDS),
@@ -9212,6 +9247,9 @@ fn wait_after_a_write_with_no_room(
     now: SystemTime,
     report: &mut StagedExecutorReport,
 ) -> Result<(), StateDbError> {
+    if gives_way_to_a_queued_twin(state_db, intent, report)? {
+        return Ok(());
+    }
     let prefix = constants::engine::DEVICE_FULL_WRITE_WAIT_PREFIX;
     let step = next_wait_step(intent.last_error.as_deref(), prefix);
     let doubling = crate::retry::RetryPolicy::default()

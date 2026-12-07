@@ -81,6 +81,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: a file that nobody removed is no longer removed on this device when Google Drive leaves its trash mark on it. Vapor takes the file out of the Drive trash, and in `pull-only` it leaves the file as it is on both sides.
 - A file that looks deleted because its sync folder was swapped is not removed from the cloud.
 - A transfer that waits for bandwidth no longer uses a full CPU core.
+- A file that you replace while its upload or download runs no longer leaves "uploads wait" or "downloads wait" in the status for 15 minutes after the new version lands, when the old version found no room.
 - A file that a program writes slowly into a cloud folder on a disk comes down seconds after the program ends, not minutes later or after a restart, with no CPU spent meanwhile. A file that changes while it is sent lands nothing and is sent again when it stays the same.
 - A file removed in a cloud folder on a disk leaves this device about 3 seconds sooner.
 - A disk mounted inside a sync folder is left out, so unplugging it deletes nothing. `vapor profiles set` changes the folders, the cloud, or the direction of one profile with no restart. Two Drive profiles on one folder with nested cloud folders are refused. A scan you ask for holds no other work.

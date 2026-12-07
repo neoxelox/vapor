@@ -880,6 +880,66 @@ impl DurableStateDb {
         Ok(changed > 0)
     }
 
+    /// Ends the leased intent `id` when the queue holds another intent
+    /// of the same path and cloud path that does the same work: the one
+    /// that an event queued while this one was in work, since a leased
+    /// intent takes no event. An upload and a rename of a path are both
+    /// an upload of the file at the path; a download matches a download
+    /// only. That intent carries on with the higher approval and the
+    /// higher priority of the two, and with the wait for room in the
+    /// cloud of this one when it has no wait of its own: uploads wait
+    /// until one of them lands. Returns whether `id` ended. One
+    /// transaction, so the path is never left with neither intent.
+    pub fn hand_over_leased_to_queued(&mut self, id: i64) -> Result<bool, StateDbError> {
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        let twins: Option<(i64, Option<String>, Option<String>)> = transaction
+            .prepare_cached(
+                "SELECT queued.id, queued.last_error, leased.last_error
+                 FROM queue_intents AS leased
+                 JOIN queue_intents AS queued
+                   ON queued.path_text = leased.path_text
+                  AND (queued.kind = leased.kind
+                       OR (queued.kind IN (?4, ?5) AND leased.kind IN (?4, ?5)))
+                  AND queued.remote_path_text IS leased.remote_path_text
+                  AND queued.state = ?2
+                 WHERE leased.id = ?1 AND leased.state = ?3
+                 ORDER BY queued.id
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    id,
+                    STATE_PENDING,
+                    STATE_LEASED,
+                    intent_kind_label(PendingIntentKind::Upload),
+                    intent_kind_label(PendingIntentKind::Rename),
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((queued, queued_error, leased_error)) = twins else {
+            return Ok(false);
+        };
+        let carried_wait = leased_error
+            .filter(|error| error.starts_with(constants::engine::CLOUD_FULL_WAIT_PREFIX))
+            .filter(|_| !queued_error.as_deref().is_some_and(is_wait_mark));
+        transaction.execute(
+            "UPDATE queue_intents
+             SET approved = MAX(approved, (SELECT approved FROM queue_intents WHERE id = ?2)),
+                 priority_rank =
+                     MIN(priority_rank, (SELECT priority_rank FROM queue_intents WHERE id = ?2)),
+                 last_error = COALESCE(?3, last_error)
+             WHERE id = ?1",
+            params![queued, id, carried_wait],
+        )?;
+        transaction.execute(
+            "DELETE FROM queue_intents WHERE id = ? AND state = ?",
+            params![id, STATE_LEASED],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Puts a leased intent back for `available_at` because the
     /// planner chose to wait (a deletion that may be half of a rename),
     /// counting the wait apart from the failed tries and recording the
