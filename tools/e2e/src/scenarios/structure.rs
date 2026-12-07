@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use vapor_shared::constants;
+
 use crate::diskimage::{DiskImage, ImageFs};
 use crate::host::Need;
 use crate::scenario::{
@@ -50,6 +52,30 @@ pub fn scenarios() -> Vec<Scenario> {
             needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
             expect: Expect::Pass,
             run: local_folder_rename_while_stopped_is_one_move,
+        },
+        Scenario {
+            id: "S168",
+            name: "local-folder-rename-after-edits-is-one-move",
+            proves: "a synced folder that is renamed on this device while Vapor does not run, after an edit in two of the sixteen files that tell the folder by its index, is one move of the cloud folder at the next start (same inode); the two edits are sent after it, each other file is the same object as before, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_folder_rename_after_edits_is_one_move,
+        },
+        Scenario {
+            id: "S169",
+            name: "edited-copy-of-a-removed-folder-moves-it",
+            proves: "a copy of a synced folder that keeps the times of its files, with an edit in two of them, made while Vapor does not run and with the folder itself removed, is one move of the cloud folder to the name of the copy at the next start (same inode); the two edits are sent after it, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: edited_copy_of_a_removed_folder_moves_it,
+        },
+        Scenario {
+            id: "S170",
+            name: "files-moved-behind-a-slow-upload-are-moves",
+            proves: "twenty synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are twenty moves of the same cloud objects: nothing is removed from the cloud, sent again, or put in a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: files_moved_behind_a_slow_upload_are_moves,
         },
         Scenario {
             id: "S154",
@@ -972,6 +998,250 @@ fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Fa
         "the file that changed before the rename must reach the cloud with its new content"
     );
     ensure_the_rename_was_one_move(ctx)
+}
+
+/// Fills the folder `reports` with eighteen files and waits until each
+/// one is in the cloud and in the index. The index tells the folder by
+/// its first sixteen files, `a00.txt` to `a15.txt`. Returns the names.
+fn synced_reports(ctx: &Ctx) -> Result<Vec<String>, Failure> {
+    let home = ctx.primary.clone();
+    let mark = ctx.mark();
+    let names: Vec<String> = (0..18).map(|number| format!("a{number:02}.txt")).collect();
+    for (number, name) in names.iter().enumerate() {
+        write_file(
+            &home.local.join("reports").join(name),
+            format!("report {number}\n"),
+        )?;
+    }
+    ctx.converge_from(&mark, names.len() as i64, Duration::from_secs(90))?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("reports"), &names)?;
+    Ok(names)
+}
+
+/// Two of the sixteen files that tell the folder by its index.
+const EDITED_REPORTS: [&str; 2] = ["a03.txt", "a11.txt"];
+
+fn edited_report(name: &str) -> String {
+    format!("{name}, edited with a page more before the rename\n")
+}
+
+/// Waits until the cloud folder `folder` holds the edit of each file
+/// of [`EDITED_REPORTS`], then checks the rest: the cloud folder is the
+/// one that had `inode`, each other file of `names` is the object that
+/// `objects` lists, and the daemon moved one folder and nothing else.
+fn ensure_edited_folder_is_one_move(
+    ctx: &Ctx,
+    folder: &std::path::Path,
+    names: &[String],
+    inode: u64,
+    objects: &[u64],
+) -> Result<(), Failure> {
+    for name in EDITED_REPORTS {
+        let file = folder.join(name);
+        ctx.wait_until(
+            Duration::from_secs(90),
+            &format!("the edit of {name} in the cloud"),
+            || read_string(&file).is_ok_and(|text| text == edited_report(name)),
+        )?;
+    }
+    ctx.settle(Duration::from_secs(90))?;
+    ensure!(
+        inode_of(folder)? == inode,
+        "the cloud folder must be the same one under its new name, not a new folder"
+    );
+    for (name, object) in names.iter().zip(objects) {
+        if EDITED_REPORTS.contains(&name.as_str()) {
+            continue;
+        }
+        ensure!(
+            inode_of(&folder.join(name))? == *object,
+            "{name} did not change and must be the same object, not a new upload"
+        );
+    }
+    ensure_the_rename_was_one_move(ctx)
+}
+
+fn local_folder_rename_after_edits_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let names = synced_reports(ctx)?;
+    let folder = inode_of(&home.cloud.join("reports"))?;
+    let objects = inodes_of(&home.cloud.join("reports"), &names)?;
+
+    // While Vapor does not run, two of the files that tell the folder
+    // change, and the folder gets another name.
+    ctx.stop_daemon(first)?;
+    for name in EDITED_REPORTS {
+        write_file(&home.local.join("reports").join(name), edited_report(name))?;
+    }
+    fs::rename(home.local.join("reports"), home.local.join("reports-2026"))?;
+    ctx.start_daemon()?;
+    ctx.wait_absent(&home.cloud.join("reports"), Duration::from_secs(90))?;
+
+    ensure_edited_folder_is_one_move(
+        ctx,
+        &home.cloud.join("reports-2026"),
+        &names,
+        folder,
+        &objects,
+    )
+}
+
+fn edited_copy_of_a_removed_folder_moves_it(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let names = synced_reports(ctx)?;
+    let folder = inode_of(&home.cloud.join("reports"))?;
+    let objects = inodes_of(&home.cloud.join("reports"), &names)?;
+
+    // While Vapor does not run, the folder is copied with the times of
+    // its files, two files of the copy change, and the folder goes.
+    ctx.stop_daemon(first)?;
+    let (original, copy) = (home.local.join("reports"), home.local.join("reports-copy"));
+    fs::create_dir_all(&copy)?;
+    for name in &names {
+        fs::copy(original.join(name), copy.join(name))?;
+        let modified = fs::metadata(original.join(name))?.modified()?;
+        fs::File::options()
+            .write(true)
+            .open(copy.join(name))?
+            .set_modified(modified)?;
+    }
+    for name in EDITED_REPORTS {
+        write_file(&copy.join(name), edited_report(name))?;
+    }
+    fs::remove_dir_all(&original)?;
+    ctx.start_daemon()?;
+    ctx.wait_absent(&home.cloud.join("reports"), Duration::from_secs(90))?;
+
+    ensure_edited_folder_is_one_move(
+        ctx,
+        &home.cloud.join("reports-copy"),
+        &names,
+        folder,
+        &objects,
+    )
+}
+
+fn files_moved_behind_a_slow_upload_are_moves(ctx: &mut Ctx) -> Result<(), Failure> {
+    // More than a small transfer, so that the upload of each moved file
+    // waits for a place that the large uploads hold. A deletion moves
+    // no bytes, so it takes a place in the lane of small transfers.
+    const CLIP_BYTES: usize = 300 * 1024;
+    const FOOTAGE_BYTES: usize = 6 * 1024 * 1024;
+    // No ceiling on the count of transfers: a ceiling closes the lane
+    // of small transfers, and the deletions would wait for a place too.
+    const SLOW: &str = r#"{"bandwidthPercent": 1}"#;
+    const FAST: &str = r#"{"bandwidthPercent": 100}"#;
+
+    let home = ctx.primary.clone();
+    start_primary(ctx)?;
+    let mark = ctx.mark();
+    let names: Vec<String> = (0..20)
+        .map(|number| format!("clip{number:02}.bin"))
+        .collect();
+    for (number, name) in names.iter().enumerate() {
+        let clip: Vec<u8> = (0..CLIP_BYTES)
+            .map(|index| (index as u8).wrapping_mul(7).wrapping_add(number as u8))
+            .collect();
+        write_file(&home.local.join("inbox").join(name), clip)?;
+    }
+    write_file(&home.local.join("inbox/stays.txt"), "stays in the inbox\n")?;
+    write_file(&home.local.join("archive/keep.txt"), "the archive\n")?;
+    ctx.converge_from(&mark, names.len() as i64 + 2, Duration::from_secs(90))?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("inbox"), &names)?;
+    let objects = inodes_of(&home.cloud.join("inbox"), &names)?;
+
+    // Large and slow uploads hold every place for an upload: as many
+    // as the daemon has places at most.
+    let cli = ctx.cli();
+    cli.config_set("resourceLimits", SLOW)?;
+    let footage: Vec<String> = (0..constants::engine::IDLE_CONCURRENCY_MAX)
+        .map(|number| format!("footage{number}.bin"))
+        .collect();
+    for (number, name) in footage.iter().enumerate() {
+        let bytes: Vec<u8> = (0..FOOTAGE_BYTES)
+            .map(|index| (index as u8).wrapping_mul(29).wrapping_add(number as u8))
+            .collect();
+        write_file(&home.local.join(name), &bytes)?;
+    }
+    let places_are_held = || {
+        let stages: Vec<Option<String>> = footage
+            .iter()
+            .map(|name| crate::scenarios::drive::stage_of(&cli, name))
+            .collect();
+        stages
+            .iter()
+            .any(|stage| stage.as_deref() == Some(constants::intent::STAGE_UPLOADING))
+            && stages.iter().all(|stage| {
+                [
+                    Some(constants::intent::STAGE_UPLOADING),
+                    Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+                ]
+                .contains(&stage.as_deref())
+            })
+    };
+    ctx.wait_until(
+        Duration::from_secs(90),
+        "every place for an upload to be held by a large upload",
+        places_are_held,
+    )?;
+
+    // The files move into another folder one by one. Each deletion of
+    // an old name waits while an upload of its size waits for a place,
+    // for longer than the nine seconds of before.
+    for name in &names {
+        fs::rename(
+            home.local.join("inbox").join(name),
+            home.local.join("archive").join(name),
+        )?;
+    }
+    wait::hold_for(
+        Duration::from_secs(20),
+        "every place for an upload is held while the deletions of the old names wait longer \
+         than nine seconds; a large upload that ended makes this run prove nothing, so run the \
+         scenario again",
+        places_are_held,
+    )?;
+
+    cli.config_set("resourceLimits", FAST)?;
+    for name in &footage {
+        ctx.wait_exists(&home.cloud.join(name), Duration::from_secs(90))?;
+    }
+    for name in &names {
+        ctx.wait_absent(
+            &home.cloud.join("inbox").join(name),
+            Duration::from_secs(90),
+        )?;
+    }
+    ctx.settle(Duration::from_secs(90))?;
+
+    ensure!(
+        inodes_of(&home.cloud.join("archive"), &names)? == objects,
+        "each moved file must be the same cloud object, moved, not a new upload"
+    );
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    let lines = |text: &str| log.matches(text).count();
+    ensure!(
+        lines("Moved the cloud object instead of re-uploading a renamed file") == names.len(),
+        "the daemon log must record one move for each file"
+    );
+    ensure!(
+        lines("Removed from the cloud") == 0,
+        "the moves must remove nothing from the cloud"
+    );
+    ensure!(
+        fs::read_dir(home.cloud.join(".vapor/cloud-trash"))
+            .map(|mut days| days.next().is_none())
+            .unwrap_or(true),
+        "the moves must not put anything in the trash of the cloud folder"
+    );
+    let trash = cli.json(&["trash", "list", "--json"])?;
+    ensure!(
+        trash["entries"].as_array().is_some_and(Vec::is_empty),
+        "the moves must not put anything in the trash: {trash}"
+    );
+    Ok(())
 }
 
 fn cloud_folder_rename_is_one_rename(ctx: &mut Ctx) -> Result<(), Failure> {

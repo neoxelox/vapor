@@ -82,15 +82,6 @@ this device changed). What that change found and did not build:
       Nothing is lost. An upload into a folder that is new to the
       index could wait while the deletion of a folder is queued whose
       index rows describe that folder.
-- [ ] E-64 A folder goes file by file when one of the first sixteen
-      files of its index rows changed or left before the rename. The
-      evidence that a folder under a new name is the folder of the
-      index is the one of the rename in the cloud: the first sixteen
-      rows, each at the same place with the same size and time. A
-      folder of sixteen files or fewer with one edited file is so
-      never one move. An evidence that takes most of the rows, and
-      not each one, changes what counts as the same folder, so it
-      needs a decision of the owner first.
 - [ ] E-65 After a kill between the move in the cloud and its record,
       each file of the folder is compared by its hash. The restart
       finds no folder under the old name, gives the move up, and a
@@ -100,17 +91,6 @@ this device changed). What that change found and did not build:
       the folder of the index, and the rows could follow at once;
       they do so already when the feed of the provider reports the
       move before the scan compares the folder.
-- [ ] E-66 A deletion waits 9 seconds for the other half of a rename,
-      and no longer. Where the files of a renamed folder still go one
-      by one (E-63, E-64, a move that the cloud refused), the
-      deletion of each old name waits three times 3 seconds while an
-      upload of the same size is queued. When no file of the new name
-      reached the upload gate by then (the first files are large, the
-      device is throttled), the cloud files are removed and sent
-      again. The trash of the cloud keeps them. A deletion could wait
-      for as long as an upload that could be its new name is in work.
-      Read from the code; a Tier 1 run with a clock that jumps showed
-      it for a folder of 20 files.
 - [ ] E-68 A pair of folders whose move was given up is not tried
       again until the daemon starts again. A move is given up when
       the cloud refuses it, when an upload is on its way to the new
@@ -276,31 +256,6 @@ a task costs a user.
       proxy that needs a sign-in other than a user and a password in
       its address, and a script that names the proxy (PAC), are not
       followed.
-- [ ] P-15 Where a device still works a cloud rename file by file, it
-      can put the files in the trash and download them again. A folder
-      or a file that gets another name in Google Drive is one rename
-      on the device since 2026-11-25, with no transfer. The
-      file-by-file path stays for a rename that is not paired: work is
-      queued under the old path, the new name is taken on the device,
-      or the index has no id for the entry. There the removal of the
-      old path waits for the download of the new one only when that
-      download is queued before the removal is first planned, and only
-      for 9 seconds. Both devices end right, and the trash keeps the
-      files. Seen with the test account on 2026-11-24, before the
-      rename in one step. A second way into the same result: an upload
-      of the old path that is planned between the rename in the cloud
-      and the report of the feed (a watcher event that the daemon
-      still held back, a scan). It finds the old name gone and the
-      local file as it was last synced, so it removes the local file,
-      and the rename is then a download. Seen on 2026-11-26 in the
-      end-to-end scenario of a cloud rename, on the `filesystem`
-      provider, about one run in six until the scenario waited longer.
-      Seen with the test account on 2026-11-29, in one of four tries:
-      a folder got another name in the cloud one second before the
-      second device started, the scan of that start had a removal in
-      work under the old path, and the rename was refused ("work is
-      queued under the old path"). 20 files were renamed one by one,
-      and 9 went through the trash and were fetched again.
 - [ ] P-37 A file that gets another name in a cloud folder on a disk
       reaches this device in one of two ways, and mostly in the same
       way for one start of the daemon. The perf gate on 2026-11-29,
@@ -996,3 +951,13 @@ is not counted as open work (`README.md`).
       status reason could name it. Found by the work on the pull
       request that shows a lasting cloud cause as an error,
       2026-12-07.
+- [ ] E-159 The waits for a move that the changes feed has not
+      reported do not check that a read of the feed answered: the
+      wait of an upload whose cloud object is not under the old name,
+      and the wait of a folder move whose cloud folder is not there.
+      A read that fails in a wait leaves the next look without what
+      the feed said, and the move becomes file-by-file work. That
+      costs transfers and loses no data. The second look at the files
+      of a folder already waits for an answered read. Found by the
+      review of the pull request that keeps renames as moves after
+      edits and behind slow uploads, 2026-12-07.

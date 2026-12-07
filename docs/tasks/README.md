@@ -95,8 +95,7 @@ one session, and what it did wrong is in the task files. The owner
 decides the order; this is the order by what a user loses.
 
 - Speed: `core.md` P-9.
-- The rest: `core.md` P-15,
-  `macos.md` O-5, M3-20, M3-21.
+- The rest: `macos.md` O-5, M3-20, M3-21.
 - Left by the cloud side of the volume boundary of a sync root
   (2026-11-29): `core.md` E-75 (on Linux the look for a disk still
   walks the folder, for a btrfs subvolume), C6-15 (the mounts of a
@@ -141,8 +140,6 @@ and did not build, by what a user loses:
 - A name that both sides changed and that can still end as two
   folders: P-56 in the backlog (the `filesystem` provider, for a
   rename made while the daemon is stopped).
-- Renames that still cost more than one step: `core.md` P-15 (the
-  file-by-file path that stays).
 - The rest: `core.md` E-50, E-52.
 
 ### Before the next wave: left open by the folder rename as one move, 2026-11-29
@@ -154,10 +151,7 @@ build, by what a user loses:
 
 - A renamed folder that still goes file by file, with no transfer:
   `core.md` E-63 (it moved into another folder and a new file went
-  first), E-64 (one of its first sixteen files changed or left), E-68
-  (a second try in one run of the daemon).
-- Files that are removed in the cloud and sent again: `core.md` E-66
-  (the deletion of an old name waits 9 seconds for its upload).
+  first), E-68 (a second try in one run of the daemon).
 - A comparison that a folder id would save: `core.md` E-65.
 - Found by the review of the wait of a change of capitals for the
   work under the name: `core.md` E-135 (with Google Drive, a file

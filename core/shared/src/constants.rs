@@ -1456,16 +1456,52 @@ pub mod engine {
     pub const DECISION_APPLY_GRACE_SECONDS: u64 = 600;
     /// The deletion of a synced file may be half of a rename whose
     /// create is still coming through the debounce. Its first planning
-    /// always waits this long, and later ones wait while a transfer of
-    /// the same size is queued, at most this many times in all, before
-    /// it proceeds as a deletion.
+    /// waits this long while changes of its side are not in the queue
+    /// yet, and it is first planned again after this long while a
+    /// transfer of the same size waits (`RENAME_HALF_WAIT_MAX_SECONDS`).
+    /// The other waits for a move that the feed has not said yet stop
+    /// after this many.
     pub const MOVE_SETTLE_DELAY_SECONDS: u64 = 3;
     pub const MOVE_SETTLE_MAX_DEFERRALS: u32 = 3;
+    /// The longest time the deletion of a synced file waits while a
+    /// file of the same size waits for its transfer: that file can be
+    /// the same one under a new name, and the deletion would send it
+    /// to a trash and the file over the network again. Counted from the
+    /// later of two moments: the deletion was queued, or this run
+    /// started to sync. A deletion with no such transfer waits no
+    /// longer than before.
+    pub const RENAME_HALF_WAIT_MAX_SECONDS: u64 = 300;
+    /// The longest delay between two plannings of a deletion that waits
+    /// for a transfer of its size. The delay is the age of the wait,
+    /// from `MOVE_SETTLE_DELAY_SECONDS` up to this, so the deletion
+    /// goes at most this long after that transfer left the queue, and
+    /// its plannings stay few.
+    pub const RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS: u64 = 30;
+    /// The stored reason of a deletion that waits for a transfer of
+    /// the same size. The wait has its own end. The lease reads it:
+    /// until that end, such a deletion takes only the planner places
+    /// that other due work leaves.
+    pub const RENAME_HALF_WAIT_REASON: &str =
+        "waits for a transfer of the same size, which can be this file under a new name";
+    /// How many cloud sizes of queued downloads the daemon keeps in
+    /// memory for each profile, so that a deletion that the cloud made
+    /// waits only for a download of its size. At this many the record
+    /// starts again empty: a download whose size is not known can be of
+    /// any size, so the loss costs a wait and never a file.
+    pub const CLOUD_SIZES_HELD_MAX: usize = 4_096;
     /// How many entries of a folder say that a folder under another
     /// path is the same one: the first index rows of the folder for
     /// the engine, and the first entries of a folder of a cloud folder
-    /// on a disk for its changes feed. Each one must be unchanged.
+    /// on a disk for its changes feed. For the feed, each one must be
+    /// unchanged.
     pub const SAME_FOLDER_EVIDENCE_ENTRIES: usize = 16;
+    /// How many of those first index rows must be unchanged (the size
+    /// and the time) for the engine. Each other row must be a file at
+    /// its place, with any content: a folder that was renamed after an
+    /// edit in a few of its files is still one move, and the edits go
+    /// up after it. A folder with fewer rows needs the same share,
+    /// rounded up, so a folder of one to three rows needs all of them.
+    pub const SAME_FOLDER_EVIDENCE_UNCHANGED: usize = 12;
     /// A wait of the planner for something else (the entries of a
     /// removed folder that have to leave, the files of a folder that
     /// the cloud replaced) keeps its delay for this many looks. Each

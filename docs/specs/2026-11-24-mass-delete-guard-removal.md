@@ -57,7 +57,7 @@ What was true when the design started.
 
 | # | Decision |
 |---|---|
-| D1 | The mass-delete guard is removed completely: no question, no hold, no settings. A deletion propagates at once under the deletion rule of the sync index, which does not change (owner, 2026-11-24). |
+| D1 | The mass-delete guard is removed completely: no question, no hold, no settings. A deletion propagates at once under the deletion rule of the sync index, which does not change (owner, 2026-11-24). The part "at once" is qualified by D30 of `2026-11-29-core-cli-round-four.md`: a deletion of a synced file waits, 5 minutes at most, while a file of its size waits for its transfer. |
 | D2 | The `safeguards` group of `vapor.json` is removed with no migration. A file that still has it gets the note that every unknown key gets. |
 | D3 | Nothing new tells the user about a large deletion. `vapor trash list` and the trash of the provider are the undo. |
 | D4 | The cloud side of the `filesystem` provider keeps removing a file for good for now. A trash there is a separate feature, recorded as a task. |

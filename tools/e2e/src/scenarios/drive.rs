@@ -205,6 +205,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_moved_here_and_renamed_in_the_cloud(ctx)),
         },
         Scenario {
+            id: "S171",
+            name: "drive-files-moved-behind-slow-uploads-are-moves",
+            proves: "with Google Drive, which has no lane of small transfers, synced files that this device moves into another folder while large uploads hold every place for an upload, for longer than the nine seconds that a deletion waited before, are moves of the same cloud objects: each keeps its id, nothing is removed from the cloud, and nothing goes to the trash of this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(files_moved_behind_slow_uploads_are_moves(ctx)),
+        },
+        Scenario {
             id: "S175",
             name: "drive-folder-moved-in-arrives-whole",
             proves: "with Google Drive, a folder that another device made and filled outside the synced folder before this daemon first started, and then moves in, reaches this device with every file and subfolder in it",
@@ -735,7 +743,7 @@ fn kill_during_an_upload(ctx: &mut Ctx) -> Result<(), Failure> {
 
 /// The stage that `vapor diagnostics` shows for the work on the file
 /// whose path ends with `name`, when the daemon holds such work.
-fn stage_of(cli: &crate::cli::Cli, name: &str) -> Option<String> {
+pub(crate) fn stage_of(cli: &crate::cli::Cli, name: &str) -> Option<String> {
     let report = cli.json(&["diagnostics", "--json"]).ok()?;
     report["items"].as_array()?.iter().find_map(|item| {
         item["path"]
@@ -1095,6 +1103,142 @@ fn folder_moved_here_and_renamed_in_the_cloud(ctx: &mut Ctx) -> Result<(), Failu
     ensure!(
         trash_entries(ctx, &home)? == 0,
         "a rename of a folder put something in the trash of this device"
+    );
+    Ok(())
+}
+
+fn files_moved_behind_slow_uploads_are_moves(ctx: &mut Ctx) -> Result<(), Failure> {
+    // More than a small transfer, so that the upload of each moved file
+    // waits for a place that the large uploads hold.
+    const CLIP_BYTES: usize = 300 * 1024;
+    const CLIPS: usize = 6;
+    // More than Google Drive takes in one request, so that each large
+    // upload is a session of steps that the bandwidth paces, and holds
+    // its place between them.
+    const FOOTAGE_BYTES: usize = 6 * 1024 * 1024;
+    const _: () = assert!(FOOTAGE_BYTES > 5 * 1024 * 1024);
+    // The footage is twice the file of `LARGE_UPLOAD`, and the moves
+    // come after it.
+    const EVERY_UPLOAD: Duration = Duration::from_secs(LARGE_UPLOAD.as_secs() * 3);
+    const SLOW: &str = r#"{"bandwidthPercent": 1}"#;
+    const FAST: &str = r#"{"bandwidthPercent": 100}"#;
+
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let cli = ctx.cli_for(&home);
+    let names: Vec<String> = (0..CLIPS)
+        .map(|number| format!("clip{number}.bin"))
+        .collect();
+    for (number, name) in names.iter().enumerate() {
+        let clip: Vec<u8> = (0..CLIP_BYTES)
+            .map(|index| (index as u8).wrapping_mul(7).wrapping_add(number as u8))
+            .collect();
+        write_file(&home.local.join("inbox").join(name), clip)?;
+    }
+    write_file(
+        &home.local.join("archive/keep.txt"),
+        document("the archive"),
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let mut before = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(TO_THE_CLOUD, "every clip in the cloud", || {
+        before = cloud.listing()?;
+        Ok(names
+            .iter()
+            .all(|name| before.files.contains_key(&format!("inbox/{name}"))))
+    })?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    // Large and slow uploads hold every place for an upload. Google
+    // Drive has no lane of small transfers, so a deletion that left
+    // the planner waits for one of those places too, and a move then
+    // takes nothing from it: the file goes up again.
+    cli.config_set("resourceLimits", SLOW)?;
+    let footage: Vec<String> = (0..constants::engine::IDLE_CONCURRENCY_MAX)
+        .map(|number| format!("footage{number}.bin"))
+        .collect();
+    for (number, name) in footage.iter().enumerate() {
+        let bytes: Vec<u8> = (0..FOOTAGE_BYTES)
+            .map(|index| (index as u8).wrapping_mul(29).wrapping_add(number as u8))
+            .collect();
+        write_file(&home.local.join(name), &bytes)?;
+    }
+    let places_are_held = || {
+        let stages: Vec<Option<String>> = footage.iter().map(|name| stage_of(&cli, name)).collect();
+        stages
+            .iter()
+            .any(|stage| stage.as_deref() == Some(constants::intent::STAGE_UPLOADING))
+            && stages.iter().all(|stage| {
+                [
+                    Some(constants::intent::STAGE_UPLOADING),
+                    Some(constants::intent::STAGE_WAITING_TO_UPLOAD),
+                ]
+                .contains(&stage.as_deref())
+            })
+    };
+    ctx.wait_until(
+        TO_THE_CLOUD,
+        "every place for an upload to be held by a large upload",
+        places_are_held,
+    )?;
+
+    // The files move into another folder one by one. Each deletion of
+    // an old name waits while an upload of its size waits for a place,
+    // for longer than the nine seconds of before.
+    for name in &names {
+        fs::rename(
+            home.local.join("inbox").join(name),
+            home.local.join("archive").join(name),
+        )?;
+    }
+    wait::hold_for(
+        Duration::from_secs(20),
+        "every place for an upload is held while the deletions of the old names wait longer \
+         than nine seconds; a large upload that ended makes this run prove nothing, so run the \
+         scenario again",
+        places_are_held,
+    )?;
+
+    cli.config_set("resourceLimits", FAST)?;
+    let started = Instant::now();
+    let mut after = crate::cloud::CloudListing::default();
+    wait_for_the_cloud(
+        EVERY_UPLOAD,
+        "the clips in their new folder and the large files in the cloud",
+        || {
+            after = cloud.listing()?;
+            Ok(names.iter().all(|name| {
+                after.files.contains_key(&format!("archive/{name}"))
+                    && !after.files.contains_key(&format!("inbox/{name}"))
+            }) && footage.iter().all(|name| after.files.contains_key(name)))
+        },
+    )?;
+    measured(ctx, "large uploads and the moves behind them", started);
+    ctx.settle(TO_THE_CLOUD)?;
+
+    for name in &names {
+        let (was, is) = (
+            before.files.get(&format!("inbox/{name}")),
+            after.files.get(&format!("archive/{name}")),
+        );
+        ensure!(
+            is.map(|entry| &entry.id) == was.map(|entry| &entry.id),
+            "archive/{name} is another object than inbox/{name} was: the file was sent again"
+        );
+    }
+    let log = fs::read_to_string(home.daemon_log()).unwrap_or_default();
+    ensure!(
+        log.matches("Moved the cloud object instead of re-uploading a renamed file")
+            .count()
+            == names.len(),
+        "the daemon log must record one move for each clip"
+    );
+    ensure!(
+        log.matches("Removed from the cloud").count() == 0,
+        "the moves must remove nothing from the cloud"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "the moves put something in the trash of this device"
     );
     Ok(())
 }

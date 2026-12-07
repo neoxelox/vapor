@@ -315,7 +315,7 @@ proptest! {
         let now = start + Duration::from_secs(60);
         let mut leased = Vec::new();
         loop {
-            let slice = state_db.lease_ready_batch(now, batch).expect("lease");
+            let slice = state_db.lease_ready_batch(now, batch, now).expect("lease");
             if slice.is_empty() {
                 break;
             }

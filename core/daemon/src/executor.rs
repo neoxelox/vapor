@@ -112,6 +112,10 @@ pub struct StagedExecutorReport {
     pub moves: usize,
     /// What this advance removed from the cloud, each with the cause.
     pub cloud_deletes: Vec<(PathBuf, &'static str)>,
+    /// The downloads that left the queue in this advance: done, ended
+    /// by the planner, or failed for good. The record of cloud sizes
+    /// forgets their paths.
+    pub downloads_ended: Vec<PathBuf>,
     /// A deletion found the local root to be another folder than the
     /// one the profile adopted, and went back to the queue. The runtime
     /// checks the root at once.
@@ -285,7 +289,17 @@ impl MoveHints {
         found
     }
 
-    fn download_could_be_a_move(&mut self, state_db: &DurableStateDb, except: &Path) -> bool {
+    /// Whether a queued download could be the new name of the synced
+    /// file at `except`, of `size_bytes`: a download to a name with no
+    /// file and no index row here, of that size or of a size that is
+    /// not known.
+    fn download_could_be_a_move(
+        &mut self,
+        state_db: &DurableStateDb,
+        except: &Path,
+        size_bytes: u64,
+        cloud_sizes: &crate::remote_sync::CloudSizes,
+    ) -> bool {
         self.download_targets
             .get_or_insert_with(|| {
                 state_db
@@ -299,7 +313,7 @@ impl MoveHints {
                     .collect()
             })
             .iter()
-            .any(|path| path != except)
+            .any(|path| path != except && cloud_sizes.could_be(path, size_bytes))
     }
 }
 
@@ -368,6 +382,11 @@ pub struct ExecutionEnv<'a> {
     /// feed, by local path. The longest wait of the deletion counts
     /// from here.
     pub cloud_removals_taken: &'a std::collections::HashMap<PathBuf, SystemTime>,
+    /// The cloud size of each file that a queued download brings, where
+    /// the changes feed or a scan said it.
+    pub cloud_sizes: &'a crate::remote_sync::CloudSizes,
+    /// How far the reads of the changes feed came.
+    pub feed_reads: crate::remote_sync::FeedReads,
     /// When this profile last started to sync: its start, or the end of
     /// a time when its changes feed was not read (a pause, a hold,
     /// `Suspended`). The longest wait of a deletion that was in the
@@ -475,12 +494,23 @@ enum OwedTransfer {
 /// the cloud has no folder under the old name. Another device may have
 /// given the folder another name that the changes feed has not said
 /// yet: a rename that the feed reports takes the move there.
+///
+/// Also the move of a folder that the index knows by the ids of its
+/// files, refused because the cloud folder does not hold one of them:
+/// another device may have removed or renamed that file, and the feed
+/// not said so yet.
 struct FolderMoveWait {
     respelling: Respelling,
     /// When the move is tried again.
     until: SystemTime,
     /// The refusals so far.
     waits: u32,
+    /// Set when the wait follows a look at the files of the folder that
+    /// refused: how many reads of the feed had started then. The next
+    /// look waits for a read that started after it, and leaves out each
+    /// file whose removal from the cloud the feed reported. A second
+    /// refusal is final.
+    refused_look: Option<u64>,
 }
 
 /// What is in work at the two names of a folder whose move in the
@@ -706,6 +736,9 @@ enum ActiveStage {
         respelling: Respelling,
         to: RemotePath,
         op_id: String,
+        /// Whether the worker looked at the files of the folder by
+        /// their ids before the move.
+        looked_at_its_files: bool,
     },
     /// A worker copies a discarded item to the trash on another
     /// volume. `mirror_delete` says whether the removal counts as one
@@ -1498,7 +1531,57 @@ impl StagedExecutor {
                         report.retried += 1;
                         return Ok(None);
                     }
-                    let source = what_the_index_holds_for(state_db, env, &respelling)?;
+                    // The second look needs what the feed said after the
+                    // refusal: a read that started after it, and answered.
+                    // A read that fails costs one more settle window, up
+                    // to the waits that a move has.
+                    if let Some((waits, reads_started)) = self.refused_look(&respelling)
+                        && env.feed_reads.answered <= reads_started
+                        && waits < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
+                    {
+                        app.release_work(permit);
+                        let until =
+                            now + Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+                        self.wait_for_the_feed(
+                            state_db,
+                            respelling,
+                            until,
+                            waits + 1,
+                            Some(reads_started),
+                        );
+                        state_db.defer_leased(intent.id, until, FOLDER_MOVE_WAITS_FOR_THE_FEED)?;
+                        report.retried += 1;
+                        report.remote_change_expected = true;
+                        return Ok(None);
+                    }
+                    let after_the_feed = self.waited_after_a_look_at_its_files(&respelling);
+                    let Some(source) =
+                        what_the_index_holds_for(state_db, env, &respelling, after_the_feed)?
+                    else {
+                        // Too many of the files that the look reads left
+                        // the cloud folder: as a second refusal of the
+                        // cloud, this one is final.
+                        app.release_work(permit);
+                        self.folder_moves_waiting.remove(&respelling.new);
+                        let refusal = ProviderError::precondition_failed(
+                            "too few of the files of the folder are left under the old name to tell the folder",
+                        );
+                        if respelling.only_this_device_renamed() {
+                            self.give_up_folder_move(
+                                state_db,
+                                &respelling,
+                                &refusal.message,
+                                false,
+                                now,
+                            )?;
+                        } else {
+                            abandon_respelling(state_db, &respelling, &refusal, now)?;
+                        }
+                        state_db.requeue_leased(intent.id, now, None)?;
+                        report.retried += 1;
+                        return Ok(None);
+                    };
+                    let looked_at_its_files = matches!(source, MoveSource::Files(_));
                     self.respells_running
                         .insert(respelling.old.clone(), respelling.new.clone());
                     let op_id = allocate_op_id(env, &intent, now);
@@ -1520,6 +1603,7 @@ impl StagedExecutor {
                             respelling,
                             to,
                             op_id,
+                            looked_at_its_files,
                         },
                         stage_started_inst: now_inst,
                     }));
@@ -2329,6 +2413,7 @@ impl StagedExecutor {
                 respelling,
                 to,
                 op_id,
+                looked_at_its_files,
             } => {
                 app.release_work(permit);
                 self.respells_running.remove(&respelling.old);
@@ -2337,6 +2422,8 @@ impl StagedExecutor {
                     .get(&respelling.new)
                     .filter(|wait| wait.respelling == respelling)
                     .map_or(0, |wait| wait.waits);
+                let the_feed_was_read_for_its_files =
+                    self.waited_after_a_look_at_its_files(&respelling);
                 let result = match outcome {
                     ProviderJobOutcome::Move(result) => result,
                     ProviderJobOutcome::MoveSourceMissing {
@@ -2444,7 +2531,34 @@ impl StagedExecutor {
                         // it reports takes the move to the new place.
                         let until =
                             now + Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
-                        self.wait_for_the_feed(state_db, respelling, until, waits + 1);
+                        self.wait_for_the_feed(state_db, respelling, until, waits + 1, None);
+                        state_db.defer_leased(intent.id, until, FOLDER_MOVE_WAITS_FOR_THE_FEED)?;
+                        report.retried += 1;
+                        report.remote_change_expected = true;
+                        return Ok(None);
+                    }
+                    Err(error)
+                        if error.kind == vapor_shared::ProviderErrorKind::PreconditionFailed
+                            && looked_at_its_files
+                            && !the_feed_was_read_for_its_files
+                            && app.provider().capabilities().supports_remote_changes_feed =>
+                    {
+                        // The cloud folder under the old name does not
+                        // hold a file of the index by its id. Another
+                        // device may have removed or renamed that file,
+                        // and the feed not said so yet. The feed is read
+                        // at once, and the files that it reports as
+                        // removed are left out of one more look.
+                        let until =
+                            now + Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+                        let refused_look = Some(env.feed_reads.started);
+                        self.wait_for_the_feed(
+                            state_db,
+                            respelling,
+                            until,
+                            waits + 1,
+                            refused_look,
+                        );
                         state_db.defer_leased(intent.id, until, FOLDER_MOVE_WAITS_FOR_THE_FEED)?;
                         report.retried += 1;
                         report.remote_change_expected = true;
@@ -4043,6 +4157,7 @@ impl StagedExecutor {
             );
             return Ok(());
         }
+        note_download_ended(intent, report);
         // An intent that completed can have written the sync index
         // rows of its path.
         self.folder_pairs.forget_answers_about(&intent.path);
@@ -4164,6 +4279,7 @@ impl StagedExecutor {
         respelling: Respelling,
         until: SystemTime,
         waits: u32,
+        refused_look: Option<u64>,
     ) {
         self.folder_moves_waiting
             .retain(|_, wait| move_is_still_owed(state_db, &wait.respelling));
@@ -4173,8 +4289,25 @@ impl StagedExecutor {
                 respelling,
                 until,
                 waits,
+                refused_look,
             },
         );
+    }
+
+    /// Whether the move of `respelling` waited for the feed after a look
+    /// at the files of its folder refused it.
+    fn waited_after_a_look_at_its_files(&self, respelling: &Respelling) -> bool {
+        self.refused_look(respelling).is_some()
+    }
+
+    /// The wait of the move of `respelling` after a look at the files
+    /// of its folder refused it: the waits so far, and how many reads
+    /// of the feed had started at the refusal.
+    fn refused_look(&self, respelling: &Respelling) -> Option<(u32, u64)> {
+        self.folder_moves_waiting
+            .get(&respelling.new)
+            .filter(|wait| wait.respelling == *respelling)
+            .and_then(|wait| Some((wait.waits, wait.refused_look?)))
     }
 
     /// A folder that this device renamed does not go to the cloud as
@@ -4453,6 +4586,7 @@ impl StagedExecutor {
                     &message,
                     now,
                 )?;
+                note_download_ended(intent, report);
                 report.failed += 1;
                 crate::logging::error(
                     "Intent failed terminally after exhausting its retry budget",
@@ -4487,6 +4621,7 @@ impl StagedExecutor {
             }
             RetryFailureKind::Permanent => {
                 app.finalize_failure(state_db, intent.id, failure, message, now)?;
+                note_download_ended(intent, report);
                 report.failed += 1;
                 crate::logging::error(
                     "Intent failed terminally",
@@ -4888,20 +5023,30 @@ fn cloud_place_is_about_to_move(
 /// no id there, the ids of its first files at their cloud paths. A file
 /// that this device holds under another name than its cloud name has
 /// no cloud path under its own name, so it is left out.
+///
+/// `after_the_feed`: the feed was read after a look at these files
+/// refused the move. A file whose removal from the cloud it reported
+/// is left out then: the removal reaches this device after the move.
+/// The files left must be the share of them that the pairing of a
+/// renamed folder asks to be unchanged: with fewer, the files say too
+/// little about which folder is under the old name, and the answer is
+/// `None`, a refusal.
 fn what_the_index_holds_for(
     state_db: &DurableStateDb,
     env: &ExecutionEnv<'_>,
     respelling: &Respelling,
-) -> Result<MoveSource, StateDbError> {
+    after_the_feed: bool,
+) -> Result<Option<MoveSource>, StateDbError> {
     let rows_at = &respelling.old;
     if let Some(row) = state_db.sync_index(rows_at)? {
-        return Ok(row.remote_id.map_or(MoveSource::NoId, MoveSource::Id));
+        return Ok(Some(row.remote_id.map_or(MoveSource::NoId, MoveSource::Id)));
     }
     if let Some(id) = state_db.synced_folder_id(rows_at)? {
-        return Ok(MoveSource::Id(id));
+        return Ok(Some(MoveSource::Id(id)));
     }
     let cloud_at = respelling.owed_from.as_deref().unwrap_or(rows_at);
     let mut files: Vec<(RemotePath, String)> = Vec::new();
+    let mut looked_at = 0;
     for row in state_db
         .sync_index_first_rows_under(rows_at, constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES)?
     {
@@ -4911,20 +5056,37 @@ fn what_the_index_holds_for(
         let Some(id) = row.remote_id else {
             continue;
         };
-        let path = row
-            .path
-            .strip_prefix(rows_at)
-            .ok()
-            .and_then(|under| RemotePath::from_local(env.local_root?, &cloud_at.join(under)));
-        if let Some(path) = path {
+        let Ok(under) = row.path.strip_prefix(rows_at) else {
+            continue;
+        };
+        let at_the_cloud_path = cloud_at.join(under);
+        looked_at += 1;
+        if after_the_feed {
+            let mut removed_in_the_cloud = false;
+            for path in [&row.path, &at_the_cloud_path] {
+                removed_in_the_cloud |= state_db
+                    .queued_kinds_at(path)?
+                    .contains(&PendingIntentKind::ApplyRemoteDelete);
+            }
+            if removed_in_the_cloud {
+                continue;
+            }
+        }
+        if let Some(path) = env
+            .local_root
+            .and_then(|root| RemotePath::from_local(root, &at_the_cloud_path))
+        {
             files.push((path, id));
         }
     }
-    Ok(if files.is_empty() {
+    if files.len() < crate::remote_move::unchanged_rows_needed(looked_at) {
+        return Ok(None);
+    }
+    Ok(Some(if files.is_empty() {
         MoveSource::NoId
     } else {
         MoveSource::Files(files)
-    })
+    }))
 }
 
 /// Whether the folder of a move that only this device made is still
@@ -5324,15 +5486,7 @@ fn plan_intent(
                 },
             }
         }
-        PendingIntentKind::Delete => plan_delete(
-            state_db,
-            env.move_hints,
-            env.local_changes_pending,
-            env.sync_mode,
-            intent,
-            remote_path,
-            op_id,
-        ),
+        PendingIntentKind::Delete => plan_delete(env, state_db, intent, remote_path, op_id, now),
         PendingIntentKind::Download => {
             if let Err(reason) = verify_within_local_root(local_root, &intent.path) {
                 return PlanOutcome::Fail {
@@ -5429,20 +5583,22 @@ fn plan_intent(
             // the local file still here. The wait for a quiet cloud
             // above ends when the feed has handed over what the cloud
             // did until then, so a create that came with the removal is
-            // a queued download by now: the removal waits while one
-            // could be the new name.
+            // a queued download by now: the removal waits, a few
+            // minutes at most, while one of the same size or of a size
+            // that nothing said could be the new name. A large file
+            // can wait that long behind others for its transfer.
             if env.sync_mode == vapor_shared::SyncMode::TwoWay
-                && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
-                && let Ok(Some(_)) = state_db.sync_index(&intent.path)
+                && let Ok(Some(row)) = state_db.sync_index(&intent.path)
                 && fs::symlink_metadata(&intent.path).is_ok()
-                && env
-                    .move_hints
-                    .download_could_be_a_move(state_db, &intent.path)
+                && rename_half_can_wait(env, intent, now)
+                && env.move_hints.download_could_be_a_move(
+                    state_db,
+                    &intent.path,
+                    row.size_bytes,
+                    env.cloud_sizes,
+                )
             {
-                return PlanOutcome::Defer {
-                    delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
-                    reason: "a queued download may be this file renamed in the cloud",
-                };
+                return rename_half_hold(env, intent, now);
             }
             // Two-way deletion guard: "data preservation wins
             // over deletion". A remote deletion only applies when the
@@ -5509,14 +5665,14 @@ fn plan_intent(
 /// tree continues in [`continue_plan_delete`]); one-way push mirrors
 /// delete whatever the cloud holds, which is its contract.
 fn plan_delete(
+    env: &mut ExecutionEnv<'_>,
     state_db: &mut DurableStateDb,
-    move_hints: &mut MoveHints,
-    local_changes_pending: bool,
-    sync_mode: vapor_shared::SyncMode,
     intent: &DurableIntentRecord,
     remote_path: RemotePath,
     op_id: String,
+    now: SystemTime,
 ) -> PlanOutcome {
+    let sync_mode = env.sync_mode;
     let mut plan = TransferPlan {
         remote_path,
         op_id,
@@ -5559,25 +5715,28 @@ fn plan_delete(
     // so the deletion waits while the create may still come: on its
     // first planning while local events sit in their quiet window (the
     // create of a rename is seen at the same moment as its delete, so
-    // it is there or in the queue), and on every planning while an
-    // upload of the same size is queued. With neither, nothing can turn
-    // this deletion into a move, and waiting only costs the user time.
+    // it is there or in the queue), and, a few minutes at most, while
+    // an upload of the same size waits, which can be the file under its
+    // new name. With neither, nothing can turn this deletion into a
+    // move, and waiting only costs the user time.
     //
     // A file that this device sent with no recorded outcome waits too:
     // the record of its upload is the evidence for its deletion. The
     // record has no size, so only the quiet window holds it.
     let a_record_vouches = index.is_none() && upload_record(state_db, &intent.path).is_some();
-    if (index.is_some() || a_record_vouches)
-        && intent.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS
-        && ((intent.tries() == 0 && local_changes_pending)
-            || index.as_ref().is_some_and(|index| {
-                move_hints.upload_of_size_is_queued(state_db, index.size_bytes)
-            }))
-    {
+    if (index.is_some() || a_record_vouches) && intent.tries() == 0 && env.local_changes_pending {
         return PlanOutcome::Defer {
             delay: Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS),
             reason: "waiting in case a queued upload is this file renamed",
         };
+    }
+    if let Some(index) = &index
+        && rename_half_can_wait(env, intent, now)
+        && env
+            .move_hints
+            .upload_of_size_is_queued(state_db, index.size_bytes)
+    {
+        return rename_half_hold(env, intent, now);
     }
     // Only a two-way deletion compares the object with its row, or
     // with the record of an upload whose outcome was never recorded: a
@@ -7367,6 +7526,62 @@ fn removal_must_not_go_on(
             message: format!("cannot read the sync index before a removal: {error}"),
         }),
     }
+}
+
+/// A download that leaves the queue says so, and the record of cloud
+/// sizes then holds the queued downloads only.
+fn note_download_ended(intent: &DurableIntentRecord, report: &mut StagedExecutorReport) {
+    if intent.kind == PendingIntentKind::Download {
+        report.downloads_ended.push(intent.path.clone());
+    }
+}
+
+/// How long the deletion of a synced file has waited for a transfer
+/// of its size, which can be the same file under a new name. The wait
+/// counts from the later of two moments: the deletion was queued, or
+/// this run started to sync.
+fn rename_half_age(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> Duration {
+    now.duration_since(intent.enqueued_at.max(env.syncing_since))
+        .unwrap_or_default()
+}
+
+/// Whether the deletion of a synced file may still wait for a transfer
+/// of its size.
+fn rename_half_can_wait(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> bool {
+    rename_half_age(env, intent, now)
+        < Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS)
+}
+
+/// The wait of a deletion for a transfer of its size. It ends by
+/// itself, so it counts as no try and no wait.
+fn rename_half_hold(
+    env: &ExecutionEnv<'_>,
+    intent: &DurableIntentRecord,
+    now: SystemTime,
+) -> PlanOutcome {
+    PlanOutcome::Hold {
+        delay: rename_half_delay(rename_half_age(env, intent, now)),
+        reason: constants::engine::RENAME_HALF_WAIT_REASON,
+    }
+}
+
+/// When a deletion that waits for a transfer of its size is planned
+/// again: after as long as it has waited, from the settle window up to
+/// the longest delay, and never after the end of its wait. So it goes
+/// at most the longest delay after the transfer left the queue.
+fn rename_half_delay(age: Duration) -> Duration {
+    let first = Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+    let longest = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS);
+    let end = Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
+    age.clamp(first, longest).min(end.saturating_sub(age))
 }
 
 /// How long the removal on this device that a cloud deletion asked for
@@ -9412,6 +9627,13 @@ mod tests {
         local_changes_pending: bool,
         /// What the runtime would say about removals in the cloud.
         cloud_removals_settle_in: Option<Duration>,
+        /// What the changes feed and the scans said of the sizes of
+        /// the files that queued downloads bring.
+        cloud_sizes: crate::remote_sync::CloudSizes,
+        /// How far the reads of the changes feed came.
+        feed_reads: crate::remote_sync::FeedReads,
+        /// When the profile last started to sync.
+        syncing_since: SystemTime,
         /// The trash of the profile, for the tests that have one.
         trash: Option<Arc<crate::trash::LocalTrash>>,
         /// What the runtime would know of disks at the two roots.
@@ -9459,6 +9681,9 @@ mod tests {
                 now: fixture_now(),
                 local_changes_pending: false,
                 cloud_removals_settle_in: None,
+                cloud_sizes: crate::remote_sync::CloudSizes::default(),
+                feed_reads: crate::remote_sync::FeedReads::default(),
+                syncing_since: timestamp_ms(0),
                 trash: None,
                 volumes: None,
                 path_filter: None,
@@ -9556,7 +9781,9 @@ mod tests {
                 local_changes_pending: self.local_changes_pending,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
-                syncing_since: timestamp_ms(0),
+                cloud_sizes: &self.cloud_sizes,
+                feed_reads: self.feed_reads,
+                syncing_since: self.syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
@@ -9653,7 +9880,9 @@ mod tests {
                     local_changes_pending: false,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
-                    syncing_since: timestamp_ms(0),
+                    cloud_sizes: &self.cloud_sizes,
+                    feed_reads: self.feed_reads,
+                    syncing_since: self.syncing_since,
                     path_filter: self.path_filter.as_deref(),
                     volumes: self.volumes.as_ref(),
                 };
@@ -9666,6 +9895,7 @@ mod tests {
                 total.failed += report.failed;
                 total.mirror_reverts += report.mirror_reverts;
                 total.conflict_paths.extend(report.conflict_paths);
+                total.downloads_ended.extend(report.downloads_ended);
                 done(self)
             });
             total
@@ -9867,6 +10097,188 @@ mod tests {
 
         assert_eq!((report.completed, report.retried), (0, 1));
         assert!(cloud.exists(), "the create half of a rename may still come");
+    }
+
+    /// Plans the queued deletion of `path` once at `at`: the row it
+    /// leaves in the queue, or `None` when it ended.
+    fn plan_deletion_at(
+        fixture: &mut Fixture,
+        path: &Path,
+        at: SystemTime,
+    ) -> Option<DurableIntentRecord> {
+        let leased = fixture
+            .state_db
+            .lease_next_ready(at)
+            .expect("lease")
+            .expect("the deletion is due");
+        assert_eq!(leased.path, path);
+        assert_eq!(
+            fixture.executor.try_start(&mut fixture.app, leased, at),
+            StartDecision::Started
+        );
+        fixture.run_to_quiescence_at(at, 8);
+        fixture
+            .state_db
+            .list_queue_intents(100)
+            .expect("queue")
+            .into_iter()
+            .find(|intent| intent.path == path)
+    }
+
+    /// A synced `old.txt` that this device no longer has, with its
+    /// deletion queued at 0, and a new `new.txt` of `body` whose upload
+    /// waits in the queue.
+    fn deletion_with_an_upload_in_the_queue(fixture: &mut Fixture, body: &[u8]) -> PathBuf {
+        let old = fixture.local_root.join("old.txt");
+        std::fs::write(fixture.cloud_root.join("old.txt"), b"synced").expect("remote");
+        seed_synced_index(fixture, &old, b"synced");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
+            .expect("enqueue the deletion");
+        let new = fixture.local_root.join("new.txt");
+        std::fs::write(&new, body).expect("the new file");
+        fixture
+            .state_db
+            .enqueue_intent(&new, PendingIntentKind::Upload, timestamp_ms(1_000_000))
+            .expect("enqueue the upload");
+        old
+    }
+
+    #[test]
+    fn a_deletion_waits_while_an_upload_of_its_size_waits_and_goes_at_the_longest_wait() {
+        let mut fixture = Fixture::new();
+        let old = deletion_with_an_upload_in_the_queue(&mut fixture, b"SYNCED");
+        let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+
+        // The upload can be the file under its new name: the deletion
+        // waits, past the 9 seconds of before, as no try and no failure.
+        for at in [4_000, 20_000, longest - 1_000] {
+            let waiting =
+                plan_deletion_at(&mut fixture, &old, timestamp_ms(at)).expect("the deletion waits");
+            assert_eq!(
+                waiting.last_error.as_deref(),
+                Some(constants::engine::RENAME_HALF_WAIT_REASON)
+            );
+            assert_eq!(waiting.tries(), 0, "the wait counts no try at {at} ms");
+            assert!(fixture.cloud_root.join("old.txt").exists());
+        }
+        assert_eq!(fixture.state_db.blocked_depth().expect("blocked"), 0);
+
+        // The longest wait is over: the deletion goes.
+        assert!(plan_deletion_at(&mut fixture, &old, timestamp_ms(longest + 3_000)).is_none());
+        assert!(!fixture.cloud_root.join("old.txt").exists());
+    }
+
+    #[test]
+    fn a_waiting_deletion_is_planned_again_after_as_long_as_it_waited_within_bounds() {
+        let secs = Duration::from_secs;
+        let first = constants::engine::MOVE_SETTLE_DELAY_SECONDS;
+        let longest = constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS;
+        let end = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS;
+        let between = (first + longest) / 2;
+
+        assert_eq!(rename_half_delay(Duration::ZERO), secs(first));
+        assert_eq!(rename_half_delay(secs(between)), secs(between));
+        assert_eq!(rename_half_delay(secs(longest)), secs(longest));
+        assert_eq!(rename_half_delay(secs(end / 2)), secs(longest));
+        // The last delay ends with the wait, not after it.
+        let last = secs(end - longest / 2);
+        assert_eq!(rename_half_delay(last), secs(end) - last);
+    }
+
+    #[test]
+    fn a_deletion_that_waits_its_whole_wait_is_planned_a_few_times_and_goes_at_its_end() {
+        let mut fixture = Fixture::new();
+        let old = deletion_with_an_upload_in_the_queue(&mut fixture, b"SYNCED");
+        let end = timestamp_ms(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000);
+
+        // Each planning takes a lease and a planner place, so a wait of
+        // minutes is planned a dozen times or so, not each settle window.
+        let mut at = timestamp_ms(0);
+        let mut holds = 0;
+        while let Some(waiting) = plan_deletion_at(&mut fixture, &old, at) {
+            holds += 1;
+            assert!(holds <= 16, "the deletion was planned {holds} times");
+            at = waiting.available_at;
+        }
+
+        assert_eq!(at, end, "the deletion goes at the end of its wait");
+        assert!(!fixture.cloud_root.join("old.txt").exists());
+    }
+
+    #[test]
+    fn a_deletion_with_no_upload_of_its_size_goes_at_once() {
+        let mut fixture = Fixture::new();
+        let old = deletion_with_an_upload_in_the_queue(&mut fixture, b"another size");
+
+        assert!(plan_deletion_at(&mut fixture, &old, fixture_now()).is_none());
+        assert!(!fixture.cloud_root.join("old.txt").exists());
+    }
+
+    /// A synced `old.txt` that the cloud removed, with its removal on
+    /// this device queued at 0, and a download of `new.txt` in the
+    /// queue, a name with no file and no index row here.
+    fn cloud_removal_with_a_download_in_the_queue(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
+        let old = fixture.local_root.join("old.txt");
+        std::fs::write(&old, b"synced").expect("local");
+        seed_synced_index(fixture, &old, b"synced");
+        fixture
+            .state_db
+            .enqueue_intent(&old, PendingIntentKind::ApplyRemoteDelete, timestamp_ms(0))
+            .expect("enqueue the removal");
+        let new = fixture.local_root.join("new.txt");
+        fixture
+            .state_db
+            .enqueue_intent(&new, PendingIntentKind::Download, timestamp_ms(1_000_000))
+            .expect("enqueue the download");
+        (old, new)
+    }
+
+    #[test]
+    fn a_cloud_removal_waits_for_a_download_of_its_size_or_of_a_size_that_nothing_said() {
+        let past_the_quiet = constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS * 1_000 + 1_000;
+        for (said, waits) in [(None, true), (Some(6), true), (Some(7), false)] {
+            let mut fixture = Fixture::new();
+            let (old, new) = cloud_removal_with_a_download_in_the_queue(&mut fixture);
+            fixture.cloud_sizes.note(&new, said);
+
+            let left = plan_deletion_at(&mut fixture, &old, timestamp_ms(past_the_quiet));
+
+            assert_eq!(left.is_some(), waits, "size {said:?}");
+            assert_eq!(old.exists(), waits, "size {said:?}");
+            if let Some(waiting) = left {
+                assert_eq!(
+                    waiting.last_error.as_deref(),
+                    Some(constants::engine::RENAME_HALF_WAIT_REASON)
+                );
+                assert_eq!(waiting.tries(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_start_a_cloud_removal_waits_for_a_download_of_any_size_at_most_the_longest_wait() {
+        let mut fixture = Fixture::new();
+        let (old, _) = cloud_removal_with_a_download_in_the_queue(&mut fixture);
+        // The daemon started at 100 s with no size in memory. The wait
+        // counts from the start, not from the queue.
+        let started = 100_000;
+        fixture.syncing_since = timestamp_ms(started);
+        let longest = constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000;
+
+        let waiting = plan_deletion_at(&mut fixture, &old, timestamp_ms(started + longest - 1_000))
+            .expect("the removal waits");
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some(constants::engine::RENAME_HALF_WAIT_REASON)
+        );
+        assert!(old.exists());
+
+        assert!(
+            plan_deletion_at(&mut fixture, &old, timestamp_ms(started + longest + 3_000)).is_none()
+        );
+        assert!(!old.exists(), "the removal went at the longest wait");
     }
 
     #[test]
@@ -12247,7 +12659,11 @@ mod tests {
             );
             let queued = fixture
                 .state_db
-                .lease_ready_batch(fixture_now() + Duration::from_secs(3_600), 10)
+                .lease_ready_batch(
+                    fixture_now() + Duration::from_secs(3_600),
+                    10,
+                    fixture_now(),
+                )
                 .expect("lease");
             let mut kinds: Vec<_> = queued.iter().map(|intent| intent.kind).collect();
             kinds.sort_by_key(|kind| format!("{kind:?}"));
@@ -14467,6 +14883,8 @@ mod tests {
             local_changes_pending: false,
             cloud_removals_settle_in: None,
             cloud_removals_taken: &std::collections::HashMap::new(),
+            cloud_sizes: &crate::remote_sync::CloudSizes::default(),
+            feed_reads: crate::remote_sync::FeedReads::default(),
             syncing_since: timestamp_ms(0),
             path_filter: None,
             volumes: None,
@@ -18617,6 +19035,8 @@ mod tests {
         // The cloud removed the folder and made another one under its
         // name. The index knows the folder by its own id, or by the ids
         // of its files, and one file that is another object is enough.
+        // A look at the files waits for the feed one time first: the
+        // feed may say that the file left.
         for folder_id in [true, false] {
             let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
             held.release();
@@ -18642,8 +19062,17 @@ mod tests {
             }
             std::fs::rename(&photos, fixture.local_root.join("Pics")).expect("local rename");
 
-            start_the_move_of_the_renamed_folder(&mut fixture);
+            let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
             fixture.run_on_worker_threads();
+            if !folder_id {
+                assert_eq!(
+                    fixture.state_db.name_carries().expect("read").len(),
+                    1,
+                    "the move waits for the feed"
+                );
+                the_feed_answers(&mut fixture);
+                after_a_window(&mut fixture, &carrier);
+            }
 
             assert!(held.moves().is_empty(), "{:?}", held.moves());
             assert!(fixture.cloud_root.join("Photos/f01.txt").exists());
@@ -18658,6 +19087,202 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    /// A folder of `files` synced files that the index knows by their
+    /// ids, of which the cloud removed the first `removed`, renamed to
+    /// `Pics` on this device. The first look at the files refuses, and
+    /// the move waits for the feed. With `queued`, the removals that the
+    /// feed reported wait in the queue.
+    fn second_look_at_a_folder_that_the_cloud_took_files_from(
+        files: usize,
+        removed: usize,
+        queued: bool,
+    ) -> (Fixture, HeldWork, DurableIntentRecord) {
+        let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(files);
+        held.release();
+        give_the_synced_files_ids(&mut fixture, &held, files);
+        let photos = fixture.local_root.join("Photos");
+        for number in 0..removed {
+            let name = format!("Photos/f{number:02}.txt");
+            std::fs::remove_file(fixture.cloud_root.join(&name)).expect("cloud removal");
+            held.state.lock().expect("held").ids.remove(&name);
+        }
+        std::fs::rename(&photos, fixture.local_root.join("Pics")).expect("local rename");
+
+        let carrier = start_the_move_of_the_renamed_folder(&mut fixture);
+        if queued {
+            for number in 0..removed {
+                // Not ready before the end of the test: it waits in the
+                // queue.
+                fixture
+                    .state_db
+                    .enqueue_intent(
+                        &photos.join(format!("f{number:02}.txt")),
+                        PendingIntentKind::ApplyRemoteDelete,
+                        fixture_now() + Duration::from_secs(3_600),
+                    )
+                    .expect("the removal from the feed");
+            }
+        }
+        fixture.run_on_worker_threads();
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert_eq!(
+            move_waits_for_the_feed(&fixture, &carrier),
+            Some(FOLDER_MOVE_WAITS_FOR_THE_FEED)
+        );
+        (fixture, held, carrier)
+    }
+
+    /// Why the move of the folder waits in the queue, or `None` when it
+    /// waits no more.
+    fn move_waits_for_the_feed(
+        fixture: &Fixture,
+        carrier: &DurableIntentRecord,
+    ) -> Option<&'static str> {
+        let carried = !fixture.state_db.name_carries().expect("read").is_empty();
+        let waits = fixture
+            .state_db
+            .list_queue_intents(64)
+            .expect("queue")
+            .iter()
+            .any(|intent| {
+                intent.id == carrier.id
+                    && intent.last_error.as_deref() == Some(FOLDER_MOVE_WAITS_FOR_THE_FEED)
+            });
+        (carried && waits).then_some(FOLDER_MOVE_WAITS_FOR_THE_FEED)
+    }
+
+    /// A read of the feed that started after the refusal answers.
+    fn the_feed_answers(fixture: &mut Fixture) {
+        fixture.feed_reads.started += 1;
+        fixture.feed_reads.answered = fixture.feed_reads.started;
+    }
+
+    /// Runs the move of the folder again after one settle window.
+    fn after_a_window(fixture: &mut Fixture, carrier: &DurableIntentRecord) {
+        fixture.now += Duration::from_secs(constants::engine::MOVE_SETTLE_DELAY_SECONDS);
+        run_the_move_that_waited(fixture, carrier);
+    }
+
+    #[test]
+    fn a_file_that_the_feed_says_the_cloud_removed_leaves_only_the_second_look_at_a_folder() {
+        // The removal from the feed is in the queue, and the first look
+        // asks for the file all the same. The look after the wait for
+        // the feed leaves it out.
+        let (mut fixture, held, carrier) =
+            second_look_at_a_folder_that_the_cloud_took_files_from(4, 1, true);
+
+        the_feed_answers(&mut fixture);
+        after_a_window(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "Pics".to_string())]
+        );
+        assert!(fixture.cloud_root.join("Pics/f01.txt").exists());
+    }
+
+    #[test]
+    fn the_second_look_at_a_folder_moves_it_with_the_share_of_files_that_a_pairing_needs() {
+        // 3 of 4 files are left, and 12 of 16.
+        for (files, removed) in [(4, 1), (16, 4)] {
+            let (mut fixture, held, carrier) =
+                second_look_at_a_folder_that_the_cloud_took_files_from(files, removed, true);
+
+            the_feed_answers(&mut fixture);
+            after_a_window(&mut fixture, &carrier);
+            assert_eq!(
+                held.moves(),
+                vec![("Photos".to_string(), "Pics".to_string())],
+                "{removed} of {files} removed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_second_look_at_a_folder_refuses_for_good_with_fewer_files_left() {
+        for (files, removed) in [(2, 1), (4, 2), (16, 5)] {
+            let (mut fixture, held, carrier) =
+                second_look_at_a_folder_that_the_cloud_took_files_from(files, removed, true);
+
+            the_feed_answers(&mut fixture);
+            after_a_window(&mut fixture, &carrier);
+            assert!(held.moves().is_empty(), "{removed} of {files} removed");
+            // The files go one by one: the rows stay where the index
+            // had them, and nothing is owed as one move any more.
+            assert_eq!(move_waits_for_the_feed(&fixture, &carrier), None);
+            assert!(fixture.state_db.name_carries().expect("read").is_empty());
+            let left = format!("Photos/f{removed:02}.txt");
+            assert!(
+                fixture
+                    .state_db
+                    .sync_index(&fixture.local_root.join(&left))
+                    .expect("read")
+                    .is_some()
+            );
+            assert!(fixture.cloud_root.join(&left).exists());
+        }
+    }
+
+    #[test]
+    fn the_second_look_at_a_folder_with_none_of_its_files_left_refuses() {
+        // The folder under the old name has no id here, as a folder
+        // that another device made there may have. A look with no file
+        // to compare would take it.
+        let (mut fixture, held, carrier) =
+            second_look_at_a_folder_that_the_cloud_took_files_from(2, 2, true);
+
+        the_feed_answers(&mut fixture);
+        after_a_window(&mut fixture, &carrier);
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
+        assert!(fixture.cloud_root.join("Photos").exists());
+    }
+
+    #[test]
+    fn the_second_look_at_a_folder_waits_one_more_window_when_a_read_of_the_feed_failed() {
+        let (mut fixture, held, carrier) =
+            second_look_at_a_folder_that_the_cloud_took_files_from(4, 1, true);
+
+        // No read answered since the refusal: what the feed said is not
+        // known yet.
+        after_a_window(&mut fixture, &carrier);
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert_eq!(
+            move_waits_for_the_feed(&fixture, &carrier),
+            Some(FOLDER_MOVE_WAITS_FOR_THE_FEED)
+        );
+
+        the_feed_answers(&mut fixture);
+        after_a_window(&mut fixture, &carrier);
+        assert_eq!(
+            held.moves(),
+            vec![("Photos".to_string(), "Pics".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_second_look_at_a_folder_comes_after_the_last_window_when_no_read_answers() {
+        // The feed never says that the file left.
+        let (mut fixture, held, carrier) =
+            second_look_at_a_folder_that_the_cloud_took_files_from(4, 1, false);
+
+        for window in 1..constants::engine::MOVE_SETTLE_MAX_DEFERRALS {
+            after_a_window(&mut fixture, &carrier);
+            assert_eq!(
+                move_waits_for_the_feed(&fixture, &carrier),
+                Some(FOLDER_MOVE_WAITS_FOR_THE_FEED),
+                "window {window}"
+            );
+        }
+        after_a_window(&mut fixture, &carrier);
+        assert!(held.moves().is_empty(), "{:?}", held.moves());
+        assert_eq!(
+            move_waits_for_the_feed(&fixture, &carrier),
+            None,
+            "the refusal of the second look is final"
+        );
+        assert!(fixture.state_db.name_carries().expect("read").is_empty());
     }
 
     #[test]
@@ -18825,8 +19450,12 @@ mod tests {
     }
 
     /// Leases the deletion of `path` with its waits for the create of
-    /// a rename spent: it looks at the cloud when it is planned.
+    /// a rename spent: it looks at the cloud when it is planned, also
+    /// while an upload of its size waits.
     fn lease_the_deletion_that_waited(fixture: &mut Fixture, path: &Path) -> DurableIntentRecord {
+        fixture.now = fixture.now.max(timestamp_ms(
+            constants::engine::RENAME_HALF_WAIT_MAX_SECONDS * 1_000,
+        ));
         let mut leased = fixture.enqueue_and_lease(path, PendingIntentKind::Delete);
         while leased.tries() < constants::engine::MOVE_SETTLE_MAX_DEFERRALS {
             fixture
@@ -18918,7 +19547,7 @@ mod tests {
         // row of its path. Its new plan finds nothing to remove.
         while let Some(next) = fixture
             .state_db
-            .lease_next_ready(fixture_now() + Duration::from_secs(60))
+            .lease_next_ready(fixture.now + Duration::from_secs(60))
             .expect("lease")
         {
             start(&mut fixture, next);

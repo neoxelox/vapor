@@ -156,6 +156,9 @@ pub struct ReconcileWalker {
     waits_for_a_listing: bool,
     /// Files the directory just compared holds under a set-aside name.
     set_aside_found: Vec<SetAsideFile>,
+    /// The cloud size of each file that this walk queued a download
+    /// for and this device has no file at, until the runtime takes them.
+    download_sizes: Vec<(PathBuf, u64)>,
     /// The comparison of those files with their originals, on its own
     /// thread: the walk reads no file content on the tick thread.
     pending_set_aside: Option<ProviderCall<Vec<SetAsideVerdict>>>,
@@ -278,6 +281,7 @@ impl ReconcileWalker {
             listings_in_flight: 1,
             waits_for_a_listing: false,
             set_aside_found: Vec::new(),
+            download_sizes: Vec::new(),
             pending_set_aside: None,
             type_mismatches: Vec::new(),
             unsyncable_names: Vec::new(),
@@ -368,6 +372,12 @@ impl ReconcileWalker {
     fn outside_the_pass(&self, directory: &Path, name: &str) -> bool {
         self.pass_in(directory)
             .is_some_and(|folded| crate::name_collision::fold(name) != folded)
+    }
+
+    /// The cloud size of each file that this walk queued a download
+    /// for since the last call, where this device had no file.
+    pub(crate) fn take_download_sizes(&mut self) -> Vec<(PathBuf, u64)> {
+        std::mem::take(&mut self.download_sizes)
     }
 
     pub fn with_merge_without_deletions(mut self, merge: bool) -> Self {
@@ -2213,6 +2223,8 @@ impl ReconcileWalker {
                                     // was running).
                                     batch.push((local_path, PendingIntentKind::Delete, now));
                                 } else {
+                                    self.download_sizes
+                                        .push((local_path.clone(), remote.size_bytes));
                                     batch.push((local_path, PendingIntentKind::Download, now));
                                 }
                             }
@@ -3023,6 +3035,40 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_walk_keeps_the_cloud_size_of_each_file_that_it_brings_to_an_empty_name() {
+        let mut fixture = Fixture::new();
+        std::fs::write(fixture.cloud_root.join("new.txt"), b"7 bytes").expect("seed");
+        // On both sides with no row: the upload planner judges it.
+        std::fs::write(fixture.local_root.join("both.txt"), b"L").expect("seed");
+        std::fs::write(fixture.cloud_root.join("both.txt"), b"RR").expect("seed");
+
+        let mut walker = ReconcileWalker::new(&fixture.local_root, &fixture.local_root, None)
+            .with_volumes(fixture.volumes());
+        for _ in 0..64 {
+            if walker
+                .process(
+                    fixture.provider.clone(),
+                    &ProviderCallMode::Inline,
+                    SyncMode::TwoWay,
+                    &mut fixture.state_db,
+                    8,
+                    ts(0),
+                    &|| true,
+                )
+                .expect("walk step")
+            {
+                break;
+            }
+        }
+
+        assert_eq!(
+            walker.take_download_sizes(),
+            vec![(fixture.local_root.join("new.txt"), 7)]
+        );
+        assert!(walker.take_download_sizes().is_empty(), "taken one time");
     }
 
     #[test]
