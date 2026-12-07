@@ -101,8 +101,8 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   provider knows costs one read of that id. The entry of the feed for
   a file that this device made costs no list while the check of its
   create is owed: that check reads the name and binds the path. A
-  deletion in the cloud and the look before a removal on this device
-  walk from the root.
+  deletion in the cloud, the removal of what no listing shows, and the
+  look before a removal on this device walk from the root.
 - Both take an adopted cloud root without making it
   (`take_cloud_root`), so a root that the user removed is never made
   again by a check that read it a moment before. A take holds only a

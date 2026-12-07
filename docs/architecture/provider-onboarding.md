@@ -134,9 +134,10 @@ these flags (`ProviderCapabilities`):
   then runs small transfers, and the probes that plan them, in lanes
   whose width follows those answers: the slots of the throttle state
   at the start, one place wider for each job that sends requests and
-  ends while the account has no rate-limit answer, half as wide at one. The lane of
-  a provider that shares a commit bounds it. Google Drive sets it
-  (`data-flow.md` §User resource budgets, Small transfers).
+  ends while the account has no rate-limit answer, half as wide at
+  one. The lane of a provider that shares a commit bounds it. Google
+  Drive sets it (`data-flow.md` §User resource budgets, Small
+  transfers).
 - `changes_feed_reports_the_root`: the feed reports each change that
   can move the cloud root. That is the root or a folder above it gone,
   in the trash, renamed, or moved, and an object that takes the name
@@ -402,9 +403,9 @@ things do not map. Each one is skipped and reported, never forced:
   the 5 seconds of a write, a `push-only` upload, which sends no
   precondition, can write over a file in a folder that moved away.
   The mirror then brings the cloud to the state of this device all the
-  same. A deletion in the cloud and the look before a removal on this
-  device walk from the root, because a confirmed folder can have moved
-  since.
+  same. A deletion in the cloud, the removal of what no listing shows,
+  and the look before a removal on this device walk from the root,
+  because a confirmed folder can have moved since.
 - A name with `/`: the file stays in the cloud only.
 - A deletion made in the cloud while the daemon was not running is
   found by the startup reconcile, not by the feed. Keeping the Drive

@@ -5291,7 +5291,9 @@ impl Provider for GoogleDriveProvider {
     ) -> Result<crate::UnlistedRemoval, ProviderError> {
         self.no_merge_is_under_way_at(folder.as_str())?;
         let mut removal = crate::UnlistedRemoval::default();
-        let Some(home) = self.resolve_to_write(folder)? else {
+        // A removal acts on the folder that the path names at this
+        // moment.
+        let Some(home) = self.resolve_to_write(folder, WalkFrom::Root)? else {
             // With the folder gone, each object is gone from it too.
             removal.gone = objects.to_vec();
             return Ok(removal);
