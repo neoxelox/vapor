@@ -308,7 +308,10 @@ tests is the tree that merges, and the tag step checks it.
      delete the branch, fix in a pull request, and start again.
    - The pull request merges as a squash, as every pull request does.
      `AGENTS.md` §10 says who merges. Merge it only while it is not
-     behind `main`.
+     behind `main`: the release gate tested the tree of the release
+     branch, and a merge over a newer `main` would ship code that it
+     did not test. This is a rule of the release, not of other pull
+     requests (`docs/ci/required-checks.md`).
 
 5. Tag the merged commit and push the tag alone
    - `./scripts/version.sh tag`, in the checkout that prepared the

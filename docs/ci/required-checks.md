@@ -59,14 +59,19 @@ The ruleset targets the default branch and enforces:
   request, so today every merge goes through the admin bypass below by
   design; the approval rules start doing work the day a second maintainer
   exists.
-- **Required status checks**: the nine checks above, on a branch that is
-  up to date with `main` (`strict_required_status_checks_policy: true`).
-  Once `main` moves, a pull request must pick up the new base and re-run
-  CI before it can merge. That run compiles the tree that will land:
-  clippy in `lint` checks every Rust target, and `test (macos-latest)`
-  compiles the Swift app and its tests. When the rebase changed no code
-  of the pull request, it does not run the tests and the build again:
-  `main` runs them on that tree at the merge.
+- **Required status checks**: the nine checks above, green on the head
+  of the pull request (`strict_required_status_checks_policy: false`).
+  With `false`, GitHub takes the checks of the head also when `main`
+  moved after they ran: a pull request merges with its nine checks
+  green and no conflict with `main`, and it does not have to hold the
+  newest `main` (owner, 2026-12-07). When `main` moved after the checks
+  ran, whoever judges the pull request ready (the coordinator, or the
+  agent of a single pull request) first merges the newest `main` and
+  the pull requests that go together, on its machine, and runs lint
+  and Tier 1 on the result, with no push. A conflict still needs a
+  rebase and a new CI run; a rebase that changed no code of the pull
+  request does not run the tests and the build again. `main` runs them
+  on the tree that lands at the merge.
 - **No force pushes** (`non_fast_forward`) and **no deletion** of `main`.
 - **Bypass**: the *Repository admin* role, mode *pull requests only*
   (`bypass_mode: pull_request`). It does one job: with a single
@@ -122,7 +127,7 @@ gh api -X POST repos/neoxelox/vapor/rulesets --input - <<'EOF'
         "required_review_thread_resolution": false,
         "require_extra_approval_for_unattributed_changes": true } },
     { "type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": true,
+        "strict_required_status_checks_policy": false,
         "do_not_enforce_on_create": false,
         "required_status_checks": [
           { "context": "lint (macos-latest)",    "integration_id": 15368 },

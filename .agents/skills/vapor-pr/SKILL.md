@@ -274,11 +274,14 @@ is readable when the run has finished, and so is the rerun
 - Never call a failure flaky without reading the log
   (`AGENTS.md` §9.6).
 
-**Conflicts and base.** `mergeable: CONFLICTING`, or `up to date: 1`,
-means `main` moved. The ruleset wants a branch that holds the latest
-`main`. Repeat step 2, which says what runs again, and force-push with
-the command in step 3. CI compiles the rebased tree, and `main` tests
-it at the merge.
+**Conflicts and base.** `mergeable: CONFLICTING` means that `main`
+moved and conflicts with the branch. Repeat step 2, which says what
+runs again, and force-push with the command in step 3. CI compiles the
+rebased tree, and `main` tests it at the merge. `up to date: 1` with
+no conflict needs no rebase and no push: a pull request merges with
+its nine checks green on its own head, and it does not have to hold
+the newest `main` (owner, 2026-12-07). Step 7 says what you run
+before you call it ready.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
 asks for an approval a solo maintainer cannot give, and a merge goes
 through the admin bypass (`docs/ci/required-checks.md`).
@@ -423,10 +426,15 @@ comment in its thread, and leave the thread for the human to resolve.
 ## 7. Report
 
 Say "ready to merge" only when all of these hold at the end of the
-last round: no conflict, a branch up to date with `main`, nine green
-checks, every long run that the change needs green, every review
-finding fixed or declined, every human comment answered. In
-Simplified Technical English (`AGENTS.md` §8.11):
+last round: no conflict with `main`, nine green checks on the head,
+every long run that the change needs green, every review finding
+fixed or declined, every human comment answered. When `main` moved
+after those checks ran, first merge the newest `main` on a detached
+`HEAD` (`git switch --detach <head SHA>`, then `git merge --no-edit
+origin/main`) and run `./scripts/lint.sh` and `./scripts/test.sh` on
+the result; both must be green. The branch stays as it was pushed,
+and nothing is pushed (owner, 2026-12-07). In Simplified Technical
+English (`AGENTS.md` §8.11):
 
 - the PR URL and the head SHA;
 - the main commits integrated and how each conflict was resolved, or

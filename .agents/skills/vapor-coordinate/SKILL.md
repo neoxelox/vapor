@@ -217,18 +217,19 @@ What you do to keep a stage short. What the worker does is in
 - After a merge, run `git fetch origin`, then test each open branch
   against the new `main`: `git merge-tree --write-tree --name-only
   origin/main origin/<branch>`. A PR with no conflict needs nothing
-  from its worker: update its branch from GitHub at its turn (`gh api
-  -X PUT repos/<owner>/<repo>/pulls/<n>/update-branch -f
-  expected_head_sha=<sha>`), watch it (`watch_pull_request`) so that
-  the end of its checks wakes you, and tell the worker to pull before
-  a later push. A worker with a conflict rebases with its next push, and
-  makes no push for the conflict alone.
+  from its worker and no update on GitHub: a PR merges with its nine
+  checks green on its own head, and it does not have to hold the
+  newest `main` (owner, 2026-12-07). A worker with a conflict rebases
+  with its next push, and makes no push for the conflict alone.
 - Before each merge, read the run of `main` for the merge before it.
-  The runs of `main` go one after the other, so that run can still
-  wait when the next PR is ready. Then the nine checks of the next PR,
-  on a branch that holds that `main`, test the same code, and they are
-  enough for the merge. A red `main` gets its fix before the next
-  merge.
+  A red `main` gets its fix before the next merge. When `main` did
+  not move after the checks of a PR ran, its nine checks on its own
+  head are enough for the merge. When `main` moved, merge the newest
+  `main` and the PRs that go together on this machine, on a detached
+  `HEAD` with no push, and run `./scripts/lint.sh` and
+  `./scripts/test.sh` on the result. Then the nine checks of each PR
+  on its own head and that run are enough for the merge (owner,
+  2026-12-07).
 - GitHub gives the repository a small number of macOS runners at a
   time (five on 2026-12-05), and each push takes three of them. In a
   fleet, the macOS queue is the longest wait, so each worker puts
@@ -343,7 +344,8 @@ stop:true, reason})`.
 
 **PR facts:** read them from GitHub at the moment you report.
 `pull_request_read` gives the state, `mergeability`, the checks, and
-`behindBy`, which is 0 when the branch holds the latest `main`. `gh pr
+`behindBy`, the commits of `main` that the branch does not hold. A
+branch behind `main` can merge ("Keep a stage short"). `gh pr
 view <url> --json reviewDecision` gives `CHANGES_REQUESTED` when a
 person asked for changes. Never copy "ready" or "green" from a worker
 message without this check. `REVIEW_REQUIRED` and `mergeStateStatus:
@@ -440,15 +442,14 @@ You are worker <ID> of project <KEY>. Coordinator: <coordinator link>
   general rule of vapor-pr step 5. If it cannot run (no usage left, a
   provider error), your own subagents review, and your final report says so. Use no
   other provider instance.
-- After you open the PR, call watch_pull_request with until:"merged". The
-  coordinator can update your branch from GitHub after a merge, so pull before a
-  later push: git pull --rebase=false origin <branch>. On a conflict, repeat vapor-pr
-  step 2 (the rebase) with your next push, and make no push for the conflict alone.
+- After you open the PR, call watch_pull_request with until:"merged". On a
+  conflict with main, repeat vapor-pr step 2 (the rebase) with your next push, and
+  make no push for the conflict alone.
   When only the conflict is left, report "ready except the last rebase" and wait for
   the call. On red checks, fix them. Report "ready" when vapor-pr step 7 holds: no
   conflict, nine green checks, every long run green, every review finding fixed or
   declined, every human comment answered. A branch that is only behind main needs
-  nothing from you: the coordinator updates it.
+  nothing from you: it merges as it is (owner, 2026-12-07).
 - Before you report "ready", write your **final report** as a message in your own
   thread, in Simplified Technical English. The owner, or the coordinator before a
   merge, reads it with no other context. Sections:
@@ -586,11 +587,10 @@ worker's claim is not evidence. Check it.
    - **Ready:** check that the worker wrote its final report in its
      thread. If not, ask for it. Check the PR again ("Check it again
      when it is ready"). Check it on GitHub. Mark the stage **Ready to
-     merge** only when there is no conflict, the branch holds the
-     latest `main`, the nine checks are green, each long run that the
-     stage needs is green, and no changes are requested.
-     A branch that is only behind `main` you update from GitHub at its
-     turn ("Keep a stage short").
+     merge** only when there is no conflict with `main`, the nine
+     checks are green on its head, each long run that the stage needs
+     is green, and no changes are requested. A branch that is only
+     behind `main` needs no update ("Keep a stage short").
      Do not add an owner item for it. With the owner's permission to
      merge, merge it ("Merge with the owner's permission").
    - **Conflict or red checks:** send the worker back.
@@ -623,23 +623,26 @@ With the permission:
 1. Merge only a PR that passed your own check ("Ready" above).
 2. Read the PR on GitHub at the moment of the merge
    (`pull_request_read` with `include:["checks","threads","comments"]`):
-   open, no conflict, the latest `main` (`behindBy` 0), nine green
-   checks, no open review thread, no human comment without an answer,
-   and no changes requested. Read the run of `main` for the merge
-   before too ("Keep a stage short").
+   open, no conflict, nine green checks on the head, no open review
+   thread, no human comment without an answer, and no changes
+   requested. Read the run of `main` for the merge before too. When
+   `behindBy` is not 0, the local run on the newest `main` ("Keep a
+   stage short") is green too.
 3. Merge as a squash, with the head that you read:
    `pull_request_merge({number, repository, method:"squash",
    expectedHeadSha})`. Never pass `auto` or `stack`. Never merge with
-   a check that is red or still runs, or with a branch that is behind
-   `main`. The merge goes through the admin bypass, so GitHub does not
+   a check that is red or still runs, or with a branch behind `main`
+   whose local run on the newest `main` is not green. The merge goes
+   through the admin bypass, so GitHub does not
    stop a merge that the ruleset would refuse: your check is the only
    gate.
-4. Merge one PR at a time. Each merge puts the other PRs behind
-   `main`. After the merge, update the next PR in the merge order from
-   GitHub when it has no conflict. Call its worker for its last rebase
-   only when it has a conflict: a worker that is ready in every other
-   way says "ready except the last rebase" and waits for the call. An
-   update or a rebase that changes no code of the PR does not repeat
+4. Merge one PR at a time. PRs that passed one local run together
+   merge one after the other, with no new run between them, when no
+   other PR merged in between. After a merge, test each other open PR
+   for a conflict with the new `main` ("Keep a stage short"). Call a
+   worker for its last rebase only when its PR has a conflict: a worker that is ready in every
+   other way says "ready except the last rebase" and waits for the
+   call. A rebase that changes no code of the PR does not repeat
    `test` and `build` (`docs/ci/overview.md`), so its checks are green
    in a few minutes.
 5. Do the three steps of "After a merge", and name each merge in the
@@ -737,10 +740,10 @@ then merges, or the coordinator merges it with the owner's permission.
 Its "Now" cell says in a few words what the PR does.
 
 When two or more PRs are ready, add one line under the table:
-`**Merge order:** #41, then #43`. After each merge, the other PRs need
-an update from GitHub, or a rebase when they have a conflict, and a CI
-run before they are ready again. Put first the PR that unblocks the
-most stages.
+`**Merge order:** #41, then #43`. After each merge, a PR with a
+conflict needs a rebase and a CI run before it is ready again. A PR
+with no conflict needs no update (owner, 2026-12-07). Put first the PR
+that unblocks the most stages.
 
 ```
 | Stage | State | PR | Now |
@@ -769,8 +772,8 @@ most stages.
 | Queued | Waiting for its turn on a shared resource (a place for a Tier VM guest). Normal. Needs nobody. |
 | Question | Waiting for the coordinator's answer |
 | **Blocked** | Cannot continue because of something external, not the owner: the merge of another stage, an account, a usage limit. Never use it for a queue. |
-| In review | PR open. Checks or the review are running, or the branch is behind `main`. |
-| **Ready to merge** | Work finished. Final report written. Each long run that the stage needs is green. GitHub: no conflict, latest `main`, nine green checks, no changes requested. No owner card. |
+| In review | PR open. Checks or the review are running. |
+| **Ready to merge** | Work finished. Final report written. Each long run that the stage needs is green. GitHub: no conflict, nine green checks on the head, no changes requested. No owner card. |
 
 ### Next and Done
 
