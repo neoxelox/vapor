@@ -123,6 +123,7 @@ in its pull request and in the documents under `docs/`.
 - Google Drive: when two writers save one file in the same moment, the version that lost the name is now also kept when the file gets the same content again later, when another program puts the old content back in that moment, and when a program changed the file again before Vapor started after a crash.
 - Google Drive: the version that a save replaced in the same moment is now also kept when Vapor stopped before it recorded the save and another device or program wrote the file again before the next start. The copy of such a version now moves like other transfers, within the bandwidth limit, and waits while sync is paused.
 - A file that another device changed in the moment this device deleted it no longer stays in the trash of the cloud when the connection drops or Vapor stops in that moment: the next check puts it back, as a copy next to the name when a newer file has it. A stop of Vapor now waits up to 4 seconds for such deletions.
+- A folder that the cloud removed no longer stays on this device, empty, when a download into it was cut by a crash or still ran at that moment.
 
 ### Docs
 

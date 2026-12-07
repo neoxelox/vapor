@@ -3077,6 +3077,12 @@ impl StagedExecutor {
                     }
                     // Otherwise the remote object vanished between the
                     // feed event and now; the Removed change follows.
+                    // The staging file may have been all that kept its
+                    // folder here when the cloud removed the folder: a
+                    // removal keeps a folder that holds a file with no
+                    // row. With the staging file gone, the folder gets
+                    // the question that a cloud removal gives a folder.
+                    ask_about_emptied_folder(env, state_db, &plan.local_path, now);
                     self.complete(state_db, &intent, report)?;
                     Ok(None)
                 }
@@ -7072,10 +7078,12 @@ fn holds_nothing_of_the_user(path: &Path) -> bool {
         })
 }
 
-/// A cloud-side move or removal just took `gone` out of its folder. If
-/// that left nothing of the user in the folder, the folder may be gone
-/// from the cloud too (it was renamed there, or removed with what it
-/// held), and the file-only engine has no event of its own for that.
+/// A cloud-side move or removal just took `gone` out of its folder, or
+/// a download of `gone` whose cloud object is gone took its staging
+/// file out. If that left nothing of the user in the folder, the folder
+/// may be gone from the cloud too (it was renamed there, or removed
+/// with what it held), and the file-only engine has no event of its own
+/// for that.
 /// The folder gets the question every cloud deletion gets: the planner
 /// asks the cloud, and removes the folder only when the cloud has none
 /// and nothing in it is unsynced. A folder the cloud still has stays,
@@ -9258,6 +9266,8 @@ mod tests {
         trash: Option<Arc<crate::trash::LocalTrash>>,
         /// What the runtime would know of disks at the two roots.
         volumes: Option<crate::volumes::VolumeBoundary>,
+        /// The ignore rules of the profile, for the tests that have them.
+        path_filter: Option<Arc<crate::fs_events::SharedEventPathFilter>>,
         device_id: &'static str,
         profile_id: &'static str,
     }
@@ -9301,6 +9311,7 @@ mod tests {
                 cloud_removals_settle_in: None,
                 trash: None,
                 volumes: None,
+                path_filter: None,
                 device_id: "testdev",
                 profile_id: "default",
             }
@@ -9396,7 +9407,7 @@ mod tests {
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
                 cloud_removals_taken: &std::collections::HashMap::new(),
                 syncing_since: timestamp_ms(0),
-                path_filter: None,
+                path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
             // Wall time sits past the move-settle window, so a delete
@@ -9493,7 +9504,7 @@ mod tests {
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
                     cloud_removals_taken: &std::collections::HashMap::new(),
                     syncing_since: timestamp_ms(0),
-                    path_filter: None,
+                    path_filter: self.path_filter.as_deref(),
                     volumes: self.volumes.as_ref(),
                 };
                 let report = self
@@ -13857,6 +13868,337 @@ mod tests {
             reads_before,
             "the tick thread read no file"
         );
+    }
+
+    /// The ignore rules of a profile with no rule of its own: Vapor's
+    /// own files are left out, as the daemon leaves them out.
+    fn keep_vapor_files_out(fixture: &mut Fixture) {
+        fixture.path_filter = Some(Arc::new(crate::fs_events::SharedEventPathFilter::new(
+            &fixture.local_root,
+            crate::path_filter::EventPathFilterOptions::default(),
+        )));
+    }
+
+    /// The staging file that the plan of `download` names.
+    fn staging_of(fixture: &Fixture, download: &DurableIntentRecord) -> PathBuf {
+        download.path.with_file_name(format!(
+            "{}dl-{}-op{}",
+            constants::provider::TEMP_FILE_PREFIX,
+            sanitize_for_file_name(fixture.device_id),
+            download.id
+        ))
+    }
+
+    /// A folder `Inbox` with one synced file on both sides, and a new
+    /// file in the cloud folder to download. Returns the local folder
+    /// and its synced file.
+    fn seed_a_synced_inbox(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
+        let inbox = fixture.local_root.join("Inbox");
+        std::fs::create_dir_all(&inbox).expect("local folder");
+        std::fs::create_dir_all(fixture.cloud_root.join("Inbox")).expect("cloud folder");
+        let synced = inbox.join("kept.txt");
+        std::fs::write(&synced, b"synced body").expect("local file");
+        std::fs::write(fixture.cloud_root.join("Inbox/kept.txt"), b"synced body")
+            .expect("cloud file");
+        seed_synced_index(fixture, &synced, b"synced body");
+        std::fs::write(
+            fixture.cloud_root.join("Inbox/new.txt"),
+            b"new in the cloud",
+        )
+        .expect("new file");
+        (inbox, synced)
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("read folder")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Leases and runs each intent in the queue, also the ones that the
+    /// runs add, one at a time. The clock is past the wait of a young
+    /// cloud removal.
+    fn run_the_queue(fixture: &mut Fixture) {
+        let later =
+            fixture_now() + Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS);
+        for _ in 0..8 {
+            let Some(intent) = fixture.state_db.lease_next_ready(later).expect("lease") else {
+                return;
+            };
+            start(fixture, intent);
+            fixture.run_to_quiescence_at(later, 16);
+        }
+        panic!("the queue does not empty");
+    }
+
+    #[test]
+    fn a_folder_that_the_cloud_removed_goes_when_a_download_that_a_crash_cut_ends() {
+        let mut fixture = Fixture::new();
+        keep_vapor_files_out(&mut fixture);
+        let (inbox, synced) = seed_a_synced_inbox(&mut fixture);
+        // The download of the new file stopped in a crash, and its
+        // staging file stayed.
+        let download =
+            fixture.enqueue_and_lease(&inbox.join("new.txt"), PendingIntentKind::Download);
+        let staging = staging_of(&fixture, &download);
+        std::fs::write(&staging, b"new in").expect("left by the crash");
+        // The cloud removes the folder, and the removal here runs
+        // before the download runs again.
+        std::fs::remove_dir_all(fixture.cloud_root.join("Inbox")).expect("cloud removal");
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        start(&mut fixture, removal);
+        fixture.run_to_quiescence(16);
+        assert!(!synced.exists(), "the synced file goes with the folder");
+        assert_eq!(
+            names_in(&inbox),
+            vec![staging_name(&staging)],
+            "the staging file alone keeps the folder"
+        );
+
+        start(&mut fixture, download);
+        fixture.run_to_quiescence(16);
+        assert!(!staging.exists(), "the download takes its staging file out");
+        run_the_queue(&mut fixture);
+
+        assert!(
+            !inbox.exists(),
+            "the folder that the cloud removed is gone here too"
+        );
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    fn staging_name(staging: &Path) -> String {
+        staging
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Wraps the filesystem provider. Its download makes the staging
+    /// file and moves its bytes from memory, so it never holds the
+    /// cloud file open, and a test can remove the cloud folder under a
+    /// download in flight on every host. Once the test says that the
+    /// object is gone, the next step answers `NotFound`, as a cloud
+    /// with ids does.
+    struct CloudThatLosesTheObject {
+        inner: FilesystemProvider,
+        gone: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct StepsUntilTheObjectIsGone {
+        _staging: std::fs::File,
+        remote_path: RemotePath,
+        gone: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TransferSession for StepsUntilTheObjectIsGone {
+        fn step(&mut self, max_bytes: u64) -> Result<vapor_providers::TransferStep, ProviderError> {
+            if self.gone.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ProviderError::not_found(format!(
+                    "{} is gone",
+                    self.remote_path
+                )));
+            }
+            // The whole grant, so the bandwidth bucket holds the
+            // session between two steps.
+            Ok(vapor_providers::TransferStep::Progressed {
+                bytes_transferred: max_bytes,
+            })
+        }
+        fn abort(&mut self) {}
+    }
+
+    impl vapor_providers::Provider for CloudThatLosesTheObject {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn capabilities(&self) -> vapor_providers::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+        fn ensure_cloud_root(&self, dir: &str) -> Result<(), ProviderError> {
+            self.inner.ensure_cloud_root(dir)
+        }
+        fn take_cloud_root(
+            &self,
+            dir: &str,
+            identity: Option<&str>,
+        ) -> Result<Option<String>, ProviderError> {
+            self.inner.take_cloud_root(dir, identity)
+        }
+        fn enumerate(
+            &self,
+            directory: &RemotePath,
+        ) -> Result<Vec<vapor_providers::RemoteEntry>, ProviderError> {
+            self.inner.enumerate(directory)
+        }
+        fn stat(
+            &self,
+            path: &RemotePath,
+        ) -> Result<Option<vapor_providers::RemoteEntry>, ProviderError> {
+            self.inner.stat(path)
+        }
+        fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+            self.inner.content_hash(path)
+        }
+        fn begin_upload(
+            &self,
+            request: UploadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            self.inner.begin_upload(request)
+        }
+        fn begin_download(
+            &self,
+            request: DownloadRequest,
+        ) -> Result<Box<dyn TransferSession>, ProviderError> {
+            if self.inner.stat(&request.remote_path)?.is_none() {
+                return Err(ProviderError::not_found(format!(
+                    "{} is gone",
+                    request.remote_path
+                )));
+            }
+            let staging = std::fs::File::create(&request.destination)
+                .map_err(|error| ProviderError::transient(error.to_string()))?;
+            Ok(Box::new(StepsUntilTheObjectIsGone {
+                _staging: staging,
+                remote_path: request.remote_path,
+                gone: self.gone.clone(),
+            }))
+        }
+        fn delete(
+            &self,
+            path: &RemotePath,
+            op_id: &str,
+            seen: Option<&vapor_providers::RemoteEntry>,
+        ) -> Result<vapor_providers::DeleteOutcome, ProviderError> {
+            self.inner.delete(path, op_id, seen)
+        }
+        fn poll_changes(
+            &self,
+            cursor: Option<&str>,
+            max: usize,
+        ) -> Result<vapor_providers::ChangesPoll, ProviderError> {
+            self.inner.poll_changes(cursor, max)
+        }
+    }
+
+    #[test]
+    fn a_folder_that_the_cloud_removed_goes_when_a_download_in_flight_into_it_ends() {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let for_provider = gone.clone();
+        let mut fixture = Fixture::with_provider(move |cloud_root| {
+            Box::new(CloudThatLosesTheObject {
+                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                gone: for_provider,
+            })
+        });
+        keep_vapor_files_out(&mut fixture);
+        // One step for each second of the manual clock: the download
+        // stays in flight, with its staging file, while ticks run.
+        *fixture.bandwidth.shaper(TransferDirection::Download) =
+            vapor_providers::BandwidthShaper::with_rate(constants::provider::TRANSFER_STEP_BYTES);
+        let (inbox, synced) = seed_a_synced_inbox(&mut fixture);
+        let download =
+            fixture.enqueue_and_lease(&inbox.join("new.txt"), PendingIntentKind::Download);
+        let (download_id, staging) = (download.id, staging_of(&fixture, &download));
+        start(&mut fixture, download);
+        fixture.run_to_quiescence(4);
+        assert!(staging.exists(), "the download is in flight");
+
+        // The cloud removes the folder. Its removal here starts while
+        // the download into it runs: only two intents on one path wait
+        // for each other.
+        std::fs::remove_dir_all(fixture.cloud_root.join("Inbox")).expect("cloud removal");
+        let removal = fixture.enqueue_and_lease(&inbox, PendingIntentKind::ApplyRemoteDelete);
+        let removal_id = removal.id;
+        start(&mut fixture, removal);
+        for _ in 0..16 {
+            if !fixture.executor.active_intent_ids().contains(&removal_id) {
+                break;
+            }
+            fixture.tick_at(fixture_now(), |_| {});
+        }
+        let in_work = fixture.executor.active_intent_ids();
+        assert!(!in_work.contains(&removal_id), "the removal ended");
+        assert!(in_work.contains(&download_id), "the download still runs");
+        assert!(!synced.exists(), "the synced file goes with the folder");
+        assert_eq!(
+            names_in(&inbox),
+            vec![staging_name(&staging)],
+            "the staging file alone keeps the folder"
+        );
+
+        // The next step of the download finds no object in the cloud.
+        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.run_to_quiescence(32);
+        assert!(!staging.exists(), "the download takes its staging file out");
+        run_the_queue(&mut fixture);
+
+        assert!(
+            !inbox.exists(),
+            "the folder that the cloud removed is gone here too"
+        );
+        assert_eq!(fixture.state_db.failed_depth().expect("failed"), 0);
+    }
+
+    #[test]
+    fn a_download_whose_object_is_gone_keeps_a_folder_with_something_in_it_or_in_the_cloud() {
+        for case in [
+            "a file set aside",
+            "a file of the user",
+            "a folder in the cloud",
+        ] {
+            let mut fixture = Fixture::new();
+            keep_vapor_files_out(&mut fixture);
+            let inbox = fixture.local_root.join("Inbox");
+            std::fs::create_dir_all(&inbox).expect("local folder");
+            let kept = match case {
+                "a file set aside" => {
+                    // A two-way download set the file of the user
+                    // aside, and a crash came before it went back.
+                    let aside = crate::conflict::aside_path(&inbox.join("report.md"), "op-1");
+                    std::fs::write(&aside, b"the bytes of the user").expect("set aside");
+                    Some(aside)
+                }
+                "a file of the user" => {
+                    let notes = inbox.join("notes.txt");
+                    std::fs::write(&notes, b"not synced yet").expect("file of the user");
+                    Some(notes)
+                }
+                _ => {
+                    std::fs::create_dir_all(fixture.cloud_root.join("Inbox"))
+                        .expect("cloud folder");
+                    None
+                }
+            };
+            let download =
+                fixture.enqueue_and_lease(&inbox.join("new.txt"), PendingIntentKind::Download);
+            start(&mut fixture, download);
+            fixture.run_to_quiescence(16);
+            // Only a folder with nothing of the user in it gets the
+            // question, and the cloud answers it.
+            let asked = usize::from(kept.is_none());
+            assert_eq!(
+                fixture.state_db.queue_depth().expect("depth"),
+                asked,
+                "{case}"
+            );
+            run_the_queue(&mut fixture);
+
+            assert!(inbox.is_dir(), "{case}: the folder stays");
+            if let Some(kept) = kept {
+                assert!(kept.exists(), "{case}: what it holds stays");
+            }
+            assert_eq!(
+                fixture.state_db.failed_depth().expect("failed"),
+                0,
+                "{case}"
+            );
+        }
     }
 
     #[test]
