@@ -276,30 +276,6 @@ a task costs a user.
       close it: a run of S135 on Linux, and, when it is red, a walk of
       the folder above a mount point that the list of the mounts no
       longer names.
-- [ ] E-117 An answer about a root whose try fails can turn into a
-      second question about the folder that the answer made. Nothing
-      is deleted; the user answers twice. Two cases, each shown on
-      2026-12-05 by a Tier 1 probe:
-      1. A local `recreate` whose write does not land. The worker makes
-         the folder and writes a fresh marker, and the write of the
-         answer fails (a full drive, a stop before the tick that
-         harvests the worker, a tick that is not saved). The next look
-         finds a marker that the profile never recorded and asks
-         `root-replaced`; the `recreate` closes. Probe: the write of
-         the local identity fails once, then 60 ticks. To close it:
-         the tick records the id of the marker before the worker
-         writes it, as the cloud side records that it makes a folder
-         (`root_identity.cloud_pending`), and a look that finds that id
-         adopts the folder as the answer's.
-      2. A cloud `recreate` whose tries keep failing after the folder
-         was made. The record that the profile makes the folder counts
-         for `CLOUD_ROOT_CREATION_RECORD_SECONDS` (210 s), and the
-         waits between tries are 5 s, 60 s, then 600 s. Probe: with
-         three failed adoptions the answer closes after about 685 s
-         and a `root-replaced` question opens; with two it lands. To
-         close it: a try that ends with the folder at the place
-         renews the record, and the record counts until the next try
-         ends, not for a fixed time.
 
 ## Providers
 
@@ -704,13 +680,6 @@ runners. What remains before Linux ships a surface:
 
 ## Tests and tools
 
-- [ ] CT-12 A Tier 1 test of a profile that ends while the daemon
-      runs with transfer workers on. The end of a runtime on its own
-      thread, and a profile with the same id that waits for that end
-      (`retiring`, `awaiting_retirement`), run in Tier E2E only: the
-      Tier 1 test of the live profile set runs every provider call on
-      the tick thread. Found by the review of the pull request,
-      2026-11-24.
 - [ ] CT-16 Run the contract of `ServiceInstaller` against the systemd
       user unit of Linux. The Tier VM program `vapor-service-contract`
       (`tools/vm`) builds on Linux and drives the native installer

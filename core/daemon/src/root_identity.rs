@@ -245,10 +245,55 @@ pub struct AdoptedCloudRoot {
     /// provider: only the provider can say whether another spelling
     /// of it names the same folder.
     pub adopted_at: Option<String>,
-    /// The profile recorded a short time ago that it makes a folder at
-    /// that place: a place that the user set and that held none, or the
+    /// What the profile recorded about a folder that it makes at that
+    /// place: a place that the user set and that held none, or the
     /// answer `recreate`.
-    pub creation_recorded: bool,
+    pub creation: CloudCreation,
+}
+
+/// The record that the profile makes the cloud folder at the place that
+/// the configuration names, as it counts now.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CloudCreation {
+    /// No record for this place, or one with no identity that is old.
+    #[default]
+    None,
+    /// The record has no identity and is recent: a try is on its way,
+    /// or ended with no identity (a create whose answer did not come).
+    /// A folder at the place can be the one that it made.
+    Recent,
+    /// A try made the folder at the place, or found it there, and it
+    /// has this identity. No time limits it: a try after a long wait (a
+    /// device that slept) still knows its folder.
+    Made(String),
+}
+
+impl CloudCreation {
+    pub fn is_recorded(&self) -> bool {
+        *self != Self::None
+    }
+
+    /// Whether the folder at the place, which has the identity `found`,
+    /// is the one that the profile makes.
+    pub fn made(&self, found: Option<&str>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Recent => true,
+            Self::Made(identity) => found == Some(identity.as_str()),
+        }
+    }
+}
+
+/// The place in a record of [`record_cloud_creation`], and the identity
+/// of the folder that a try made there, when it has one.
+fn creation_record(value: &str) -> (&str, Option<&str>) {
+    match value.match_indices('\n').nth(1) {
+        Some((at, _)) => (
+            &value[..at],
+            Some(&value[at + 1..]).filter(|identity| !identity.is_empty()),
+        ),
+        None => (value, None),
+    }
 }
 
 pub fn adopted_cloud_root(
@@ -269,23 +314,28 @@ pub fn adopted_cloud_root(
         .and_then(|place| place.split_once('\n'))
         .filter(|(recorded_provider, _)| *recorded_provider == provider)
         .map(|(_, recorded_root)| recorded_root.to_string());
-    // The record is for the attempt that it was written for. A folder
-    // that is at the place long after it is one that somebody else
-    // made, and it asks. A clock that went back makes the record old.
+    // A record with no identity is for the attempt that it was written
+    // for. A folder that is at the place long after it is one that
+    // somebody else made, and it asks. A clock that went back makes the
+    // record old.
     let recent = |written: SystemTime| {
         now.duration_since(written)
             .is_ok_and(|age| age.as_secs() <= constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS)
     };
-    let creation_recorded = state_db
-        .state(constants::state::CLOUD_ROOT_PENDING_KEY)?
-        .is_some_and(|entry| {
-            is_cloud_place(&entry.value, provider, cloud_root) && recent(entry.updated_at)
-        });
+    let creation = match state_db.state(constants::state::CLOUD_ROOT_PENDING_KEY)? {
+        Some(entry) => match creation_record(&entry.value) {
+            (place, _) if !is_cloud_place(place, provider, cloud_root) => CloudCreation::None,
+            (_, Some(made)) => CloudCreation::Made(made.to_string()),
+            (_, None) if recent(entry.updated_at) => CloudCreation::Recent,
+            (_, None) => CloudCreation::None,
+        },
+        None => CloudCreation::None,
+    };
     Ok(Some(AdoptedCloudRoot {
         identity,
         elsewhere,
         adopted_at,
-        creation_recorded,
+        creation,
     }))
 }
 
@@ -310,6 +360,38 @@ pub fn record_cloud_creation(
         .map(|_| ())
 }
 
+/// Puts into the record of [`record_cloud_creation`] for this place
+/// what a try learned about the folder that it made there. With the
+/// identity of the folder, the record knows the folder by it from then
+/// on, and not by the time of the try. With none, the try found no
+/// folder at the place, and its create returned or got no answer: it
+/// may have made a folder that it could not read. The record then
+/// holds no identity, and counts from this try. An identity that it
+/// held is of a folder that is gone. With no record for this place,
+/// nothing is written.
+pub fn note_made_cloud_folder(
+    state_db: &mut DurableStateDb,
+    provider: &str,
+    cloud_root: &str,
+    identity: Option<&str>,
+    now: SystemTime,
+) -> Result<(), StateDbError> {
+    let key = constants::state::CLOUD_ROOT_PENDING_KEY;
+    let Some(entry) = state_db.state(key)? else {
+        return Ok(());
+    };
+    let (place, made) = creation_record(&entry.value);
+    if !is_cloud_place(place, provider, cloud_root) {
+        return Ok(());
+    }
+    let value = match identity.filter(|identity| !identity.is_empty()) {
+        Some(identity) if made == Some(identity) => return Ok(()),
+        Some(identity) => format!("{place}\n{identity}"),
+        None => place.to_string(),
+    };
+    state_db.set_state(key, &value, now).map(|_| ())
+}
+
 /// Drops the record of [`record_cloud_creation`]: the place it names
 /// has a folder that the profile did not make, or the profile is back
 /// at its adopted root.
@@ -317,6 +399,100 @@ pub fn forget_cloud_creation(state_db: &mut DurableStateDb) -> Result<(), StateD
     state_db
         .delete_state(constants::state::CLOUD_ROOT_PENDING_KEY)
         .map(|_| ())
+}
+
+/// The local root that a `recreate` answer makes: the answer, the path,
+/// and the id of the marker that a worker writes into the folder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalCreation {
+    pub decision_id: i64,
+    pub root_id: String,
+}
+
+/// Records, before a worker writes the marker, the id that the answer
+/// `decision_id` gives the local root that it makes at `root`. When the
+/// write of the answer does not land (a full disk, a stop before the
+/// tick that harvests the worker), the next look finds a marker that
+/// the profile did not adopt. With this record, the folder is the
+/// answer's, and the answer is applied, not asked again.
+pub fn record_local_creation(
+    state_db: &mut DurableStateDb,
+    decision_id: i64,
+    root: &Path,
+    now: SystemTime,
+) -> Result<LocalCreation, StateDbError> {
+    let creation = LocalCreation {
+        decision_id,
+        root_id: root_marker::new_root_id(now),
+    };
+    state_db.set_state(
+        constants::state::LOCAL_ROOT_PENDING_KEY,
+        &format!(
+            "{}\n{}\n{}",
+            creation.decision_id,
+            creation.root_id,
+            root.display()
+        ),
+        now,
+    )?;
+    Ok(creation)
+}
+
+/// The record of [`record_local_creation`] for the local root at
+/// `root`. It counts while its answer waits to be applied and the
+/// profile is on the path that it names. A record that does not count
+/// goes: the answer was applied or closed, or the profile is on
+/// another folder.
+pub fn local_creation(
+    state_db: &mut DurableStateDb,
+    root: &Path,
+) -> Result<Option<LocalCreation>, StateDbError> {
+    let Some(entry) = state_db.state(constants::state::LOCAL_ROOT_PENDING_KEY)? else {
+        return Ok(None);
+    };
+    let mut parts = entry.value.splitn(3, '\n');
+    let creation = match (parts.next(), parts.next(), parts.next()) {
+        (Some(decision_id), Some(root_id), Some(path))
+            if !root_id.is_empty() && same_local_folder(Path::new(path), root) =>
+        {
+            decision_id.parse().ok().map(|decision_id| LocalCreation {
+                decision_id,
+                root_id: root_id.to_string(),
+            })
+        }
+        _ => None,
+    };
+    if let Some(creation) = creation
+        && state_db
+            .decision(creation.decision_id)?
+            .is_some_and(|decision| decision.waits_to_be_applied())
+    {
+        return Ok(Some(creation));
+    }
+    forget_local_creation(state_db)?;
+    Ok(None)
+}
+
+/// Drops the record of [`record_local_creation`].
+pub fn forget_local_creation(state_db: &mut DurableStateDb) -> Result<(), StateDbError> {
+    state_db
+        .delete_state(constants::state::LOCAL_ROOT_PENDING_KEY)
+        .map(|_| ())
+}
+
+/// Drops the record of [`record_local_creation`] when it is the one of
+/// the answer `decision_id`, which was applied or closed.
+pub fn forget_local_creation_of(
+    state_db: &mut DurableStateDb,
+    decision_id: i64,
+) -> Result<(), StateDbError> {
+    let names_it = state_db
+        .state(constants::state::LOCAL_ROOT_PENDING_KEY)?
+        .is_some_and(|entry| entry.value.split('\n').next() == Some(&decision_id.to_string()));
+    if names_it {
+        forget_local_creation(state_db)?;
+    }
+    Ok(())
 }
 
 /// Records the cloud root that the provider just adopted: its identity
@@ -430,6 +606,10 @@ thread_local! {
     /// the marker back: another writer at that moment.
     static AFTER_ADOPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once right before a worker adopts a marker, after its look
+    /// at the folder: another writer at that moment.
+    static BEFORE_ADOPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Every read and write of the content of a local marker goes through
@@ -542,6 +722,7 @@ pub fn look_at_the_configured_local_root(
     configured: Option<&Path>,
     root: &Path,
     task: LocalRootTask,
+    root_id: Option<&str>,
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
@@ -570,7 +751,7 @@ pub fn look_at_the_configured_local_root(
         }
         // The folder at the path went: an answer makes it again.
         (Some(LocalRootLook::Missing), LocalRootTask::Answer { .. }) | (None, _) => {
-            look_at_local_root(root, task, device_id, now)
+            look_at_local_root(root, task, root_id, device_id, now)
         }
         (Some(look), _) => look,
     }
@@ -578,10 +759,13 @@ pub fn look_at_the_configured_local_root(
 
 /// Reads, makes, and adopts the local root, on a worker: every read and
 /// write of its marker's content is here. Writes nothing to the state
-/// database; the tick records what this found.
+/// database; the tick records what this found. A marker that the
+/// adoption writes has the id `root_id`, recorded before by
+/// [`record_local_creation`], or a fresh one.
 pub fn look_at_local_root(
     root: &Path,
     task: LocalRootTask,
+    root_id: Option<&str>,
     device_id: &str,
     now: SystemTime,
 ) -> LocalRootLook {
@@ -603,15 +787,29 @@ pub fn look_at_local_root(
     // cannot be written leaves the folder with no identity. A read after
     // it that does not find the same marker (another writer, another
     // folder at the path) adopts nothing: the tick holds or looks again.
+    // An answer that recorded the id of its marker (`root_id`) adopts
+    // that marker only. The folder had none when the answer looked, so
+    // another one is of a folder that took its place since: the answer
+    // asks about it.
     let adopt = || -> LocalRootLook {
-        let marker = match marker_content_io(|| root_marker::adopt(root, device_id, now)) {
+        #[cfg(test)]
+        BEFORE_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
+        let marker = match marker_content_io(|| match root_id {
+            Some(root_id) => root_marker::adopt_with_id(root, root_id.to_string(), device_id, now),
+            None => root_marker::adopt(root, device_id, now),
+        }) {
             Ok(marker) => marker,
             Err(error) => return LocalRootLook::Adopted(Err(error.to_string())),
         };
         #[cfg(test)]
         AFTER_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         match read_marker_seen(root) {
-            Ok(Some(seen)) if seen.root_id == marker.root_id => LocalRootLook::Adopted(Ok(seen)),
+            Ok(Some(seen))
+                if seen.root_id == marker.root_id
+                    && root_id.is_none_or(|root_id| root_id == seen.root_id) =>
+            {
+                LocalRootLook::Adopted(Ok(seen))
+            }
             found => LocalRootLook::Present(found),
         }
     };
@@ -643,6 +841,16 @@ pub fn look_at_local_root(
                 return adopt();
             }
             match read_marker_seen(root) {
+                // The folder that this answer made, when a full drive or
+                // a stop came before its marker: it holds nothing, or
+                // only the marker that the answer staged.
+                Ok(None)
+                    if recreate
+                        && root_id
+                            .is_some_and(|root_id| holds_only_its_staged_marker(root, root_id)) =>
+                {
+                    adopt()
+                }
                 found if recreate => LocalRootLook::Present(found),
                 Ok(Some(seen)) => LocalRootLook::Adopted(Ok(seen)),
                 Ok(None) => adopt(),
@@ -652,6 +860,15 @@ pub fn look_at_local_root(
             }
         }
     }
+}
+
+/// Whether the folder at `root` holds nothing, or only the marker with
+/// the id `root_id` before it got its name.
+fn holds_only_its_staged_marker(root: &Path, root_id: &str) -> bool {
+    let staged = root_marker::staging_name(root_id);
+    std::fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == staged.as_str()))
+    })
 }
 
 /// The size and the modification time of the marker file of `root`
@@ -719,6 +936,19 @@ pub fn settle_local_look(
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
     let recorded = recorded_identity(state_db, RootSide::Local)?;
+    let made_by_an_answer = match (&recorded, &look) {
+        (Some(expected), LocalRootLook::Present(Ok(Some(seen)))) if seen.root_id != *expected => {
+            local_creation(state_db, root)?.is_some_and(|creation| creation.root_id == seen.root_id)
+        }
+        // A folder with no marker can be the one that the answer made
+        // before a full drive or a stop kept its marker out. The look of
+        // the answer, on a worker, tells: it takes a folder that holds
+        // nothing, and closes the answer on any other.
+        (Some(expected), LocalRootLook::Present(Ok(None))) if !expected.is_empty() => {
+            local_creation(state_db, root)?.is_some()
+        }
+        _ => false,
+    };
     match (recorded, look) {
         (_, LocalRootLook::CannotMake(error)) => {
             crate::logging::error(
@@ -759,6 +989,10 @@ pub fn settle_local_look(
             record_marker_seen(state_db, Some(&seen), now)?;
             Ok(RootStatus::Ready)
         }
+        // The folder that a `recreate` answer made, and whose write did
+        // not land: the answer waits to be applied, and its question
+        // stands.
+        (Some(_), LocalRootLook::Present(Ok(_))) if made_by_an_answer => Ok(RootStatus::Missing),
         (Some(expected), LocalRootLook::Present(Ok(found))) => Ok(RootStatus::Replaced {
             expected,
             found: found.map(|seen| seen.root_id),
@@ -837,7 +1071,13 @@ pub fn check_local_root(
     now: SystemTime,
 ) -> Result<RootStatus, StateDbError> {
     let first_contact = recorded_identity(state_db, RootSide::Local)?.is_none();
-    let look = look_at_local_root(root, LocalRootTask::Check { first_contact }, device_id, now);
+    let look = look_at_local_root(
+        root,
+        LocalRootTask::Check { first_contact },
+        None,
+        device_id,
+        now,
+    );
     settle_local_look(state_db, root, look, now)
 }
 
@@ -970,6 +1210,7 @@ pub fn reattach_local(
     state_db.in_one_write(|state_db| {
         record_identity(state_db, RootSide::Local, &identity, now)?;
         record_marker_seen(state_db, adopted.as_ref().ok(), now)?;
+        forget_local_creation(state_db)?;
         let moved = match &resolved {
             Some(resolved) => settle_local_path(state_db, resolved, now)?,
             None => false,
@@ -1180,6 +1421,9 @@ pub fn refuse_recreate(
     let options = missing_options(side, sync_mode);
     state_db.in_one_write(|state_db| {
         state_db.reopen_decision(decision.id)?;
+        // The folder that the refused answer was to make is no
+        // folder of the profile.
+        forget_local_creation_of(state_db, decision.id)?;
         state_db.update_open_decision(decision.id, &question, &options, &decision.evidence)
     })?;
     let reason = format!(
@@ -1271,9 +1515,57 @@ mod tests {
         root: &Path,
         now: SystemTime,
     ) -> Result<bool, StateDbError> {
-        match look_at_local_root(root, LocalRootTask::Answer { recreate: false }, "dev", now) {
+        match look_at_local_root(
+            root,
+            LocalRootTask::Answer { recreate: false },
+            None,
+            "dev",
+            now,
+        ) {
             LocalRootLook::Adopted(adopted) => reattach_local(state_db, root, &adopted, now),
             look => panic!("nothing to reattach: {look:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_adopts_only_the_marker_that_it_recorded() {
+        // Another writer puts its marker into the folder between the
+        // look of a `recreate` answer and the adoption: in a folder that
+        // the answer makes, and in an empty one that it finds. The
+        // answer adopts nothing, and the folder reads as present with
+        // the other marker, so the profile asks about it.
+        for made in [true, false] {
+            let temp = TempDir::new().expect("temp");
+            let root = temp.path().join("Made");
+            if !made {
+                std::fs::create_dir_all(&root).expect("an empty folder");
+            }
+            let writer_root = root.clone();
+            BEFORE_ADOPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    root_marker::write_marker(&writer_root, "other", at(3))
+                        .expect("the other writer");
+                }))
+            });
+            let look = look_at_local_root(
+                &root,
+                LocalRootTask::Answer { recreate: true },
+                Some("recorded"),
+                "dev",
+                at(2),
+            );
+            assert!(
+                matches!(look, LocalRootLook::Present(Ok(Some(ref seen))) if seen.root_id != "recorded"),
+                "{look:?}"
+            );
+            assert_ne!(
+                root_marker::read_marker(&root)
+                    .expect("read")
+                    .expect("marker")
+                    .root_id,
+                "recorded",
+                "the marker of the other writer was replaced"
+            );
         }
     }
 
@@ -1299,6 +1591,7 @@ mod tests {
             LocalRootTask::Check {
                 first_contact: true,
             },
+            None,
             "dev",
             at(2),
         );
@@ -1323,6 +1616,7 @@ mod tests {
             LocalRootTask::Check {
                 first_contact: true,
             },
+            None,
             "dev",
             at(4),
         );
@@ -1344,6 +1638,7 @@ mod tests {
         let look = look_at_local_root(
             &root,
             LocalRootTask::Answer { recreate: true },
+            None,
             "dev",
             at(5),
         );
@@ -1774,7 +2069,7 @@ mod tests {
                     identity: "abc".into(),
                     elsewhere: false,
                     adopted_at: None,
-                    creation_recorded: false,
+                    creation: CloudCreation::None,
                 })
             );
         }
@@ -1811,41 +2106,101 @@ mod tests {
         assert!(
             adopted(&state_db, "filesystem", "/cloud/Other")
                 .expect("adopted")
-                .creation_recorded
+                .creation
+                .is_recorded()
         );
         assert!(
             !adopted(&state_db, "filesystem", "/cloud/Third")
                 .expect("adopted")
-                .creation_recorded
+                .creation
+                .is_recorded()
         );
         assert!(
             !adopted(&state_db, "filesystem", "/cloud/Vapor")
                 .expect("adopted")
-                .creation_recorded,
+                .creation
+                .is_recorded(),
             "the adopted root is never made again"
         );
         // The record is for the attempt that it was written for. Long
         // after it, a folder at that place is somebody else's.
         let limit = constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS;
-        let recorded_at = |seconds_later: u64| {
+        let recorded_at = |state_db: &DurableStateDb, seconds_later: u64| {
             adopted_cloud_root(
-                &state_db,
+                state_db,
                 "filesystem",
                 "/cloud/Other",
                 at(3 + seconds_later),
             )
             .expect("read")
             .expect("adopted")
-            .creation_recorded
+            .creation
         };
-        assert!(recorded_at(limit));
-        assert!(!recorded_at(limit + 1));
+        assert_eq!(recorded_at(&state_db, limit), CloudCreation::Recent);
+        assert_eq!(recorded_at(&state_db, limit + 1), CloudCreation::None);
         // A clock that went back gives the record no more time.
-        assert!(
-            !adopted_cloud_root(&state_db, "filesystem", "/cloud/Other", at(2))
+        assert_eq!(
+            adopted_cloud_root(&state_db, "filesystem", "/cloud/Other", at(2))
                 .expect("read")
                 .expect("adopted")
-                .creation_recorded
+                .creation,
+            CloudCreation::None
+        );
+
+        // A try made the folder, and the record knows it by its
+        // identity from then on, with no time limit: only that folder
+        // is the one that the profile makes.
+        record_cloud_creation(&mut state_db, "filesystem", "/cloud/Other", at(10)).expect("record");
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Other",
+            Some("made"),
+            at(11),
+        )
+        .expect("note");
+        let creation = recorded_at(&state_db, 7 * 24 * 3600);
+        assert_eq!(creation, CloudCreation::Made("made".into()));
+        assert!(creation.made(Some("made")));
+        assert!(!creation.made(Some("another")));
+        assert!(!creation.made(None));
+        // The identity is for the record of its own place only.
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Third",
+            Some("third"),
+            at(12),
+        )
+        .expect("note");
+        assert_eq!(
+            recorded_at(&state_db, 7 * 24 * 3600),
+            CloudCreation::Made("made".into())
+        );
+        // A try that found no folder at the place made one and learned
+        // no identity of it: the folder that the record knew is gone,
+        // and the record counts from that try.
+        note_made_cloud_folder(&mut state_db, "filesystem", "/cloud/Other", None, at(20))
+            .expect("note");
+        assert_eq!(
+            recorded_at(&state_db, 17 + limit),
+            CloudCreation::Recent,
+            "the record counts from the try"
+        );
+        assert_eq!(recorded_at(&state_db, 18 + limit), CloudCreation::None);
+        forget_cloud_creation(&mut state_db).expect("forget");
+        note_made_cloud_folder(
+            &mut state_db,
+            "filesystem",
+            "/cloud/Other",
+            Some("made"),
+            at(13),
+        )
+        .expect("note");
+        assert_eq!(
+            recorded_at(&state_db, 10),
+            CloudCreation::None,
+            "an identity with no record made one"
         );
     }
 
@@ -1888,7 +2243,7 @@ mod tests {
                 identity: "xyz".into(),
                 elsewhere: false,
                 adopted_at: Some("/cloud/Other".into()),
-                creation_recorded: false,
+                creation: CloudCreation::None,
             })
         );
         assert!(
@@ -1937,5 +2292,89 @@ mod tests {
             classify_cloud_probe("abc", Err(vapor_providers::ProviderError::transient("net"))),
             RootStatus::Unreachable("net".into())
         );
+    }
+
+    #[test]
+    fn the_record_of_the_folder_that_an_answer_makes_lasts_as_long_as_the_answer() {
+        use vapor_shared::SyncMode;
+        let temp = TempDir::new().expect("temp");
+        let mut state_db = db(&temp);
+        let root = temp.path().join("local");
+        let key = constants::state::LOCAL_ROOT_PENDING_KEY;
+        let ask =
+            |state_db: &mut DurableStateDb, at_seconds: u64| -> crate::state_db::DecisionRecord {
+                let id = state_db
+                    .create_decision(
+                        MISSING_DECISION_KIND,
+                        crate::state_db::DecisionScope::Profile,
+                        Some(&root),
+                        &missing_question(
+                            RootSide::Local,
+                            &root.display().to_string(),
+                            SyncMode::TwoWay,
+                        ),
+                        &missing_options(RootSide::Local, SyncMode::TwoWay),
+                        &serde_json::json!({ "side": "local", "root": root.display().to_string() }),
+                        at(at_seconds),
+                    )
+                    .expect("question");
+                state_db
+                    .resolve_decision(id, OPTION_RECREATE, at(at_seconds))
+                    .expect("answer");
+                state_db.decision(id).expect("read").expect("kept")
+            };
+        let answer = ask(&mut state_db, 1);
+        let made = record_local_creation(&mut state_db, answer.id, &root, at(2)).expect("record");
+        assert_eq!(
+            local_creation(&mut state_db, &root).expect("read"),
+            Some(made.clone())
+        );
+
+        // The profile is on another folder: the path in the
+        // configuration changed, or the profile left and came back on
+        // another one.
+        assert_eq!(
+            local_creation(&mut state_db, &temp.path().join("other")).expect("read"),
+            None
+        );
+        assert!(state_db.state(key).expect("read").is_none());
+
+        // The answer is closed with no action.
+        record_local_creation(&mut state_db, answer.id, &root, at(3)).expect("record");
+        state_db
+            .mark_decision_applied(answer.id, at(4))
+            .expect("close");
+        assert_eq!(local_creation(&mut state_db, &root).expect("read"), None);
+        assert!(state_db.state(key).expect("read").is_none());
+
+        // The mode refuses the answer: the question opens again.
+        let answer = ask(&mut state_db, 5);
+        record_local_creation(&mut state_db, answer.id, &root, at(6)).expect("record");
+        refuse_recreate(
+            &mut state_db,
+            &answer,
+            RootSide::Local,
+            &root.display().to_string(),
+            SyncMode::PushOnly,
+        )
+        .expect("refuse");
+        assert!(state_db.state(key).expect("read").is_none());
+
+        // The answer is applied: the write that adopts the folder takes
+        // the record with it.
+        let answer = ask(&mut state_db, 7);
+        record_local_creation(&mut state_db, answer.id, &root, at(8)).expect("record");
+        std::fs::create_dir_all(&root).expect("folder");
+        reattach_here(&mut state_db, &root, at(9)).expect("apply");
+        assert!(state_db.state(key).expect("read").is_none());
+
+        // The record of an answer that is closed goes, and the record of
+        // another answer stays.
+        let later = ask(&mut state_db, 10);
+        record_local_creation(&mut state_db, later.id, &root, at(11)).expect("record");
+        forget_local_creation_of(&mut state_db, answer.id).expect("forget");
+        assert!(state_db.state(key).expect("read").is_some());
+        forget_local_creation_of(&mut state_db, later.id).expect("forget");
+        assert!(state_db.state(key).expect("read").is_none());
     }
 }

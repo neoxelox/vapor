@@ -38,9 +38,9 @@ pub fn read_marker(root: &Path) -> io::Result<Option<RootMarker>> {
     }
 }
 
-fn fresh_marker(created_by: &str, now: SystemTime) -> RootMarker {
+fn marker_with_id(root_id: String, created_by: &str, now: SystemTime) -> RootMarker {
     RootMarker {
-        root_id: new_root_id(now),
+        root_id,
         created_at_ms: now
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -49,22 +49,30 @@ fn fresh_marker(created_by: &str, now: SystemTime) -> RootMarker {
     }
 }
 
+/// The name of the file that holds the marker with the id `root_id`
+/// before the marker gets its name. The name holds the id: two adopters
+/// of one root, in one process or on two devices, never share it.
+pub fn staging_name(root_id: &str) -> String {
+    format!("{}root-{root_id}", constants::provider::TEMP_FILE_PREFIX)
+}
+
 /// Writes the whole marker to a file of its own under the internal
-/// temp prefix. The name holds the id of the marker: two adopters of
-/// one root, in one process or on two devices, never share it.
+/// temp prefix ([`staging_name`]).
 fn stage_marker(root: &Path, marker: &RootMarker) -> io::Result<PathBuf> {
     let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
-    let staging = root.join(format!(
-        "{}root-{}",
-        constants::provider::TEMP_FILE_PREFIX,
-        marker.root_id
-    ));
+    let staging = root.join(staging_name(&marker.root_id));
     // On disk before it gets its name: the profile records the id, and
     // a marker that a power loss left empty would read as another
     // folder at the next start.
-    let mut file = std::fs::File::create(&staging)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let written = std::fs::File::create(&staging).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        // A full drive leaves the folder as it was.
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
     Ok(staging)
 }
 
@@ -72,7 +80,7 @@ fn stage_marker(root: &Path, marker: &RootMarker) -> io::Result<PathBuf> {
 /// It takes the place of a marker that is there. Atomic: staged under
 /// the internal temp prefix, then renamed.
 pub fn write_marker(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootMarker> {
-    let marker = fresh_marker(created_by, now);
+    let marker = marker_with_id(new_root_id(now), created_by, now);
     let staging = stage_marker(root, &marker)?;
     std::fs::rename(&staging, marker_path(root))?;
     Ok(marker)
@@ -86,10 +94,22 @@ pub fn write_marker(root: &Path, created_by: &str, now: SystemTime) -> io::Resul
 /// one whose marker was replaced would find another identity at its
 /// next check and take the root for a folder that was replaced.
 pub fn adopt(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootMarker> {
+    adopt_with_id(root, new_root_id(now), created_by, now)
+}
+
+/// [`adopt`], with `root_id` as the id of a marker that it writes. The
+/// caller records the id before the marker is written, so a folder
+/// with it is known as one that the caller made.
+pub fn adopt_with_id(
+    root: &Path,
+    root_id: String,
+    created_by: &str,
+    now: SystemTime,
+) -> io::Result<RootMarker> {
     if let Some(marker) = read_marker(root)? {
         return Ok(marker);
     }
-    let marker = fresh_marker(created_by, now);
+    let marker = marker_with_id(root_id, created_by, now);
     let staging = stage_marker(root, &marker)?;
     let target = marker_path(root);
     // A hard link fails when the name is taken, and what it publishes
@@ -123,7 +143,7 @@ pub fn adopt(root: &Path, created_by: &str, now: SystemTime) -> io::Result<RootM
 /// A 128-bit id, hex: a hash of the time, the process, the thread, and
 /// a counter. Unique on one machine by construction and wide enough
 /// that two machines do not collide in practice.
-fn new_root_id(now: SystemTime) -> String {
+pub fn new_root_id(now: SystemTime) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = now

@@ -127,10 +127,17 @@ pub mod state {
     pub const LOCAL_ROOT_MARKER_KEY: &str = "root_identity.local_marker";
     pub const CLOUD_ROOT_PATH_KEY: &str = "root_identity.cloud_path";
     /// The cloud place where the profile found no folder and makes
-    /// one. Written before the folder is made, so a daemon that stops
+    /// one, and the identity of that folder once a try learned it.
+    /// Written before the folder is made, so a daemon that stops
     /// between the two still takes the folder as its own at the next
     /// start. It goes when the folder is adopted.
     pub const CLOUD_ROOT_PENDING_KEY: &str = "root_identity.cloud_pending";
+    /// The id of the marker that a `recreate` answer writes into the
+    /// local root it makes, with the answer and the path. Written
+    /// before a worker writes the marker, so a write of the answer that
+    /// does not land leaves a folder that the profile knows as the
+    /// answer's. It counts only while that answer waits.
+    pub const LOCAL_ROOT_PENDING_KEY: &str = "root_identity.local_pending";
     /// The ids of the folders on the way to the adopted cloud root, the
     /// root last, with the place that they were found for. A daemon
     /// judges from them whether two profiles on one local folder have
@@ -1375,13 +1382,14 @@ pub mod engine {
     /// intents accumulate durably) between attempts.
     pub const CLOUD_ROOT_ENSURE_RETRY_SECONDS: u64 = 60;
     /// How long the record counts that a profile makes a cloud folder
-    /// at a place the user set. The record lets the profile take the
-    /// folder as its own when the attempt that made it ended with no
-    /// answer. So it outlives one request of that attempt, which can
-    /// end at its timeout with the folder made, and the wait before the
-    /// attempt after it, which finds the folder. It does not live
-    /// longer: a folder that someone else makes at that path later is
-    /// no folder of this profile, and it asks.
+    /// at a place the user set, while it holds no identity of the
+    /// folder. The record lets the profile take the folder as its own
+    /// when the attempt that made it ended with no answer. So it
+    /// outlives one request of that attempt, which can end at its
+    /// timeout with the folder made, and the wait before the attempt
+    /// after it, which finds the folder. It does not live longer: a
+    /// folder that someone else makes at that path later is no folder
+    /// of this profile, and it asks.
     pub const CLOUD_ROOT_CREATION_RECORD_SECONDS: u64 =
         super::provider::HTTP_CONNECT_TIMEOUT_SECONDS
             + super::provider::HTTP_SOCKET_TIMEOUT_SECONDS

@@ -637,10 +637,11 @@ impl MultiProfileRuntime {
             // `recreate` answered: a worker makes the folder and gives it
             // a fresh marker, and the tick that harvests it records the
             // new root with a merge that deletes nothing.
-            if let Some(decision_id) = answer {
+            if let Some(creation) = answer {
                 let mode = self.provider_call_mode();
                 let device_id = self.composer.device_id.clone();
                 let made = root.clone();
+                let root_id = creation.root_id;
                 let call = crate::provider_jobs::ProviderCall::start(
                     &mode,
                     "recreate-local-root",
@@ -648,6 +649,7 @@ impl MultiProfileRuntime {
                         crate::root_identity::look_at_local_root(
                             &made,
                             crate::root_identity::LocalRootTask::Answer { recreate: true },
+                            Some(&root_id),
                             &device_id,
                             now,
                         )
@@ -656,7 +658,7 @@ impl MultiProfileRuntime {
                 self.parked_recreates.push(ParkedRecreate {
                     profile_id: profile.id.clone(),
                     root,
-                    decision_id,
+                    decision_id: creation.decision_id,
                     call,
                 });
             }
@@ -773,15 +775,16 @@ impl MultiProfileRuntime {
     }
 
     /// The `recreate` answer to the profile's `root-missing` decision
-    /// for `root` that was not applied yet. A mode that makes no empty
-    /// device folder refuses the answer: the question opens again in
-    /// its words, and nothing is made.
+    /// for `root` that was not applied yet, with the id of the marker
+    /// that it writes, recorded before a worker writes it. A mode that
+    /// makes no empty device folder refuses the answer: the question
+    /// opens again in its words, and nothing is made.
     fn recreate_answer(
         &self,
         profile: &ResolvedProfile,
         root: &Path,
         now: SystemTime,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<Option<crate::root_identity::LocalCreation>, String> {
         use crate::root_identity::RootSide;
         let profile_id = profile.id.as_str();
         let mut state_db = DurableStateDb::open(self.composer.database_path(profile_id))
@@ -822,7 +825,21 @@ impl MultiProfileRuntime {
             );
             return Ok(None);
         }
-        Ok(Some(decision.id))
+        let creation = match crate::root_identity::local_creation(&mut state_db, root) {
+            Ok(Some(creation)) if creation.decision_id == decision.id => creation,
+            Ok(_) => {
+                crate::root_identity::record_local_creation(&mut state_db, decision.id, root, now)
+                    .map_err(|error| {
+                    format!("cannot record the folder that the answer makes: {error}")
+                })?
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot read the folder that the answer makes: {error}"
+                ));
+            }
+        };
+        Ok(Some(creation))
     }
 
     /// Records the folder that a worker made for a `recreate` answer.
@@ -3588,6 +3605,7 @@ mod tests {
                 crate::root_identity::look_at_local_root(
                     &made,
                     crate::root_identity::LocalRootTask::Answer { recreate: true },
+                    None,
                     "dev",
                     SystemTime::now(),
                 )
@@ -3620,6 +3638,97 @@ mod tests {
             .as_deref(),
             Some(adopted.as_str()),
             "the empty folder became the source of truth of a push-only profile"
+        );
+    }
+
+    #[test]
+    fn a_stop_after_a_parked_recreate_made_the_folder_finishes_the_answer_at_the_next_start() {
+        use crate::root_identity::{DECISION_KIND, LocalRootLook, RootSide, recorded_identity};
+        let (temp, clock, multi, local_root) = parked_profile();
+        let database = temp.path().join("state/profiles/default/vapor.sqlite");
+        let mut db = DurableStateDb::open(&database).expect("open");
+        let decision = db
+            .open_decision(
+                crate::root_identity::MISSING_DECISION_KIND,
+                Some(&local_root),
+            )
+            .expect("query")
+            .expect("decision");
+        db.resolve_decision(
+            decision.id,
+            crate::root_identity::OPTION_RECREATE,
+            clock.now_system(),
+        )
+        .expect("resolve");
+        drop(db);
+        // The answer records the folder that it makes, a worker makes
+        // it, and the daemon stops before the tick that records it.
+        let profile = multi
+            .slots
+            .iter()
+            .find(|slot| slot.profile.id == "default")
+            .expect("slot")
+            .profile
+            .clone();
+        let creation = multi
+            .recreate_answer(&profile, &local_root, clock.now_system())
+            .expect("answer")
+            .expect("recreate");
+        assert!(matches!(
+            crate::root_identity::look_at_local_root(
+                &local_root,
+                crate::root_identity::LocalRootTask::Answer { recreate: true },
+                Some(&creation.root_id),
+                "testdev",
+                clock.now_system(),
+            ),
+            LocalRootLook::Adopted(Ok(_))
+        ));
+        drop(multi);
+        let mut multi = MultiProfileRuntime::start_with_state_root(
+            vec![profile],
+            EventPathFilterOptions::default(),
+            Arc::new(StaticMetricsSampler::default()),
+            clock.clone(),
+            "testdev",
+            false,
+            Some(temp.path().join("state")),
+            crate::resource_budget::EffectiveBudgetConfig::resolve(
+                &vapor_shared::config::VaporConfig::default(),
+            ),
+        )
+        .expect("multi runtime");
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(16));
+            clock.advance_system(Duration::from_secs(16));
+            multi.tick_all(clock.now_system());
+        }
+        assert_eq!(multi.failed_profile_count(), 0);
+        let db = DurableStateDb::open(&database).expect("open");
+        assert!(
+            db.decision(decision.id)
+                .expect("read")
+                .expect("kept")
+                .applied_at
+                .is_some(),
+            "the answer is applied"
+        );
+        assert!(
+            db.decisions(true)
+                .expect("decisions")
+                .iter()
+                .all(|decision| decision.kind != DECISION_KIND),
+            "a question asked about the folder that the answer made"
+        );
+        assert_eq!(
+            recorded_identity(&db, RootSide::Local).expect("read"),
+            Some(creation.root_id)
+        );
+        assert!(
+            db.state(constants::state::LOCAL_ROOT_PENDING_KEY)
+                .expect("read")
+                .is_none(),
+            "the record of the folder outlived its answer"
         );
     }
 
@@ -4476,7 +4585,8 @@ mod tests {
     }
 
     /// How the provider of a test answers when it makes its cloud root,
-    /// as a profile does at its first contact.
+    /// as a profile does at its first contact, and when it starts an
+    /// upload.
     #[derive(Default)]
     struct RootGate {
         /// While set, the make waits: a cloud API that is slow to answer.
@@ -4484,6 +4594,11 @@ mod tests {
         opened: std::sync::Condvar,
         /// The provider refuses the sign-in.
         signed_out: std::sync::atomic::AtomicBool,
+        /// While set, an upload waits before it starts.
+        uploads_held: Mutex<bool>,
+        uploads_released: std::sync::Condvar,
+        /// How many uploads wait now.
+        uploads_waiting: std::sync::atomic::AtomicUsize,
     }
 
     impl RootGate {
@@ -4494,6 +4609,23 @@ mod tests {
         fn open(&self) {
             *self.shut.lock().expect("gate") = false;
             self.opened.notify_all();
+            *self.uploads_held.lock().expect("gate") = false;
+            self.uploads_released.notify_all();
+        }
+
+        fn hold_uploads(&self) {
+            *self.uploads_held.lock().expect("gate") = true;
+        }
+
+        fn pass_upload(&self) {
+            let mut held = self.uploads_held.lock().expect("gate");
+            self.uploads_waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            while *held {
+                held = self.uploads_released.wait(held).expect("gate");
+            }
+            self.uploads_waiting
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn sign_out(&self) {
@@ -4613,6 +4745,7 @@ mod tests {
         ) -> Result<Box<dyn vapor_providers::TransferSession>, vapor_providers::ProviderError>
         {
             self.call();
+            self.gate.pass_upload();
             Err(vapor_providers::ProviderError::transient(format!(
                 "no upload of {}",
                 request.remote_path
@@ -5086,6 +5219,94 @@ mod tests {
             }),
             "{}",
             reason_of(&multi, "two")
+        );
+    }
+
+    #[test]
+    fn a_profile_composed_again_waits_until_its_runtime_before_ended_on_its_thread() {
+        // With transfer workers on, a runtime ends on a thread of its
+        // own, and the end waits for the calls of its workers. While it
+        // ends, it holds the state database of the profile.
+        let temp = TempDir::new().expect("temp dir");
+        let clock = Arc::new(ManualClock::at_now());
+        let calls = Arc::new(Mutex::new(BTreeMap::new()));
+        let gates: Arc<Mutex<BTreeMap<String, Arc<RootGate>>>> = Arc::default();
+        let config_path = nested_profiles(
+            &temp,
+            &[("one", &["top", "vapor"])],
+            Arc::default(),
+            calls,
+            gates.clone(),
+        );
+        std::fs::create_dir_all(temp.path().join("shared")).expect("local folder");
+        std::fs::write(temp.path().join("shared/waiting.txt"), "waiting\n").expect("file");
+        let gate = gates
+            .lock()
+            .expect("gates")
+            .entry("one".into())
+            .or_default()
+            .clone();
+        gate.hold_uploads();
+        let mut multi = daemon_from_config(&temp, &config_path, clock.clone());
+        let _open = OpenAtTheEnd(gate.clone());
+        multi.enable_transfer_workers();
+        let uploading = |_: &MultiProfileRuntime| {
+            gate.uploads_waiting
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+        };
+        assert!(
+            tick_on_workers_until(&mut multi, &clock, 2_000, uploading),
+            "no upload started"
+        );
+
+        // The cloud folder of the profile changes while a worker uploads.
+        let moved = serde_json::json!({ "profiles": [{
+            "id": "one",
+            "localRoot": temp.path().join("shared"),
+            "cloudRoot": temp.path().join("one-moved"),
+        }]})
+        .to_string();
+        rewrite_config(&config_path, &moved, 5);
+        clock.advance(Duration::from_secs(2));
+        clock.advance_system(Duration::from_secs(2));
+        let runs =
+            |multi: &MultiProfileRuntime| multi.slots.iter().any(|slot| slot.profile.id == "one");
+        let waits = |multi: &MultiProfileRuntime| {
+            multi
+                .awaiting_retirement
+                .iter()
+                .any(|profile| profile.id == "one")
+        };
+        assert!(tick_on_workers_until(&mut multi, &clock, 50, waits));
+        tick_on_workers_until(&mut multi, &clock, 20, |_| false);
+        assert!(
+            waits(&multi) && !runs(&multi),
+            "the profile ran before its runtime ended"
+        );
+        assert!(
+            multi
+                .retiring
+                .iter()
+                .any(|(ending, handle)| ending.id == "one" && !handle.is_finished())
+        );
+
+        // The upload ends, the runtime with it, and the profile runs on
+        // its new cloud folder.
+        gate.open();
+        assert!(tick_on_workers_until(&mut multi, &clock, 2_000, runs));
+        assert!(multi.retiring.is_empty() && multi.awaiting_retirement.is_empty());
+        assert_eq!(
+            multi
+                .slots
+                .iter()
+                .find(|slot| slot.profile.id == "one")
+                .expect("runs")
+                .profile
+                .scope
+                .cloud_root
+                .as_str(),
+            temp.path().join("one-moved").to_string_lossy()
         );
     }
 
