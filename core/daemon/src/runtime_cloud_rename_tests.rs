@@ -59,6 +59,9 @@ struct CloudBook {
     /// An upload or a move that the cloud made passes this gate before
     /// it answers: a test that holds the gate holds the answer.
     landed: Arc<CallGate>,
+    /// The hashes of cloud files that a daemon asked for: one for each
+    /// file that it compares by content.
+    hashes: usize,
     /// The most entries that a page of the feed holds; all of them
     /// when `None`.
     page_size: Option<usize>,
@@ -453,6 +456,7 @@ impl Provider for IdProvider {
         Ok(self.inner.stat(path)?.map(|entry| self.with_id(entry)))
     }
     fn content_hash(&self, path: &RemotePath) -> Result<String, ProviderError> {
+        self.cloud.book().hashes += 1;
         self.inner.content_hash(path)
     }
     fn begin_upload(
@@ -717,8 +721,10 @@ impl Device {
         if self.sync_mode != SyncMode::TwoWay {
             runtime.acknowledge_one_way_mode(timestamp_ms(self.now_ms));
         }
+        // As the daemon starts: after a kill every other piece of work
+        // waits for the scan of the start, after a stop in order none.
         runtime
-            .enqueue_startup_reconstruction_reconcile(timestamp_ms(self.now_ms))
+            .schedule_startup_reconcile(timestamp_ms(self.now_ms))
             .expect("queue the scan of the start");
         self.running = Some(Running {
             runtime,
@@ -3300,25 +3306,23 @@ fn a_file_added_before_the_files_that_were_synced_goes_up_after_the_move_too() {
 }
 
 #[test]
-fn an_upload_that_makes_the_new_folder_first_leaves_the_move_to_the_files() {
+fn a_new_file_that_reaches_the_gate_first_waits_for_the_move_of_the_folder() {
     let mut device = device_with_album(SyncMode::TwoWay);
     let before = device.cloud.traffic();
     // The folder moves into a new folder, so nothing next to its old
-    // name pairs it: the first file under the new name has to. The
-    // scan reaches a file that is new before the synced ones.
+    // name pairs it. The scan reaches a file that is new before the
+    // synced ones: sent first, it would make the folder in the cloud.
     std::fs::create_dir(device.local("Sub")).expect("new folder");
     std::fs::rename(device.local("Album"), device.local("Sub/Shots")).expect("local move");
     std::fs::write(device.local("Sub/Shots/aa-new.jpg"), b"a new photo").expect("new file");
     device.start();
     device.converge_in_steps_of(500);
 
-    // Its upload made the folder in the cloud, so the name was taken
-    // when the move of the folder came. Nothing is replaced: each
-    // synced file is one move into the folder.
-    let (uploads, downloads, _, moves) = traffic_since(&device, &before);
-    assert_eq!((uploads, downloads), (1, 0));
-    assert_eq!(moves.len(), 20, "{moves:?}");
-    assert!(!moves.contains(&("Album".to_string(), "Sub/Shots".to_string())));
+    // The new file waits at the gate for the move, and goes up after.
+    assert_eq!(
+        traffic_since(&device, &before),
+        (1, 0, 0, one_move("Album", "Sub/Shots"))
+    );
     let files = assert_both_sides_agree(&device);
     assert_eq!(files.len(), 21);
     assert!(files.iter().all(|(file, _)| file.starts_with("Sub/Shots/")));
@@ -3971,6 +3975,197 @@ fn a_daemon_that_stops_after_the_cloud_made_the_move_compares_the_files_and_send
         device.scan();
         assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
     }
+}
+
+#[test]
+fn a_daemon_that_stops_after_the_move_knows_the_folder_by_its_id_before_the_feed_says_so() {
+    let mut device = device_whose_folder_move_got_on(MoveFault::MadeAndTheAnswerLost, false);
+    // The feed of the cloud says nothing of the move yet, as the feed
+    // of Google Drive can lag.
+    let late = device
+        .cloud
+        .book()
+        .feed
+        .pop()
+        .expect("the feed holds the move");
+    assert!(matches!(late.kind, RemoteChangeKind::Moved { .. }));
+    let before = device.cloud.traffic();
+    let hashes_before = device.cloud.book().hashes;
+    device.stop();
+    device.start();
+    device.converge();
+
+    // The folder under the new name has the id of the index: the rows
+    // follow it, and no file is compared by its content.
+    assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+    assert_eq!(
+        device.cloud.book().hashes,
+        hashes_before,
+        "no file was compared"
+    );
+    assert!(device.has_row("Pics/a.jpg") && device.has_row("Pics/2026/b.jpg"));
+    let state_db = device.runtime().state_db();
+    assert!(
+        !state_db
+            .sync_index_has_rows_under(&device.local("Photos"))
+            .expect("read")
+    );
+    assert!(state_db.name_carries().expect("read").is_empty());
+
+    // The feed says it late. That changes nothing.
+    device.cloud.book().feed.push(late);
+    device.converge();
+    assert_eq!(traffic_since(&device, &before), (0, 0, 0, Vec::new()));
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_folder_whose_move_was_given_up_is_one_move_when_it_gets_that_name_again() {
+    // On a cloud with no ids, nothing says after the restart that the
+    // move was made: it is given up after its waits, and the files
+    // under the new name are compared.
+    let mut device = device_whose_folder_move_got_on(MoveFault::MadeAndTheAnswerLost, true);
+    device.stop();
+    device.start();
+    device.converge();
+    assert!(device.has_row("Pics/a.jpg") && !device.has_row("Photos/a.jpg"));
+
+    // In the same run of the daemon, the user gives the folder its old
+    // name back, and then the new one again. Each is one move.
+    for (from, to) in [("Pics", "Photos"), ("Photos", "Pics")] {
+        let before = device.cloud.traffic();
+        std::fs::rename(device.local(from), device.local(to)).expect("local rename");
+        device.converge();
+        assert_eq!(
+            traffic_since(&device, &before),
+            (0, 0, 0, one_move(from, to))
+        );
+    }
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_folder_moved_into_another_folder_is_one_move_when_a_new_file_in_it_goes_first() {
+    for already_synced in [false, true] {
+        let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+        if already_synced {
+            device.start();
+            std::fs::create_dir(device.local("Archive")).expect("folder");
+            device.converge();
+            device.stop();
+        } else {
+            std::fs::create_dir(device.local("Archive")).expect("folder");
+        }
+        // While no daemon runs, the user moves the folder into another
+        // one and adds a file to it. The new file is the first of the
+        // folder by name: it reaches the gate before any file that the
+        // index knows.
+        std::fs::rename(device.local("Photos"), device.local("Archive/Photos")).expect("move");
+        std::fs::write(device.local("Archive/Photos/0-new.jpg"), b"a new photo").expect("new");
+        let before = device.cloud.traffic();
+        device.start();
+        device.converge();
+
+        assert_eq!(
+            traffic_since(&device, &before),
+            (1, 0, 0, one_move("Photos", "Archive/Photos")),
+            "the folder that the user moved it into was synced before: {already_synced}"
+        );
+        assert_eq!(assert_both_sides_agree(&device).len(), 4);
+        assert!(device.trash_is_empty());
+    }
+}
+
+#[test]
+fn a_file_moved_into_another_folder_while_no_daemon_runs_is_one_move() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    pad_with_folders(&device);
+    // After a stop in order no work waits for the scan of the start.
+    device.start();
+    device.converge();
+    let running = device.running();
+    let now = crate::clock::Clock::now_system(running.clock.as_ref());
+    running
+        .runtime
+        .flush_for_shutdown(now)
+        .expect("a stop in order");
+    device.stop();
+    // The scan of the start finds the file gone from the top in its
+    // first tick, and the folder that holds it now in a later one.
+    let last = format!(
+        "pad{:04}/report.txt",
+        constants::engine::RECONCILE_DIRS_PER_SLICE_IDLE * 8 - 1
+    );
+    std::fs::rename(device.local("report.txt"), device.local(&last)).expect("move");
+    let before = device.cloud.traffic();
+    device.start();
+    device.converge();
+
+    assert_eq!(
+        traffic_since(&device, &before),
+        (0, 0, 0, one_move("report.txt", &last))
+    );
+    assert_eq!(assert_both_sides_agree(&device).len(), 3);
+}
+
+#[test]
+fn a_file_deleted_while_no_daemon_runs_leaves_the_cloud_when_the_scan_of_the_start_ends() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    pad_with_folders(&device);
+    device.start();
+    device.converge();
+    let running = device.running();
+    let now = crate::clock::Clock::now_system(running.clock.as_ref());
+    running
+        .runtime
+        .flush_for_shutdown(now)
+        .expect("a stop in order");
+    device.stop();
+    std::fs::remove_file(device.local("report.txt")).expect("delete");
+    let before = device.cloud.traffic();
+    device.start();
+
+    // The deletion waits while the scan of the start runs: the scan
+    // could still find the file at a new place.
+    let mut scanned = false;
+    for _ in 0..600 {
+        device.tick(1_000);
+        if device.runtime().reconcile_walker.is_none() {
+            if scanned {
+                break;
+            }
+            continue;
+        }
+        scanned = true;
+        assert_eq!(
+            traffic_since(&device, &before).2,
+            0,
+            "the deletion went while the scan ran"
+        );
+    }
+    assert!(
+        scanned && device.runtime().reconcile_walker.is_none(),
+        "the scan of the start ran and ended"
+    );
+
+    // It goes at its next planning, not at the longest wait.
+    let scan_ended_ms = device.now_ms;
+    for _ in 0..60 {
+        if traffic_since(&device, &before).2 > 0 {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert_eq!(traffic_since(&device, &before), (0, 0, 1, Vec::new()));
+    let waited_ms = device.now_ms - scan_ended_ms;
+    assert!(
+        waited_ms <= constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS * 1_000 + 5_000,
+        "the deletion went {waited_ms} ms after the scan"
+    );
+    device.converge();
+    assert_eq!(assert_both_sides_agree(&device).len(), 2);
 }
 
 #[test]

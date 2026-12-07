@@ -72,36 +72,6 @@ A folder that this device renames or moves is one move of the cloud
 folder now (`docs/architecture/data-flow.md` §A name or a place that
 this device changed). What that change found and did not build:
 
-- [ ] E-63 Pair a folder that moved into another folder before a new
-      file of it is sent. A folder that got a new name next to its old
-      one is paired by the deletion of the old name, before anything
-      under the new name is looked at. A folder that moved into
-      another folder is paired by the first synced file of it that
-      reaches the upload gate. A file that is new, or that changed,
-      has no index row to pair the folder with. When such a file is
-      sent first, it makes the folder in the cloud, the move of the
-      folder is refused, and the files go one by one, each as a move.
-      Nothing is lost. An upload into a folder that is new to the
-      index could wait while the deletion of a folder is queued whose
-      index rows describe that folder.
-- [ ] E-65 After a kill between the move in the cloud and its record,
-      each file of the folder is compared by its hash. The restart
-      finds no folder under the old name, gives the move up, and a
-      scan compares each file under the new name: one hash on this
-      device for each file, and no transfer. Where the provider has
-      ids, the id of the folder under the new name says that it is
-      the folder of the index, and the rows could follow at once;
-      they do so already when the feed of the provider reports the
-      move before the scan compares the folder.
-- [ ] E-68 A pair of folders whose move was given up is not tried
-      again until the daemon starts again. A move is given up when
-      the cloud refuses it, when an upload is on its way to the new
-      name, and when the folder is no longer what the index describes
-      at the moment the move is sent. The pair is kept in memory, so
-      that a refusal costs one request and not one for each file; the
-      memory holds 1 024 pairs and starts again when it is full. A
-      second rename of the same folder to the same name in one run of
-      the daemon goes file by file.
 - [ ] E-135 With Google Drive, a file that the user saves in a folder
       can go to the trash of this device, or make a second cloud
       folder, while the folder has other capitals in the cloud. The

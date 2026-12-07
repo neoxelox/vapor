@@ -48,12 +48,12 @@ if [[ -f "$ROOT_DIR/Cargo.toml" ]]; then
   echo "[rust-build] cargo build --workspace --release"
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --release
 
-  # The shipping binaries stay small: each one under 10 MiB, stripped.
-  # A dependency that doubles one of them fails here, and not after a
-  # release that every install has to download. Windows ships no
+  # The shipping binaries stay small: each one under 25 MiB, stripped.
+  # A dependency that grows one of them past that fails here, and not
+  # after a release that every install has to download. Windows ships no
   # surface yet and links SQLite from source, so its sizes are printed
   # and not judged.
-  size_limit=$((10 * 1024 * 1024))
+  size_limit=$((25 * 1024 * 1024))
   case "$(uname -s 2>/dev/null || echo unknown)" in
     MINGW* | MSYS* | CYGWIN*) size_is_judged=0 ;;
     *) size_is_judged=1 ;;

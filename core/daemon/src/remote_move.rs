@@ -820,7 +820,9 @@ pub(crate) struct FolderPairs {
     /// that held the old name.
     no_new_name: std::collections::BTreeSet<PathBuf>,
     /// The pairs whose move in the cloud was refused or given up in
-    /// this run of the daemon. Their files go one by one.
+    /// this run of the daemon. Their files go one by one. A pair goes
+    /// when the index can no longer pair it
+    /// ([`Self::forget_answers_about`]).
     given_up: std::collections::BTreeSet<(PathBuf, PathBuf)>,
     /// For a content and a file name: the synced files with both whose
     /// folder is gone from this device, as the index and the device
@@ -828,6 +830,11 @@ pub(crate) struct FolderPairs {
     /// of one folder that share a content and a name (empty files of
     /// one name in many folders) cost one read of the index together.
     gone_twins: std::collections::BTreeMap<(String, u64, std::ffi::OsString), Vec<PathBuf>>,
+    /// The folders whose deletion is queued, that are gone from this
+    /// device, and that the index still holds rows under, as the queue
+    /// and the device said in this tick: where a folder that moved on
+    /// this device can come from.
+    queued_gone_folders: Option<Vec<PathBuf>>,
 }
 
 /// How many answers [`FolderPairs`] keeps before it starts again. The
@@ -843,18 +850,45 @@ impl FolderPairs {
     /// Forgets the answers that an intent for `path` can have changed
     /// when it completed: the pairs with a folder that holds the path,
     /// and the folders that left from the folder that holds it.
-    pub(crate) fn forget_answers_about(&mut self, path: &Path) {
+    ///
+    /// A pair whose move was given up goes when the index can no
+    /// longer pair it: no row is under the old name, or a row is under
+    /// the new one. Its files went their own way then, and a later
+    /// rename of the folder to that name is a move again. A pair whose
+    /// rows are still under the old name stays: the scan that follows
+    /// a refusal completes above both names, and the move would be
+    /// asked for and refused again.
+    pub(crate) fn forget_answers_about(
+        &mut self,
+        state_db: &DurableStateDb,
+        path: &Path,
+    ) -> Result<(), StateDbError> {
         let holds_or_is_in = |folder: &Path| path.starts_with(folder) || folder.starts_with(path);
         self.not_paired
             .retain(|(old, new)| !holds_or_is_in(old) && !holds_or_is_in(new));
         self.no_new_name
             .retain(|gone| !gone.parent().is_some_and(holds_or_is_in));
+        let touched: Vec<(PathBuf, PathBuf)> = self
+            .given_up
+            .iter()
+            .filter(|(old, new)| holds_or_is_in(old) || holds_or_is_in(new))
+            .cloned()
+            .collect();
+        for pair in touched {
+            if !state_db.sync_index_has_rows_under(&pair.0)?
+                || state_db.sync_index_has_rows_under(&pair.1)?
+            {
+                self.given_up.remove(&pair);
+            }
+        }
+        Ok(())
     }
 
     /// Forgets what was read for one tick only: which folders are gone
     /// from this device can be different at the next one.
     pub(crate) fn forget_what_a_tick_read(&mut self) {
         self.gone_twins.clear();
+        self.queued_gone_folders = None;
     }
 
     /// Whether the look found no new name next to `gone`, and nothing
@@ -899,6 +933,45 @@ impl FolderPairs {
             self.gone_twins.insert(key.clone(), twins);
         }
         Ok(self.gone_twins.get(&key).map_or(&[], Vec::as_slice))
+    }
+
+    /// The folders whose deletion is queued and that are gone from
+    /// this device with their index rows where they were: the topmost
+    /// of them, read one time in a tick. With no folder deletion in
+    /// the queue, nothing else is read.
+    fn queued_gone_folders(
+        &mut self,
+        state_db: &DurableStateDb,
+        local_root: &Path,
+    ) -> Result<&[PathBuf], StateDbError> {
+        if self.queued_gone_folders.is_none() {
+            let mut gone = Vec::new();
+            for folder in state_db.queued_folder_deletions()? {
+                if folder != local_root
+                    && folder.starts_with(local_root)
+                    && fs::symlink_metadata(&folder).is_err()
+                    && state_db.sync_index_has_unhidden_rows_under(&folder)?
+                {
+                    gone.push(folder);
+                }
+            }
+            // A folder under another one that left is tried as part of
+            // it, not on its own: the expansion of a folder deletion
+            // queues its subfolders too. A subfolder that the user
+            // moved out before the removal of its folder pairs nothing
+            // here, and its files go one by one.
+            let topmost = gone
+                .iter()
+                .filter(|folder| {
+                    !gone
+                        .iter()
+                        .any(|other| other != *folder && folder.starts_with(other))
+                })
+                .cloned()
+                .collect();
+            self.queued_gone_folders = Some(topmost);
+        }
+        Ok(self.queued_gone_folders.as_deref().unwrap_or_default())
     }
 
     /// The folder next to `gone` that is `gone` under a new name: this
@@ -1039,6 +1112,74 @@ pub(crate) fn folder_renamed_on_this_device(
         }
         if renamed.is_some() {
             return Ok(renamed);
+        }
+    }
+    Ok(None)
+}
+
+/// The folder that this device moved, found from a file under its new
+/// place that the look by content ([`folder_renamed_on_this_device`])
+/// does not pair: a file that is new, or changed. The old place is a
+/// folder whose deletion is queued and that is gone from this device.
+/// The new place is a folder above `file` that is new to the index and
+/// holds what the index rows of the old one describe
+/// ([`holds_what_the_index_describes`]). Returns the pair as
+/// [`folder_renamed_on_this_device`] does.
+///
+/// With no folder deletion in the queue, nothing more is read. The
+/// queue is read one time in a tick, and the files of a pair one time
+/// while the answer stands (`pairs`). Two folders that could each be
+/// the old place mean no pairing.
+pub(crate) fn folder_moved_to_a_place_of_new_files(
+    state_db: &DurableStateDb,
+    local_root: &Path,
+    file: &Path,
+    left_out: &dyn Fn(&Path) -> bool,
+    pairs: &mut FolderPairs,
+) -> Result<Option<(PathBuf, PathBuf)>, StateDbError> {
+    let Ok(below_root) = file.strip_prefix(local_root) else {
+        return Ok(None);
+    };
+    let gone = pairs.queued_gone_folders(state_db, local_root)?.to_vec();
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<_> = below_root.components().collect();
+    let mut new = local_root.to_path_buf();
+    let mut new_to_the_index = false;
+    for name in names.iter().take(names.len().saturating_sub(1)) {
+        new.push(name);
+        if !new_to_the_index {
+            if state_db.sync_index_has_rows_under(&new)?
+                || state_db.synced_folder_id(&new)?.is_some()
+            {
+                continue;
+            }
+            new_to_the_index = true;
+        }
+        if left_out(&new) {
+            continue;
+        }
+        let mut moved: Option<(PathBuf, PathBuf)> = None;
+        for old in &gone {
+            let pair = (old.clone(), new.clone());
+            if old.starts_with(&new)
+                || new.starts_with(old)
+                || pairs.is_settled(&pair)
+                || left_out(old)
+            {
+                continue;
+            }
+            if !holds_what_the_index_describes(state_db, &new, old, true)? {
+                pairs.remember_not_paired(pair);
+            } else if moved.is_some() {
+                return Ok(None);
+            } else {
+                moved = Some(pair);
+            }
+        }
+        if moved.is_some() {
+            return Ok(moved);
         }
     }
     Ok(None)
@@ -1992,19 +2133,44 @@ mod tests {
 
         // An intent for a file of another folder completed: the
         // answer stands.
-        pairs.forget_answers_about(&root.join("Albums/c.jpg"));
+        forget(&fixture, &mut pairs, &root.join("Albums/c.jpg"));
         assert_eq!(folder_of(&fixture, &mut pairs, "Pics/b.jpg"), None);
         // An intent under one of the two folders completed: the index
         // rows of the pair can have changed.
-        pairs.forget_answers_about(&root.join("Pics/a.jpg"));
+        forget(&fixture, &mut pairs, &root.join("Pics/a.jpg"));
         let renamed = Some((root.join("Photos"), root.join("Pics")));
         assert_eq!(folder_of(&fixture, &mut pairs, "Pics/b.jpg"), renamed);
 
-        // A pair whose move the cloud refused is not found again in
-        // this run, whatever completes.
+        // A pair whose move the cloud refused is not found again while
+        // its index rows are under the old name, whatever completes.
         pairs.give_up(&root.join("Photos"), &root.join("Pics"));
-        pairs.forget_answers_about(&root.join("Pics/a.jpg"));
+        forget(&fixture, &mut pairs, &root.join("Pics/a.jpg"));
+        forget(&fixture, &mut pairs, &root);
         assert_eq!(folder_of(&fixture, &mut pairs, "Pics/b.jpg"), None);
+
+        // The files went one by one, and their rows are under the new
+        // name. The user gives the folder its old name back, the rows
+        // follow it, and then the new name again: that rename is found.
+        fixture
+            .state_db
+            .rekey_sync_index_under(&root.join("Photos"), &root.join("Pics"))
+            .expect("rows under the new name");
+        forget(&fixture, &mut pairs, &root.join("Pics/b.jpg"));
+        fs::rename(root.join("Pics"), root.join("Photos")).expect("the old name back");
+        fixture
+            .state_db
+            .rekey_sync_index_under(&root.join("Pics"), &root.join("Photos"))
+            .expect("rows under the old name");
+        forget(&fixture, &mut pairs, &root.join("Photos/b.jpg"));
+        fs::rename(root.join("Photos"), root.join("Pics")).expect("the new name again");
+        assert_eq!(folder_of(&fixture, &mut pairs, "Pics/b.jpg"), renamed);
+    }
+
+    /// What a completed intent for `path` does to the answers.
+    fn forget(fixture: &Fixture, pairs: &mut FolderPairs, path: &Path) {
+        pairs
+            .forget_answers_about(&fixture.state_db, path)
+            .expect("forget");
     }
 
     #[test]
@@ -2045,9 +2211,9 @@ mod tests {
         // that held the old name.
         fs::rename(library.join("Empty/Pics"), library.join("Pics")).expect("back next to it");
         assert_eq!(next_to(&fixture, &mut pairs, "Photos"), None);
-        pairs.forget_answers_about(&fixture.root.join("Elsewhere/d.jpg"));
+        forget(&fixture, &mut pairs, &fixture.root.join("Elsewhere/d.jpg"));
         assert_eq!(next_to(&fixture, &mut pairs, "Photos"), None);
-        pairs.forget_answers_about(&library.join("Pics/a.jpg"));
+        forget(&fixture, &mut pairs, &library.join("Pics/a.jpg"));
         assert_eq!(
             next_to(&fixture, &mut pairs, "Photos"),
             Some(library.join("Pics"))
@@ -2108,6 +2274,123 @@ mod tests {
         assert_eq!(
             folder_of(&fixture, &mut pairs, "Elsewhere/New/main.txt"),
             Some((root.join("ProjectA"), root.join("Elsewhere/New")))
+        );
+    }
+
+    /// The look of the upload gate for the old place of a folder, from
+    /// the new file `name`, in a tick of its own.
+    fn gate(
+        fixture: &Fixture,
+        pairs: &mut FolderPairs,
+        name: &str,
+        left_out: &dyn Fn(&Path) -> bool,
+    ) -> Option<(PathBuf, PathBuf)> {
+        pairs.forget_what_a_tick_read();
+        folder_moved_to_a_place_of_new_files(
+            &fixture.state_db,
+            &fixture.root,
+            &fixture.root.join(name),
+            left_out,
+            pairs,
+        )
+        .expect("look")
+    }
+
+    fn queue_deletion_of(fixture: &mut Fixture, name: &str) {
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(fixture.root.join(name), PendingIntentKind::Delete, now())],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+    }
+
+    #[test]
+    fn a_new_file_pairs_a_queued_folder_deletion_only_on_clear_evidence() {
+        let mut fixture = Fixture::new();
+        for folder in ["Photos", "Copy"] {
+            synced_at(&mut fixture, &format!("{folder}/a.jpg"), b"aaa", now());
+            synced_at(
+                &mut fixture,
+                &format!("{folder}/2026/b.jpg"),
+                b"bbbb",
+                now(),
+            );
+        }
+        let root = fixture.root.clone();
+        fs::create_dir(root.join("Archive")).expect("new folder");
+        fs::rename(root.join("Photos"), root.join("Archive/Photos")).expect("local move");
+        fs::write(root.join("Archive/Photos/new.jpg"), b"new").expect("new file");
+        let new_file = "Archive/Photos/new.jpg";
+        let moved = Some((root.join("Photos"), root.join("Archive/Photos")));
+        let mut pairs = FolderPairs::default();
+
+        // With no folder deletion queued, the new file pairs nothing.
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        queue_deletion_of(&mut fixture, "Photos");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A folder that is out of sync, at the old place or at the new
+        // one, takes part in no move.
+        let old = root.join("Photos");
+        let new = root.join("Archive/Photos");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &|folder| folder == old),
+            None
+        );
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &|folder| folder == new),
+            None
+        );
+
+        // A folder that is back at the old place did not leave.
+        fs::create_dir(root.join("Photos")).expect("back");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        fs::remove_dir(root.join("Photos")).expect("gone again");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A move that was given up is not asked for again.
+        pairs.give_up(&root.join("Photos"), &root.join("Archive/Photos"));
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+
+        // Two folders that left could each be the old place: nothing
+        // says which.
+        let mut pairs = FolderPairs::default();
+        fs::remove_dir_all(root.join("Copy")).expect("removed here");
+        queue_deletion_of(&mut fixture, "Copy");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        fs::create_dir(root.join("Copy")).expect("it is back");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A folder that the index knows holds a new file, and is no new
+        // place of another folder.
+        synced_at(&mut fixture, "Archive/Photos/old.jpg", b"old", now());
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
         );
     }
 
@@ -2520,7 +2803,7 @@ mod tests {
         assert_eq!(folder_of(&fixture, &mut pairs, "Library/Pics/b.jpg"), None);
 
         // The intent was for the folder that holds both names.
-        pairs.forget_answers_about(&library);
+        forget(&fixture, &mut pairs, &library);
         assert_eq!(
             folder_of(&fixture, &mut pairs, "Library/Pics/b.jpg"),
             Some((library.join("Photos"), library.join("Pics")))

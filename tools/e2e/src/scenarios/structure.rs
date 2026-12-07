@@ -54,6 +54,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: local_folder_rename_while_stopped_is_one_move,
         },
         Scenario {
+            id: "S184",
+            name: "local-folder-moved-with-a-new-first-file-is-one-move",
+            proves: "a synced folder that is moved into another synced folder on this device while Vapor does not run, with a new file in it that is the first of the folder by name, is one move of the cloud folder at the next start (same inode); the new file is sent after it, each other file is the same object as before, and nothing goes to a trash",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: local_folder_moved_with_a_new_first_file_is_one_move,
+        },
+        Scenario {
             id: "S168",
             name: "local-folder-rename-after-edits-is-one-move",
             proves: "a synced folder that is renamed on this device while Vapor does not run, after an edit in two of the sixteen files that tell the folder by its index, is one move of the cloud folder at the next start (same inode); the two edits are sent after it, each other file is the same object as before, and nothing goes to a trash",
@@ -1098,6 +1106,51 @@ fn local_folder_rename_while_stopped_is_one_move(ctx: &mut Ctx) -> Result<(), Fa
     ensure!(
         read_string(&home.cloud.join("reports-2026/zz-last.txt"))? == edit,
         "the file that changed before the rename must reach the cloud with its new content"
+    );
+    ensure_the_rename_was_one_move(ctx)
+}
+
+fn local_folder_moved_with_a_new_first_file_is_one_move(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    let first = start_primary(ctx)?;
+    let names = synced_reports(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("archive/index.txt"), "the archive\n")?;
+    ctx.converge_from(&mark, 1, Duration::from_secs(90))?;
+    wait_until_all_are_synced(ctx, &home.cloud.join("archive"), &["index.txt".to_string()])?;
+    let folder = inode_of(&home.cloud.join("reports"))?;
+    let objects = inodes_of(&home.cloud.join("reports"), &names)?;
+
+    // While Vapor does not run, the folder moves into another one and
+    // gets a new file that is the first of it by name. The new file has
+    // no synced twin to pair the folder with, and it can reach the
+    // upload gate before any file that has one.
+    ctx.stop_daemon(first)?;
+    fs::rename(
+        home.local.join("reports"),
+        home.local.join("archive/reports"),
+    )?;
+    let new = "a report made while Vapor did not run\n";
+    write_file(&home.local.join("archive/reports/0-new.txt"), new)?;
+    ctx.start_daemon()?;
+    ctx.wait_exists(
+        &home.cloud.join("archive/reports/0-new.txt"),
+        Duration::from_secs(90),
+    )?;
+    ctx.wait_absent(&home.cloud.join("reports"), Duration::from_secs(90))?;
+    ctx.settle(Duration::from_secs(90))?;
+
+    ensure!(
+        inode_of(&home.cloud.join("archive/reports"))? == folder,
+        "the cloud folder must be the same one at its new place, not a new folder"
+    );
+    ensure!(
+        inodes_of(&home.cloud.join("archive/reports"), &names)? == objects,
+        "each file of the moved folder must be the same object, not a new upload"
+    );
+    ensure!(
+        read_string(&home.cloud.join("archive/reports/0-new.txt"))? == new,
+        "the new file must reach the cloud in the moved folder"
     );
     ensure_the_rename_was_one_move(ctx)
 }

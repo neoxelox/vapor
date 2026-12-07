@@ -15,7 +15,7 @@
 
 - Build both stacks (release): `./scripts/build.sh`. The Rust build
   ends with the size of `vapor` and `vapord` and fails when one is over
-  10 MiB (on Windows it only prints the sizes).
+  25 MiB (on Windows it only prints the sizes).
 - Build + package macOS app bundle: `./scripts/build.sh package`
 - Clean build and dist artifacts, the repo-local `.vapor/`, and the Tier VM guests of this checkout: `./scripts/clean.sh` (it keeps `.vapor/drive-runs/`, the records of the Google Drive folders that a soak kept, so the next Drive run moves those folders to the trash)
 - Lint both stacks: `./scripts/lint.sh`

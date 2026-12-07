@@ -213,7 +213,7 @@ Only shipped when the project owner opts into a non-macOS surface.
 - `vapor doctor` detects the known misconfigurations on every shipping
   OS.
 - `--json` mode is stable (documented schema; covered by snapshot tests).
-- Binary size stays reasonable (single-digit MB once stripped).
+- Binary size stays under 25 MiB once stripped; the build checks it.
 
 ## 7) What the CLI deliberately does not do
 

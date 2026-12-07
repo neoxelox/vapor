@@ -144,10 +144,6 @@ of the cloud folder (`docs/architecture/data-flow.md` §A name or a
 place that this device changed). What the change found and did not
 build, by what a user loses:
 
-- A renamed folder that still goes file by file, with no transfer:
-  `core.md` E-63 (it moved into another folder and a new file went
-  first), E-68 (a second try in one run of the daemon).
-- A comparison that a folder id would save: `core.md` E-65.
 - Found by the review of the wait of a change of capitals for the
   work under the name: `core.md` E-135 (with Google Drive, a file
   saved under a folder whose capitals changed in the cloud goes to the
