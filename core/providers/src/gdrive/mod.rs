@@ -2033,9 +2033,8 @@ impl GoogleDriveProvider {
         if response.status >= 300 {
             return Err(classify_api_failure(&response));
         }
-        serde_json::from_slice(&response.body).map_err(|error| {
-            ProviderError::transient(format!("unparsable Drive API response: {error}"))
-        })
+        serde_json::from_slice(&response.body)
+            .map_err(|error| unparsable("Drive API response", &error))
     }
 
     // -- Versions that uploads replaced --------------------------------
@@ -2518,9 +2517,8 @@ impl GoogleDriveProvider {
             if response.status >= 300 {
                 return Err(classify_api_failure(&response));
             }
-            let page: GdRevisionList = serde_json::from_slice(&response.body).map_err(|error| {
-                ProviderError::transient(format!("unparsable Drive API response: {error}"))
-            })?;
+            let page: GdRevisionList = serde_json::from_slice(&response.body)
+                .map_err(|error| unparsable("Drive API response", &error))?;
             revisions.extend(page.revisions);
             page_token = page.next_page_token;
             if page_token.is_none() {
@@ -5282,9 +5280,8 @@ impl Provider for GoogleDriveProvider {
         if response.status >= 300 {
             return Err(classify_api_failure(&response));
         }
-        let list: GdChangeList = serde_json::from_slice(&response.body).map_err(|error| {
-            ProviderError::transient(format!("unparsable changes response: {error}"))
-        })?;
+        let list: GdChangeList = serde_json::from_slice(&response.body)
+            .map_err(|error| unparsable("changes response", &error))?;
         let owed_walks = self.forget_a_page_the_engine_did_not_take(cursor);
         // Remembered from its start, so that a read that ends anywhere
         // leaves its records and its walks to the next read.
@@ -6001,9 +5998,8 @@ impl GdriveUploadSession {
         if response.status >= 300 {
             return Err(classify_api_failure(&response));
         }
-        let current: GdFile = serde_json::from_slice(&response.body).map_err(|error| {
-            ProviderError::transient(format!("unparsable Drive API response: {error}"))
-        })?;
+        let current: GdFile = serde_json::from_slice(&response.body)
+            .map_err(|error| unparsable("Drive API response", &error))?;
         if current.trashed || current.md5_checksum.as_ref() != Some(expected) {
             return Err(ProviderError::precondition_failed(
                 "upload target changed during the transfer; keeping both",
@@ -6209,9 +6205,8 @@ impl GdriveUploadSession {
         if response.status >= 300 {
             return Err(classify_api_failure(&response));
         }
-        let list: GdFileList = serde_json::from_slice(&response.body).map_err(|error| {
-            ProviderError::transient(format!("unparsable Drive API response: {error}"))
-        })?;
+        let list: GdFileList = serde_json::from_slice(&response.body)
+            .map_err(|error| unparsable("Drive API response", &error))?;
         match the_one_the_name_stands_for(list.files, name) {
             Some(named) if &named.id != file_id => Err(ProviderError::transient(
                 "another device made the name of the upload target first; the upload is tried \
@@ -6455,9 +6450,8 @@ impl GdriveUploadSession {
                 if response.status >= 300 {
                     return Err(classify_api_failure(&response));
                 }
-                serde_json::from_slice::<GdFile>(&response.body).map_err(|error| {
-                    ProviderError::transient(format!("unparsable upload response: {error}"))
-                })
+                serde_json::from_slice::<GdFile>(&response.body)
+                    .map_err(|error| unparsable("upload response", &error))
             });
         let file = match committed {
             Ok(file) => file,
@@ -6714,9 +6708,7 @@ impl TransferSession for GdriveUploadSession {
                                 self.check_after_a_lost_answer();
                                 self.the_new_file_landed(None, "");
                                 self.end_the_check_before_the_commit();
-                                return Err(ProviderError::transient(format!(
-                                    "unparsable upload response: {error}"
-                                )));
+                                return Err(unparsable("upload response", &error));
                             }
                         };
                         self.state = UploadState::Done;
@@ -6957,9 +6949,12 @@ fn cloud_root_segments(cloud_root: &str) -> Result<Vec<&str>, ProviderError> {
 // ---------------------------------------------------------------------
 
 /// Maps a Drive API failure response onto the provider taxonomy
-/// (rate-limit-aware).
+/// (rate-limit-aware). A message names the status and the reason code
+/// of Drive, never the text of the body: that names the file, and the
+/// message reaches the log and the status of a profile.
 fn classify_api_failure(response: &HttpResponse) -> ProviderError {
     let body_text = String::from_utf8_lossy(&response.body);
+    let reason = extract_api_reason(&body_text);
     let retry_after = response
         .header("Retry-After")
         .and_then(|value| value.parse::<u64>().ok())
@@ -6968,7 +6963,7 @@ fn classify_api_failure(response: &HttpResponse) -> ProviderError {
         401 => ProviderError::authentication(
             "Google Drive rejected the credentials; run `vapor auth login`",
         ),
-        403 => match extract_403_reason(&body_text).as_deref() {
+        403 => match reason.as_deref() {
             // Rate/quota limits are transient: back off, do not drop the
             // intent. `dailyLimitExceeded` and `storageQuotaExceeded` (note
             // the capital Q) belong here too.
@@ -6990,9 +6985,9 @@ fn classify_api_failure(response: &HttpResponse) -> ProviderError {
             {
                 ProviderError::rate_limited(retry_after, "Drive rate limit exceeded")
             }
-            _ => ProviderError::permanent(format!(
-                "Drive denied the operation (403): {}",
-                truncate(&body_text, 200)
+            _ => ProviderError::permanent(with_reason(
+                "Drive denied the operation (403)",
+                reason.as_deref(),
             )),
         },
         404 => ProviderError::not_found("Drive object not found"),
@@ -7002,10 +6997,39 @@ fn classify_api_failure(response: &HttpResponse) -> ProviderError {
         status if status >= 500 => {
             ProviderError::transient(format!("Drive server error ({status})"))
         }
-        status => ProviderError::permanent(format!(
-            "unexpected Drive response ({status}): {}",
-            truncate(&body_text, 200)
+        status => ProviderError::permanent(with_reason(
+            &format!("unexpected Drive response ({status})"),
+            reason.as_deref(),
         )),
+    }
+}
+
+/// An answer of Drive that could not be read, in words that hold no
+/// part of it: the class of the error and its place. The text of a
+/// `serde_json` error quotes the value that did not fit, and a value
+/// can be a name.
+fn unparsable(what: &str, error: &serde_json::Error) -> ProviderError {
+    let class = match error.classify() {
+        serde_json::error::Category::Io => "read error",
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "data error",
+        serde_json::error::Category::Eof => "early end",
+    };
+    ProviderError::transient(format!(
+        "unparsable {what} ({class} at line {} column {})",
+        error.line(),
+        error.column()
+    ))
+}
+
+/// `head`, and the reason code of Drive after it when it is one: a word
+/// of letters, as `insufficientFilePermissions` is.
+fn with_reason(head: &str, reason: Option<&str>) -> String {
+    match reason {
+        Some(code) if !code.is_empty() && code.chars().all(|c| c.is_ascii_alphabetic()) => {
+            format!("{head}: {code}")
+        }
+        _ => head.to_string(),
     }
 }
 
@@ -7042,7 +7066,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Extracts `error.errors[0].reason` from a Drive JSON error body.
-fn extract_403_reason(body: &str) -> Option<String> {
+fn extract_api_reason(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     value
         .get("error")?
@@ -7055,10 +7079,6 @@ fn extract_403_reason(body: &str) -> Option<String> {
 
 fn escape_query(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
-fn truncate(raw: &str, max: usize) -> String {
-    raw.chars().take(max).collect()
 }
 
 fn hex_encode(digest: &[u8]) -> String {

@@ -407,10 +407,37 @@ fn in_words(error: &ureq::Error) -> String {
         ureq::Error::Transport(transport) => {
             let mut words = transport.kind().to_string();
             if let Some(source) = std::error::Error::source(transport) {
-                words.push_str(&format!(": {source}"));
+                words.push_str(": ");
+                words.push_str(&source_in_words(source));
             }
             words
         }
+    }
+}
+
+/// The error under a failure of `ureq`, an error of input or output in
+/// the words of [`io_in_words`].
+fn source_in_words(source: &(dyn std::error::Error + 'static)) -> String {
+    match source.downcast_ref::<std::io::Error>() {
+        Some(io) => io_in_words(io),
+        None => source.to_string(),
+    }
+}
+
+/// An error of input or output that came from `ureq`: the words of its
+/// code of the system, the TLS error in it, or only its kind. `ureq`
+/// writes the bytes of an answer into the text of some of them, such as
+/// a line of a header that did not end.
+fn io_in_words(io: &std::io::Error) -> String {
+    if let Some(code) = io.raw_os_error() {
+        return std::io::Error::from_raw_os_error(code).to_string();
+    }
+    match io
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => tls.to_string(),
+        None => io.kind().to_string(),
     }
 }
 
@@ -487,7 +514,10 @@ impl HttpTransport for NativeHttpTransport {
             .take(cap + 1)
             .read_to_end(&mut body)
             .map_err(|error| {
-                HttpTransportError::new(format!("cannot read response body: {error}"))
+                HttpTransportError::new(format!(
+                    "cannot read response body: {}",
+                    io_in_words(&error)
+                ))
             })?;
         if body.len() as u64 > cap {
             return Err(HttpTransportError::new(format!(
@@ -672,6 +702,53 @@ mod tests {
                 !refused.message.contains(part),
                 "{part} in {:?}",
                 refused.message
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_cut_in_a_header_names_no_byte_of_it() {
+        use std::io::{BufRead, BufReader, Write};
+        // A server of this device ends the answer in the middle of the
+        // line that names an upload session.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request");
+            let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).expect("line") > 2 {
+                line.clear();
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Location: http://upload-host/the-file-id?upload_id=the-session",
+                )
+                .expect("answer");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("end of the answer");
+        });
+        let transport = NativeHttpTransport::with_route(|| None);
+        let cut = transport
+            .execute(HttpRequest {
+                method: "POST",
+                url: format!("http://{address}/upload/drive/v3/files"),
+                headers: Vec::new(),
+                body: Arc::new(Vec::new()),
+            })
+            .expect_err("an answer that ends in a header");
+        server.join().expect("server");
+        assert!(!cut.message.is_empty());
+        assert!(!cut.lasting, "a cut answer can come whole: {}", cut.message);
+        for part in ["upload-host", "the-file-id", "upload_id", "the-session"] {
+            let bytes = format!("{:?}", part.as_bytes());
+            let bytes = bytes.trim_start_matches('[').trim_end_matches(']');
+            assert!(
+                !cut.message.contains(part) && !cut.message.contains(bytes),
+                "{part} in {:?}",
+                cut.message
             );
         }
     }

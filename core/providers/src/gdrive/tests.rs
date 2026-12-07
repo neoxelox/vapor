@@ -5595,6 +5595,55 @@ fn classifies_daily_and_storage_quota_403s_distinctly() {
 }
 
 #[test]
+fn a_refusal_names_its_reason_and_no_part_of_the_body() {
+    let refused = |status: u16, body: &[u8]| {
+        classify_api_failure(&HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        })
+    };
+    let denied = refused(
+        403,
+        br#"{"error":{"code":403,"message":"The user does not have sufficient permissions for file the-folder-id.","errors":[{"reason":"insufficientFilePermissions","message":"diary.txt"}]}}"#,
+    );
+    assert_eq!(denied.kind, ProviderErrorKind::Permanent);
+    assert_eq!(
+        denied.message,
+        "Drive denied the operation (403): insufficientFilePermissions"
+    );
+    let odd = refused(
+        400,
+        br#"{"error":{"message":"Invalid value for the-folder-id","errors":[{"reason":"the-folder-id"}]}}"#,
+    );
+    assert_eq!(odd.message, "unexpected Drive response (400)");
+    let page = refused(403, b"<html>diary.txt the-folder-id</html>");
+    assert_eq!(page.message, "Drive denied the operation (403)");
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_names_no_part_of_it() {
+    // A string where Drive sends a bool: the error of serde_json quotes it.
+    let error = serde_json::from_slice::<GdFile>(
+        br#"{"id":"the-file-id","name":"diary.txt","mimeType":"text/plain","trashed":"diary.txt"}"#,
+    )
+    .expect_err("a string for a bool");
+    assert!(error.to_string().contains("diary.txt"), "{error}");
+    let failure = unparsable("Drive API response", &error);
+    assert_eq!(failure.kind, ProviderErrorKind::Transient);
+    assert!(
+        failure
+            .message
+            .starts_with("unparsable Drive API response (data error at line 1 column "),
+        "{}",
+        failure.message
+    );
+    for part in ["diary", "the-file-id", "text/plain"] {
+        assert!(!failure.message.contains(part), "{}", failure.message);
+    }
+}
+
+#[test]
 fn a_failed_attempt_is_one_that_drive_did_not_answer() {
     let answer = |status: u16, body: &[u8]| {
         Ok(HttpResponse {

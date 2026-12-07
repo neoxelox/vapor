@@ -4348,8 +4348,9 @@ impl DaemonRuntime {
     /// work goes on. A cloud that does not answer for now keeps the
     /// profile running, with a reason that says so; a lasting cause (a
     /// refusal, a secret store that cannot be asked) is an error. The
-    /// next check that gets through takes either back. A hold or a
-    /// sign-in that the check finds sets its own state.
+    /// reason names the cause of the latest check, and the next check
+    /// that gets through takes either back. A hold or a sign-in that
+    /// the check finds sets its own state.
     fn note_the_check_of_a_ready_root(&mut self, outcome: &CloudRootOutcome) {
         let (failure, away) = match outcome {
             CloudRootOutcome::Away(message)
@@ -4368,7 +4369,7 @@ impl DaemonRuntime {
                 return;
             }
         };
-        if (failure.is_some(), away) == (self.cloud_root_error.is_some(), self.cloud_root_away) {
+        if (failure, away) == (self.cloud_root_error.as_ref(), self.cloud_root_away) {
             return;
         }
         self.cloud_root_away = away;
@@ -11547,6 +11548,7 @@ mod tests {
         use vapor_providers::ProviderError;
         const AWAY: &str = "Drive API unreachable: Proxy Failed to connect";
         const REFUSED: &str = "Drive API unreachable: Provided proxy credentials are incorrect";
+        const DENIED: &str = "Drive denied the operation (403): insufficientFilePermissions";
         let (mut fixture, root_calls) = with_root_calls(BidirectionalFixture::new());
         let fail = |error: Option<ProviderError>| {
             *root_calls.root_fails.lock().expect("fails") = error;
@@ -11568,6 +11570,14 @@ mod tests {
             "{}",
             fixture.runtime.app().snapshot().reason
         );
+        // Another refusal: the reason names the cause of the latest check.
+        fail(Some(ProviderError::new(
+            vapor_shared::ProviderErrorKind::Permanent,
+            DENIED,
+        )));
+        assert_eq!(state_once_it_names(&mut fixture, DENIED), RunState::Error);
+        fail(Some(ProviderError::transient(REFUSED).lasting()));
+        assert_eq!(state_once_it_names(&mut fixture, REFUSED), RunState::Error);
         assert!(fixture.runtime.cloud_root_ready, "the root stays ready");
         fixture.write_local("during.txt", b"made while the check fails");
         assert!(
