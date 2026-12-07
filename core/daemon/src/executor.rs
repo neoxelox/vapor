@@ -129,9 +129,9 @@ pub struct StagedExecutorReport {
     /// intent for one was planned. The runtime asks about each one time.
     pub unsyncable_names: Vec<crate::unsyncable::UnsyncableName>,
     /// Files here that took the name of a synced folder whose cloud
-    /// folder holds what the index never saw, each with one such path
-    /// here. The runtime asks about each one time.
-    pub files_against_folders: Vec<(PathBuf, PathBuf)>,
+    /// folder holds a file that the index cannot vouch for, each with
+    /// one such file. The runtime asks about each one time.
+    pub files_against_folders: Vec<(PathBuf, crate::type_mismatch::Unvouched)>,
     /// The provider's message when the cloud had no room for an upload
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
@@ -866,10 +866,13 @@ enum PlanOutcome {
     /// about the name one time.
     Unsyncable(crate::unsyncable::UnsyncableName),
     /// The file here `file` has the name of a cloud folder that holds
-    /// `unsynced` (its path here), which the index never saw. Nothing
-    /// is removed: the intent completes, and the user is asked about
-    /// the file and the folder one time.
-    FileAgainstFolder { file: PathBuf, unsynced: PathBuf },
+    /// `unvouched`, a file that the index cannot vouch for. Nothing is
+    /// removed: the intent completes, and the user is asked about the
+    /// file and the folder one time.
+    FileAgainstFolder {
+        file: PathBuf,
+        unvouched: crate::type_mismatch::Unvouched,
+    },
     /// Not now: the intent goes back to the queue for `delay` without
     /// counting as an attempt (a deletion waiting for the create it may
     /// be the other half of).
@@ -1882,8 +1885,8 @@ impl StagedExecutor {
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
-            PlanOutcome::FileAgainstFolder { file, unsynced } => {
-                report.files_against_folders.push((file, unsynced));
+            PlanOutcome::FileAgainstFolder { file, unvouched } => {
+                report.files_against_folders.push((file, unvouched));
                 self.complete(state_db, &intent, report)?;
                 Ok(None)
             }
@@ -2036,15 +2039,7 @@ impl StagedExecutor {
                     }
                     PendingPlan::Delete { mut plan, index } => {
                         plan.probed_at = Some(asked_at);
-                        continue_plan_delete(
-                            state_db,
-                            env.sync_mode,
-                            &intent,
-                            plan,
-                            index,
-                            &probe,
-                            now,
-                        )
+                        continue_plan_delete(state_db, env, &intent, plan, index, &probe, now)
                     }
                     PendingPlan::Download { plan } => {
                         continue_plan_download(env, state_db, plan, &probe, intent.approved, now)
@@ -5862,13 +5857,14 @@ fn cloud_delete_cause(
 /// whatever the remote holds.
 fn continue_plan_delete(
     state_db: &mut DurableStateDb,
-    sync_mode: vapor_shared::SyncMode,
+    env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     mut plan: TransferPlan,
     index: Option<crate::state_db::SyncIndexEntry>,
     probe: &ProbeResult,
     now: SystemTime,
 ) -> PlanOutcome {
+    let (sync_mode, local_root) = (env.sync_mode, env.local_root);
     let Some(stat) = probe.stat.as_ref() else {
         return PlanOutcome::Fail {
             failure: RetryFailureKind::Transient,
@@ -6001,6 +5997,21 @@ fn continue_plan_delete(
                     &[("error", error.to_string())],
                 );
             }
+            // A file here took the name of a folder above: the download
+            // waits for it, and the user is asked. Only this refusal
+            // still knows whether the cloud file synced and changed.
+            if sync_mode == vapor_shared::SyncMode::TwoWay
+                && !intent.names_path
+                && let Some(file) = local_root.and_then(|root| a_file_above(root, &plan.local_path))
+            {
+                return PlanOutcome::FileAgainstFolder {
+                    file,
+                    unvouched: crate::type_mismatch::Unvouched {
+                        path: plan.local_path.clone(),
+                        changed: index.is_some() && !out_of_sight,
+                    },
+                };
+            }
             if out_of_sight {
                 crate::logging::info(
                     "Kept a cloud file whose index row was out of sight when the file went away; downloading it again",
@@ -6121,10 +6132,11 @@ fn continue_plan_directory_delete(
         };
     }
     // A file here took the name of the folder. The swap goes on with
-    // no question only while the cloud folder holds what the index saw:
-    // anything else in it is what another device put there, and this
-    // device never compared it. With no other work under the folder,
-    // what the listing holds is what this deletion has not removed yet;
+    // no question only while the index vouches for each file in the
+    // cloud folder: any other file is what another device put there or
+    // changed, and this device never compared it. With no other work
+    // under the folder, what the listing holds is what this deletion
+    // has not removed yet;
     // what it removed before was as synced and gone here, and that
     // stands whatever the user answers. A mirror asks nothing, and
     // neither does an answer of the user that named the path.
@@ -6133,12 +6145,17 @@ fn continue_plan_directory_delete(
         && fs::symlink_metadata(&plan.local_path).is_ok_and(|metadata| !metadata.is_dir())
         && crate::name_collision::exactly_present(&plan.local_path)
     {
-        match an_entry_the_index_never_saw(state_db, &plan.local_path, &plan.remote_path, subtree) {
+        match a_file_the_index_cannot_vouch_for(
+            state_db,
+            &plan.local_path,
+            &plan.remote_path,
+            subtree,
+        ) {
             Ok(None) => {}
-            Ok(Some(unsynced)) => {
+            Ok(Some(unvouched)) => {
                 return PlanOutcome::FileAgainstFolder {
                     file: intent.path.clone(),
-                    unsynced,
+                    unvouched,
                 };
             }
             Err(error) => {
@@ -6162,17 +6179,6 @@ fn continue_plan_directory_delete(
     let mut batch: Vec<(PathBuf, PendingIntentKind, SystemTime)> =
         Vec::with_capacity(entries.len() + 1);
     let mut kept = 0usize;
-    // A folder that the index never saw is what another device made,
-    // and this device never compared it: in `two-way` it stays in the
-    // cloud, and so does each folder above it. A file in it has no row,
-    // so its deletion is refused and brings the file here. Only an
-    // entry with an id can tell: the index keeps the id of each folder
-    // that it synced. With no id, a synced folder that the user emptied
-    // has no row either, and it leaves with the rest. A mirror
-    // keeps nothing, and neither does an answer of the user that named
-    // the path.
-    let keep_unseen_folders = sync_mode == vapor_shared::SyncMode::TwoWay && !intent.names_path;
-    let mut kept_folders = std::collections::BTreeSet::new();
     for entry in entries {
         let Some(local) = path_here_under(&plan.local_path, &plan.remote_path, &entry.path) else {
             continue;
@@ -6181,46 +6187,17 @@ fn continue_plan_directory_delete(
             kept += 1;
             continue;
         }
-        if keep_unseen_folders
-            && entry.kind == vapor_providers::RemoteEntryKind::Directory
-            && entry.id.is_some()
-        {
-            // Deepest first: what stays under this folder is known.
-            let holds_a_kept_folder = kept_folders
-                .range(local.clone()..)
-                .next()
-                .is_some_and(|path: &PathBuf| path.starts_with(&local));
-            let keep = holds_a_kept_folder
-                || match the_index_saw_folder(state_db, &local) {
-                    Ok(saw) => !saw,
-                    Err(error) => {
-                        return PlanOutcome::Fail {
-                            failure: RetryFailureKind::Transient,
-                            message: format!(
-                                "cannot read the index of a folder under a deleted folder: {error}"
-                            ),
-                        };
-                    }
-                };
-            if keep {
-                kept += 1;
-                kept_folders.insert(local);
-                continue;
-            }
-        }
         batch.push((local, PendingIntentKind::Delete, now));
     }
     if batch.is_empty() {
         crate::logging::info(
-            "Keeping a remote directory: every remaining child exists locally or never synced",
+            "Keeping a remote directory: every remaining child exists locally",
             &[
                 ("path", plan.local_path.display().to_string()),
                 ("children", kept.to_string()),
             ],
         );
-        return PlanOutcome::Noop(
-            "remote directory kept: its remaining children exist locally or never synced",
-        );
+        return PlanOutcome::Noop("remote directory kept: its remaining children exist locally");
     }
     if !local_folder_present {
         batch.push((plan.local_path.clone(), PendingIntentKind::Delete, now));
@@ -6289,20 +6266,21 @@ fn path_here_under(
     Some(local)
 }
 
-/// The path here of the first entry of the cloud folder `subtree` that
-/// the index does not vouch for: a file with no row, with the mark of
-/// an ignored name, or that fails the quick check and the hash of its
-/// row, and a folder with no row of its own and no file row under it.
-/// `None` when the index saw everything in the folder. The quick check
-/// is enough here: the deletion of each entry compares the object by
-/// its tag or its hash before it removes it, and a refusal leaves the
-/// entry with no row, which a later look asks about.
-fn an_entry_the_index_never_saw(
+/// The first file of the cloud folder `subtree` that the index does not
+/// vouch for: one with no row, with the mark of an ignored name, or
+/// that fails the quick check and the hash of its row. A folder counts
+/// by the files that it holds: the index has no row for each folder
+/// that this device synced, and an empty folder holds no data. `None`
+/// when the index vouches for each file. The quick check is enough
+/// here: the deletion of each entry compares the object by its tag or
+/// its hash before it removes it, and a refusal leaves the entry with
+/// no row, which a later look asks about.
+fn a_file_the_index_cannot_vouch_for(
     state_db: &DurableStateDb,
     local_folder: &Path,
     remote_folder: &RemotePath,
     subtree: &[vapor_providers::RemoteEntry],
-) -> Result<Option<PathBuf>, crate::state_db::StateDbError> {
+) -> Result<Option<crate::type_mismatch::Unvouched>, crate::state_db::StateDbError> {
     let hidden = state_db.sync_index_hidden_paths_under(local_folder)?;
     let rows: std::collections::BTreeMap<PathBuf, crate::state_db::SyncIndexEntry> = state_db
         .sync_index_rows_under(local_folder)?
@@ -6311,34 +6289,31 @@ fn an_entry_the_index_never_saw(
         .map(|row| (row.path.clone(), row))
         .collect();
     for entry in subtree {
+        if entry.kind != vapor_providers::RemoteEntryKind::File {
+            continue;
+        }
         let Some(local) = path_here_under(local_folder, remote_folder, &entry.path) else {
             continue;
         };
-        let seen = match entry.kind {
-            vapor_providers::RemoteEntryKind::File => rows.get(&local).is_some_and(|row| {
-                row.matches_remote(entry.size_bytes, entry.modified_at)
+        let changed = match rows.get(&local) {
+            None => false,
+            Some(row)
+                if row.matches_remote(entry.size_bytes, entry.modified_at)
                     || entry
                         .content_hash
                         .as_deref()
-                        .is_some_and(|hash| known_hash(&row.content_hash) == Some(hash))
-            }),
-            vapor_providers::RemoteEntryKind::Directory => the_index_saw_folder(state_db, &local)?,
+                        .is_some_and(|hash| known_hash(&row.content_hash) == Some(hash)) =>
+            {
+                continue;
+            }
+            Some(_) => true,
         };
-        if !seen {
-            return Ok(Some(local));
-        }
+        return Ok(Some(crate::type_mismatch::Unvouched {
+            path: local,
+            changed,
+        }));
     }
     Ok(None)
-}
-
-/// Whether the index saw the folder `local`: it has a row of its own,
-/// or a file row under it that is evidence for what this device did.
-fn the_index_saw_folder(
-    state_db: &DurableStateDb,
-    local: &Path,
-) -> Result<bool, crate::state_db::StateDbError> {
-    Ok(state_db.synced_folder_id(local)?.is_some()
-        || state_db.sync_index_has_unhidden_rows_under(local)?)
 }
 
 /// Plans an upload. Two-way mode probes the remote for its conflict
@@ -6723,7 +6698,10 @@ fn wait_for_the_file_above(
             (Ok(None), Ok(None)) => {
                 return PlanOutcome::FileAgainstFolder {
                     file: file.to_path_buf(),
-                    unsynced: path.to_path_buf(),
+                    unvouched: crate::type_mismatch::Unvouched {
+                        path: path.to_path_buf(),
+                        changed: false,
+                    },
                 };
             }
             (Err(error), _) | (_, Err(error)) => return read_failed(error),
@@ -21357,7 +21335,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_the_index_never_saw_is_the_first_one_it_cannot_vouch_for() {
+    fn a_file_the_index_cannot_vouch_for_is_the_first_one_with_no_row_or_another_content() {
         let mut fixture = Fixture::new();
         let top = fixture.local_root.join("Top");
         let remote_top = RemotePath::new("Top").expect("remote");
@@ -21398,22 +21376,27 @@ mod tests {
         let file = vapor_providers::RemoteEntryKind::File;
         let folder = vapor_providers::RemoteEntryKind::Directory;
         let first_unseen = |fixture: &Fixture, subtree: &[vapor_providers::RemoteEntry]| {
-            an_entry_the_index_never_saw(&fixture.state_db, &top, &remote_top, subtree)
+            a_file_the_index_cannot_vouch_for(&fixture.state_db, &top, &remote_top, subtree)
                 .expect("read")
-                .map(|path| {
-                    path.strip_prefix(&fixture.local_root)
-                        .expect("under")
-                        .to_path_buf()
+                .map(|file| {
+                    (
+                        file.path
+                            .strip_prefix(&fixture.local_root)
+                            .expect("under")
+                            .to_path_buf(),
+                        file.changed,
+                    )
                 })
         };
         let seen = vec![
             // The quick check, with no tag.
             entry("Top/kept.txt", file, body.len(), synced_at, None),
-            // A folder with a file row under it, and one with a row of
-            // its own.
+            // A folder counts by its files: one with a synced file, one
+            // with a row of its own, and an empty one with no row.
             entry("Top/sub", folder, 0, synced_at, None),
             entry("Top/sub/inner.txt", file, body.len(), synced_at, None),
             entry("Top/named", folder, 0, synced_at, None),
+            entry("Top/empty", folder, 0, synced_at, None),
         ];
         assert_eq!(first_unseen(&fixture, &seen), None);
 
@@ -21427,7 +21410,7 @@ mod tests {
         )];
         assert_eq!(first_unseen(&fixture, &touched), None);
 
-        for (case, subtree, unseen) in [
+        for (case, subtree, unseen, changed) in [
             (
                 "another time, no hash",
                 vec![entry(
@@ -21438,6 +21421,7 @@ mod tests {
                     None,
                 )],
                 "Top/kept.txt",
+                true,
             ),
             (
                 "another content",
@@ -21449,11 +21433,13 @@ mod tests {
                     Some(b"rewritten"),
                 )],
                 "Top/kept.txt",
+                true,
             ),
             (
                 "no row",
                 vec![entry("Top/new.txt", file, 1, synced_at, None)],
                 "Top/new.txt",
+                false,
             ),
             (
                 "a hidden row",
@@ -21465,21 +21451,21 @@ mod tests {
                     Some(body),
                 )],
                 "Top/hidden.txt",
+                false,
             ),
             (
-                "an empty folder",
-                vec![entry("Top/empty", folder, 0, synced_at, None)],
-                "Top/empty",
-            ),
-            (
-                "a folder whose name starts like a synced one",
-                vec![entry("Top/su", folder, 0, synced_at, None)],
-                "Top/su",
+                "no row, in a folder whose name starts like a synced one",
+                vec![
+                    entry("Top/su", folder, 0, synced_at, None),
+                    entry("Top/su/inner.txt", file, body.len(), synced_at, None),
+                ],
+                "Top/su/inner.txt",
+                false,
             ),
         ] {
             assert_eq!(
                 first_unseen(&fixture, &subtree),
-                Some(PathBuf::from(unseen)),
+                Some((PathBuf::from(unseen), changed)),
                 "{case}"
             );
         }

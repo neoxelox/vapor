@@ -3572,6 +3572,34 @@ impl DurableStateDb {
         Ok(changed == 1)
     }
 
+    /// The unresolved decisions of `kind` for a path right in the folder
+    /// `directory`, each with its id.
+    pub fn open_decisions_in(
+        &self,
+        kind: &str,
+        directory: &Path,
+    ) -> Result<Vec<(i64, PathBuf)>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, path_text FROM pending_decisions
+             WHERE kind = ?1 AND resolved_at_ms IS NULL
+               AND path_text >= ?2 AND path_text < ?3
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![kind, lower, upper], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (id, text) = row?;
+            let path = path_from_text(text);
+            if path.parent() == Some(directory) {
+                found.push((id, path));
+            }
+        }
+        Ok(found)
+    }
+
     /// The unresolved decision of `kind` for `path` (or for the profile
     /// when `path` is `None`), if one is already open.
     pub fn open_decision(

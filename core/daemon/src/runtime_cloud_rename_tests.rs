@@ -852,7 +852,8 @@ impl Device {
     }
 
     fn local(&self, name: &str) -> PathBuf {
-        self.watch_root.join(name)
+        name.split('/')
+            .fold(self.watch_root.clone(), |path, part| path.join(part))
     }
 
     fn has_row(&self, name: &str) -> bool {
@@ -5075,8 +5076,9 @@ fn open_questions(device: &Device) -> Vec<crate::state_db::DecisionRecord> {
 }
 
 /// The one open question: `Top` is a file here and a folder in the
-/// cloud, and the cloud folder holds `unsynced`.
-fn assert_asks_about_top(device: &Device, unsynced: &str, case: &str) {
+/// cloud, and the cloud folder holds `unsynced`, a file that never
+/// synced, or that `changed` in the cloud since the sync.
+fn assert_asks_about_top(device: &Device, unsynced: &str, changed: bool, case: &str) {
     let questions = open_questions(device);
     assert_eq!(questions.len(), 1, "{case}: {questions:?}");
     let question = &questions[0];
@@ -5086,12 +5088,18 @@ fn assert_asks_about_top(device: &Device, unsynced: &str, case: &str) {
         Some(device.local("Top").as_path()),
         "{case}"
     );
-    let named = unsynced
-        .split('/')
-        .fold(device.watch_root.clone(), |path, name| path.join(name));
+    let why = format!(
+        "The cloud folder holds {}, which {}.",
+        device.local(unsynced).display(),
+        if changed {
+            "changed in the cloud since the last sync"
+        } else {
+            "this device never synced"
+        }
+    );
     assert!(
-        question.question.contains(&named.display().to_string()),
-        "{case}: the question names what this device never synced: {}",
+        question.question.contains(&why),
+        "{case}: the question says why: {}",
         question.question
     );
 }
@@ -5110,7 +5118,7 @@ fn a_file_that_took_the_name_of_a_synced_folder_asks_when_the_cloud_folder_holds
 
         // The device comes to rest with one question, and both sides
         // stay as they are.
-        assert_asks_about_top(&device, "Top/new.txt", &case);
+        assert_asks_about_top(&device, "Top/new.txt", false, &case);
         assert_eq!(
             files_under(&device.watch_root),
             vec!["Top", "next.txt"],
@@ -5150,43 +5158,45 @@ fn a_file_that_took_the_name_of_a_synced_folder_asks_when_the_cloud_folder_holds
 }
 
 #[test]
-fn a_file_that_took_the_name_of_a_synced_folder_asks_when_the_cloud_folder_changed_since_the_sync()
-{
-    // A file of the folder changed in the cloud, or another device
-    // made an empty folder in it.
-    for changed_file in [true, false] {
-        let case = format!("changed file: {changed_file}");
-        let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
-        device.start();
-        device.converge();
-        let unsynced = if changed_file {
-            std::fs::write(device.cloud.root.join("Top/c.txt"), b"changed elsewhere")
-                .expect("cloud edit");
-            "Top/c.txt"
-        } else {
-            std::fs::create_dir(device.cloud.root.join("Top/empty")).expect("cloud folder");
-            "Top/empty"
-        };
-        std::fs::remove_dir_all(device.local("Top")).expect("remove");
-        std::fs::write(device.local("Top"), b"a file now").expect("file");
-        device.scan();
+fn a_file_that_took_the_name_of_a_synced_folder_asks_when_a_cloud_file_changed_since_the_sync() {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    std::fs::write(device.cloud.root.join("Top/c.txt"), b"changed elsewhere").expect("cloud edit");
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.scan();
 
-        assert_asks_about_top(&device, unsynced, &case);
-        assert_eq!(
-            files_under(&device.watch_root),
-            vec!["Top", "next.txt"],
-            "{case}"
-        );
-        if changed_file {
-            assert_eq!(
-                std::fs::read(device.cloud.root.join("Top/c.txt")).expect("the cloud file"),
-                b"changed elsewhere"
-            );
-        } else {
-            assert!(device.cloud.root.join("Top/empty").is_dir(), "{case}");
-        }
-        assert!(device.trash_is_empty(), "{case}");
-    }
+    assert_asks_about_top(&device, "Top/c.txt", true, "changed file");
+    assert_eq!(files_under(&device.watch_root), vec!["Top", "next.txt"]);
+    assert_eq!(
+        std::fs::read(device.cloud.root.join("Top/c.txt")).expect("the cloud file"),
+        b"changed elsewhere"
+    );
+    assert!(device.trash_is_empty());
+}
+
+#[test]
+fn a_file_that_took_the_name_of_a_synced_folder_replaces_it_with_an_empty_folder_that_another_device_made_in_it()
+ {
+    // A folder counts by its files: an empty one is no change of the
+    // cloud folder, and it leaves with the rest.
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    std::fs::create_dir(device.cloud.root.join("Top/empty")).expect("cloud folder");
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    std::fs::write(device.local("Top"), b"a file now").expect("file");
+    device.scan();
+
+    assert!(
+        open_questions(&device).is_empty(),
+        "{:?}",
+        open_questions(&device)
+    );
+    assert_eq!(files_under(&device.cloud.root), vec!["Top", "next.txt"]);
+    assert!(folders_under(&device.cloud.root).is_empty());
+    assert!(device.trash_is_empty());
 }
 
 #[test]
@@ -5218,7 +5228,7 @@ fn a_file_that_took_the_name_of_a_synced_folder_asks_when_a_cloud_file_changed_w
 
     // What this device synced left the cloud; the changed file stays,
     // and the user is asked about it.
-    assert_asks_about_top(&device, "Top/c.txt", "same size and time");
+    assert_asks_about_top(&device, "Top/c.txt", true, "same size and time");
     assert_eq!(
         files_under(&device.cloud.root),
         vec!["Top/c.txt", "next.txt"]
@@ -5325,7 +5335,7 @@ fn a_file_that_took_the_name_of_a_synced_folder_asks_when_the_cloud_folder_gets_
     // What this device synced left the cloud: the user removed it
     // here, whatever the answer is. The new file stays, and the user is
     // asked about it.
-    assert_asks_about_top(&device, "Top/new.txt", "during the swap");
+    assert_asks_about_top(&device, "Top/new.txt", false, "during the swap");
     assert_eq!(
         files_under(&device.cloud.root),
         vec!["Top/new.txt", "next.txt"]
@@ -5352,7 +5362,7 @@ fn a_file_that_took_the_name_of_a_synced_folder_asks_when_a_row_of_the_folder_lo
     std::fs::write(device.local("Top"), b"a file now").expect("file");
     device.scan();
 
-    assert_asks_about_top(&device, "Top/c.txt", "hidden row");
+    assert_asks_about_top(&device, "Top/c.txt", false, "hidden row");
     assert_eq!(
         files_under(&device.cloud.root),
         vec!["Top/c.txt", "Top/f0/a.txt", "Top/f1/b.txt", "next.txt"]
@@ -5516,7 +5526,7 @@ fn a_file_that_took_the_name_of_a_synced_folder_while_vapor_runs_asks_about_the_
             device.scan();
         }
 
-        assert_asks_about_top(&device, "Top/new.txt", &case);
+        assert_asks_about_top(&device, "Top/new.txt", false, &case);
         assert!(
             device.cloud.root.join("Top/new.txt").is_file(),
             "{case}: the new file stays"
@@ -5551,7 +5561,7 @@ fn a_question_about_a_file_and_a_cloud_folder_names_a_file_of_the_folder_when_on
     // The feed names a file of the folder: the question says why.
     device.cloud.create("Top/new.txt", b"added elsewhere");
     device.converge();
-    assert_asks_about_top(&device, "Top/new.txt", "after the feed");
+    assert_asks_about_top(&device, "Top/new.txt", false, "after the feed");
     assert_eq!(
         open_questions(&device)[0].id,
         asked[0].id,
@@ -5562,6 +5572,140 @@ fn a_question_about_a_file_and_a_cloud_folder_names_a_file_of_the_folder_when_on
         files_under(&device.cloud.root),
         vec!["Top/new.txt", "Top/old.txt"]
     );
+}
+
+#[test]
+fn a_file_that_took_the_name_of_a_synced_folder_replaces_it_when_a_subfolder_was_emptied_before() {
+    // The empty `Top/f0` has no row on a cloud with no ids, and it can
+    // have none on a cloud with ids: a folder counts by its files.
+    for without_ids in [false, true] {
+        for in_one_burst in [false, true] {
+            let case = format!("without ids: {without_ids}, in one burst: {in_one_burst}");
+            let mut device = Device::synced_on(SyncMode::TwoWay, TOP_TREE, without_ids);
+            device.start();
+            device.converge();
+            std::fs::remove_file(device.local("Top/f0/a.txt")).expect("remove the file");
+            device.walk_after_a_storm("Top/f0");
+            assert_eq!(
+                folders_under(&device.cloud.root),
+                vec!["Top", "Top/f0", "Top/f1"],
+                "{case}"
+            );
+            std::fs::remove_dir_all(device.local("Top")).expect("remove");
+            std::fs::write(device.local("Top"), b"a file now").expect("file");
+            if in_one_burst {
+                device.walk_after_a_storm("Top");
+            }
+            device.scan();
+
+            assert!(
+                open_questions(&device).is_empty(),
+                "{case}: {:?}",
+                open_questions(&device)
+            );
+            assert_eq!(
+                files_under(&device.cloud.root),
+                vec!["Top", "next.txt"],
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+                b"a file now",
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_that_took_the_name_of_a_synced_folder_while_vapor_runs_replaces_it() {
+    for without_ids in [false, true] {
+        let mut device = Device::synced_on(SyncMode::TwoWay, TOP_TREE, without_ids);
+        device.start();
+        device.converge();
+        std::fs::remove_dir_all(device.local("Top")).expect("remove");
+        std::fs::write(device.local("Top"), b"a file now").expect("file");
+        device.converge();
+
+        assert!(
+            open_questions(&device).is_empty(),
+            "without ids: {without_ids}: {:?}",
+            open_questions(&device)
+        );
+        assert_eq!(
+            files_under(&device.cloud.root),
+            vec!["Top", "next.txt"],
+            "without ids: {without_ids}"
+        );
+        assert!(device.trash_is_empty(), "without ids: {without_ids}");
+    }
+}
+
+#[test]
+fn a_question_about_a_file_against_a_folder_closes_when_one_side_is_gone() {
+    for file_goes in [true, false] {
+        let case = format!("the file goes: {file_goes}");
+        let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+        device.scan();
+        let asked = open_questions(&device).pop().expect("the question");
+        if file_goes {
+            std::fs::remove_file(device.local("Top")).expect("remove the file");
+        } else {
+            std::fs::remove_dir_all(device.cloud.root.join("Top")).expect("remove the folder");
+        }
+        device.converge();
+        device.scan();
+
+        assert!(
+            open_questions(&device).is_empty(),
+            "{case}: {:?}",
+            open_questions(&device)
+        );
+        let closed = device
+            .runtime()
+            .state_db()
+            .decision(asked.id)
+            .expect("read")
+            .expect("the decision");
+        assert_eq!(closed.choice.as_deref(), Some("withdrawn"), "{case}");
+        // What the user did on each side syncs as it would with no
+        // question.
+        let here = files_under(&device.watch_root);
+        assert_eq!(files_under(&device.cloud.root), here, "{case}");
+        if file_goes {
+            assert_eq!(here, vec!["Top/new.txt", "next.txt"], "{case}");
+        } else {
+            assert_eq!(here, vec!["Top", "next.txt"], "{case}");
+            assert_eq!(
+                std::fs::read(device.cloud.root.join("Top")).expect("the file in the cloud"),
+                b"a file now",
+                "{case}"
+            );
+        }
+        assert!(device.trash_is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_question_about_a_file_against_a_folder_stays_while_the_two_are_there() {
+    // The file changes here, and the cloud folder gets another file.
+    let mut device = file_here_over_a_cloud_folder_with_a_new_file(SyncMode::TwoWay, true);
+    device.scan();
+    let asked = open_questions(&device).pop().expect("the question");
+    std::fs::write(device.local("Top"), b"a file, edited").expect("edit");
+    device.cloud.create("Top/later.txt", b"later");
+    device.converge();
+    device.scan();
+
+    let open = open_questions(&device);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].id, asked.id);
+    assert_eq!(
+        std::fs::read(device.local("Top")).expect("the file"),
+        b"a file, edited"
+    );
+    assert!(device.cloud.root.join("Top/later.txt").is_file());
+    assert!(device.trash_is_empty());
 }
 
 /// `Top` of [`TOP_TREE`] after the user removed it here, while another
@@ -5593,43 +5737,84 @@ fn removed_here_while_the_cloud_made_an_empty_folder_in_it(inside: &str, whole: 
 }
 
 #[test]
-fn a_synced_folder_removed_here_keeps_an_empty_cloud_folder_that_the_index_never_had() {
-    for whole in [false, true] {
-        let device =
-            removed_here_while_the_cloud_made_an_empty_folder_in_it("Top/made-elsewhere", whole);
-        // What this device synced leaves the cloud. The folder that it
-        // never saw stays, with the folder that holds it.
-        assert_eq!(
-            files_under(&device.cloud.root),
-            vec!["next.txt"],
-            "whole walk: {whole}"
-        );
-        assert_eq!(
-            folders_under(&device.cloud.root),
-            vec!["Top", "Top/made-elsewhere"],
-            "whole walk: {whole}"
-        );
-        assert!(device.trash_is_empty(), "whole walk: {whole}");
+fn a_synced_folder_removed_here_takes_an_empty_cloud_folder_that_another_device_made_in_it() {
+    // A folder counts by its files: the index has no row for each folder
+    // that this device synced, so an empty folder with no row is no
+    // evidence of another device. It leaves with the rest, and no file
+    // leaves by it.
+    for inside in ["Top/made-elsewhere", "Top/f0/made-elsewhere"] {
+        for whole in [false, true] {
+            let case = format!("{inside}, whole walk: {whole}");
+            let device = removed_here_while_the_cloud_made_an_empty_folder_in_it(inside, whole);
+            assert_eq!(files_under(&device.cloud.root), vec!["next.txt"], "{case}");
+            assert!(folders_under(&device.cloud.root).is_empty(), "{case}");
+            assert_eq!(files_under(&device.watch_root), vec!["next.txt"], "{case}");
+            assert!(open_questions(&device).is_empty(), "{case}");
+            assert!(device.trash_is_empty(), "{case}");
+        }
     }
 }
 
+/// `Top` of [`TOP_TREE`] after the user made `Top/Archive` here, sent
+/// a file into it, emptied it, and removed `Top`, then a walk of `Top`
+/// after a storm and a whole-scope walk. With `moved`, the file came
+/// into the folder as a move of `Top/c.txt`, which makes the folder in
+/// the cloud on its way; else as a new file whose upload names no
+/// folder. Either way the index has no row for `Top/Archive`.
+fn removed_here_after_the_user_emptied_a_folder_that_it_sent_up(moved: bool) -> Device {
+    let mut device = Device::synced(SyncMode::TwoWay, TOP_TREE);
+    device.start();
+    device.converge();
+    std::fs::create_dir(device.local("Top/Archive")).expect("folder");
+    let inside = if moved {
+        std::fs::rename(device.local("Top/c.txt"), device.local("Top/Archive/c.txt"))
+            .expect("move");
+        "Top/Archive/c.txt"
+    } else {
+        device.cloud.book().transfers_name_no_folders = true;
+        std::fs::write(device.local("Top/Archive/d.txt"), b"doc").expect("file");
+        "Top/Archive/d.txt"
+    };
+    device.converge();
+    assert!(device.cloud.root.join(inside).is_file(), "{inside}");
+    assert!(
+        device
+            .runtime()
+            .state_db()
+            .synced_folder_id(&device.local("Top/Archive"))
+            .expect("read")
+            .is_none(),
+        "{inside}: no row for the folder"
+    );
+    std::fs::remove_file(device.local(inside)).expect("remove");
+    device.converge();
+    assert!(device.cloud.root.join("Top/Archive").is_dir(), "{inside}");
+    std::fs::remove_dir_all(device.local("Top")).expect("remove");
+    device.walk_after_a_storm("Top");
+    device.scan();
+    device
+}
+
 #[test]
-fn a_synced_folder_removed_here_keeps_each_synced_folder_above_a_cloud_folder_that_the_index_never_had()
- {
-    for whole in [false, true] {
-        let device =
-            removed_here_while_the_cloud_made_an_empty_folder_in_it("Top/f0/made-elsewhere", whole);
+fn a_synced_folder_removed_here_takes_a_folder_that_the_user_sent_up_and_emptied() {
+    for moved in [true, false] {
+        let device = removed_here_after_the_user_emptied_a_folder_that_it_sent_up(moved);
         assert_eq!(
             files_under(&device.cloud.root),
             vec!["next.txt"],
-            "whole walk: {whole}"
+            "moved: {moved}"
+        );
+        assert!(
+            folders_under(&device.cloud.root).is_empty(),
+            "moved: {moved}: {:?}",
+            folders_under(&device.cloud.root)
         );
         assert_eq!(
-            folders_under(&device.cloud.root),
-            vec!["Top", "Top/f0", "Top/f0/made-elsewhere"],
-            "whole walk: {whole}"
+            files_under(&device.watch_root),
+            vec!["next.txt"],
+            "moved: {moved}"
         );
-        assert!(device.trash_is_empty(), "whole walk: {whole}");
+        assert!(open_questions(&device).is_empty(), "moved: {moved}");
     }
 }
 
