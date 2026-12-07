@@ -25159,6 +25159,7 @@ mod tests {
     /// Holds the worker of a `remove` answer before its second file,
     /// after the first file went with its record, until the test lets
     /// it go.
+    #[cfg(unix)]
     #[derive(Default)]
     struct HoldBeforeTheSecondFile {
         /// The looks before a file so far, and whether the hold is off.
@@ -25166,6 +25167,7 @@ mod tests {
         changed: std::sync::Condvar,
     }
 
+    #[cfg(unix)]
     impl HoldBeforeTheSecondFile {
         fn hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
             let hold = self.clone();
