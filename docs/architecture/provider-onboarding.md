@@ -390,12 +390,14 @@ things do not map. Each one is skipped and reported, never forced:
   file. A look for a path starts at the deepest folder on the way that
   a request confirmed. A read, a listing, and the id of a folder take
   one confirmed within 60 seconds, and a write one within 5 seconds.
-  The window is for each folder, from the request that found it. A
-  folder that a walk found from a confirmed folder is as good as that
-  folder was: a path can rest on reads of the folders above it that
-  are older than the window, one window for each level. An entry of
-  the feed for a folder (another name, another place, the trash) ends
-  the trust of that folder and of each folder under it at once. While
+  The window of a path counts from the oldest request on its way: a
+  folder that a walk finds takes the time of the folder where the walk
+  started, and a folder read by its id takes the time of the folder
+  above it when that is older. A walk from the root, or a read of each
+  folder by its id up to the root, confirms a path at the time of its
+  first request. An entry of the feed for a folder (another name,
+  another place, the trash) ends the trust of that folder and of each
+  folder under it at once. While
   this device owes the check of a new folder, its name can stand for a
   folder that another device made first: a look lists that name in the
   folder above it, so it starts no deeper than that folder, and it
@@ -404,8 +406,10 @@ things do not map. Each one is skipped and reported, never forced:
   precondition, can write over a file in a folder that moved away.
   The mirror then brings the cloud to the state of this device all the
   same. A deletion in the cloud, the removal of what no listing shows,
-  and the look before a removal on this device walk from the root,
-  because a confirmed folder can have moved since.
+  and the look before a removal on this device take no folder that a
+  request confirmed before them, because it can have moved since. They
+  read each folder of a known path by its id, up to the root, and
+  walk from the root where the path is not known.
 - A name with `/`: the file stays in the cloud only.
 - A deletion made in the cloud while the daemon was not running is
   found by the startup reconcile, not by the feed. Keeping the Drive

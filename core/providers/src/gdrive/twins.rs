@@ -1272,7 +1272,10 @@ impl GoogleDriveProvider {
                         return;
                     }
                     match known.map_or_else(
-                        || self.resolve_folder_id(&folder, WalkFrom::Confirmed(FOLDER_ID_TRUST)),
+                        || {
+                            self.resolve_folder_id(&folder, WalkFrom::Confirmed(FOLDER_ID_TRUST))
+                                .map(|resolved| resolved.map(|(id, _)| id))
+                        },
                         |id| Ok(Some(id)),
                     ) {
                         Ok(folder_id) => folder_id,
