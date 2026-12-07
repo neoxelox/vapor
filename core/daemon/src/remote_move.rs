@@ -955,7 +955,11 @@ impl FolderPairs {
                     gone.push(folder);
                 }
             }
-            // A folder under another one that left went with it.
+            // A folder under another one that left is tried as part of
+            // it, not on its own: the expansion of a folder deletion
+            // queues its subfolders too. A subfolder that the user
+            // moved out before the removal of its folder pairs nothing
+            // here, and its files go one by one.
             let topmost = gone
                 .iter()
                 .filter(|folder| {
@@ -2270,6 +2274,123 @@ mod tests {
         assert_eq!(
             folder_of(&fixture, &mut pairs, "Elsewhere/New/main.txt"),
             Some((root.join("ProjectA"), root.join("Elsewhere/New")))
+        );
+    }
+
+    /// The look of the upload gate for the old place of a folder, from
+    /// the new file `name`, in a tick of its own.
+    fn gate(
+        fixture: &Fixture,
+        pairs: &mut FolderPairs,
+        name: &str,
+        left_out: &dyn Fn(&Path) -> bool,
+    ) -> Option<(PathBuf, PathBuf)> {
+        pairs.forget_what_a_tick_read();
+        folder_moved_to_a_place_of_new_files(
+            &fixture.state_db,
+            &fixture.root,
+            &fixture.root.join(name),
+            left_out,
+            pairs,
+        )
+        .expect("look")
+    }
+
+    fn queue_deletion_of(fixture: &mut Fixture, name: &str) {
+        fixture
+            .state_db
+            .enqueue_intents_coalesced(
+                &[(fixture.root.join(name), PendingIntentKind::Delete, now())],
+                crate::safeguards::IntentSource::Fresh,
+            )
+            .expect("queue");
+    }
+
+    #[test]
+    fn a_new_file_pairs_a_queued_folder_deletion_only_on_clear_evidence() {
+        let mut fixture = Fixture::new();
+        for folder in ["Photos", "Copy"] {
+            synced_at(&mut fixture, &format!("{folder}/a.jpg"), b"aaa", now());
+            synced_at(
+                &mut fixture,
+                &format!("{folder}/2026/b.jpg"),
+                b"bbbb",
+                now(),
+            );
+        }
+        let root = fixture.root.clone();
+        fs::create_dir(root.join("Archive")).expect("new folder");
+        fs::rename(root.join("Photos"), root.join("Archive/Photos")).expect("local move");
+        fs::write(root.join("Archive/Photos/new.jpg"), b"new").expect("new file");
+        let new_file = "Archive/Photos/new.jpg";
+        let moved = Some((root.join("Photos"), root.join("Archive/Photos")));
+        let mut pairs = FolderPairs::default();
+
+        // With no folder deletion queued, the new file pairs nothing.
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        queue_deletion_of(&mut fixture, "Photos");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A folder that is out of sync, at the old place or at the new
+        // one, takes part in no move.
+        let old = root.join("Photos");
+        let new = root.join("Archive/Photos");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &|folder| folder == old),
+            None
+        );
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &|folder| folder == new),
+            None
+        );
+
+        // A folder that is back at the old place did not leave.
+        fs::create_dir(root.join("Photos")).expect("back");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        fs::remove_dir(root.join("Photos")).expect("gone again");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A move that was given up is not asked for again.
+        pairs.give_up(&root.join("Photos"), &root.join("Archive/Photos"));
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+
+        // Two folders that left could each be the old place: nothing
+        // says which.
+        let mut pairs = FolderPairs::default();
+        fs::remove_dir_all(root.join("Copy")).expect("removed here");
+        queue_deletion_of(&mut fixture, "Copy");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
+        );
+        fs::create_dir(root.join("Copy")).expect("it is back");
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            moved
+        );
+
+        // A folder that the index knows holds a new file, and is no new
+        // place of another folder.
+        synced_at(&mut fixture, "Archive/Photos/old.jpg", b"old", now());
+        let mut pairs = FolderPairs::default();
+        assert_eq!(
+            gate(&fixture, &mut pairs, new_file, &nothing_left_out),
+            None
         );
     }
 

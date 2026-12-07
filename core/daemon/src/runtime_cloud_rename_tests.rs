@@ -721,8 +721,10 @@ impl Device {
         if self.sync_mode != SyncMode::TwoWay {
             runtime.acknowledge_one_way_mode(timestamp_ms(self.now_ms));
         }
+        // As the daemon starts: after a kill every other piece of work
+        // waits for the scan of the start, after a stop in order none.
         runtime
-            .enqueue_startup_reconstruction_reconcile(timestamp_ms(self.now_ms))
+            .schedule_startup_reconcile(timestamp_ms(self.now_ms))
             .expect("queue the scan of the start");
         self.running = Some(Running {
             runtime,
@@ -4106,6 +4108,64 @@ fn a_file_moved_into_another_folder_while_no_daemon_runs_is_one_move() {
         (0, 0, 0, one_move("report.txt", &last))
     );
     assert_eq!(assert_both_sides_agree(&device).len(), 3);
+}
+
+#[test]
+fn a_file_deleted_while_no_daemon_runs_leaves_the_cloud_when_the_scan_of_the_start_ends() {
+    let mut device = Device::synced(SyncMode::TwoWay, PHOTOS);
+    pad_with_folders(&device);
+    device.start();
+    device.converge();
+    let running = device.running();
+    let now = crate::clock::Clock::now_system(running.clock.as_ref());
+    running
+        .runtime
+        .flush_for_shutdown(now)
+        .expect("a stop in order");
+    device.stop();
+    std::fs::remove_file(device.local("report.txt")).expect("delete");
+    let before = device.cloud.traffic();
+    device.start();
+
+    // The deletion waits while the scan of the start runs: the scan
+    // could still find the file at a new place.
+    let mut scanned = false;
+    for _ in 0..600 {
+        device.tick(1_000);
+        if device.runtime().reconcile_walker.is_none() {
+            if scanned {
+                break;
+            }
+            continue;
+        }
+        scanned = true;
+        assert_eq!(
+            traffic_since(&device, &before).2,
+            0,
+            "the deletion went while the scan ran"
+        );
+    }
+    assert!(
+        scanned && device.runtime().reconcile_walker.is_none(),
+        "the scan of the start ran and ended"
+    );
+
+    // It goes at its next planning, not at the longest wait.
+    let scan_ended_ms = device.now_ms;
+    for _ in 0..60 {
+        if traffic_since(&device, &before).2 > 0 {
+            break;
+        }
+        device.tick(1_000);
+    }
+    assert_eq!(traffic_since(&device, &before), (0, 0, 1, Vec::new()));
+    let waited_ms = device.now_ms - scan_ended_ms;
+    assert!(
+        waited_ms <= constants::engine::RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS * 1_000 + 5_000,
+        "the deletion went {waited_ms} ms after the scan"
+    );
+    device.converge();
+    assert_eq!(assert_both_sides_agree(&device).len(), 2);
 }
 
 #[test]

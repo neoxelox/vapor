@@ -21,13 +21,14 @@ const CURRENT_SCHEMA_VERSION: i64 = 12;
 /// Every row of the table is pending or leased; an intent that ends
 /// leaves it.
 const QUEUED_FOLDER_DELETIONS_QUERY: &str = "SELECT path_text FROM (
-         SELECT path_text FROM queue_intents
+         SELECT id, path_text FROM queue_intents
          WHERE kind = 'delete'
          ORDER BY id DESC LIMIT ?1
      ) AS deletion
      WHERE NOT EXISTS (
          SELECT 1 FROM sync_index WHERE sync_index.path_text = deletion.path_text
-     )";
+     )
+     ORDER BY id DESC LIMIT ?2";
 /// How long a database that was set aside (corrupt, or of another
 /// schema version) stays on disk for inspection.
 const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -652,15 +653,19 @@ impl DurableStateDb {
     }
 
     /// The paths of the newest queued deletions that have no sync
-    /// index row of their own: the deletions of folders. At most
-    /// `QUEUED_FOLDER_DELETIONS_READ` deletions are read, and with none
-    /// queued nothing is: a partial index holds them.
+    /// index row of their own: the deletions of folders, newest first.
+    /// At most `QUEUED_DELETIONS_READ` deletions are read, and at most
+    /// `QUEUED_FOLDER_DELETIONS_KEPT` folders kept. With none queued
+    /// nothing is read: a partial index holds them.
     pub fn queued_folder_deletions(&self) -> Result<Vec<PathBuf>, StateDbError> {
         let mut statement = self
             .connection
             .prepare_cached(QUEUED_FOLDER_DELETIONS_QUERY)?;
         let rows = statement.query_map(
-            params![constants::engine::QUEUED_FOLDER_DELETIONS_READ as i64],
+            params![
+                constants::engine::QUEUED_DELETIONS_READ as i64,
+                constants::engine::QUEUED_FOLDER_DELETIONS_KEPT as i64
+            ],
             |row| row.get::<_, String>(0),
         )?;
         let mut paths = Vec::new();
@@ -8763,7 +8768,10 @@ mod tests {
             .expect("plan");
         let plan: Vec<String> = statement
             .query_map(
-                params![constants::engine::QUEUED_FOLDER_DELETIONS_READ as i64],
+                params![
+                    constants::engine::QUEUED_DELETIONS_READ as i64,
+                    constants::engine::QUEUED_FOLDER_DELETIONS_KEPT as i64
+                ],
                 |row| row.get::<_, String>(3),
             )
             .expect("plan rows")
@@ -8790,6 +8798,49 @@ mod tests {
             db.queued_folder_deletions().expect("read"),
             vec![root.join("Photos")]
         );
+    }
+
+    #[test]
+    fn the_read_of_folder_deletions_sees_past_the_files_of_another_expansion() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let root = temp_dir.path().join("root");
+        let now = timestamp_ms(1_000);
+        let deletion = |path: PathBuf| (path, PendingIntentKind::Delete, now);
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        db.enqueue_intents_coalesced(&[deletion(root.join("Photos"))], fresh)
+            .expect("queue");
+        // The expansion of another folder deletion: one deletion for
+        // each of its files, more than the folders kept, then the
+        // folder again.
+        let kept = constants::engine::QUEUED_FOLDER_DELETIONS_KEPT;
+        let files: Vec<_> = (0..kept + 44)
+            .map(|i| root.join(format!("Album/{i}.jpg")))
+            .collect();
+        for file in &files {
+            db.set_sync_index(file, "hash", 1, None, None, "op", now)
+                .expect("row");
+        }
+        let mut expansion: Vec<_> = files.into_iter().map(deletion).collect();
+        expansion.push(deletion(root.join("Album")));
+        db.enqueue_intents_coalesced(&expansion, fresh)
+            .expect("queue");
+        assert_eq!(
+            db.queued_folder_deletions().expect("read"),
+            vec![root.join("Album"), root.join("Photos")]
+        );
+
+        // Of more folders than that, the newest are kept.
+        let folders: Vec<_> = (0..kept + 10)
+            .map(|i| deletion(root.join(format!("Folder{i}"))))
+            .collect();
+        db.enqueue_intents_coalesced(&folders, fresh)
+            .expect("queue");
+        let read = db.queued_folder_deletions().expect("read");
+        assert_eq!(read.len(), kept);
+        assert_eq!(read[0], root.join(format!("Folder{}", kept + 9)));
+        assert_eq!(read[kept - 1], root.join("Folder10"));
     }
 
     fn timestamp_ms(milliseconds: u64) -> SystemTime {

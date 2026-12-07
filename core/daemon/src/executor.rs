@@ -4236,10 +4236,6 @@ impl StagedExecutor {
             return Ok(());
         }
         note_download_ended(intent, report);
-        // An intent that completed can have written the sync index
-        // rows of its path.
-        self.folder_pairs
-            .forget_answers_about(state_db, &intent.path)?;
         // The intent that a move was queued for ends when the move is
         // made or no longer owed. A count of waits that stayed would
         // be read by a later move of the same names.
@@ -4251,7 +4247,11 @@ impl StagedExecutor {
             self.folder_moves_waiting.remove(&intent.path);
         }
         report.completed += 1;
-        Ok(())
+        // An intent that completed can have written the sync index
+        // rows of its path. Last: the row is gone, so a read that
+        // fails leaves the count and the waits of this intent right.
+        self.folder_pairs
+            .forget_answers_about(state_db, &intent.path)
     }
 
     /// Whether a deletion of the old place of a move is past its plan:
