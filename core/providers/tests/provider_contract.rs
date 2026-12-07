@@ -29,7 +29,7 @@ use vapor_providers::{
     ChangesPoll, DeleteOutcome, DownloadRequest, FilesystemProvider, LeftOut, LeftOutUnder,
     PlannedHash, Provider, ProviderCapabilities, ProviderError, RemoteEntry, RemoteEntryKind,
     RemoteIdentity, RemoteListing, RemotePath, RemotePrecondition, RemovalLook, TransferOutcome,
-    TransferSession, TransferStep, UploadRequest,
+    TransferSession, TransferStep, UnlistedObject, UploadRequest,
 };
 use vapor_shared::ProviderErrorKind;
 
@@ -451,6 +451,66 @@ fn contract_delete_keeps_a_folder_that_holds_an_entry() {
             DeleteOutcome::Removed,
             "{name}: the folder is empty now"
         );
+    }
+}
+
+#[test]
+fn contract_a_folder_with_objects_that_no_listing_shows_goes_only_with_them_named() {
+    for under_test in providers_under_test() {
+        let provider = under_test.provider.as_ref();
+        let name = under_test.name;
+        let folder = RemotePath::new("kept").expect("path");
+        if !name.starts_with("filesystem") {
+            // A backend whose listings leave nothing out never names
+            // such an object, and refuses to remove one.
+            let error = provider
+                .remove_unlisted(
+                    &folder,
+                    &[UnlistedObject {
+                        id: "x".to_string(),
+                        name: "x".to_string(),
+                        modified_at_ms: 0,
+                        folder: false,
+                    }],
+                )
+                .expect_err("no such object");
+            assert_eq!(error.kind, ProviderErrorKind::Permanent, "{name}");
+            continue;
+        }
+        // A name with a backslash is one that no listing shows.
+        #[cfg(unix)]
+        {
+            let cloud = Path::new(&under_test.roots.root);
+            std::fs::create_dir_all(cloud.join("kept")).expect("folder");
+            std::fs::write(cloud.join("kept/odd\\name"), b"never synced").expect("seed");
+            let seen = provider
+                .stat(&folder)
+                .unwrap_or_else(|error| panic!("{name}: stat failed: {error}"))
+                .expect("the folder");
+            let DeleteOutcome::KeptFor(named) = provider
+                .delete(&folder, "op-delete", Some(&seen))
+                .unwrap_or_else(|error| panic!("{name}: delete failed: {error}"))
+            else {
+                panic!("{name}: the folder is kept for what no listing shows");
+            };
+            assert_eq!(named.len(), 1, "{name}");
+            assert!(
+                cloud.join("kept/odd\\name").exists(),
+                "{name}: nothing went"
+            );
+
+            let removal = provider
+                .remove_unlisted(&folder, &named)
+                .unwrap_or_else(|error| panic!("{name}: removal failed: {error}"));
+            assert_eq!(removal.removed, named, "{name}");
+            assert_eq!(
+                provider
+                    .delete(&folder, "op-delete", Some(&seen))
+                    .unwrap_or_else(|error| panic!("{name}: delete failed: {error}")),
+                DeleteOutcome::Removed,
+                "{name}: the folder is empty now"
+            );
+        }
     }
 }
 

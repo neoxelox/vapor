@@ -2400,22 +2400,130 @@ fn a_delete_with_no_look_asks_nothing_about_what_a_folder_holds() {
     assert_eq!(transport.recorded_requests().len() - before, 2);
 }
 
+/// A Google Docs file that came into the folder `d1`.
+const DOC_CAME_IN: &str = r#"{"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:00:00.000Z"}"#;
+
+fn unlisted(id: &str, name: &str, modified_at_ms: u64) -> crate::UnlistedObject {
+    crate::UnlistedObject {
+        id: id.to_string(),
+        name: name.to_string(),
+        modified_at_ms,
+        folder: false,
+    }
+}
+
 #[test]
-fn a_folder_goes_with_what_no_listing_shows_the_engine() {
-    // A Google Doc and a name with a slash are in no listing, so the
-    // engine cannot remove them first.
+fn a_folder_stays_with_what_no_listing_shows_the_engine() {
+    // A Google Doc and names with a slash are in no listing, so the
+    // engine never compared them, and they do not go with the folder.
     let unseen = r#"{"files":[
-            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false},
-            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","explicitlyTrashed":false}
+            {"id":"g1","name":"Plan","mimeType":"application/vnd.google-apps.document","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:00:00.000Z"},
+            {"id":"g2","name":"a/b.txt","mimeType":"text/plain","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:05:00.000Z"},
+            {"id":"g3","name":"Old/New","mimeType":"application/vnd.google-apps.folder","explicitlyTrashed":false,"modifiedTime":"2026-12-01T10:05:00.000Z"}
         ]}"#;
-    let (outcome, transport) = delete_the_folder_seen_empty(&[
-        (200, unseen.to_string()),
-        (200, FOLDER_OBJECT.to_string()),
-        (200, unseen.to_string()),
-    ]);
-    assert_eq!(outcome.expect("delete"), DeleteOutcome::Removed);
-    assert_eq!(trash_requests(&transport), vec![true]);
+    let (outcome, transport) = delete_the_folder_seen_empty(&[(200, unseen.to_string())]);
+    assert_eq!(
+        outcome.expect("delete"),
+        DeleteOutcome::KeptFor(vec![
+            unlisted("g1", "Plan", 1_796_119_200_000),
+            unlisted("g2", "a/b.txt", 1_796_119_500_000),
+            crate::UnlistedObject {
+                folder: true,
+                ..unlisted("g3", "Old/New", 1_796_119_500_000)
+            },
+        ])
+    );
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
     assert_eq!(moves(&transport), Vec::<String>::new());
+}
+
+#[test]
+fn an_object_that_no_listing_shows_and_came_in_keeps_the_folder() {
+    // The file landed between the listing and the request, so it went
+    // into the trash with the folder. It moves into a new folder of the
+    // same name, and the folder is kept for it.
+    let (outcome, transport) = delete_the_folder_seen_empty(&[
+        (200, NO_ENTRY.to_string()),
+        (200, FOLDER_OBJECT.to_string()),
+        (200, entries(&[REMOVED_BEFORE, DOC_CAME_IN])),
+        (200, NO_ENTRY.to_string()),
+        (200, r#"{"id":"d2"}"#.to_string()),
+        (200, r#"{"id":"g1"}"#.to_string()),
+    ]);
+    assert_eq!(
+        outcome.expect("delete"),
+        DeleteOutcome::KeptFor(vec![unlisted("g1", "Plan", 1_796_119_200_000)])
+    );
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        moves(&transport),
+        vec!["g1?fields=id&addParents=d2&removeParents=d1"]
+    );
+}
+
+#[test]
+fn only_a_named_object_as_it_was_named_goes_to_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let object = |id: &str, name: &str, parent: &str, at: &str, trashed: bool| {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.document","parents":["{parent}"],"trashed":{trashed},"modifiedTime":"{at}"}}"#
+        )
+    };
+    let at = "2026-12-01T10:00:00.000Z";
+    let later = "2026-12-01T11:00:00.000Z";
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    // As named: it goes.
+    transport.push_response(200, object("g1", "Plan", "d1", at, false));
+    transport.push_response(200, object("g1", "Plan", "d1", at, true));
+    // Renamed after the question: it stays.
+    transport.push_response(200, object("g2", "Notes v2", "d1", at, false));
+    // Saved again between the look and the request: it comes back.
+    transport.push_response(200, object("g3", "Slides", "d1", at, false));
+    transport.push_response(200, object("g3", "Slides", "d1", later, true));
+    transport.push_response(200, object("g3", "Slides", "d1", later, false));
+    // Gone, in another folder, and in the trash already.
+    transport.push_response(404, r#"{"error":{"code":404,"message":"File not found"}}"#);
+    transport.push_response(200, object("g5", "Moved", "elsewhere", at, false));
+    transport.push_response(200, object("g6", "Trashed", "d1", at, true));
+    let named = [
+        unlisted("g1", "Plan", 1_796_119_200_000),
+        unlisted("g2", "Notes", 1_796_119_200_000),
+        unlisted("g3", "Slides", 1_796_119_200_000),
+        unlisted("g4", "Gone", 1_796_119_200_000),
+        unlisted("g5", "Moved", 1_796_119_200_000),
+        unlisted("g6", "Trashed", 1_796_119_200_000),
+    ];
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .expect("removal");
+
+    assert_eq!(removal.removed, vec![named[0].clone()]);
+    assert_eq!(
+        removal.changed,
+        vec![
+            unlisted("g2", "Notes v2", 1_796_119_200_000),
+            unlisted("g3", "Slides", 1_796_122_800_000),
+        ]
+    );
+    assert_eq!(removal.gone, named[3..].to_vec());
+    assert_eq!(trash_requests(&transport), vec![true, true, false]);
+}
+
+#[test]
+fn a_removal_in_a_folder_that_is_gone_removes_nothing() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, NO_ENTRY);
+    let named = [unlisted("g1", "Plan", 1_796_119_200_000)];
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .expect("removal");
+
+    assert_eq!(removal.gone, named.to_vec());
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
 }
 
 #[test]

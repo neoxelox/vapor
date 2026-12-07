@@ -132,6 +132,10 @@ pub struct StagedExecutorReport {
     /// folder holds a file that the index cannot vouch for, each with
     /// one such file. The runtime asks about each one time.
     pub files_against_folders: Vec<(PathBuf, crate::type_mismatch::Unvouched)>,
+    /// Cloud folders that a deletion from this device kept, because
+    /// they hold files that no listing shows. Each one is on this
+    /// device again, empty; the runtime asks what becomes of the files.
+    pub kept_cloud_folders: Vec<crate::cloud_only_files::KeptFolder>,
     /// The provider's message when the cloud had no room for an upload
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
@@ -2710,6 +2714,37 @@ impl StagedExecutor {
                             );
                             state_db.defer_leased(intent.id, now + delay, reason)?;
                             report.retried += 1;
+                            Ok(None)
+                        }
+                        Ok(vapor_providers::DeleteOutcome::KeptFor(objects)) => {
+                            // The folder holds files that no listing
+                            // shows, and no deletion compared them:
+                            // they stay in the cloud, and so does the
+                            // folder. It comes back here, empty, so
+                            // both sides hold it, and the user says
+                            // what becomes of the files. The index
+                            // keeps its rows.
+                            if local_root_is_in_doubt(env, state_db) {
+                                self.hold_for_local_root(state_db, &intent, now, report)?;
+                                return Ok(None);
+                            }
+                            make_kept_folder_again(env.local_root, &plan.local_path);
+                            crate::logging::info(
+                                "Kept a cloud folder: it holds files that do not sync",
+                                &[
+                                    ("path", plan.local_path.display().to_string()),
+                                    ("remote_path", plan.remote_path.as_str().to_string()),
+                                    ("files", objects.len().to_string()),
+                                ],
+                            );
+                            report
+                                .kept_cloud_folders
+                                .push(crate::cloud_only_files::KeptFolder {
+                                    local_path: plan.local_path.clone(),
+                                    remote_path: plan.remote_path.clone(),
+                                    objects,
+                                });
+                            self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
                         Ok(vapor_providers::DeleteOutcome::Removed) => {
@@ -7509,7 +7544,7 @@ fn is_os_folder_file(path: &Path, metadata: &fs::Metadata) -> bool {
 /// it is empty, or every entry in it is a file that an OS writes into
 /// a folder by itself. A folder with any other entry (an ignored
 /// build tree, a file that is not synced yet, a link) holds something.
-fn holds_nothing_of_the_user(path: &Path) -> bool {
+pub(crate) fn holds_nothing_of_the_user(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(path).is_ok_and(|entries| {
             entries.into_iter().all(|entry| {
@@ -7519,6 +7554,24 @@ fn holds_nothing_of_the_user(path: &Path) -> bool {
                 })
             })
         })
+}
+
+/// Makes the folder at `local_path` again, empty, after the cloud kept
+/// it. Only inside a local root that is there: a missing root is never
+/// made again here, and a folder that cannot be made stays out until
+/// the next walk.
+fn make_kept_folder_again(local_root: Option<&Path>, local_path: &Path) {
+    let made = match local_root {
+        Some(root) if root.is_dir() => verify_within_local_root(root, local_path)
+            .and_then(|()| fs::create_dir_all(local_path).map_err(|error| error.to_string())),
+        _ => Err("the local root is not there".to_string()),
+    };
+    if let Err(error) = made {
+        crate::logging::warning(
+            "Could not make a folder again that the cloud kept",
+            &[("path", local_path.display().to_string()), ("error", error)],
+        );
+    }
 }
 
 /// A cloud-side move or removal just took `gone` out of its folder, or

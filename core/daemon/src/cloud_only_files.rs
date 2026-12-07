@@ -1,0 +1,272 @@
+//! The `cloud-only-files` decision. The user removed a folder on this
+//! device, and in the cloud the folder holds files that do not sync:
+//! no listing shows them (a Google Docs file, a shortcut, a name that
+//! cannot be a sync path). No deletion compared them, so they do not
+//! go with the folder. The folder stays in the cloud, it is back on
+//! this device empty, and the question names what it holds.
+//!
+//! `remove` moves the named files to the trash of the cloud, each one
+//! only while it is still what the question names. A file that changed
+//! since stays and gets a question of its own. Then the folder goes on
+//! both sides, when neither side holds anything more. `keep` leaves
+//! both as they are. A later removal of the folder asks again.
+//! Design: `docs/architecture/data-flow.md` §Decisions.
+
+use std::path::{Path, PathBuf};
+
+use vapor_providers::{RemotePath, UnlistedObject};
+
+use crate::state_db::DecisionOption;
+
+pub use vapor_shared::constants::decision::{
+    KIND_CLOUD_ONLY_FILES as DECISION_KIND, OPTION_KEEP, OPTION_REMOVE,
+};
+
+/// How many names the question spells out; it counts the rest.
+const NAMES_IN_THE_QUESTION: usize = 10;
+
+/// A cloud folder that a deletion from this device kept, with the
+/// objects in it that no listing shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptFolder {
+    pub local_path: PathBuf,
+    pub remote_path: RemotePath,
+    pub objects: Vec<UnlistedObject>,
+}
+
+/// The question names each object as a file or a folder: an answer
+/// removes only what it names, under the word that fits it.
+pub fn question(local_path: &Path, objects: &[UnlistedObject]) -> String {
+    let mut names = objects
+        .iter()
+        .take(NAMES_IN_THE_QUESTION)
+        .map(|object| {
+            if object.folder {
+                format!("the folder \"{}\"", object.name)
+            } else {
+                format!("\"{}\"", object.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if objects.len() > NAMES_IN_THE_QUESTION {
+        names.push_str(&format!(
+            " and {} more",
+            objects.len() - NAMES_IN_THE_QUESTION
+        ));
+    }
+    let folders = objects.iter().filter(|object| object.folder).count();
+    let with_all = match folders {
+        0 => "",
+        1 => " The folder among them goes with all that it holds.",
+        _ => " Each folder among them goes with all that it holds.",
+    };
+    format!(
+        "You removed the folder {} on this device. In the cloud it holds {} that Vapor does not \
+         sync: {names}. They stay in the cloud with the folder, and the folder is back on this \
+         device, empty. Choose remove to move them to the trash of the cloud and remove the \
+         folder, or keep to keep them.{with_all}",
+        local_path.display(),
+        counted(objects.len() - folders, folders),
+    )
+}
+
+/// "a file", "3 files", "a folder", "2 files and a folder".
+fn counted(files: usize, folders: usize) -> String {
+    let some = |count: usize, one: &str, many: &str| match count {
+        1 => format!("a {one}"),
+        count => format!("{count} {many}"),
+    };
+    match (files, folders) {
+        (files, 0) => some(files, "file", "files"),
+        (0, folders) => some(folders, "folder", "folders"),
+        (files, folders) => format!(
+            "{} and {}",
+            some(files, "file", "files"),
+            some(folders, "folder", "folders")
+        ),
+    }
+}
+
+pub fn options(objects: &[UnlistedObject]) -> [DecisionOption; 2] {
+    let folders = objects.iter().filter(|object| object.folder).count();
+    let what = match (objects.len() - folders, folders) {
+        (1, 0) => "this file",
+        (_, 0) => "these files",
+        (0, 1) => "this folder with all it holds",
+        (0, _) => "these folders with all they hold",
+        _ => "these files and folders",
+    };
+    [
+        DecisionOption {
+            key: OPTION_REMOVE.to_string(),
+            label: format!("Move {what} to the trash of the cloud, and remove the folder"),
+        },
+        DecisionOption {
+            key: OPTION_KEEP.to_string(),
+            label: format!("Keep the folder and {what} in the cloud"),
+        },
+    ]
+}
+
+/// What the question keeps for `remove`: the cloud folder, and for
+/// each object the key, the name, the kind, and the modification time
+/// that the compare reads before the object goes.
+pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::Value {
+    serde_json::json!({
+        "folder": folder.as_str(),
+        "objects": objects
+            .iter()
+            .map(|object| serde_json::json!({
+                "id": object.id,
+                "name": object.name,
+                "kind": if object.folder { "directory" } else { "file" },
+                "modifiedAtMs": object.modified_at_ms,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Reads back what [`evidence`] wrote. `None` for evidence that does
+/// not hold a folder and a list of objects.
+pub fn from_evidence(evidence: &serde_json::Value) -> Option<(RemotePath, Vec<UnlistedObject>)> {
+    let folder = RemotePath::new(evidence["folder"].as_str()?).ok()?;
+    let objects = evidence["objects"]
+        .as_array()?
+        .iter()
+        .map(|object| {
+            Some(UnlistedObject {
+                id: object["id"].as_str()?.to_string(),
+                name: object["name"].as_str()?.to_string(),
+                modified_at_ms: object["modifiedAtMs"].as_u64()?,
+                folder: match object["kind"].as_str()? {
+                    "directory" => true,
+                    "file" => false,
+                    _ => return None,
+                },
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((folder, objects))
+}
+
+/// The objects of an open question with the ones that a later deletion
+/// of the folder found: one entry for each key, the later values win,
+/// and the new keys come last.
+pub fn merged(mut open: Vec<UnlistedObject>, found: &[UnlistedObject]) -> Vec<UnlistedObject> {
+    for object in found {
+        match open.iter_mut().find(|known| known.id == object.id) {
+            Some(known) => *known = object.clone(),
+            None => open.push(object.clone()),
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(id: &str, name: &str, modified_at_ms: u64) -> UnlistedObject {
+        UnlistedObject {
+            id: id.to_string(),
+            name: name.to_string(),
+            modified_at_ms,
+            folder: false,
+        }
+    }
+
+    fn a_folder(id: &str, name: &str) -> UnlistedObject {
+        UnlistedObject {
+            folder: true,
+            ..object(id, name, 0)
+        }
+    }
+
+    #[test]
+    fn the_evidence_gives_back_what_the_compare_reads() {
+        let folder = RemotePath::new("Projects/Plans").expect("path");
+        let objects = vec![
+            object("id-1", "Budget", 1_000),
+            object("6162", "a\\b", 2_000),
+            a_folder("id-3", "Old/New"),
+        ];
+        let (read_folder, read_objects) =
+            from_evidence(&evidence(&folder, &objects)).expect("evidence reads back");
+        assert_eq!(read_folder, folder);
+        assert_eq!(read_objects, objects);
+        assert!(from_evidence(&serde_json::json!({"folder": "Plans"})).is_none());
+    }
+
+    #[test]
+    fn a_later_deletion_adds_new_objects_and_updates_known_ones() {
+        let open = vec![
+            object("id-1", "Budget", 1_000),
+            object("id-2", "Notes", 1_000),
+        ];
+        let found = [
+            object("id-2", "Notes v2", 5_000),
+            object("id-3", "Slides", 3_000),
+        ];
+        assert_eq!(
+            merged(open, &found),
+            vec![
+                object("id-1", "Budget", 1_000),
+                object("id-2", "Notes v2", 5_000),
+                object("id-3", "Slides", 3_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_question_names_ten_files_and_counts_the_rest() {
+        let many = (0..12)
+            .map(|n| object(&format!("id-{n}"), &format!("Doc {n}"), 0))
+            .collect::<Vec<_>>();
+        let text = question(Path::new("/home/ana/Plans"), &many);
+        assert!(text.contains("/home/ana/Plans"), "{text}");
+        assert!(text.contains("12 files"), "{text}");
+        assert!(text.contains("\"Doc 9\" and 2 more"), "{text}");
+        assert!(!text.contains("Doc 10"), "{text}");
+        let one = question(Path::new("/home/ana/Plans"), &many[..1]);
+        assert!(one.contains("holds a file that"), "{one}");
+        assert!(!one.contains("folder among"), "{one}");
+        assert_eq!(
+            options(&many[..1])[0].label,
+            "Move this file to the trash of the cloud, and remove the folder"
+        );
+    }
+
+    #[test]
+    fn the_question_names_a_folder_as_a_folder_that_goes_with_all_it_holds() {
+        let both = [object("id-1", "Budget", 0), a_folder("id-2", "a\\b")];
+        let text = question(Path::new("/home/ana/Plans"), &both);
+        assert!(text.contains("holds a file and a folder that"), "{text}");
+        assert!(text.contains("\"Budget\", the folder \"a\\b\""), "{text}");
+        assert!(
+            text.contains("The folder among them goes with all that it holds."),
+            "{text}"
+        );
+        let [remove, keep] = options(&both);
+        assert_eq!(
+            remove.label,
+            "Move these files and folders to the trash of the cloud, and remove the folder"
+        );
+        assert_eq!(
+            keep.label,
+            "Keep the folder and these files and folders in the cloud"
+        );
+
+        let one = question(Path::new("/home/ana/Plans"), &both[1..]);
+        assert!(one.contains("holds a folder that"), "{one}");
+        assert!(
+            !one.contains("file"),
+            "no folder goes under the word file: {one}"
+        );
+        let [remove, _] = options(&both[1..]);
+        assert_eq!(
+            remove.label,
+            "Move this folder with all it holds to the trash of the cloud, and remove the folder"
+        );
+    }
+}

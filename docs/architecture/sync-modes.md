@@ -63,6 +63,10 @@ the engine will:
 - **Delete on the cloud** any file that was deleted locally.
 - **Overwrite** a remotely-modified file with the local canonical content.
 - **Remove** cloud-only files that do not exist in the local folder.
+  A folder removed on this device leaves the cloud with all that it
+  holds, the files that do not sync included (a Google Docs file, a
+  shortcut, a name that cannot be a sync path). No question comes
+  first, as one does in `two-way` (`data-flow.md` §Decisions).
 - **Move** the cloud folder when its folder on this device gets
   another name or another place, with one move of the folder and no
   file sent again, and the cloud object of a file that gets another
@@ -174,7 +178,10 @@ providers: Google Drive moves the file to its trash, and the
 filesystem provider moves it to the trash of the cloud folder
 (`.vapor/cloud-trash`), for `trash.retentionDays` or until an upload
 needs its room (`data-flow.md` §Room in a cloud folder on a disk),
-unless the user turned the trash off. The rules:
+unless the user turned the trash off. A file whose name cannot be a
+sync path goes there with its folder, under the same name, and waits
+there as long as the other files. `vapor trash` does not list it: that
+command lists the trash of this device. The rules:
 
 - **Opt-in, per profile.** A profile is `two-way` unless the user explicitly
   sets `syncMode` to `pull-only` or `push-only`. The mode is never inferred,

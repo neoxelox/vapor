@@ -221,6 +221,11 @@ impl CloudSide {
                 "could not remove {path} in the cloud: the folder holds something, and this \
                  provider removes no folder with what it holds"
             ))),
+            DeleteOutcome::KeptFor(objects) => Err(Failure::new(format!(
+                "could not remove {path} in the cloud: the provider kept it for {} objects \
+                 that no listing shows",
+                objects.len()
+            ))),
         }
     }
 

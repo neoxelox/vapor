@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, a_listing_shows,
-    is_the_object_seen, oauth, parse_rfc3339_millis, twins,
+    is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, logging};
@@ -137,9 +137,11 @@ impl GoogleDriveProvider {
             // would bring back every entry that a deletion removed
             // from it.
             let went = self.went_with_the_folder(&gone.id)?;
-            if !went.iter().any(a_listing_shows) {
+            if went.is_empty() {
                 return Ok(DeleteOutcome::Removed);
             }
+            // An object that no listing shows came in too: no deletion
+            // compared it, so it does not go with the folder either.
             if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
                 // The entries have no other way out of the trash than
                 // with the folder. Keeping them wins over the
@@ -167,7 +169,12 @@ impl GoogleDriveProvider {
                     ("entries", went.len().to_string()),
                 ],
             );
-            return Ok(DeleteOutcome::NotAsSeen);
+            if went.iter().any(a_listing_shows) {
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            return Ok(DeleteOutcome::KeptFor(
+                went.iter().map(unlisted_object).collect(),
+            ));
         }
         if is_the_object_seen(&Self::entry_from_file(path, gone), seen) {
             return Ok(DeleteOutcome::Removed);

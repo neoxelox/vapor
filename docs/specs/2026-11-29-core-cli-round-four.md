@@ -177,6 +177,49 @@ Built 2026-12-05. The first runs found faults in the ignore rules, the
 IPC session, and the loader of `vapor.json`; each is fixed with a
 test in the same change.
 
+D24 is built as the coordinator approved it on 2026-12-07. Built
+2026-12-07.
+
+- Both providers keep such files (coordinator, 2026-12-07). On Google
+  Drive they are the files that a listing leaves out. In a cloud
+  folder on a disk they are the names that cannot be a sync path: not
+  valid UTF-8, or with a backslash in it.
+- The question has the kind `cloud-only-files` and the options
+  `remove` and `keep`. One question opens for each folder, and it
+  names its folder and the files (coordinator, 2026-12-07).
+- A removal on the word of the user names what it removes. An object
+  that is a folder is named as a folder, in the text, in the options,
+  and in the evidence of `--json` (`"kind": "directory"`), and no
+  folder is removed under the word "file". The question gives the
+  number of items in such a folder only when the listing gives it at
+  no extra call (coordinator, 2026-12-07). Neither provider's listing
+  gives it, so the question gives no number.
+- `remove` sends to the trash of the cloud the files that the question
+  named, at the place that it named, and no other object (coordinator,
+  2026-12-07). The folder then goes on both sides, when neither side
+  holds anything more. A file with another name or another
+  modification time since the question stays, and a new question names
+  it. A file that moved away stays where it is now. When its new place
+  is under another folder that this device removed, it is a
+  cloud-only file of that folder and gets the question of that folder.
+- A `remove` answer waits as a deletion waits (coordinator,
+  2026-12-07). Every answer about a path already waits while a root is
+  held. This one also waits in a pause, while the cloud root is not
+  ready or in question, and under `Suspended`, and then goes.
+- A second removal of the folder while its question is open joins that
+  question. A removal after an answer asks again (coordinator,
+  2026-12-07).
+- `keep` leaves the folder and its files in the cloud. The folder
+  stays on this device, empty.
+- A `push-only` mirror asks nothing: the folder leaves the cloud with
+  all that it holds (coordinator, 2026-12-07). In a cloud folder on a
+  disk, a file whose name cannot be a sync path goes to the trash of
+  that cloud folder under its own name, as the other files do, and
+  waits there until the retention ends. `vapor trash` does not list it.
+- Every call to the provider for the question runs on a worker thread.
+  The app shows the question as it shows the other kinds, so the app
+  has no change.
+
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
 installed job, so the app at its start never moves the daemon to

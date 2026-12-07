@@ -173,7 +173,10 @@ vapor init --provider filesystem --local ~/Vapor --cloud /mnt/backup/Vapor
   Sign In in the app.
 - Google Docs, Sheets, Slides, and shortcuts stay in the cloud: they
   are not files Vapor can download
-  (`docs/architecture/provider-onboarding.md`).
+  (`docs/architecture/provider-onboarding.md`). When you remove a
+  folder on your device that holds them in the cloud, the folder
+  stays in the cloud with them, comes back empty on your device, and
+  Vapor asks whether they go too (`vapor decisions`).
 - A prerelease build asks you to sign in again after each update,
   because macOS identifies an unsigned build by its content
   (`docs/operations/provider-auth-operations.md`).

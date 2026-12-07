@@ -196,6 +196,40 @@ fn a_listing_shows(entry: &GdFile) -> bool {
     is_a_path_segment(&entry.name) && !is_google_native_non_folder(&entry.mime_type)
 }
 
+/// The object `entry`, which no listing shows the engine, as a
+/// deletion names it.
+fn unlisted_object(entry: &GdFile) -> crate::UnlistedObject {
+    crate::UnlistedObject {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        modified_at_ms: modified_at_ms(entry),
+        folder: entry.mime_type == FOLDER_MIME,
+    }
+}
+
+/// When `entry` last changed, in milliseconds since the epoch; 0 when
+/// Drive gave no time that parses.
+fn modified_at_ms(entry: &GdFile) -> u64 {
+    entry
+        .modified_time
+        .as_deref()
+        .and_then(parse_rfc3339_millis)
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Whether `now` is the object `named` that a question named in the
+/// folder `folder_id`: the same id, kind, name, folder, and
+/// modification time, and not in the trash.
+fn is_the_named_object(now: &GdFile, folder_id: &str, named: &crate::UnlistedObject) -> bool {
+    !now.trashed
+        && now.id == named.id
+        && (now.mime_type == FOLDER_MIME) == named.folder
+        && now.name == named.name
+        && now.parents.iter().any(|parent| parent == folder_id)
+        && modified_at_ms(now) == named.modified_at_ms
+}
+
 /// Whether `now` is the object that the caller saw as `seen`: the same
 /// id and kind, and for a file the same bytes. The modification time
 /// is not compared: Drive sets it for changes that leave the bytes as
@@ -3986,7 +4020,7 @@ impl GoogleDriveProvider {
         page_token: Option<&str>,
     ) -> Result<GdFileList, ProviderError> {
         let mut url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed)&pageSize=1000",
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed,modifiedTime)&pageSize=1000",
             oauth::url_encode(query)
         );
         if let Some(token) = page_token {
@@ -3995,23 +4029,21 @@ impl GoogleDriveProvider {
         self.api_json("GET", url, None)
     }
 
-    /// Whether the folder `folder_id` holds an entry that a listing
-    /// shows the engine. An entry in the trash is none. The pages are
-    /// read until one shows such an entry.
-    fn holds_something_that_syncs(&self, folder_id: &str) -> Result<bool, ProviderError> {
+    /// The entries of the folder `folder_id` that are not in the
+    /// trash, every page of them.
+    fn entries_not_in_the_trash(&self, folder_id: &str) -> Result<Vec<GdFile>, ProviderError> {
         let query = format!(
             "'{}' in parents and trashed = false",
             escape_query(folder_id)
         );
+        let mut entries = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
             let list = self.page_of_a_folder(&query, page_token.as_deref())?;
-            if list.files.iter().any(a_listing_shows) {
-                return Ok(true);
-            }
+            entries.extend(list.files);
             match list.next_page_token {
                 Some(token) => page_token = Some(token),
-                None => return Ok(false),
+                None => return Ok(entries),
             }
         }
     }
@@ -4047,7 +4079,8 @@ impl GoogleDriveProvider {
     /// The folder that went stays in the trash. Drive brings a folder
     /// back with every entry in it, also with the ones that went by a
     /// request of their own before, so its way back would undo the
-    /// deletions of those entries.
+    /// deletions of those entries. The answer is each entry as Drive
+    /// has it in its new folder.
     fn move_out_of_the_folder_in_the_trash(
         &self,
         path: &RemotePath,
@@ -4943,13 +4976,20 @@ impl Provider for GoogleDriveProvider {
             // content in it. Nothing is taken out.
             return Ok(DeleteOutcome::NotAsSeen);
         }
-        if seen.is_some()
-            && file.mime_type == FOLDER_MIME
-            && self.holds_something_that_syncs(&file.id)?
-        {
-            // The caller saw the folder empty, and it holds an entry
-            // now. Nothing is taken out.
-            return Ok(DeleteOutcome::NotAsSeen);
+        if seen.is_some() && file.mime_type == FOLDER_MIME {
+            let entries = self.entries_not_in_the_trash(&file.id)?;
+            if entries.iter().any(a_listing_shows) {
+                // The caller saw the folder empty, and it holds an
+                // entry now. Nothing is taken out.
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            if !entries.is_empty() {
+                // No listing showed these to the engine, so no deletion
+                // compared them: only the user can say that they go.
+                return Ok(DeleteOutcome::KeptFor(
+                    entries.iter().map(unlisted_object).collect(),
+                ));
+            }
         }
         // A request whose answer does not come can have landed, so a
         // compared deletion leaves a record before it goes out. A
@@ -4975,6 +5015,69 @@ impl Provider for GoogleDriveProvider {
         let outcome = self.end_the_comparison(path, seen, &gone, deletions::When::InTheDeletion)?;
         check.done();
         Ok(outcome)
+    }
+
+    fn remove_unlisted(
+        &self,
+        folder: &RemotePath,
+        objects: &[crate::UnlistedObject],
+    ) -> Result<crate::UnlistedRemoval, ProviderError> {
+        self.no_merge_is_under_way_at(folder.as_str())?;
+        let mut removal = crate::UnlistedRemoval::default();
+        let Some(home) = self.resolve_to_write(folder)? else {
+            // With the folder gone, each object is gone from it too.
+            removal.gone = objects.to_vec();
+            return Ok(removal);
+        };
+        for named in objects {
+            let now = match self.read_object(&named.id)? {
+                Some(now) if !now.trashed && now.parents.contains(&home.id) => now,
+                // In the trash, gone, or in another folder now: it is
+                // not in this folder, and nothing here removes it.
+                _ => {
+                    removal.gone.push(named.clone());
+                    continue;
+                }
+            };
+            if !is_the_named_object(&now, &home.id, named) {
+                removal.changed.push(unlisted_object(&now));
+                continue;
+            }
+            // The answer is the object as it went: a look before the
+            // request can be out of date when the request lands.
+            let gone: GdFile = self.api_json(
+                "PATCH",
+                format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
+                Some(serde_json::json!({ "trashed": true })),
+            )?;
+            if is_the_named_object(
+                &GdFile {
+                    trashed: false,
+                    ..gone.clone()
+                },
+                &home.id,
+                named,
+            ) {
+                removal.removed.push(named.clone());
+                continue;
+            }
+            // It changed between the look and the request: the user
+            // named another version of it, so it comes back.
+            let back: GdFile = self.api_json(
+                "PATCH",
+                format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
+                Some(serde_json::json!({ "trashed": false })),
+            )?;
+            logging::info(
+                "Took an object back out of the trash of Google Drive: it changed after the question that named it",
+                &[
+                    ("folder", folder.as_str().to_string()),
+                    ("name", back.name.clone()),
+                ],
+            );
+            removal.changed.push(unlisted_object(&back));
+        }
+        Ok(removal)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {
