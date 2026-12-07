@@ -2027,6 +2027,21 @@ impl ReconcileWalker {
                             } else {
                                 swap_made_by_one_side(state_db, &local_path, &local, &remote)?
                             };
+                            // While the user is asked about the name,
+                            // the walk decides nothing for it.
+                            let swap = match swap {
+                                Some(_)
+                                    if state_db
+                                        .open_decision(
+                                            crate::type_mismatch::DECISION_KIND,
+                                            Some(&local_path),
+                                        )?
+                                        .is_some() =>
+                                {
+                                    None
+                                }
+                                other => other,
+                            };
                             // A cloud folder that holds a mounted disk
                             // stays whatever is removed from it, so
                             // the file cannot take its name. That is a

@@ -167,28 +167,6 @@ this device changed). What that change found and did not build:
       the folder. The result was seen in a run, 2026-12-05; the two
       parts of the fix are read from the code.
 
-### Found by the removal of a large folder in one burst (2026-12-07)
-
-A synced folder that is removed at once on this device is compared in
-the folder that holds it, so its removal follows the index
-(`docs/architecture/data-flow.md`, step 4 of Local to remote). That
-change found this state, which a whole walk reaches too:
-
-- [ ] E-150 Ask the question of a file against a folder when a file
-      took the name of a synced folder on this device and the cloud
-      folder holds an entry with no index row. Today the walk makes
-      the swap with no question (`FileHereOverSyncedFolder`,
-      `swap_made_by_one_side` in `reconcile_walk.rs`). The delete of
-      the cloud folder keeps the entry and waits for it to leave. The
-      download that brings the entry back fails on the file at the
-      path ("File exists") and tries again. Nothing is lost, but the
-      sync does not come to rest and asks nothing. The rule is set
-      already: when both sides changed, a file against a folder asks
-      (owner, 2026-11-25). The swap with no question holds only while
-      the cloud folder is as the index saw it: each entry has a row
-      and equals it. Found 2026-12-07 by a runtime test, with a whole
-      walk and with the walk of a storm.
-
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 
 The release installer of `0.2.0-alpha.3` (`d18a288`), installed in a

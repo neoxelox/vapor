@@ -228,6 +228,18 @@ pub fn scenarios() -> Vec<Scenario> {
             expect: Expect::Pass,
             run: |ctx| with_the_cloud_in_mind(folder_from_the_cloud_renamed_in_the_cloud(ctx)),
         },
+        Scenario {
+            id: "S182",
+            name: "drive-file-over-synced-folder-asks-about-what-the-index-never-saw",
+            proves: "with Google Drive, two synced folders that each hold a file sent from this device and a file that came down, and that this device replaces with files while Vapor is paused: the cloud folder that holds only what the index saw goes with no question and the file takes its name; the cloud folder where another device put a new file opens one type-mismatch question that names that file, both sides keep what they hold, nothing waits, and nothing goes to the trash of this device",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| {
+                with_the_cloud_in_mind(file_over_synced_folder_with_and_without_a_new_cloud_file(
+                    ctx,
+                ))
+            },
+        },
     ]
 }
 
@@ -1925,6 +1937,137 @@ fn folder_moved_in_arrives_whole(ctx: &mut Ctx) -> Result<(), Failure> {
         trash_entries(ctx, &home)? == 0,
         "a folder that moved in left something in the trash of this device"
     );
+    Ok(())
+}
+
+fn file_over_synced_folder_with_and_without_a_new_cloud_file(ctx: &mut Ctx) -> Result<(), Failure> {
+    const FOLDERS: [&str; 2] = ["Plain", "Top"];
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    // Each folder holds a file that this device sent up and a file that
+    // came down, so the index holds both kinds of row for it.
+    for folder in FOLDERS {
+        let here = format!("{folder}/here.txt");
+        write_file(&home.local.join(folder).join("here.txt"), document(&here))?;
+    }
+    ctx.settle(TO_THE_CLOUD)?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the files of this device in the cloud",
+        || {
+            let listing = cloud.listing()?;
+            Ok(FOLDERS
+                .iter()
+                .all(|folder| listing.files.contains_key(&format!("{folder}/here.txt"))))
+        },
+    )?;
+    for folder in FOLDERS {
+        let there = format!("{folder}/there.txt");
+        cloud.write(&there, &document(&there))?;
+    }
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "the files of the other device on this device",
+        || {
+            FOLDERS.iter().all(|folder| {
+                file_holds(
+                    &home.local.join(folder).join("there.txt"),
+                    &document(&format!("{folder}/there.txt")),
+                )
+            })
+        },
+    )?;
+    ctx.settle(FROM_THE_CLOUD)?;
+
+    // Vapor is paused, so both changes are in its hands before it syncs
+    // either: another device puts a file in one cloud folder, and this
+    // device replaces both folders with files.
+    ctx.cli().pause()?;
+    cloud.write("Top/new.txt", &document("Top/new.txt"))?;
+    for folder in FOLDERS {
+        fs::remove_dir_all(home.local.join(folder))?;
+        write_file(&home.local.join(folder), document(folder))?;
+    }
+    let local = home.local.clone();
+    wait::hold_for(
+        Duration::from_secs(5),
+        "a paused Vapor leaves the files of this device as they are",
+        || FOLDERS.iter().all(|folder| local.join(folder).is_file()),
+    )?;
+    let started = Instant::now();
+    ctx.cli().resume()?;
+
+    let cli = ctx.cli();
+    let named = home.local.join("Top").join("new.txt").display().to_string();
+    let mut found = None;
+    ctx.wait_until(
+        FROM_THE_CLOUD,
+        "a type-mismatch question that names the new cloud file",
+        || {
+            let Ok(report) = cli.json(&["decisions", "list", "--json"]) else {
+                return false;
+            };
+            found = report["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|decision| {
+                    decision["kind"] == "type-mismatch"
+                        && decision["choice"].is_null()
+                        && decision["question"]
+                            .as_str()
+                            .is_some_and(|question| question.contains(&named))
+                })
+                .cloned();
+            found.is_some()
+        },
+    )?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "the file of this device in the place of the cloud folder Plain",
+        || {
+            let listing = cloud.listing()?;
+            Ok(!listing.folders.contains_key("Plain")
+                && !listing.files.keys().any(|path| path.starts_with("Plain/"))
+                && listing.files.contains_key("Plain"))
+        },
+    )?;
+    measured(ctx, "a synced folder replaced with a file", started);
+    // Nothing waits on the question.
+    ctx.settle(TO_THE_CLOUD)?;
+
+    let decisions = cli.json(&["decisions", "list", "--json"])?;
+    let open = decisions["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|decision| decision["choice"].is_null())
+        .count();
+    ensure!(open == 1, "one question, asked one time: {decisions}");
+    ensure!(
+        cloud.read("Plain")?.as_deref() == Some(document("Plain").as_slice()),
+        "the cloud does not hold the file of this device in the place of the folder Plain"
+    );
+    let after = cloud.listing()?;
+    ensure!(
+        !after.files.contains_key("Top")
+            && ["Top/here.txt", "Top/there.txt", "Top/new.txt"]
+                .iter()
+                .all(|path| after.files.contains_key(*path)),
+        "the cloud folder Top does not keep what it held, or the file of this device went up: {:?}",
+        after.files.keys().collect::<Vec<_>>()
+    );
+    ensure!(
+        file_holds(&home.local.join("Top"), &document("Top"))
+            && file_holds(&home.local.join("Plain"), &document("Plain")),
+        "this device does not keep the files that took the names of the folders"
+    );
+    ensure!(
+        trash_entries(ctx, &home)? == 0,
+        "a file over a synced folder put something in the trash of this device"
+    );
+    ctx.allow_warning("type mismatch");
+    // The two sides differ at Top until the user answers.
+    ctx.oracle_ignore("/Top");
     Ok(())
 }
 

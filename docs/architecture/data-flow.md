@@ -689,7 +689,13 @@ delete keeps the usual rule (refused, and the newer remote content
 downloaded, when the remote changed since the last sync). A directory
 delete that still finds children waits while any of them has queued
 work, and keeps the directory once the children that remain exist
-locally again, which is what stops an expansion loop. An empty remote
+locally again, which is what stops an expansion loop. In `two-way`, a
+subfolder whose cloud entry has an id, and that the index never saw (no
+row of its own, no file row under it), stays in the cloud with each
+folder above it. The id is what makes the missing row evidence: the
+index keeps the id of each folder that it synced, while with no id a
+folder that the user emptied has no row either and leaves with the
+rest. An empty remote
 directory is removed, and the provider removes it only while a listing
 of that moment shows nothing in it: a file that another device put
 there after the planner listed the folder keeps the folder, and the
@@ -1800,6 +1806,33 @@ or the question is open, seconds after the change. When the walk
 already queued the removal of what holds the name, the intent waits
 for that removal instead: a walk asked for again would queue the same
 work again, with no pause while the removal runs.
+
+A file here over a synced folder replaces the cloud folder with no
+question only while the cloud folder holds what the index saw. Vapor
+never deletes a cloud object that it did not compare, and a file
+against a folder asks, so anything else in the folder opens the
+`type-mismatch` decision, and its question names one such entry. The
+index did not see a file with no row, a file whose row has the mark of
+an ignored name, or a file that fails the quick check of its row and
+the hash that its listing carries. It did not see a folder with no row
+of its own and no file row under it, an empty one too. The removal of
+the cloud folder reads its listing each time no other work waits
+under the folder, so a file that another device adds while the removal
+runs stops it too. What the removal took out before that was as synced
+and gone here: that deletion stands whatever the user answers. The
+removal of each entry still compares the object before it removes it,
+and an entry that it keeps loses its row, so the next look at the
+folder asks. A download into the cloud folder while the file is here
+brings nothing down. When neither the file nor the entry ever synced,
+it asks the same question with that entry as the reason; else it asks
+for the walk, so a folder that the cloud put over a synced file still
+comes down with no question. While the question is open, the walk
+decides nothing for the name and does not look into the folder. A
+question that the walk opened with no reason, because the index had no
+row left under the folder, gets one from the first such download or
+removal. A mirror asks nothing: `push-only` removes the cloud folder
+with what it holds and uploads the file, and `pull-only` sends the file
+to the trash, then walks the cloud folder and brings it down.
 
 ## Root identity
 

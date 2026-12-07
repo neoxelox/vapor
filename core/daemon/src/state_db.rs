@@ -2605,6 +2605,24 @@ impl DurableStateDb {
         Ok(())
     }
 
+    /// The files under the folder `directory`, at any depth, whose rows
+    /// carry the mark of an ignored name.
+    pub fn sync_index_hidden_paths_under(
+        &self,
+        directory: &Path,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, StateDbError> {
+        let (lower, upper) = rows_under_bounds(directory)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT path_text FROM sync_index
+             WHERE hidden_since_ms IS NOT NULL AND path_text >= ?1 AND path_text < ?2",
+        )?;
+        let paths = statement
+            .query_map(params![lower, upper], |row| row.get::<_, String>(0))?
+            .map(|path| path.map(path_from_text))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// The row of every synced file under the folder `directory`.
     pub fn sync_index_rows_under(
         &self,
@@ -3537,6 +3555,21 @@ impl DurableStateDb {
             ],
         )?;
         Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Puts `question` in the decision `id` while it waits for an
+    /// answer. `false` when the decision has an answer by now.
+    pub fn set_open_decision_question(
+        &mut self,
+        id: i64,
+        question: &str,
+    ) -> Result<bool, StateDbError> {
+        let changed = self.connection.execute(
+            "UPDATE pending_decisions SET question = ?
+             WHERE id = ? AND resolved_at_ms IS NULL",
+            params![question, id],
+        )?;
+        Ok(changed == 1)
     }
 
     /// The unresolved decision of `kind` for `path` (or for the profile
