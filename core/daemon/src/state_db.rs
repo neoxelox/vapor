@@ -3672,6 +3672,19 @@ impl DurableStateDb {
         Ok(paths)
     }
 
+    /// Every decision of `kind` at `path`, open first, newest first
+    /// within each group.
+    pub fn decisions_at(
+        &self,
+        kind: &str,
+        path: &Path,
+    ) -> Result<Vec<DecisionRecord>, StateDbError> {
+        self.decisions_where(
+            "d.kind = ? AND d.path_text = ?",
+            params![kind, path_to_text(path)?],
+        )
+    }
+
     /// Decisions the user answered that the daemon has not acted on.
     pub fn resolved_unapplied_decisions(&self) -> Result<Vec<DecisionRecord>, StateDbError> {
         self.decisions_where("resolved_at_ms IS NOT NULL AND applied_at_ms IS NULL", [])
@@ -3751,6 +3764,20 @@ impl DurableStateDb {
             )));
         };
         if !record.is_open() {
+            // A question withdrawn for a newer one about the same thing
+            // changed after the user read it: the answer goes to the
+            // newer one, which names what changed.
+            if record.choice.as_deref() == Some("withdrawn")
+                && let Some(newer) = self
+                    .open_decision(&record.kind, record.path.as_deref())?
+                    .filter(|open| open.id > id)
+            {
+                return Err(StateDbError::InvalidStateValue(format!(
+                    "decision {id} changed after it was asked, and decision {} asks it now; \
+                     nothing was applied, read decision {} and answer it",
+                    newer.id, newer.id
+                )));
+            }
             return Err(StateDbError::InvalidStateValue(format!(
                 "decision {id} was already resolved as {:?}",
                 record.choice.as_deref().unwrap_or("")

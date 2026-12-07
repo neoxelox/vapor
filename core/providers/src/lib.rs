@@ -534,7 +534,7 @@ pub struct RemoteChangesPage {
 }
 
 /// What [`Provider::delete`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     /// The object is gone from its path.
     Removed,
@@ -543,6 +543,56 @@ pub enum DeleteOutcome {
     /// was empty holds something. It is at its path, and nothing was
     /// removed. The caller reads the path again before it decides.
     NotAsSeen,
+    /// The folder that the caller saw empty holds these objects, and
+    /// no listing shows them: a Google Doc, a shortcut, a name that
+    /// cannot be a sync path. The folder is at its path with them, and
+    /// nothing was removed. Only the user can say that they go
+    /// ([`Provider::remove_unlisted`]).
+    KeptFor(Vec<UnlistedObject>),
+}
+
+/// An object in a cloud folder that no listing shows the engine, as a
+/// deletion of the folder found it. The engine keeps it with the
+/// question about the folder, and hands it back when the user says
+/// that it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlistedObject {
+    /// The backend's own key for the object: an id where the backend
+    /// has ids, else the bytes of the name, as hex.
+    pub id: String,
+    /// The name, as closely as text can show it.
+    pub name: String,
+    /// When the object last changed, in milliseconds since the epoch.
+    /// For a folder this is the time of the folder itself, which a
+    /// change deep inside it does not move.
+    pub modified_at_ms: u64,
+    /// The size in bytes of a file, where the backend gives one: a
+    /// file on a disk has one, a Google Doc or a shortcut has none.
+    pub size: Option<u64>,
+    /// The object is a folder, and goes with all that it holds.
+    pub folder: bool,
+}
+
+/// What [`Provider::remove_unlisted`] did with each object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnlistedRemoval {
+    /// Out of the folder: in the trash of the backend, or removed for
+    /// good where the trash is off.
+    pub removed: Vec<UnlistedObject>,
+    /// Still in the folder, and not as the caller named it (another
+    /// name, kind, size, or modification time): the object stays, as
+    /// it is now.
+    pub changed: Vec<UnlistedObject>,
+    /// Not in the folder any more as an object that no listing shows:
+    /// removed, in a trash, in another folder, or shown by a listing
+    /// now, and not by this call.
+    pub gone: Vec<UnlistedObject>,
+    /// Still in the folder, as the caller named it, because the
+    /// backend refuses to take it out, with the reason: no permission
+    /// for it, or a disk mounted in it.
+    pub refused: Vec<(UnlistedObject, String)>,
+    /// Not touched: the caller stopped the call before it came to them.
+    pub not_reached: Vec<UnlistedObject>,
 }
 
 /// Outcome of a changes poll.
@@ -853,19 +903,57 @@ pub trait Provider: Send + Sync {
     /// its version must not go with the deletion. A folder that was
     /// seen goes only when it holds no entry that a listing shows: the
     /// caller saw it empty, and an entry that came in since was never
-    /// compared.
+    /// compared. A folder that holds only objects that no listing shows
+    /// stays too, with all of them: [`DeleteOutcome::KeptFor`] names
+    /// them.
     ///
     /// With `None` the path goes whatever it holds: a mirror removes
-    /// what its source of truth does not hold. A backend that removes
-    /// no folder with what is in it answers
-    /// [`DeleteOutcome::NotAsSeen`] for such a folder, and the caller
-    /// removes the entries first.
+    /// what its source of truth does not hold, the objects that no
+    /// listing shows included. A backend that removes no folder with
+    /// what is in it answers [`DeleteOutcome::NotAsSeen`] for a folder
+    /// that holds an entry a listing shows, and the caller removes the
+    /// entries first.
     fn delete(
         &self,
         path: &RemotePath,
         op_id: &str,
         seen: Option<&RemoteEntry>,
     ) -> Result<DeleteOutcome, ProviderError>;
+
+    /// Removes the objects `objects` from the folder `folder`, into the
+    /// trash of the backend, after the user said that they go. Each
+    /// object is one that [`DeleteOutcome::KeptFor`] named. An object
+    /// goes only while it has that key, that name, that folder, that
+    /// kind, that size, and that modification time, and while no
+    /// listing shows it: one that changed since stays, and the answer
+    /// gives it as it is now. Each object that goes leaves a record
+    /// until the end of its comparison
+    /// ([`Self::take_follow_up_changes`]), so an object that is not
+    /// the one named comes back out of the trash also after a lost
+    /// answer. A refusal for one object does not stop the others; a
+    /// failure that can pass fails the call, and the caller tries it
+    /// again.
+    ///
+    /// The call asks `go_on` before each object, and never between the
+    /// request for an object and its record. When `go_on` says no, the
+    /// call returns at once, and the objects that it did not come to
+    /// are untouched ([`UnlistedRemoval::not_reached`]): the caller
+    /// stops a removal whose answer it withdrew, and a daemon that
+    /// stops waits for the object in work.
+    ///
+    /// The default is for a backend that never answers
+    /// [`DeleteOutcome::KeptFor`].
+    fn remove_unlisted(
+        &self,
+        folder: &RemotePath,
+        objects: &[UnlistedObject],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<UnlistedRemoval, ProviderError> {
+        let _ = (objects, go_on);
+        Err(ProviderError::permanent(format!(
+            "this backend keeps no object that a listing leaves out, so {folder} holds none"
+        )))
+    }
 
     /// The identities of the folders on the way to the cloud root, the
     /// root itself last, as the last [`Self::root_identity`] or

@@ -6,7 +6,9 @@
 //! stop in between, leaves the file in the trash, where no listing
 //! shows it. So the deletion leaves a record before the move
 //! ([`crate::deletion_checks`]), and a changes poll ends the
-//! comparison of each record that is left.
+//! comparison of each record that is left. An object that no listing
+//! shows, which the user said goes, leaves the same kind of record,
+//! compared with what the question named.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -17,17 +19,19 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FilesystemProvider, cloud_trash_root, holds_what_was_seen, marker_identity,
-    remove_empty_trash_folders,
+    FilesystemProvider, cloud_trash_root, hex_of, holds_what_was_seen, marker_identity,
+    remove_empty_trash_folders, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath};
 
-/// What the daemon stores for one compared deletion of a file.
+/// What the daemon stores for one compared deletion of a file, and
+/// for one object that no listing shows that the user said goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum DiskDeletion {
     DeletionCheck(TakenOut),
+    UnlistedCheck(TakenUnlisted),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,21 +58,74 @@ pub(super) struct TakenOut {
     noted_at_ms: u64,
 }
 
+/// An object that no listing shows, which a `remove` answer took out
+/// of its folder: the name keeps its bytes, which need not be text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TakenUnlisted {
+    /// The cloud folder the object was in.
+    root: String,
+    /// The identity in the root marker of that folder, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_id: Option<String>,
+    /// The sync path of the folder that held the object.
+    folder: String,
+    /// The bytes of the name, as hex.
+    name: String,
+    /// The folder of the trash, under the cloud folder, that holds the
+    /// object under its name. Unset until the object is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<String>,
+    /// What the question named: the kind, the size of a file, and the
+    /// modification time in milliseconds since the Unix epoch.
+    directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    modified_at_ms: u64,
+    keep: bool,
+    noted_at_ms: u64,
+    /// The folder and the name as text, for the log.
+    path: String,
+}
+
 impl DeletionRecord for DiskDeletion {
-    /// Each deletion takes out a file of its own, to a place of its
+    /// Each deletion takes out an object of its own, to a place of its
     /// own in the trash.
     fn object(&self) -> Option<&str> {
         None
     }
 
     fn path(&self) -> &str {
-        let Self::DeletionCheck(taken) = self;
-        &taken.path
+        match self {
+            Self::DeletionCheck(taken) => &taken.path,
+            Self::UnlistedCheck(taken) => &taken.path,
+        }
     }
 
     fn noted_at_ms(&self) -> u64 {
-        let Self::DeletionCheck(taken) = self;
-        taken.noted_at_ms
+        match self {
+            Self::DeletionCheck(taken) => taken.noted_at_ms,
+            Self::UnlistedCheck(taken) => taken.noted_at_ms,
+        }
+    }
+}
+
+impl DiskDeletion {
+    /// The cloud folder of the deletion, and the identity in its root
+    /// marker.
+    fn root(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::DeletionCheck(taken) => (&taken.root, taken.root_id.as_deref()),
+            Self::UnlistedCheck(taken) => (&taken.root, taken.root_id.as_deref()),
+        }
+    }
+
+    /// Where the object is in the trash, under the cloud folder.
+    fn place(&self) -> Option<&str> {
+        match self {
+            Self::DeletionCheck(taken) => taken.place.as_deref(),
+            Self::UnlistedCheck(taken) => taken.place.as_deref(),
+        }
     }
 }
 
@@ -130,12 +187,59 @@ impl FilesystemProvider {
 
     /// Notes in the record of `check` where the file is in the trash.
     pub(super) fn note_the_place(check: &mut OpenCheck<DiskDeletion>, root: &Path, taken: &Path) {
-        let DiskDeletion::DeletionCheck(mut record) = check.record().clone();
-        record.place = taken
-            .strip_prefix(root)
-            .ok()
-            .map(|place| place.to_string_lossy().into_owned());
-        check.update(DiskDeletion::DeletionCheck(record));
+        let record = match check.record().clone() {
+            DiskDeletion::DeletionCheck(mut record) => {
+                record.place = taken
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|place| place.to_string_lossy().into_owned());
+                DiskDeletion::DeletionCheck(record)
+            }
+            // The folder of the trash that holds the object is a sync
+            // path under a day of the trash, so it is text. The name
+            // is in the record already.
+            DiskDeletion::UnlistedCheck(mut record) => {
+                record.place = taken
+                    .parent()
+                    .and_then(|holder| holder.strip_prefix(root).ok())
+                    .and_then(Path::to_str)
+                    .map(str::to_string);
+                DiskDeletion::UnlistedCheck(record)
+            }
+        };
+        check.update(record);
+    }
+
+    /// Opens the check of the removal of `named`, an object in the
+    /// folder `folder` that no listing shows, before it leaves its
+    /// name.
+    pub(super) fn open_unlisted_check(
+        &self,
+        root: &Path,
+        folder: &RemotePath,
+        named: &crate::UnlistedObject,
+        keep: bool,
+    ) -> io::Result<OpenCheck<DiskDeletion>> {
+        let record = DiskDeletion::UnlistedCheck(TakenUnlisted {
+            root: root.to_string_lossy().into_owned(),
+            root_id: self
+                .held_identity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            folder: folder.as_str().to_string(),
+            name: named.id.clone(),
+            place: None,
+            directory: named.folder,
+            size: named.size,
+            modified_at_ms: named.modified_at_ms,
+            keep,
+            noted_at_ms: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+            path: format!("{}/{}", folder.as_str(), named.name),
+        });
+        OpenCheck::begin(&self.deletions, record).map_err(|error| io::Error::other(error.message))
     }
 
     /// Gives the file at `taken` its name `resolved` back, and
@@ -187,8 +291,8 @@ impl FilesystemProvider {
         let checks = deletion_checks::lock(&self.deletions);
         checks
             .records()
-            .filter(|DiskDeletion::DeletionCheck(taken_out)| self.is_of_the_root(taken_out, root))
-            .filter_map(|DiskDeletion::DeletionCheck(taken_out)| trash_day_of(root, taken_out))
+            .filter(|record| self.is_of_the_root(record, root))
+            .filter_map(|record| trash_day_of(root, record))
             .collect()
     }
 
@@ -201,17 +305,17 @@ impl FilesystemProvider {
         });
     }
 
-    /// Whether the deletion of `taken_out` was in the cloud folder at
+    /// Whether the deletion of `record` was in the cloud folder at
     /// `root`. The provider follows a root whose name got other
     /// capitals, so one folder can have two spellings: when the paths
     /// differ, the identity in the root marker decides.
-    fn is_of_the_root(&self, taken_out: &TakenOut, root: &Path) -> bool {
+    fn is_of_the_root(&self, record: &DiskDeletion, root: &Path) -> bool {
         let held = self
             .held_identity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        is_of_the_root(taken_out, root, held.as_deref())
+        is_of_the_root(record, root, held.as_deref())
     }
 
     fn end_a_lost_comparison(
@@ -219,8 +323,13 @@ impl FilesystemProvider {
         record: &DiskDeletion,
         root: &Path,
     ) -> Result<(), ProviderError> {
-        let DiskDeletion::DeletionCheck(taken_out) = record;
-        if !self.is_of_the_root(taken_out, root) {
+        let taken_out = match record {
+            DiskDeletion::DeletionCheck(taken_out) => taken_out,
+            DiskDeletion::UnlistedCheck(taken) => {
+                return self.end_a_lost_removal(record, taken, root);
+            }
+        };
+        if !self.is_of_the_root(record, root) {
             // The file is outside the cloud folder that the profile
             // syncs now, and Vapor writes nothing there.
             deletion_checks::log_left_in_the_trash(
@@ -240,7 +349,7 @@ impl FilesystemProvider {
         let taken = root.join(place);
         match fs::symlink_metadata(&taken) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !holds_the_trash_of_the_deletion(root, taken_out)? {
+                if !holds_the_trash_of_the_deletion(root, taken_out.root_id.as_deref())? {
                     return Err(ProviderError::cloud_root_unavailable(format!(
                         "the folder at {} is not the cloud folder of the deletion of {}; the comparison waits for it",
                         root.display(),
@@ -275,24 +384,105 @@ impl FilesystemProvider {
         }
         Ok(())
     }
+
+    /// The end of a lost comparison for `taken`, an object that no
+    /// listing shows: it stays in the trash when it is what the
+    /// question named, and else goes back to its name.
+    fn end_a_lost_removal(
+        &self,
+        record: &DiskDeletion,
+        taken: &TakenUnlisted,
+        root: &Path,
+    ) -> Result<(), ProviderError> {
+        if !self.is_of_the_root(record, root) {
+            deletion_checks::log_left_in_the_trash(
+                &taken.path,
+                "the profile syncs another cloud folder now",
+            );
+            return Ok(());
+        }
+        let Some(place) = &taken.place else {
+            deletion_checks::log_left_in_the_trash(
+                &taken.path,
+                "the daemon stopped before it noted where in the trash the object went",
+            );
+            return Ok(());
+        };
+        let failed = |error: io::Error| lost_end_error(root, &taken.path, &error);
+        let in_the_trash = match named_in(&root.join(place), &taken.name) {
+            Ok(Some(in_the_trash)) => in_the_trash,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
+            _ => {
+                if !holds_the_trash_of_the_deletion(root, taken.root_id.as_deref())? {
+                    return Err(ProviderError::cloud_root_unavailable(format!(
+                        "the folder at {} is not the cloud folder of the removal of {}; the comparison waits for it",
+                        root.display(),
+                        taken.path
+                    )));
+                }
+                deletion_checks::log_gone_for_good(&taken.path);
+                return Ok(());
+            }
+        };
+        let metadata = fs::symlink_metadata(&in_the_trash).map_err(failed)?;
+        let name = in_the_trash.file_name().unwrap_or_default();
+        let now = unlisted_object(name, &metadata);
+        if now.folder == taken.directory
+            && now.size == taken.size
+            && now.modified_at_ms == taken.modified_at_ms
+        {
+            if !taken.keep {
+                match vapor_platform::fs_ops::remove_on_one_volume(&in_the_trash) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(failed(error));
+                    }
+                    _ => remove_empty_trash_folders(root, &in_the_trash),
+                }
+            }
+            return Ok(());
+        }
+        let folder = RemotePath::new(&taken.folder).map_err(|error| {
+            ProviderError::permanent(format!("{} is no sync path: {error}", taken.folder))
+        })?;
+        let resolved = self.resolve_under(&folder, root)?.join(name);
+        self.put_back(&in_the_trash, &resolved, When::AfterALostEnd)
+            .map_err(failed)?;
+        if !taken.keep {
+            remove_empty_trash_folders(root, &in_the_trash);
+        }
+        Ok(())
+    }
+}
+
+/// The entry of the folder `holder` whose name has the bytes of
+/// `name_hex`, or `None`.
+fn named_in(holder: &Path, name_hex: &str) -> io::Result<Option<std::path::PathBuf>> {
+    for entry in fs::read_dir(holder)? {
+        let entry = entry?;
+        if hex_of(entry.file_name().as_encoded_bytes()) == name_hex {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the folder at `root` is the cloud folder that the deletion
-/// took its file out of: a folder, with the root marker that it had
-/// then. A disk that is not mounted can leave an empty folder at its
-/// mount point, and the check of the root makes a folder at a path that
-/// is gone. Neither holds the file, which is still on the disk.
+/// took its object out of: a folder, with the root marker `root_id`
+/// that it had then. A disk that is not mounted can leave an empty
+/// folder at its mount point, and the check of the root makes a folder
+/// at a path that is gone. Neither holds the object, which is still on
+/// the disk.
 fn holds_the_trash_of_the_deletion(
     root: &Path,
-    taken_out: &TakenOut,
+    root_id: Option<&str>,
 ) -> Result<bool, ProviderError> {
     if !root.is_dir() {
         return Ok(false);
     }
-    let Some(root_id) = &taken_out.root_id else {
+    let Some(root_id) = root_id else {
         return Ok(true);
     };
-    Ok(marker_identity(root)?.as_deref() == Some(root_id.as_str()))
+    Ok(marker_identity(root)?.as_deref() == Some(root_id))
 }
 
 /// What a failed step of the end of a lost comparison means. A cloud
@@ -324,27 +514,24 @@ pub(super) fn trash_days_in_use_of_records(
     records
         .iter()
         .filter_map(|text| serde_json::from_str::<DiskDeletion>(text).ok())
-        .filter(|DiskDeletion::DeletionCheck(taken_out)| is_of_the_root(taken_out, root, identity))
-        .filter_map(|DiskDeletion::DeletionCheck(taken_out)| trash_day_of(root, &taken_out))
+        .filter(|record| is_of_the_root(record, root, identity))
+        .filter_map(|record| trash_day_of(root, &record))
         .collect()
 }
 
-/// Whether the deletion of `taken_out` was in the cloud folder at
+/// Whether the deletion of `record` was in the cloud folder at
 /// `root`, whose root marker holds `identity`. One folder can have two
 /// spellings when its name got other capitals: when the paths differ,
 /// the identity decides.
-fn is_of_the_root(taken_out: &TakenOut, root: &Path, identity: Option<&str>) -> bool {
-    taken_out.root == root.to_string_lossy()
-        || taken_out
-            .root_id
-            .as_deref()
-            .is_some_and(|root_id| identity == Some(root_id))
+fn is_of_the_root(record: &DiskDeletion, root: &Path, identity: Option<&str>) -> bool {
+    let (recorded, root_id) = record.root();
+    recorded == root.to_string_lossy() || root_id.is_some_and(|root_id| identity == Some(root_id))
 }
 
 /// The day folder of the trash of the cloud folder `root` that holds
-/// the file of `taken_out`, when the record has its place.
-fn trash_day_of(root: &Path, taken_out: &TakenOut) -> Option<String> {
-    let place = root.join(taken_out.place.as_ref()?);
+/// the object of `record`, when the record has its place.
+fn trash_day_of(root: &Path, record: &DiskDeletion) -> Option<String> {
+    let place = root.join(record.place()?);
     match place
         .strip_prefix(cloud_trash_root(root))
         .ok()?
@@ -512,6 +699,106 @@ mod tests {
             })
             .map(|entry| fs::read(entry.path()).expect("a copy"))
             .collect()
+    }
+
+    /// The object `name` of the folder `folder`, as a question names it.
+    #[cfg(unix)]
+    fn named(cloud: &Cloud, folder: &str, name: &str) -> crate::UnlistedObject {
+        let place = cloud.root.join(folder).join(name);
+        unlisted_object(
+            std::ffi::OsStr::new(name),
+            &fs::symlink_metadata(place).expect("an object"),
+        )
+    }
+
+    /// Takes the object `name` of the folder `folder` out to the trash
+    /// as the answer to a question that named `named` does, and stops
+    /// before the comparison. The answer is the record that it left.
+    #[cfg(unix)]
+    fn take_unlisted_out_and_stop(
+        cloud: &Cloud,
+        folder: &str,
+        name: &str,
+        named: &crate::UnlistedObject,
+    ) -> String {
+        let mut check = cloud
+            .provider
+            .open_unlisted_check(&cloud.root, &remote(folder), named, cloud.keep)
+            .expect("open");
+        let taken = cloud
+            .provider
+            .move_to_trash(
+                &cloud.root,
+                &cloud.root.join(folder).join(name),
+                SystemTime::now(),
+            )
+            .expect("taken out");
+        FilesystemProvider::note_the_place(&mut check, &cloud.root, &taken);
+        drop(check);
+        let mut records = records_left(&cloud.provider);
+        assert_eq!(records.len(), 1, "the removal leaves one record");
+        records.remove(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_object_that_is_not_the_one_named_goes_back_at_the_next_daemon() {
+        for keep in [true, false] {
+            let cloud = cloud(keep);
+            fs::create_dir_all(cloud.root.join("docs")).expect("folder");
+            write(&cloud, "docs/a\\b", b"one", 1_000);
+            let asked = named(&cloud, "docs", "a\\b");
+            write(&cloud, "docs/a\\b", b"two", 2_000);
+            let record = take_unlisted_out_and_stop(&cloud, "docs", "a\\b", &asked);
+            assert!(!cloud.root.join("docs/a\\b").exists());
+
+            let next = provider_on(&cloud.root);
+            if keep {
+                next.set_deleted_retention(Some(Duration::from_secs(30 * 86_400)));
+            }
+            assert_eq!(
+                next.resume_follow_ups(vec![record.clone()]),
+                Vec::<String>::new()
+            );
+            poll(&next);
+
+            assert_eq!(
+                fs::read(cloud.root.join("docs/a\\b")).expect("back"),
+                b"two",
+                "keep {keep}"
+            );
+            assert_eq!(in_the_trash(&cloud), Vec::<Vec<u8>>::new(), "keep {keep}");
+            assert_eq!(
+                next.take_follow_up_changes(),
+                vec![FollowUpChange::Finished(record)]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_object_that_was_named_stays_in_the_trash_and_leaves_with_the_trash_off() {
+        for keep in [true, false] {
+            let cloud = cloud(keep);
+            fs::create_dir_all(cloud.root.join("docs")).expect("folder");
+            write(&cloud, "docs/a\\b", b"one", 1_000);
+            let asked = named(&cloud, "docs", "a\\b");
+            let record = take_unlisted_out_and_stop(&cloud, "docs", "a\\b", &asked);
+
+            poll(&cloud.provider);
+
+            assert!(!cloud.root.join("docs/a\\b").exists());
+            let kept = if keep {
+                vec![b"one".to_vec()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(in_the_trash(&cloud), kept, "keep {keep}");
+            assert_eq!(
+                cloud.provider.take_follow_up_changes(),
+                vec![FollowUpChange::Finished(record)]
+            );
+        }
     }
 
     #[test]

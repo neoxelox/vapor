@@ -539,6 +539,23 @@ impl<T: Send + 'static> ProviderCall<T> {
         }
     }
 
+    /// Waits until `deadline` at most for the call to finish. True when
+    /// it has; its result stays for [`Self::take`].
+    pub fn wait_until(&mut self, deadline: Instant) -> bool {
+        let ProviderCallState::Pending(rx) = &self.state else {
+            return true;
+        };
+        let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("provider call thread exited without a result".to_string())
+            }
+        };
+        self.state = ProviderCallState::Ready(Some(result));
+        true
+    }
+
     /// `Some` once the call has finished (`Err` carries a panic
     /// message). Returns the result exactly once.
     pub fn take(&mut self) -> Option<Result<T, String>> {

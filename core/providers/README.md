@@ -42,7 +42,16 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   (`DeleteOutcome::NotAsSeen`). Google Drive never puts a folder back:
   it lists the folder before the request, and moves an entry that came
   in after that listing into a new folder of the same name, out of the
-  trash with the same request.
+  trash with the same request. A folder that holds only objects that
+  no listing shows (a Google Docs file, a name with a backslash) stays
+  with them (`DeleteOutcome::KeptFor`). They go only when the user
+  names them in an answer (`remove_unlisted`), each one while it is
+  still what the answer named, with a follow-up record until the
+  comparison ends. An object that the backend refuses stays: Drive
+  denies the account, a disk is mounted inside it, or the volume does
+  not allow the move. The call asks
+  the engine before each object whether to go on, and the objects that
+  it did not come to stay untouched.
 - A removal on one side never follows from an object that the cloud
   only hides. Before the engine removes a file on this device because
   its cloud object is gone, it asks `look_for_removal`. Google Drive

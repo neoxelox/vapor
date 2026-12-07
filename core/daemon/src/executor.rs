@@ -132,6 +132,10 @@ pub struct StagedExecutorReport {
     /// folder holds a file that the index cannot vouch for, each with
     /// one such file. The runtime asks about each one time.
     pub files_against_folders: Vec<(PathBuf, crate::type_mismatch::Unvouched)>,
+    /// Cloud folders that a deletion from this device kept, because
+    /// they hold files that no listing shows. Each one is on this
+    /// device again, empty; the runtime asks what becomes of the files.
+    pub kept_cloud_folders: Vec<crate::cloud_only_files::Asked>,
     /// The provider's message when the cloud had no room for an upload
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
@@ -2710,6 +2714,52 @@ impl StagedExecutor {
                             );
                             state_db.defer_leased(intent.id, now + delay, reason)?;
                             report.retried += 1;
+                            Ok(None)
+                        }
+                        Ok(vapor_providers::DeleteOutcome::KeptFor(objects)) => {
+                            // The folder holds files that no listing
+                            // shows, and no deletion compared them:
+                            // they stay in the cloud, and so does the
+                            // folder. It comes back here, empty, so
+                            // both sides hold it, and the user says
+                            // what becomes of the files. A file that
+                            // took its name here stays. The index
+                            // keeps its rows.
+                            if local_root_is_in_doubt(env, state_db) {
+                                self.hold_for_local_root(state_db, &intent, now, report)?;
+                                return Ok(None);
+                            }
+                            if let Err(error) =
+                                make_kept_folder_again(env.local_root, &plan.local_path)
+                            {
+                                crate::logging::warning(
+                                    "Could not make a folder again that the cloud kept",
+                                    &[
+                                        ("path", plan.local_path.display().to_string()),
+                                        ("error", error),
+                                    ],
+                                );
+                            }
+                            crate::logging::info(
+                                "Kept a cloud folder: it holds files that do not sync",
+                                &[
+                                    ("path", plan.local_path.display().to_string()),
+                                    ("remote_path", plan.remote_path.as_str().to_string()),
+                                    ("files", objects.len().to_string()),
+                                ],
+                            );
+                            // The question is written before the intent
+                            // completes: a stop between the two leaves
+                            // the question.
+                            let asked = crate::cloud_only_files::ask(
+                                state_db,
+                                &plan.local_path,
+                                &plan.remote_path,
+                                &objects,
+                                now,
+                            )?;
+                            report.kept_cloud_folders.push(asked);
+                            self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
                         Ok(vapor_providers::DeleteOutcome::Removed) => {
@@ -7509,7 +7559,7 @@ fn is_os_folder_file(path: &Path, metadata: &fs::Metadata) -> bool {
 /// it is empty, or every entry in it is a file that an OS writes into
 /// a folder by itself. A folder with any other entry (an ignored
 /// build tree, a file that is not synced yet, a link) holds something.
-fn holds_nothing_of_the_user(path: &Path) -> bool {
+pub(crate) fn holds_nothing_of_the_user(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
         && fs::read_dir(path).is_ok_and(|entries| {
             entries.into_iter().all(|entry| {
@@ -7519,6 +7569,26 @@ fn holds_nothing_of_the_user(path: &Path) -> bool {
                 })
             })
         })
+}
+
+/// Makes the folder at `local_path` again, empty, after the cloud kept
+/// it. Only inside a local root that is there: a missing root is never
+/// made again here, and a folder that cannot be made stays out until
+/// the next walk. A file or a link that took the name of the folder,
+/// or of a folder on the way, stays as it is, and no folder is made.
+fn make_kept_folder_again(local_root: Option<&Path>, local_path: &Path) -> Result<(), String> {
+    let Some(root) = local_root.filter(|root| root.is_dir()) else {
+        return Err("the local root is not there".to_string());
+    };
+    let taken = local_path
+        .ancestors()
+        .take_while(|path| *path != root)
+        .any(|path| fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir()));
+    if taken {
+        return Ok(());
+    }
+    verify_within_local_root(root, local_path)?;
+    fs::create_dir_all(local_path).map_err(|error| error.to_string())
 }
 
 /// A cloud-side move or removal just took `gone` out of its folder, or
@@ -7853,7 +7923,7 @@ fn cloud_removal_wait(
 /// (a fixture). A profile that adopted no root has nothing to compare.
 /// Anything else that is not the recorded identity (another folder, no
 /// folder, no answer) vouches for nothing: the removal waits.
-fn cloud_root_is_adopted(
+pub(crate) fn cloud_root_is_adopted(
     state_db: &DurableStateDb,
     identity: Option<&crate::provider_jobs::CloudRootIdentity>,
 ) -> bool {
@@ -9977,6 +10047,7 @@ mod tests {
                 total.mirror_reverts += report.mirror_reverts;
                 total.cloud_root_suspect |= report.cloud_root_suspect;
                 total.local_root_suspect |= report.local_root_suspect;
+                total.kept_cloud_folders.extend(report.kept_cloud_folders);
                 let snapshot = self.executor.snapshot();
                 if snapshot.active_total == 0 && !snapshot.owed_transfer {
                     break;
@@ -11768,6 +11839,97 @@ mod tests {
         }
         assert!(!remote_dir.exists(), "the cloud-only folder is gone");
         assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_cloud_folder_has_its_question_when_its_deletion_completes() {
+        // The question is in the state database when the intent
+        // completes, so a stop right after keeps the removal of the
+        // user as a question.
+        let mut fixture = Fixture::new();
+        let dir = fixture.local_root.join("plans");
+        let remote_dir = fixture.cloud_root.join("plans");
+        std::fs::create_dir_all(&remote_dir).expect("cloud folder");
+        let odd = remote_dir.join("odd\\name");
+        std::fs::write(&odd, b"cloud only").expect("a file that does not sync");
+
+        let intent = fixture.enqueue_and_lease(&dir, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!(report.completed, 1, "{report:?}");
+        assert_eq!(report.kept_cloud_folders.len(), 1);
+        assert_eq!(
+            report.kept_cloud_folders[0].asking,
+            crate::cloud_only_files::Asking::New
+        );
+
+        let open: Vec<_> = fixture
+            .state_db
+            .decisions(false)
+            .expect("decisions")
+            .into_iter()
+            .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
+            .collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].path.as_deref(), Some(dir.as_path()));
+        assert_eq!(open[0].evidence["objects"][0]["name"], "odd\\name");
+        assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
+        assert!(dir.is_dir(), "the folder is back here");
+    }
+
+    #[test]
+    fn a_kept_cloud_folder_is_not_made_where_a_file_has_a_name_on_its_way() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let file = root.join("plans");
+        std::fs::write(&file, b"a file now").expect("file");
+
+        for path in [&file, &file.join("inner")] {
+            assert_eq!(
+                make_kept_folder_again(Some(&root), path),
+                Ok(()),
+                "{path:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&file).expect("untouched"), b"a file now");
+
+        let gone = root.join("gone").join("inner");
+        assert_eq!(make_kept_folder_again(Some(&root), &gone), Ok(()));
+        assert!(
+            gone.is_dir(),
+            "a folder with nothing at its path comes back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_cloud_folder_is_not_made_where_a_link_has_a_name_on_its_way() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let outside = tempfile::TempDir::new().expect("temp dir");
+        let root = vapor_shared::paths::canonicalize(temp.path()).expect("root");
+        let link = root.join("linked");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
+
+        for path in [&link, &link.join("inner")] {
+            assert_eq!(
+                make_kept_folder_again(Some(&root), path),
+                Ok(()),
+                "{path:?}"
+            );
+        }
+        assert!(link.is_symlink());
+        assert!(
+            std::fs::read_dir(outside.path())
+                .expect("outside")
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

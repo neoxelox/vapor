@@ -730,6 +730,10 @@ pub mod decision {
     /// A profile is set to a one-way mode, which overwrites and removes
     /// on one side; it holds until the user says yes to that.
     pub const KIND_ONE_WAY_MODE: &str = "one-way-mode";
+    /// The user removed a folder on this device, and in the cloud it
+    /// holds files that do not sync (no listing shows them). The folder
+    /// stays in the cloud with them until the user says what goes.
+    pub const KIND_CLOUD_ONLY_FILES: &str = "cloud-only-files";
 
     /// An answer that the daemon could not apply is tried again after
     /// these waits; the last one repeats. The cause is outside the
@@ -752,6 +756,10 @@ pub mod decision {
     pub const OPTION_SKIP: &str = "skip";
     /// `one-way-mode`: run the mirror for this mode and these two roots.
     pub const OPTION_ENABLE: &str = "enable";
+    /// `cloud-only-files`: move the files that the question names to
+    /// the trash of the cloud, then remove the folder; or keep them.
+    pub const OPTION_REMOVE: &str = "remove";
+    pub const OPTION_KEEP: &str = "keep";
     // A `conflict` has one option per version, keyed by the version's
     // file name, so it has no fixed option keys.
 

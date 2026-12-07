@@ -1395,7 +1395,7 @@ impl GoogleDriveProvider {
     }
 
     /// The object `id` as Drive has it now, or `None` when it is gone.
-    fn read_object(&self, id: &str) -> Result<Option<GdFile>, ProviderError> {
+    pub(super) fn read_object(&self, id: &str) -> Result<Option<GdFile>, ProviderError> {
         match self.api_json(
             "GET",
             format!("{API_BASE}/files/{id}?fields={FILE_FIELDS}"),

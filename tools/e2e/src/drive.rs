@@ -911,6 +911,27 @@ impl DriveRun {
         Ok(())
     }
 
+    /// Makes an empty Google Docs file named `name` in the folder
+    /// `folder_id`, as the Drive page does: a file that no device can
+    /// hold and no listing of a provider shows. One request with no
+    /// content; it is not sent again, since a create that went twice
+    /// makes two files. The id of the new file.
+    pub fn make_google_doc(&self, folder_id: &str, name: &str) -> Result<String, Failure> {
+        let made = self.ask_drive(
+            "POST",
+            "/files?fields=id",
+            Some(serde_json::json!({
+                "name": name,
+                "mimeType": "application/vnd.google-apps.document",
+                "parents": [folder_id],
+            })),
+        )?;
+        made["id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| Failure::new("Google Drive made a document with no id"))
+    }
+
     /// The id of the folder at `path` (a path from the top of the
     /// account), or `None` when no folder is there.
     pub fn folder_id(&self, path: &str) -> Result<Option<String>, Failure> {

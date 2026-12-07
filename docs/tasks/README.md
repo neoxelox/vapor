@@ -112,6 +112,9 @@ decides the order; this is the order by what a user loses.
   that give room to an upload (2026-12-07): `core.md` E-152 (two
   devices or two profiles on one cloud folder on a disk do not see the
   days that hold the files of each other's open comparisons).
+- Left by the review of the stop of a removal of files that do not
+  sync (2026-12-07): `core.md` E-161 (a suspended profile stores no
+  record that a worker reports after the suspension).
 - Left by the change of a profile's folders (2026-11-29): `core.md`
   P-25 (two devices that make one new Google Drive folder at the same
   moment).

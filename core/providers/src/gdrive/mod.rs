@@ -196,6 +196,45 @@ fn a_listing_shows(entry: &GdFile) -> bool {
     is_a_path_segment(&entry.name) && !is_google_native_non_folder(&entry.mime_type)
 }
 
+/// The object `entry`, which no listing shows the engine, as a
+/// deletion names it.
+fn unlisted_object(entry: &GdFile) -> crate::UnlistedObject {
+    let folder = entry.mime_type == FOLDER_MIME;
+    crate::UnlistedObject {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        modified_at_ms: modified_at_ms(entry),
+        // A shortcut and a folder have no size. The listing that finds
+        // the object and the read before its removal both ask for it.
+        size: entry
+            .size
+            .as_deref()
+            .filter(|_| !folder)
+            .and_then(|size| size.parse().ok()),
+        folder,
+    }
+}
+
+/// When `entry` last changed, in milliseconds since the epoch; 0 when
+/// Drive gave no time that parses.
+fn modified_at_ms(entry: &GdFile) -> u64 {
+    entry
+        .modified_time
+        .as_deref()
+        .and_then(parse_rfc3339_millis)
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Whether `now` is the object `named` that a question named in the
+/// folder `folder_id`: the same id, kind, name, folder, size, and
+/// modification time, and not in the trash.
+fn is_the_named_object(now: &GdFile, folder_id: &str, named: &crate::UnlistedObject) -> bool {
+    !now.trashed
+        && now.parents.iter().any(|parent| parent == folder_id)
+        && unlisted_object(now) == *named
+}
+
 /// Whether `now` is the object that the caller saw as `seen`: the same
 /// id and kind, and for a file the same bytes. The modification time
 /// is not compared: Drive sets it for changes that leave the bytes as
@@ -1690,6 +1729,19 @@ fn the_one_the_name_stands_for(found: Vec<GdFile>, name: &str) -> Option<GdFile>
         .into_iter()
         .filter(|file| file.name == name && !is_google_native_non_folder(&file.mime_type))
         .min_by(names_the_path_first)
+}
+
+/// What a walk to a folder takes for each name on the way
+/// ([`GoogleDriveProvider::ensure_folders`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnTheWay {
+    /// The object that the name stands for, as an upload does.
+    TheNamedObject,
+    /// A folder only, as the put-back of a lost removal walks. A file
+    /// of the name is passed over, and the folder is made next to it
+    /// when the name has none. The walk trusts no cached folder, and a
+    /// folder that it makes is not one that the engine has.
+    FoldersOnly,
 }
 
 // ---------------------------------------------------------------------
@@ -3868,57 +3920,111 @@ impl GoogleDriveProvider {
         &self,
         path: &RemotePath,
     ) -> Result<(String, Vec<(String, String)>), ProviderError> {
+        match path.parent() {
+            Some(parent) => self.ensure_folders(&parent, OnTheWay::TheNamedObject),
+            None => Ok((self.require_root_id()?, Vec::new())),
+        }
+    }
+
+    /// Resolves the id of the folder at `folder`, under the cloud root,
+    /// and makes each folder on the way that is not there. A folder in
+    /// the trash is not on the way. Gives the folders that it resolved
+    /// too, as [`Self::ensure_parent_folders`] does.
+    fn ensure_folders(
+        &self,
+        folder: &RemotePath,
+        on_the_way: OnTheWay,
+    ) -> Result<(String, Vec<(String, String)>), ProviderError> {
         let root_id = self.require_root_id()?;
-        let Some(parent) = path.parent() else {
-            return Ok((root_id, Vec::new()));
-        };
-        if parent.is_root() {
+        if folder.is_root() {
             return Ok((root_id, Vec::new()));
         }
-        let only_the_parent = |id: String| (id.clone(), vec![(parent.as_str().to_string(), id)]);
+        let use_the_cache = on_the_way == OnTheWay::TheNamedObject;
+        let only_the_folder = |id: String| (id.clone(), vec![(folder.as_str().to_string(), id)]);
         // The common case: another upload into this folder a moment ago.
-        if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(only_the_parent(id));
+        if use_the_cache
+            && let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST)
+        {
+            return Ok(only_the_folder(id));
         }
         // One walk at a time: the second one finds what the first made.
         let _creating = self
             .folder_creation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(id) = self.folder_id_confirmed_within(parent.as_str(), FOLDER_WRITE_TRUST) {
-            return Ok(only_the_parent(id));
+        if use_the_cache
+            && let Some(id) = self.folder_id_confirmed_within(folder.as_str(), FOLDER_WRITE_TRUST)
+        {
+            return Ok(only_the_folder(id));
         }
         let mut parent_id = root_id;
         let mut walked = String::new();
         let mut folders = Vec::new();
-        for segment in parent.as_str().split('/') {
+        // Past a file that keeps the name of a folder on the way, the
+        // path names no folder in a listing, and nothing goes into the
+        // cache.
+        let mut past_a_file = false;
+        for segment in folder.as_str().split('/') {
             if !walked.is_empty() {
                 walked.push('/');
             }
             walked.push_str(segment);
-            if let Some(id) = self.folder_id_confirmed_within(&walked, FOLDER_WRITE_TRUST) {
+            if use_the_cache
+                && let Some(id) = self.folder_id_confirmed_within(&walked, FOLDER_WRITE_TRUST)
+            {
                 parent_id = id;
                 folders.push((walked.clone(), parent_id.clone()));
                 continue;
             }
-            let made = match self.find_child(&parent_id, segment)? {
-                Some(existing) => {
-                    parent_id = existing.id;
-                    false
-                }
-                None => {
-                    parent_id = self.create_folder_for_an_upload(&parent_id, segment)?;
-                    true
+            let existing = match on_the_way {
+                OnTheWay::TheNamedObject => self.find_child(&parent_id, segment)?,
+                OnTheWay::FoldersOnly => {
+                    let (folder, named) = self.find_child_folder(&parent_id, segment)?;
+                    past_a_file |= !named;
+                    folder
                 }
             };
-            self.cache_mapping(&walked, &parent_id);
-            if made {
-                self.note_the_engine_has(&walked, &parent_id);
+            let made = existing.is_none();
+            parent_id = match existing {
+                Some(existing) => existing.id,
+                None => self.create_folder_for_an_upload(&parent_id, segment)?,
+            };
+            if !past_a_file {
+                self.cache_mapping(&walked, &parent_id);
+                // The engine has the folders of an upload. A folder that
+                // a put-back made has no row: the feed tells of it.
+                if made && on_the_way == OnTheWay::TheNamedObject {
+                    self.note_the_engine_has(&walked, &parent_id);
+                }
+                self.trust_folder(&walked);
             }
-            self.trust_folder(&walked);
             folders.push((walked.clone(), parent_id.clone()));
         }
         Ok((parent_id, folders))
+    }
+
+    /// The folder of `name` in `parent_id` that a walk of
+    /// [`OnTheWay::FoldersOnly`] takes, and whether the name stands for
+    /// it. It does not when a file of the name was made first: that
+    /// file keeps the path in a listing.
+    fn find_child_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+    ) -> Result<(Option<GdFile>, bool), ProviderError> {
+        let list: GdFileList = self.api_json("GET", named_children_url(parent_id, name), None)?;
+        let folder = list
+            .files
+            .iter()
+            .filter(|file| file.name == name && file.mime_type == FOLDER_MIME)
+            .min_by(|left, right| names_the_path_first(left, right))
+            .cloned();
+        let named = match (the_one_the_name_stands_for(list.files, name), &folder) {
+            (None, _) => true,
+            (Some(named), Some(folder)) => named.id == folder.id,
+            (Some(_), None) => false,
+        };
+        Ok((folder, named))
     }
 
     /// Makes a folder on the way to a path that this device writes
@@ -3986,7 +4092,7 @@ impl GoogleDriveProvider {
         page_token: Option<&str>,
     ) -> Result<GdFileList, ProviderError> {
         let mut url = format!(
-            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,explicitlyTrashed)&pageSize=1000",
+            "{API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,size,explicitlyTrashed,modifiedTime)&pageSize=1000",
             oauth::url_encode(query)
         );
         if let Some(token) = page_token {
@@ -3995,23 +4101,21 @@ impl GoogleDriveProvider {
         self.api_json("GET", url, None)
     }
 
-    /// Whether the folder `folder_id` holds an entry that a listing
-    /// shows the engine. An entry in the trash is none. The pages are
-    /// read until one shows such an entry.
-    fn holds_something_that_syncs(&self, folder_id: &str) -> Result<bool, ProviderError> {
+    /// The entries of the folder `folder_id` that are not in the
+    /// trash, every page of them.
+    fn entries_not_in_the_trash(&self, folder_id: &str) -> Result<Vec<GdFile>, ProviderError> {
         let query = format!(
             "'{}' in parents and trashed = false",
             escape_query(folder_id)
         );
+        let mut entries = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
             let list = self.page_of_a_folder(&query, page_token.as_deref())?;
-            if list.files.iter().any(a_listing_shows) {
-                return Ok(true);
-            }
+            entries.extend(list.files);
             match list.next_page_token {
                 Some(token) => page_token = Some(token),
-                None => return Ok(false),
+                None => return Ok(entries),
             }
         }
     }
@@ -4047,7 +4151,8 @@ impl GoogleDriveProvider {
     /// The folder that went stays in the trash. Drive brings a folder
     /// back with every entry in it, also with the ones that went by a
     /// request of their own before, so its way back would undo the
-    /// deletions of those entries.
+    /// deletions of those entries. The answer is each entry as Drive
+    /// has it in its new folder.
     fn move_out_of_the_folder_in_the_trash(
         &self,
         path: &RemotePath,
@@ -4943,13 +5048,20 @@ impl Provider for GoogleDriveProvider {
             // content in it. Nothing is taken out.
             return Ok(DeleteOutcome::NotAsSeen);
         }
-        if seen.is_some()
-            && file.mime_type == FOLDER_MIME
-            && self.holds_something_that_syncs(&file.id)?
-        {
-            // The caller saw the folder empty, and it holds an entry
-            // now. Nothing is taken out.
-            return Ok(DeleteOutcome::NotAsSeen);
+        if seen.is_some() && file.mime_type == FOLDER_MIME {
+            let entries = self.entries_not_in_the_trash(&file.id)?;
+            if entries.iter().any(a_listing_shows) {
+                // The caller saw the folder empty, and it holds an
+                // entry now. Nothing is taken out.
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            if !entries.is_empty() {
+                // No listing showed these to the engine, so no deletion
+                // compared them: only the user can say that they go.
+                return Ok(DeleteOutcome::KeptFor(
+                    entries.iter().map(unlisted_object).collect(),
+                ));
+            }
         }
         // A request whose answer does not come can have landed, so a
         // compared deletion leaves a record before it goes out. A
@@ -4975,6 +5087,126 @@ impl Provider for GoogleDriveProvider {
         let outcome = self.end_the_comparison(path, seen, &gone, deletions::When::InTheDeletion)?;
         check.done();
         Ok(outcome)
+    }
+
+    fn remove_unlisted(
+        &self,
+        folder: &RemotePath,
+        objects: &[crate::UnlistedObject],
+        go_on: &dyn Fn() -> bool,
+    ) -> Result<crate::UnlistedRemoval, ProviderError> {
+        self.no_merge_is_under_way_at(folder.as_str())?;
+        let mut removal = crate::UnlistedRemoval::default();
+        let Some(home) = self.resolve_to_write(folder)? else {
+            // With the folder gone, each object is gone from it too.
+            removal.gone = objects.to_vec();
+            return Ok(removal);
+        };
+        for (at, named) in objects.iter().enumerate() {
+            if !go_on() {
+                removal.not_reached = objects[at..].to_vec();
+                break;
+            }
+            let now = match self.read_object(&named.id)? {
+                // A listing shows it now: it syncs, and nothing here
+                // removes it.
+                Some(now)
+                    if !now.trashed && now.parents.contains(&home.id) && !a_listing_shows(&now) =>
+                {
+                    now
+                }
+                // In the trash, gone, or in another folder now: it is
+                // not in this folder, and nothing here removes it.
+                _ => {
+                    removal.gone.push(named.clone());
+                    continue;
+                }
+            };
+            if !is_the_named_object(&now, &home.id, named) {
+                removal.changed.push(unlisted_object(&now));
+                continue;
+            }
+            // The read is a request that can outlast the wait of a stop:
+            // no removal starts after it unless the caller still goes
+            // on.
+            if !go_on() {
+                removal.not_reached = objects[at..].to_vec();
+                break;
+            }
+            // A request whose answer does not come can still have
+            // landed: the record stays until the comparison ends, and a
+            // poll ends it.
+            let check = self.open_unlisted_check(folder, &home.id, named)?;
+            // The answer is the object as it went: a look before the
+            // request can be out of date when the request lands.
+            let trashed: Result<GdFile, ProviderError> = self.api_json(
+                "PATCH",
+                format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
+                Some(serde_json::json!({ "trashed": true })),
+            );
+            let gone = match trashed {
+                Ok(gone) => gone,
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                    check.done();
+                    removal.gone.push(named.clone());
+                    continue;
+                }
+                // Drive refuses this object, for good: the others go
+                // on.
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::Permanent => {
+                    check.done();
+                    removal.refused.push((named.clone(), error.message));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if is_the_named_object(
+                &GdFile {
+                    trashed: false,
+                    ..gone.clone()
+                },
+                &home.id,
+                named,
+            ) {
+                check.done();
+                removal.removed.push(named.clone());
+                continue;
+            }
+            // It changed between the look and the request: the user
+            // named another version of it, so it comes back.
+            let back: Result<GdFile, ProviderError> = self.api_json(
+                "PATCH",
+                format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
+                Some(serde_json::json!({ "trashed": false })),
+            );
+            match back {
+                Ok(back) => {
+                    check.done();
+                    logging::info(
+                        "Took an object back out of the trash of Google Drive: it changed after the question that named it",
+                        &[
+                            ("folder", folder.as_str().to_string()),
+                            ("name", back.name.clone()),
+                        ],
+                    );
+                    removal.changed.push(unlisted_object(&back));
+                }
+                // The record stays, and a poll takes the object back
+                // out of the trash.
+                Err(error) => {
+                    logging::info(
+                        "Could not take an object back out of the trash of Google Drive at once; a later poll takes it out",
+                        &[
+                            ("folder", folder.as_str().to_string()),
+                            ("name", gone.name.clone()),
+                            ("error", error.message),
+                        ],
+                    );
+                    removal.changed.push(unlisted_object(&gone));
+                }
+            }
+        }
+        Ok(removal)
     }
 
     fn take_follow_up_changes(&self) -> Vec<FollowUpChange> {

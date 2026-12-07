@@ -221,6 +221,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: |ctx| with_the_cloud_in_mind(folder_moved_in_arrives_whole(ctx)),
         },
         Scenario {
+            id: "S178",
+            name: "drive-cloud-only-files-decision",
+            proves: "with Google Drive, a folder removed on this device whose cloud folder holds a Google Docs file stays in the cloud with that file and comes back here empty, with one cloud-only-files decision that names the file; remove moves the file to the trash of Google Drive and the folder leaves both sides",
+            needs: NEEDS,
+            expect: Expect::Pass,
+            run: |ctx| with_the_cloud_in_mind(cloud_only_files_decision(ctx)),
+        },
+        Scenario {
             id: "S180",
             name: "drive-folder-from-the-cloud-renamed-in-the-cloud",
             proves: "with Google Drive, a folder that the changes feed brought to this device, and that then gets another name in the cloud, is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
@@ -2068,6 +2076,95 @@ fn file_over_synced_folder_with_and_without_a_new_cloud_file(ctx: &mut Ctx) -> R
     ctx.allow_warning("type mismatch");
     // The two sides differ at Top until the user answers.
     ctx.oracle_ignore("/Top");
+    Ok(())
+}
+
+fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
+    ctx.allow_warning("holds files in the cloud that do not sync");
+    let (home, cloud, _) = signed_in_device(ctx)?;
+    let mark = ctx.mark();
+    write_file(&home.local.join("plans/a.txt"), document("synced"))?;
+    local_change_reaches_the_cloud(
+        ctx,
+        &cloud,
+        &mark,
+        "plans/a.txt",
+        Some(&document("synced")),
+        "a file in a folder",
+    )?;
+    ctx.settle(TO_THE_CLOUD)?;
+    let drive = ctx.drive()?;
+    let plans_path = format!("{}/plans", home.cloud.to_string_lossy());
+    let plans_id = drive
+        .folder_id(&plans_path)?
+        .ok_or_else(|| Failure::new("the cloud has no folder plans"))?;
+    let doc = drive.make_google_doc(&plans_id, "Plan")?;
+    ctx.settle(TO_THE_CLOUD)?;
+
+    let cli = ctx.cli_for(&home);
+    let open_questions = || -> Option<Vec<serde_json::Value>> {
+        let report = cli.json(&["decisions", "list", "--json"]).ok()?;
+        Some(
+            report["decisions"]
+                .as_array()?
+                .iter()
+                .filter(|decision| {
+                    decision["kind"] == "cloud-only-files" && decision["choice"].is_null()
+                })
+                .cloned()
+                .collect(),
+        )
+    };
+    let started = Instant::now();
+    fs::remove_dir_all(home.local.join("plans"))?;
+    wait_for_the_cloud(
+        TO_THE_CLOUD,
+        "a cloud-only-files decision for the removed folder",
+        || Ok(open_questions().is_some_and(|open| open.len() == 1)),
+    )?;
+    measured(ctx, "removal to question", started);
+    let question = open_questions()
+        .and_then(|open| open.into_iter().next())
+        .ok_or_else(|| Failure::new("no question"))?;
+    ensure!(
+        question["question"]
+            .as_str()
+            .is_some_and(|text| text.contains("\"Plan\"")),
+        "the question names the file: {question}"
+    );
+    ensure!(
+        cloud.read("plans/a.txt")?.is_none(),
+        "the synced file left the cloud"
+    );
+    let state = drive
+        .object_state(&doc)?
+        .ok_or_else(|| Failure::new("the document is gone"))?;
+    ensure!(
+        !state.trashed && state.parents.contains(&plans_id),
+        "the document stays in its folder: {state:?}"
+    );
+    ctx.wait_exists(&home.local.join("plans"), TO_THE_CLOUD)?;
+    ensure!(
+        fs::read_dir(home.local.join("plans"))?.next().is_none(),
+        "the folder is back here, empty"
+    );
+
+    let id = question["id"].to_string();
+    let started = Instant::now();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "remove"])?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the document in the trash", || {
+        Ok(drive.object_state(&doc)?.is_some_and(|state| state.trashed))
+    })?;
+    wait_for_the_cloud(TO_THE_CLOUD, "the folder to leave the cloud", || {
+        Ok(drive.folder_id(&plans_path)?.is_none())
+    })?;
+    ctx.wait_absent(&home.local.join("plans"), TO_THE_CLOUD)?;
+    measured(ctx, "answer to both sides", started);
+    ensure!(
+        open_questions().is_some_and(|open| open.is_empty()),
+        "no question is open: a document that changed would have one"
+    );
+    ctx.settle(TO_THE_CLOUD)?;
     Ok(())
 }
 

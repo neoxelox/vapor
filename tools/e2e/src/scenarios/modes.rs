@@ -230,6 +230,14 @@ pub fn scenarios() -> Vec<Scenario> {
             run: unsyncable_cloud_name_decision,
         },
         Scenario {
+            id: "S177",
+            name: "cloud-only-files-decision",
+            proves: "a folder removed on this device whose cloud folder holds a file and a folder that do not sync stays in the cloud with them and comes back here empty, with one cloud-only-files decision that names the file, and the folder as a folder that goes with all it holds; a second removal opens no second question; a removal that finds one more such file opens a new question with every file, and an answer to the old one fails and moves nothing; remove moves all to the trash of the cloud folder and the folder leaves both sides",
+            needs: &[Need::NativeWatcher, Need::Filesystem, Need::Unix],
+            expect: Expect::Pass,
+            run: cloud_only_files_decision,
+        },
+        Scenario {
             id: "S42",
             name: "trash-keeps-cloud-deletions",
             proves: "a file removed on this device because the cloud deleted it lands in the trash; vapor trash list shows it and vapor trash restore brings it back and re-uploads it",
@@ -1916,6 +1924,160 @@ fn unsyncable_cloud_name_decision(ctx: &mut Ctx) -> Result<(), Failure> {
         "no open unsyncable-name decision",
         || open_questions().is_some_and(|open| open.is_empty()),
     )?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    Ok(())
+}
+
+fn cloud_only_files_decision(ctx: &mut Ctx) -> Result<(), Failure> {
+    let home = ctx.primary.clone();
+    ctx.allow_warning("cannot be synced");
+    ctx.allow_warning("holds files in the cloud that do not sync");
+    ctx.configure_scope(&home)?;
+    ctx.start_daemon()?;
+    let plans = home.local.join("plans");
+    let cloud_plans = home.cloud.join("plans");
+    write_file(&plans.join("a.txt"), "synced\n")?;
+    ctx.wait_exists(&cloud_plans.join("a.txt"), CONVERGE_TIMEOUT)?;
+    // A name with a backslash is no sync path: no listing shows it, a
+    // file or a folder.
+    let odd = cloud_plans.join("back\\slash.txt");
+    fs::write(&odd, b"stays in the cloud")?;
+    let odd_folder = cloud_plans.join("odd\\folder");
+    fs::create_dir(&odd_folder)?;
+    fs::write(odd_folder.join("inside.txt"), b"in the odd folder")?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+
+    let cli = ctx.cli();
+    let open_questions = || -> Option<Vec<serde_json::Value>> {
+        let report = cli.json(&["decisions", "list", "--json"]).ok()?;
+        Some(
+            report["decisions"]
+                .as_array()?
+                .iter()
+                .filter(|decision| {
+                    decision["kind"] == "cloud-only-files" && decision["choice"].is_null()
+                })
+                .cloned()
+                .collect(),
+        )
+    };
+    fs::remove_dir_all(&plans)?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "a cloud-only-files decision for the removed folder",
+        || open_questions().is_some_and(|open| open.len() == 1),
+    )?;
+    let question = open_questions()
+        .and_then(|open| open.into_iter().next())
+        .ok_or_else(|| Failure::new("no question"))?;
+    let text = question["question"].as_str().unwrap_or_default();
+    ensure!(
+        text.contains("a file and a folder")
+            && text.contains("\"back\\slash.txt\"")
+            && text.contains("the folder \"odd\\folder\"")
+            && text.contains("goes with all that it holds"),
+        "the question names the file, and the folder as a folder: {question}"
+    );
+    let mut kinds = question["evidence"]["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|object| {
+            (
+                object["kind"].as_str().unwrap_or_default(),
+                object["name"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    kinds.sort();
+    ensure!(
+        kinds == [("directory", "odd\\folder"), ("file", "back\\slash.txt")],
+        "the evidence gives the kind of each: {kinds:?}"
+    );
+    ensure!(
+        question["evidence"]["folder"] == "plans",
+        "the question names the cloud folder: {question}"
+    );
+    ctx.wait_absent(&cloud_plans.join("a.txt"), CONVERGE_TIMEOUT)?;
+    ctx.wait_exists(&plans, CONVERGE_TIMEOUT)?;
+    ensure!(
+        fs::read_dir(&plans)?.next().is_none(),
+        "the folder is back here, empty"
+    );
+    ensure!(
+        odd.is_file() && odd_folder.join("inside.txt").is_file(),
+        "what does not sync stays in the cloud"
+    );
+
+    // Removed again while the question is open: the folder comes back,
+    // and no second question opens.
+    fs::remove_dir(&plans)?;
+    ctx.wait_exists(&plans, CONVERGE_TIMEOUT)?;
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    let open = open_questions().unwrap_or_default();
+    ensure!(
+        open.len() == 1 && open[0]["id"] == question["id"],
+        "one question, the same one: {open:?}"
+    );
+
+    // Removed again after one more such file came: an answer covers
+    // only what the user saw, so a new question names every file, and
+    // an answer to the old one fails and moves nothing.
+    let late = cloud_plans.join("late\\file.txt");
+    fs::write(&late, b"came later")?;
+    fs::remove_dir(&plans)?;
+    ctx.wait_exists(&plans, CONVERGE_TIMEOUT)?;
+    wait::wait_until(
+        Duration::from_secs(60),
+        "a new question that names the file that came later",
+        || open_questions().is_some_and(|open| open.len() == 1 && open[0]["id"] != question["id"]),
+    )?;
+    let replaced = question;
+    let question = open_questions()
+        .and_then(|open| open.into_iter().next())
+        .ok_or_else(|| Failure::new("no question"))?;
+    ensure!(
+        question["evidence"]["objects"].as_array().map(Vec::len) == Some(3)
+            && question["question"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("\"late\\file.txt\""),
+        "the new question names every file: {question}"
+    );
+    let old = replaced["id"].to_string();
+    let refused = cli.run(&["decisions", "resolve", &old, "--choose", "remove"])?;
+    ensure!(
+        !refused.success() && refused.combined().contains("changed after it was asked"),
+        "the answer to the old question fails and says why: {}",
+        refused.combined()
+    );
+    ctx.settle(CONVERGE_TIMEOUT)?;
+    ensure!(
+        odd.is_file() && odd_folder.join("inside.txt").is_file() && late.is_file(),
+        "the answer to the old question moved nothing"
+    );
+
+    let id = question["id"].to_string();
+    cli.ok(&["decisions", "resolve", &id, "--choose", "remove"])?;
+    ctx.wait_until(CONVERGE_TIMEOUT, "the answer to be applied", || {
+        cli.json(&["decisions", "show", &id, "--json"])
+            .is_ok_and(|decision| !decision["appliedAtMs"].is_null())
+    })?;
+    ctx.wait_absent(&cloud_plans, CONVERGE_TIMEOUT)?;
+    ctx.wait_absent(&plans, CONVERGE_TIMEOUT)?;
+    let trash = vapor_providers::filesystem::cloud_trash_root(&home.cloud);
+    let kept = fs::read_dir(&trash)?.flatten().any(|day| {
+        fs::read(day.path().join("plans/back\\slash.txt"))
+            .is_ok_and(|bytes| bytes == b"stays in the cloud")
+            && fs::read(day.path().join("plans/odd\\folder/inside.txt"))
+                .is_ok_and(|bytes| bytes == b"in the odd folder")
+            && fs::read(day.path().join("plans/late\\file.txt"))
+                .is_ok_and(|bytes| bytes == b"came later")
+    });
+    ensure!(
+        kept,
+        "the file, and the folder with what it holds, wait in the trash of the cloud folder"
+    );
     ctx.settle(CONVERGE_TIMEOUT)?;
     Ok(())
 }

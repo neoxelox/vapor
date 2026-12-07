@@ -6,15 +6,17 @@
 //! trash. A request whose answer does not come can still have landed,
 //! so the deletion leaves a record before it sends the request
 //! ([`crate::deletion_checks`]), and a changes poll reads the object
-//! of each record that is left by its id.
+//! of each record that is left by its id. An object that no listing
+//! shows, which the user said goes, leaves the same kind of record,
+//! compared with what the question named.
 
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, a_listing_shows,
-    is_the_object_seen, oauth, parse_rfc3339_millis, twins,
+    API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, OnTheWay, a_listing_shows,
+    is_the_named_object, is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, logging};
@@ -25,6 +27,52 @@ use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePa
 #[serde(rename_all = "camelCase")]
 pub(super) enum DriveDeletion {
     DeletionCheck(Trashed),
+    UnlistedCheck(TrashedUnlisted),
+}
+
+/// An object that no listing shows, which a `remove` answer sent to
+/// the trash, and what the question named of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TrashedUnlisted {
+    /// The cloud root the folder was in.
+    root_id: String,
+    /// The folder that held the object.
+    folder_id: String,
+    id: String,
+    name: String,
+    directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    modified_at_ms: u64,
+    noted_at_ms: u64,
+    /// The sync path of the folder and the name, for the log.
+    path: String,
+}
+
+impl TrashedUnlisted {
+    /// The sync path of the folder that held the object.
+    fn folder(&self) -> Result<RemotePath, ProviderError> {
+        self.path
+            .strip_suffix(&format!("/{}", self.name))
+            .and_then(|folder| RemotePath::new(folder).ok())
+            .ok_or_else(|| {
+                ProviderError::permanent(format!(
+                    "{} names no sync path of a folder that holds {}",
+                    self.path, self.name
+                ))
+            })
+    }
+
+    fn named(&self) -> crate::UnlistedObject {
+        crate::UnlistedObject {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            modified_at_ms: self.modified_at_ms,
+            size: self.size,
+            folder: self.directory,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,18 +93,24 @@ pub(super) struct Trashed {
 
 impl DeletionRecord for DriveDeletion {
     fn object(&self) -> Option<&str> {
-        let Self::DeletionCheck(trashed) = self;
-        Some(&trashed.id)
+        match self {
+            Self::DeletionCheck(trashed) => Some(&trashed.id),
+            Self::UnlistedCheck(trashed) => Some(&trashed.id),
+        }
     }
 
     fn path(&self) -> &str {
-        let Self::DeletionCheck(trashed) = self;
-        &trashed.path
+        match self {
+            Self::DeletionCheck(trashed) => &trashed.path,
+            Self::UnlistedCheck(trashed) => &trashed.path,
+        }
     }
 
     fn noted_at_ms(&self) -> u64 {
-        let Self::DeletionCheck(trashed) = self;
-        trashed.noted_at_ms
+        match self {
+            Self::DeletionCheck(trashed) => trashed.noted_at_ms,
+            Self::UnlistedCheck(trashed) => trashed.noted_at_ms,
+        }
     }
 }
 
@@ -120,6 +174,29 @@ impl GoogleDriveProvider {
         OpenCheck::begin(&self.deletions, record)
     }
 
+    /// Opens the check of the removal of `named`, an object that no
+    /// listing shows in the folder `folder_id` at `folder`, before its
+    /// request goes out.
+    pub(super) fn open_unlisted_check(
+        &self,
+        folder: &RemotePath,
+        folder_id: &str,
+        named: &crate::UnlistedObject,
+    ) -> Result<OpenCheck<DriveDeletion>, ProviderError> {
+        let record = DriveDeletion::UnlistedCheck(TrashedUnlisted {
+            root_id: self.require_root_id()?,
+            folder_id: folder_id.to_string(),
+            id: named.id.clone(),
+            name: named.name.clone(),
+            directory: named.folder,
+            size: named.size,
+            modified_at_ms: named.modified_at_ms,
+            noted_at_ms: super::epoch_millis_now(),
+            path: format!("{}/{}", folder.as_str(), named.name),
+        });
+        OpenCheck::begin(&self.deletions, record)
+    }
+
     /// Ends the comparison of a deletion: `gone` is the object as it
     /// went to the trash, and `seen` is what the engine saw.
     pub(super) fn end_the_comparison(
@@ -137,14 +214,17 @@ impl GoogleDriveProvider {
             // would bring back every entry that a deletion removed
             // from it.
             let went = self.went_with_the_folder(&gone.id)?;
-            if !went.iter().any(a_listing_shows) {
+            if went.is_empty() {
                 return Ok(DeleteOutcome::Removed);
             }
+            // An object that no listing shows came in too: no deletion
+            // compared it, so it does not go with the folder either.
             if let Err(error) = self.move_out_of_the_folder_in_the_trash(path, &gone.id, &went) {
                 // The entries have no other way out of the trash than
                 // with the folder. Keeping them wins over the
                 // deletions that come back with it.
-                let back = self.put_back_under_a_free_name(path, gone)?;
+                let back =
+                    self.put_back_under_a_free_name(path.as_str(), &folder_of(path), gone)?;
                 self.evict_path(path.as_str());
                 if let PutBack::Back(name) = back {
                     logging::warning(
@@ -167,12 +247,17 @@ impl GoogleDriveProvider {
                     ("entries", went.len().to_string()),
                 ],
             );
-            return Ok(DeleteOutcome::NotAsSeen);
+            if went.iter().any(a_listing_shows) {
+                return Ok(DeleteOutcome::NotAsSeen);
+            }
+            return Ok(DeleteOutcome::KeptFor(
+                went.iter().map(unlisted_object).collect(),
+            ));
         }
         if is_the_object_seen(&Self::entry_from_file(path, gone), seen) {
             return Ok(DeleteOutcome::Removed);
         }
-        match self.put_back_under_a_free_name(path, gone)? {
+        match self.put_back_under_a_free_name(path.as_str(), &folder_of(path), gone)? {
             PutBack::Back(name) => logging::info(
                 match when {
                     When::InTheDeletion => {
@@ -199,11 +284,12 @@ impl GoogleDriveProvider {
     /// Drive takes an object out of the trash into the folder it was
     /// in, also when that folder is in the trash now or outside the
     /// cloud folder, where no device sees it. The same request then
-    /// moves the object into the folder of `path`, made again when
-    /// the path has none.
+    /// moves the object into `folder`, the folder of `path` under the
+    /// cloud root, made again when it is not there.
     fn put_back_under_a_free_name(
         &self,
-        path: &RemotePath,
+        path: &str,
+        folder: &RemotePath,
         object: &GdFile,
     ) -> Result<PutBack, ProviderError> {
         let root_id = self.require_root_id()?;
@@ -214,10 +300,18 @@ impl GoogleDriveProvider {
             was_in => {
                 // The cache can trust a folder on the way to the path
                 // that went to the trash a moment ago.
-                if let Some((top, _)) = path.as_str().split_once('/') {
+                if let Some(top) = folder
+                    .as_str()
+                    .split('/')
+                    .next()
+                    .filter(|top| !top.is_empty())
+                {
                     self.evict_path(top);
                 }
-                let folder = self.ensure_parent_id(path)?;
+                // A file that has the name of a folder on the way would
+                // take the object into a file, which Drive refuses at
+                // each poll until the record ends.
+                let folder = self.ensure_folders(folder, OnTheWay::FoldersOnly)?.0;
                 // Taken back out of the trash since the read above.
                 let moved_from = Some(was_in.cloned())
                     .filter(|was_in| was_in.as_deref() != Some(folder.as_str()));
@@ -311,7 +405,10 @@ impl GoogleDriveProvider {
     }
 
     fn end_a_lost_comparison(&self, record: &DriveDeletion) -> Result<(), ProviderError> {
-        let DriveDeletion::DeletionCheck(trashed) = record;
+        let trashed = match record {
+            DriveDeletion::DeletionCheck(trashed) => trashed,
+            DriveDeletion::UnlistedCheck(trashed) => return self.end_a_lost_removal(trashed),
+        };
         if trashed.root_id != self.require_root_id()? {
             // The object is outside the cloud folder that the profile
             // syncs now, and Vapor writes nothing there.
@@ -344,7 +441,90 @@ impl GoogleDriveProvider {
         // The path does not name an object in the trash, and the
         // way out of the trash looks it up.
         self.evict_path(path.as_str());
-        self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)
-            .map(|_| ())
+        let outcome =
+            self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)?;
+        // A poll has no way to ask the user. The folder is back at its
+        // path with what no listing shows, and the next removal of it
+        // asks.
+        if let DeleteOutcome::KeptFor(objects) = outcome {
+            logging::warning(
+                "A cloud folder whose deletion lost its answer stays with files that do not sync, and no question is asked; remove the folder again to be asked about them",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("files", objects.len().to_string()),
+                ],
+            );
+        }
+        Ok(())
     }
+
+    /// The end of a lost comparison for `trashed`, an object that no
+    /// listing shows: it stays in the trash when it is what the
+    /// question named, and else comes back out of it.
+    fn end_a_lost_removal(&self, trashed: &TrashedUnlisted) -> Result<(), ProviderError> {
+        if trashed.root_id != self.require_root_id()? {
+            deletion_checks::log_left_in_the_trash(
+                &trashed.path,
+                "the profile syncs another cloud folder now",
+            );
+            return Ok(());
+        }
+        let url = format!(
+            "{API_BASE}/files/{}?fields={FILE_FIELDS},explicitlyTrashed",
+            trashed.id
+        );
+        let object: GdFile = match self.api_json("GET", url, None) {
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                deletion_checks::log_gone_for_good(&trashed.path);
+                return Ok(());
+            }
+            object => object?,
+        };
+        // Out of the trash: the request did not land, or a person took
+        // the object back out.
+        if !object.explicitly_trashed
+            || is_the_named_object(
+                &GdFile {
+                    trashed: false,
+                    ..object.clone()
+                },
+                &trashed.folder_id,
+                &trashed.named(),
+            )
+        {
+            return Ok(());
+        }
+        // Another act moved it out of the folder that the question named
+        // before the request, which goes by id, found it. It comes out of
+        // the trash in the folder where it is now: Vapor does not move an
+        // object that another act moved.
+        if !object.parents.contains(&trashed.folder_id) {
+            let _: GdFile = self.api_json(
+                "PATCH",
+                format!("{API_BASE}/files/{}?fields=id", trashed.id),
+                Some(serde_json::json!({ "trashed": false })),
+            )?;
+            logging::info(
+                "Took an object back out of the trash of Google Drive after a removal whose comparison did not end: it left the folder that the question named, and it stays in its folder",
+                &[("path", trashed.path.clone())],
+            );
+            return Ok(());
+        }
+        // Back into its folder, or, when that folder is in the trash or
+        // out of the cloud root now, into the folder of its path, as a
+        // compared deletion puts an object back.
+        match self.put_back_under_a_free_name(&trashed.path, &trashed.folder()?, &object)? {
+            PutBack::Back(name) => logging::info(
+                "Took an object back out of the trash of Google Drive after a removal whose comparison did not end: it is not the object that the question named",
+                &[("path", trashed.path.clone()), ("name", name)],
+            ),
+            PutBack::GoneForGood => deletion_checks::log_gone_for_good(&trashed.path),
+        }
+        Ok(())
+    }
+}
+
+/// The folder of `path`: the cloud root for an entry at the top.
+fn folder_of(path: &RemotePath) -> RemotePath {
+    path.parent().unwrap_or_else(RemotePath::root)
 }

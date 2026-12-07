@@ -38,6 +38,19 @@ are never reused.
       where the purge after a UTC midnight removes the day before, and
       a take that needs the day of today. A fix needs a lock in the
       trash of the cloud folder that every device sees.
+- [ ] E-161 A profile that was suspended stores no record that a
+      worker reports after the suspension. This holds for a compared
+      deletion and for a removal of files that do not sync. The
+      suspension stops the workers (`abort_and_release`), and no wait
+      for them follows: the end of the profile, the stop of the
+      daemon, and the new start of the profile skip a slot that
+      failed. A version that such a worker put in the trash of the
+      cloud then stays there with no comparison. A fix waits for the
+      workers of a failed slot off the tick thread, and stores their
+      records before a new runtime of the profile starts. The runtime
+      that failed can be in any state, so the wait must not trust it.
+      Found by the review of the pull request that stops a removal of
+      files that do not sync when its answer goes, 2026-12-07.
 ### Left open by the rename in one step (2026-11-25)
 
 A file or a folder that gets another name or place in the cloud is one
@@ -328,25 +341,6 @@ a task costs a user.
       Drive has to come from a measurement with the account.
       Found with the dedicated test account in a Mac guest,
       2026-11-22.
-- [ ] P-54 A folder that a user deletes on the device takes to the
-      trash of Google Drive what the device never showed. A Google
-      Doc, Sheet, or Slide, a shortcut, and a file with `/` in its
-      name are no entries for the engine: no listing gives them to it,
-      and the device has no file for them. When the user deletes the
-      folder on the device, Vapor removes the folder in the cloud, and
-      they go to the trash of Drive with it. The user never saw them
-      on the device, and Vapor compared none of them (`AGENTS.md` §4).
-      The owner decided what Vapor does: D24 of
-      `docs/specs/2026-11-29-core-cli-round-four.md`. To build: the
-      removal of a cloud folder keeps the folder when a listing shows
-      such a file, and the files that sync go to the trash as they do
-      today. Vapor asks one question about the folder, with two
-      answers: remove these files too, or keep them. Until the user
-      answers, the folder is back on the device, empty. The test that
-      states what the provider does today
-      (`a_folder_goes_with_what_no_listing_shows_the_engine`) changes
-      with it. Found by the review of the pull request for removals on
-      a look of that moment, 2026-12-05.
 
 ## Platform layer
 
@@ -903,6 +897,15 @@ is not counted as open work (`README.md`).
       and starts from an empty index. A root that can never hold a
       marker needs an identity that needs no write. Found by the
       review of the empty identity of a root, 2026-12-07.
+- [ ] E-155 On Google Drive, a compared deletion whose answer was
+      lost opens no question for the files that do not sync; the next
+      removal asks. A poll ends the lost comparison and can put the
+      folder back with a Google Docs file or a shortcut in it, and a
+      poll has no way to ask the user. A warning says so, and the
+      folder and its files stay in the cloud. The idea: a channel from
+      the end of a deletion check to a question. Found by the review
+      of the pull request that keeps a removed folder in the cloud for
+      files that do not sync, 2026-12-07.
 - [ ] E-156 A move of a cloud folder names the folder by its path.
       Another folder that takes the path between the check and the
       move is the one that moves. A move by the id of the folder

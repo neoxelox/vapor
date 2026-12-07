@@ -177,6 +177,145 @@ Built 2026-12-05. The first runs found faults in the ignore rules, the
 IPC session, and the loader of `vapor.json`; each is fixed with a
 test in the same change.
 
+D24 is built as the coordinator approved it on 2026-12-07. Built
+2026-12-07.
+
+- Both providers keep such files (coordinator, 2026-12-07). On Google
+  Drive they are the files that a listing leaves out. In a cloud
+  folder on a disk they are the names that cannot be a sync path: not
+  valid UTF-8, or with a backslash in it.
+- The question has the kind `cloud-only-files` and the options
+  `remove` and `keep`. One question opens for each folder, and it
+  names its folder and the files (coordinator, 2026-12-07).
+- A removal on the word of the user names what it removes. An object
+  that is a folder is named as a folder, in the text, in the options,
+  and in the evidence of `--json` (`"kind": "directory"`), and no
+  folder is removed under the word "file". The question gives the
+  number of items in such a folder only when the listing gives it at
+  no extra call (coordinator, 2026-12-07). Neither provider's listing
+  gives it, so the question gives no number.
+- `remove` sends to the trash of the cloud the files that the question
+  named, at the place that it named, and no other object (coordinator,
+  2026-12-07). The folder then goes on both sides, when neither side
+  holds anything more. A file with another name or another
+  modification time since the question stays, and a new question names
+  it. A file that moved away stays where it is now. When its new place
+  is under another folder that this device removed, it is a
+  cloud-only file of that folder and gets the question of that folder.
+- A `remove` answer waits as a deletion waits (coordinator,
+  2026-12-07). Every answer about a path already waits while a root is
+  held. This one also waits in a pause, while the cloud root is not
+  ready or in question, and under `Suspended`, and then goes.
+- A second removal of the folder while its question is open joins that
+  question. A removal after an answer asks again (coordinator,
+  2026-12-07). Changed by the notes of the second review, below.
+- `keep` leaves the folder and its files in the cloud. The folder
+  stays on this device, empty.
+- A `push-only` mirror asks nothing: the folder leaves the cloud with
+  all that it holds (coordinator, 2026-12-07). In a cloud folder on a
+  disk, a file whose name cannot be a sync path goes to the trash of
+  that cloud folder under its own name, as the other files do, and
+  waits there until the retention ends. `vapor trash` does not list it.
+- Every call to the provider for the question runs on a worker thread.
+  The app shows the question as it shows the other kinds, so the app
+  has no change.
+
+The review of the build gave these notes (coordinator, 2026-12-07):
+
+- An object that is a folder goes with all that it holds, to a trash,
+  on the answer of the user. Only the folder itself is compared: a
+  change deep inside it does not change its time. The question and its
+  option say "with all that it holds". With the trash of a cloud
+  folder on a disk turned off, the object is removed for good, as a
+  compared file is.
+- The question names ten objects, counts the rest, and says that the
+  evidence in `vapor decisions list --json` names each one.
+- The evidence and the match hold the size of a file where the backend
+  gives one. A shortcut and a folder have none.
+- An open question, and an answer that was not applied yet, are
+  withdrawn when the profile leaves `two-way`, to `pull-only` or to
+  `push-only`.
+- The deletion writes the question before its intent completes.
+- A second removal adds only the objects that the open question did
+  not name. The question keeps the version that it named of the
+  others, so `remove` never takes a version that the user did not see.
+  Changed by the notes of the second review, below.
+- Each provider keeps a follow-up record of each removal until its
+  comparison ends, so a lost answer leaves no changed object in a
+  trash. An object that a listing shows by then is left to sync. An
+  object that the backend refuses stays, and the summary of the answer
+  names it. In a cloud folder on a disk, an object that holds a
+  mounted disk is named and never taken, and a mirror waits for the
+  disk to leave.
+- On Google Drive, a compared deletion whose answer was lost ends at a
+  poll, and a poll cannot ask the user. A warning says so, the folder
+  and its files stay in the cloud, and the next removal asks
+  (BACKLOG E-155 in `docs/tasks/core.md`).
+
+The second review of the build gave these notes (coordinator,
+2026-12-07):
+
+- An answer covers only what the user saw. A second removal that
+  finds an object that the open question does not name withdraws that
+  question and opens a new one that names every object. An answer to
+  the old question fails, says that the question changed, and removes
+  nothing. A second removal that finds nothing new opens no second
+  question. This replaces the two notes above about a second removal.
+- The worker of a `remove` answer checks a stop flag before each
+  object, and never between the request for an object and its record.
+  A withdrawal for a change of mode or for another cloud folder sets
+  the flag, and so does a stop of the daemon. A stop and the end of a
+  profile wait for the object in work, within the wait of the compared
+  deletions.
+- On Google Drive, a lost removal whose object is another version puts
+  it back as a compared deletion does: into the folder of its path,
+  made again under the cloud root when its folder is in the trash or
+  out of the root, and under the name of a `~conflict-replaced-<ms>`
+  copy when another object has the name.
+- The listing that finds such objects on Google Drive asks for the
+  size, so the first removal compares the size that the question named.
+
+The review of those notes gave these (coordinator, 2026-12-07):
+
+- A hold of the cloud root, missing or in question, sets the stop flag
+  too. The answer stays resolved and waits behind the hold. The answer
+  about the root then withdraws it or lets it run again.
+- On Google Drive, an object of a lost removal that another act moved
+  out of the folder of the question comes out of the trash where it is
+  now, with no move. Vapor's own request can have put it there, and it
+  is not the version that the question named, so keeping it wins.
+- The walk to the folder of the path of a put-back takes only folders.
+  A file that has the name of a folder on the way is passed over, and
+  the folder is made next to it. The walk of an upload does not
+  change.
+- A profile that the engine suspended after a failure does not wait
+  for its worker, and a record that the worker reports after the
+  suspension is not stored. Its compared deletions have the same gap.
+  The fix touches the end, the stop, and the new start of a suspended
+  profile, so it is TODO E-161 in `docs/tasks/core.md`.
+- A file that took the name of the folder here (a swap) stays, and no
+  folder is made at its path. The question has a second text that
+  says so. One question at a time: while the question is open, or
+  its answer is not applied, the walk asks no `type-mismatch`
+  question at that path. After `remove`, the cloud folder goes
+  through the compared removal of a folder, and the file goes up in
+  its place; a folder that holds anything then stays, and the walk
+  asks. After `keep`, a walk of the path at once asks the
+  `type-mismatch` question.
+- The grace before a second `type-mismatch` question clamps its time
+  to the epoch: on Unix a time before the epoch is valid, and the
+  state database refuses it.
+- The review of the swap gave five more rules (coordinator,
+  2026-12-07). After `remove`, the one-question rule holds until the
+  deletion of the folder that the answer queued has ended; `keep`
+  still asks at once. A link or a special file at the path gets a
+  third text: it stays, the folder stays in the cloud while the name
+  is taken here, and `remove` moves only the named files. The text of
+  a swap says "your file" for the file on this device. The texts and
+  the summaries of this kind agree with the count: one item, it
+  stays; many, they stay. The test of a file on the way runs on every
+  OS, and only its part with a link is for Unix.
+
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
 installed job, so the app at its start never moves the daemon to

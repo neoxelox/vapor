@@ -65,8 +65,8 @@ decision waits; the sign-in notice has a Sign In button.
       row (its `evidence` names the original and the copy), and a native
       notification on `decision` timeline events. Kinds today:
       `conflict`, `root-missing`, `root-replaced`, `type-mismatch`,
-      `unsyncable-name`, `one-way-mode`. No matching
-      or resolution logic in Swift; the CLI and the daemon are the
+      `unsyncable-name`, `one-way-mode`, `cloud-only-files`. No
+      matching or resolution logic in Swift; the CLI and the daemon are the
       single engine (`docs/architecture/conflict-resolution.md`).
 - [ ] M3-10 Trash pane: what Vapor removed on this device, driving
       `vapor trash list --json` / `restore --json` / `empty --yes
