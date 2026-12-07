@@ -17158,15 +17158,22 @@ mod tests {
 
     /// A fixture on worker threads with a folder `Photos` of `files`
     /// synced files, and a provider that holds deletions and uploads.
-    /// The hold is the second value, so it ends before the fixture
-    /// does.
+    /// The provider has a changes feed on every host, also one with no
+    /// native watcher yet, so the move of a folder waits for the feed
+    /// as it does where the daemon ships. The hold is the second value,
+    /// so it ends before the fixture does.
     fn fixture_with_a_synced_folder_and_held_work(files: usize) -> (Fixture, HeldWork) {
         let held = Arc::new(Held::default());
         held.state.lock().expect("held").hold = true;
         let for_provider = held.clone();
         let mut fixture = Fixture::with_provider(move |cloud_root| {
+            let (inner, _feed) = FilesystemProvider::with_manual_feed(
+                cloud_root,
+                Arc::new(NativeFilesystemCapabilities::for_current_host()),
+            )
+            .expect("provider");
             Box::new(HoldingProvider {
-                inner: FilesystemProvider::with_root(cloud_root).expect("provider"),
+                inner,
                 held: for_provider,
             })
         });

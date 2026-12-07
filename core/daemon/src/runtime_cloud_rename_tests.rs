@@ -173,6 +173,7 @@ impl IdCloud {
     /// removal: the time of its poll.
     fn remove_seen_at(&self, path: &str, seen_at: SystemTime) {
         std::fs::remove_file(self.root.join(path)).expect("cloud delete");
+        carry_the_tag(&self.root.join(path), None);
         let mut book = self.book();
         let id = (!book.without_ids).then(|| book.id_of(path));
         book.forget(path);
@@ -212,6 +213,7 @@ impl IdCloud {
         let target = self.root.join(to);
         std::fs::create_dir_all(target.parent().expect("parent")).expect("folders");
         std::fs::rename(self.root.join(from), &target).expect("cloud rename");
+        carry_the_tag(&self.root.join(from), Some(&target));
         self.book().rekey(from, to);
     }
 
@@ -231,6 +233,25 @@ impl IdCloud {
             book.deletes,
             book.moves.clone(),
         )
+    }
+}
+
+/// A cloud folder on a volume with no extended attributes (Windows)
+/// keeps the tag of a file in a side file next to it. The tag goes
+/// where the file goes, to `to`, and leaves with it when there is no
+/// `to`, as an extended attribute does.
+fn carry_the_tag(from: &Path, to: Option<&Path>) {
+    let side_file = vapor_providers::tags::OpIdTagStore::side_file_path(from);
+    if !side_file.exists() {
+        return;
+    }
+    match to {
+        Some(to) => std::fs::rename(
+            &side_file,
+            vapor_providers::tags::OpIdTagStore::side_file_path(to),
+        )
+        .expect("tag moved"),
+        None => std::fs::remove_file(&side_file).expect("tag removed"),
     }
 }
 
