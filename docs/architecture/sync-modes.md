@@ -66,7 +66,11 @@ the engine will:
   A folder removed on this device leaves the cloud with all that it
   holds, the files that do not sync included (a Google Docs file, a
   shortcut, a name that cannot be a sync path). No question comes
-  first, as one does in `two-way` (`data-flow.md` §Decisions).
+  first, as one does in `two-way` (`data-flow.md` §Decisions). A
+  `cloud-only-files` question that is open when the profile changes
+  to a one-way mode is withdrawn, and so is an answer to one that was
+  not applied yet. In a cloud folder on a disk, a folder whose object
+  that does not sync holds a mounted disk waits for the disk to leave.
 - **Move** the cloud folder when its folder on this device gets
   another name or another place, with one move of the folder and no
   file sent again, and the cloud object of a file that gets another

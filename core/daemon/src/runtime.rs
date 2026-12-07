@@ -667,13 +667,31 @@ impl FsEventRecording for NotifyingRecorder {
 enum CloudOnlyRemoval {
     /// A worker moves the files that the question names to the trash of
     /// the cloud.
-    Moving(
-        crate::provider_jobs::ProviderCall<
-            Result<vapor_providers::UnlistedRemoval, vapor_providers::ProviderError>,
-        >,
-    ),
+    Moving(crate::provider_jobs::ProviderCall<UnlistedRemovalDone>),
     /// The files went; the folder is next. `removed` counts them.
     FolderNext { removed: usize },
+}
+
+/// What the worker of a `remove` answer gives back: what became of
+/// each file, and, when every file was gone already, the identity of
+/// the cloud root. A cloud root that is another folder holds none of
+/// the files, and looks like a folder whose files are gone.
+type UnlistedRemovalDone = Result<
+    (
+        vapor_providers::UnlistedRemoval,
+        Option<crate::provider_jobs::CloudRootIdentity>,
+    ),
+    vapor_providers::ProviderError,
+>;
+
+/// What the files of a `remove` answer did.
+enum MovedOut {
+    /// Each file that the question named left the folder, or was gone
+    /// already; the count is of the ones that this answer moved.
+    All(usize),
+    /// Something stays in the folder, so the folder stays: the summary
+    /// says what.
+    FolderStays(String),
 }
 
 /// The retry state of an answer that could not be applied.
@@ -2026,7 +2044,7 @@ impl DaemonRuntime {
         self.end_device_full_wait_if_over(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
-        self.ask_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now)?;
+        self.tell_about_kept_cloud_folders(&executor_report.kept_cloud_folders, now);
         for (path, unvouched) in &executor_report.files_against_folders {
             self.open_type_mismatch_decision(path, Some(unvouched), now)?;
         }
@@ -3933,6 +3951,8 @@ impl DaemonRuntime {
                 self.release_root_hold(crate::root_identity::RootSide::Cloud, now);
                 self.withdraw_root_questions(crate::root_identity::RootSide::Cloud, now)?;
                 if another_folder {
+                    // The adoption withdrew the questions about paths.
+                    self.decision_changes += 1;
                     self.ask_for_the_mirror_again(crate::root_identity::RootSide::Cloud, now);
                 }
                 if first_probe {
@@ -4613,6 +4633,25 @@ impl DaemonRuntime {
     ) -> Result<(), DaemonRuntimeError> {
         use crate::one_way;
         let mode = self.sync_scope.sync_mode;
+        // A question about files that do not sync is one of two-way. A
+        // mirror removes such files with their folder, and its source of
+        // truth decides: an answer given before the change would act
+        // against it.
+        if mode != vapor_shared::SyncMode::TwoWay {
+            let went = self
+                .state_db
+                .withdraw_questions_of_kind(crate::cloud_only_files::DECISION_KIND, now)?;
+            if went > 0 {
+                self.decision_changes += went as u64;
+                logging::info(
+                    "Withdrew the questions about files that do not sync: the profile is not two-way now",
+                    &[
+                        ("sync_mode", mode.as_config_value().to_string()),
+                        ("questions", went.to_string()),
+                    ],
+                );
+            }
+        }
         let Some(local_root) = self.sync_scope.local_root.clone() else {
             return Ok(());
         };
@@ -6731,52 +6770,34 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    /// Asks about each cloud folder that a deletion from this device
-    /// kept for files that do not sync. A folder with an open question
-    /// gets no second one: the question takes in what this deletion
-    /// found.
-    fn ask_about_kept_cloud_folders(
+    /// Tells of each question that a deletion from this device opened,
+    /// or added to, about a cloud folder that it kept for files that do
+    /// not sync.
+    fn tell_about_kept_cloud_folders(
         &mut self,
-        kept: &[crate::cloud_only_files::KeptFolder],
+        asked: &[crate::cloud_only_files::Asked],
         now: SystemTime,
-    ) -> Result<(), DaemonRuntimeError> {
-        use crate::cloud_only_files::{
-            DECISION_KIND, evidence, from_evidence, merged, options, question,
-        };
-        for folder in kept {
-            if let Some(open) = self
-                .state_db
-                .open_decision(DECISION_KIND, Some(&folder.local_path))?
-            {
-                let known = from_evidence(&open.evidence)
-                    .map(|(_, objects)| objects)
-                    .unwrap_or_default();
-                let objects = merged(known, &folder.objects);
-                self.state_db.update_open_decision(
-                    open.id,
-                    &question(&folder.local_path, &objects),
-                    &options(&objects),
-                    &evidence(&folder.remote_path, &objects),
-                )?;
+    ) {
+        for asked in asked {
+            let fields = [
+                ("path", asked.local_path.display().to_string()),
+                ("files", asked.objects.to_string()),
+                ("decision_id", asked.decision_id.to_string()),
+            ];
+            if asked.new {
+                logging::warning(
+                    "A removed folder holds files in the cloud that do not sync; it stays, and the user is asked",
+                    &fields,
+                );
+                self.announce_decisions(&[asked.decision_id], now);
+            } else {
                 self.decision_changes += 1;
                 logging::info(
                     "A folder with an open question about files that do not sync was removed again; it is back, and the question names what it holds now",
-                    &[
-                        ("path", folder.local_path.display().to_string()),
-                        ("files", objects.len().to_string()),
-                        ("decision_id", open.id.to_string()),
-                    ],
+                    &fields,
                 );
-                continue;
             }
-            self.open_cloud_only_question(
-                &folder.local_path,
-                &folder.remote_path,
-                &folder.objects,
-                now,
-            )?;
         }
-        Ok(())
     }
 
     fn open_cloud_only_question(
@@ -6786,18 +6807,15 @@ impl DaemonRuntime {
         objects: &[vapor_providers::UnlistedObject],
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
-        use crate::cloud_only_files::{DECISION_KIND, evidence, options, question};
-        let id = self.state_db.create_decision(
-            DECISION_KIND,
-            crate::state_db::DecisionScope::Path,
-            Some(local_path),
-            &question(local_path, objects),
-            &options(objects),
-            &evidence(remote_path, objects),
+        let id = crate::cloud_only_files::create(
+            &mut self.state_db,
+            local_path,
+            remote_path,
+            objects,
             now,
         )?;
         logging::warning(
-            "A removed folder holds files in the cloud that do not sync; it stays, and the user is asked",
+            "Files that do not sync changed after the question that named them; they stay, and the user is asked again",
             &[
                 ("path", local_path.display().to_string()),
                 ("files", objects.len().to_string()),
@@ -6839,30 +6857,51 @@ impl DaemonRuntime {
         let (folder, objects) = crate::cloud_only_files::from_evidence(&decision.evidence)
             .ok_or_else(|| "the question names no folder and no files".to_string())?;
         let done = match self.cloud_only_removals.remove(&decision.id) {
-            Some(CloudOnlyRemoval::FolderNext { removed }) => Some(Some(removed)),
+            Some(CloudOnlyRemoval::FolderNext { removed }) => Some(MovedOut::All(removed)),
             Some(CloudOnlyRemoval::Moving(call)) => {
                 self.files_moved(decision.id, call, &path, &folder, now)?
             }
             None => {
                 let provider = self.app.provider_handle();
                 let named = folder.clone();
+                let cloud_root = self.sync_scope.cloud_root.clone();
                 let call = crate::provider_jobs::ProviderCall::start(
                     &self.provider_call_mode,
                     "remove-cloud-only-files",
-                    move || provider.remove_unlisted(&named, &objects),
+                    move || {
+                        let removal = provider.remove_unlisted(&named, &objects)?;
+                        // The worker logs what it moved: the runtime can
+                        // drop its answer, after a withdraw or a stop.
+                        logging::info(
+                            "Moved files that do not sync to the trash of the cloud, as the user answered",
+                            &[
+                                ("remote_path", named.as_str().to_string()),
+                                ("removed", removal.removed.len().to_string()),
+                                ("changed", removal.changed.len().to_string()),
+                                ("gone", removal.gone.len().to_string()),
+                                ("refused", removal.refused.len().to_string()),
+                            ],
+                        );
+                        let all_gone = removal.gone.len() == objects.len();
+                        Ok((
+                            removal,
+                            all_gone.then(|| provider.root_identity(&cloud_root)),
+                        ))
+                    },
                 );
                 self.files_moved(decision.id, call, &path, &folder, now)?
             }
         };
-        let Some(removed) = done else {
-            return Ok(None);
+        let removed = match done {
+            None => return Ok(None),
+            Some(MovedOut::FolderStays(summary)) => return Ok(Some(summary)),
+            Some(MovedOut::All(removed)) => removed,
         };
-        let Some(removed) = removed else {
-            return Ok(Some(
-                "some files changed after the question and stay, with a new question; the folder stays"
-                    .to_string(),
-            ));
-        };
+        // The folder goes here at its path: a link on the way would
+        // take the removal out of the sync root.
+        if let Some(root) = self.sync_scope.local_root.as_deref() {
+            crate::executor::verify_within_local_root(root, &path)?;
+        }
         let present = match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Ok(metadata) if metadata.is_dir() => {
@@ -6907,45 +6946,71 @@ impl DaemonRuntime {
     }
 
     /// Takes the answer of the worker that moves the files of a
-    /// `remove` answer: `None` while it runs, `Some(Some(count))` when
-    /// every file that the question named went or was gone already,
-    /// `Some(None)` when some changed and got a question of their own.
+    /// `remove` answer: `None` while it runs. A file that changed gets
+    /// a question of its own, and a file that the backend refuses
+    /// stays; either way the folder stays.
     fn files_moved(
         &mut self,
         decision_id: i64,
-        mut call: crate::provider_jobs::ProviderCall<
-            Result<vapor_providers::UnlistedRemoval, vapor_providers::ProviderError>,
-        >,
+        mut call: crate::provider_jobs::ProviderCall<UnlistedRemovalDone>,
         path: &Path,
         folder: &vapor_providers::RemotePath,
         now: SystemTime,
-    ) -> Result<Option<Option<usize>>, String> {
+    ) -> Result<Option<MovedOut>, String> {
         let Some(done) = call.take() else {
             self.cloud_only_removals
                 .insert(decision_id, CloudOnlyRemoval::Moving(call));
             return Ok(None);
         };
-        let removal = done?.map_err(|error| {
+        let (removal, root_identity) = done?.map_err(|error| {
             format!(
                 "cannot move the files of {folder} to the trash of the cloud: {}",
                 error.message
             )
         })?;
-        logging::info(
-            "Moved files that do not sync to the trash of the cloud, as the user answered",
-            &[
-                ("path", path.display().to_string()),
-                ("removed", removal.removed.len().to_string()),
-                ("changed", removal.changed.len().to_string()),
-                ("gone", removal.gone.len().to_string()),
-            ],
-        );
-        if removal.changed.is_empty() {
-            return Ok(Some(Some(removal.removed.len())));
+        if let Some(identity) = root_identity
+            && !crate::executor::cloud_root_is_adopted(&self.state_db, Some(&identity))
+        {
+            // The roots are checked at once: the hold that follows is
+            // what the user reads, and the answer waits behind it.
+            self.last_root_check_inst = None;
+            self.last_cloud_root_attempt_inst = None;
+            return Err(
+                "every file is gone from the cloud folder, and the cloud root is not confirmed as the folder this profile adopted"
+                    .to_string(),
+            );
         }
-        self.open_cloud_only_question(path, folder, &removal.changed, now)
-            .map_err(|error| format!("{error:?}"))?;
-        Ok(Some(None))
+        if !removal.changed.is_empty() {
+            self.open_cloud_only_question(path, folder, &removal.changed, now)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let refused = removal
+            .refused
+            .iter()
+            .map(|(object, why)| format!("\"{}\" ({why})", object.name))
+            .collect::<Vec<_>>();
+        Ok(Some(match (removal.changed.len(), refused.is_empty()) {
+            (0, true) => MovedOut::All(removal.removed.len()),
+            (changed, refused_none) => {
+                let mut summary = format!(
+                    "moved {} named items to the trash of the cloud; the folder stays",
+                    removal.removed.len()
+                );
+                if changed > 0 {
+                    summary.push_str(&format!(
+                        "; {changed} changed after the question and stay, with a new question"
+                    ));
+                }
+                if !refused_none {
+                    summary.push_str(&format!(
+                        "; the cloud refused {}: {}",
+                        refused.len(),
+                        refused.join(", ")
+                    ));
+                }
+                MovedOut::FolderStays(summary)
+            }
+        }))
     }
 
     /// Acts on decisions the user answered through the CLI since the
@@ -7272,6 +7337,11 @@ impl DaemonRuntime {
             .path
             .clone()
             .ok_or_else(|| "decision has no path".to_string())?;
+        // The answer moves or removes at its path: a link on the way
+        // would take that out of the sync root.
+        if let Some(root) = self.sync_scope.local_root.as_deref() {
+            crate::executor::verify_within_local_root(root, &path)?;
+        }
         // An answer that keeps the cloud side takes the local side away.
         // The index rows at the path and under it describe what synced
         // before the clash: left in place, with no file here, they read
@@ -24752,7 +24822,6 @@ mod tests {
         (fixture, plans, odd, question)
     }
 
-    #[cfg(unix)]
     fn cloud_only_questions(
         runtime: &DaemonRuntime,
         with_history: bool,
@@ -24917,6 +24986,164 @@ mod tests {
         assert!(!fixture.cloud_root.join("plans").exists());
         assert!(!plans.exists());
         assert!(!unapplied(&fixture));
+    }
+
+    #[test]
+    fn a_profile_that_leaves_two_way_withdraws_its_questions_about_files_that_do_not_sync() {
+        for mode in [
+            vapor_shared::SyncMode::TwoWay,
+            vapor_shared::SyncMode::PullOnly,
+            vapor_shared::SyncMode::PushOnly,
+        ] {
+            let fixture = OfflineFixture::new();
+            let object = vapor_providers::UnlistedObject {
+                id: "6f6464".to_string(),
+                name: "odd".to_string(),
+                modified_at_ms: 1_000,
+                size: Some(10),
+                folder: false,
+            };
+            let (open, answered) = {
+                let mut state_db = DurableStateDb::open(&fixture.database_path).expect("state db");
+                let mut ask = |folder: &str| {
+                    crate::cloud_only_files::create(
+                        &mut state_db,
+                        &fixture.watch_root.join(folder),
+                        &vapor_providers::RemotePath::new(folder).expect("path"),
+                        std::slice::from_ref(&object),
+                        timestamp_ms(0),
+                    )
+                    .expect("ask")
+                };
+                let open = ask("open");
+                let answered = ask("answered");
+                state_db
+                    .resolve_decision(
+                        answered,
+                        crate::cloud_only_files::OPTION_REMOVE,
+                        timestamp_ms(1),
+                    )
+                    .expect("answer");
+                (open, answered)
+            };
+
+            let (runtime, _clock) = fixture.start_in_mode(mode);
+            let history = cloud_only_questions(&runtime, true);
+            let choice = |id: i64| {
+                history
+                    .iter()
+                    .find(|decision| decision.id == id)
+                    .expect("the question")
+                    .clone()
+            };
+            if mode == vapor_shared::SyncMode::TwoWay {
+                assert_eq!(cloud_only_questions(&runtime, false).len(), 1, "{mode:?}");
+                assert!(choice(open).applied_at.is_none());
+                assert!(choice(answered).applied_at.is_none());
+            } else {
+                assert!(cloud_only_questions(&runtime, false).is_empty(), "{mode:?}");
+                for id in [open, answered] {
+                    let withdrawn = choice(id);
+                    assert_eq!(withdrawn.choice.as_deref(), Some("withdrawn"), "{mode:?}");
+                    assert!(withdrawn.applied_at.is_some(), "{mode:?}");
+                }
+            }
+        }
+    }
+
+    /// A synced fixture with `away`, a link in the local root to a
+    /// folder outside it that holds `name`. Returns the fixture, the
+    /// folder outside, and the path through the link.
+    #[cfg(unix)]
+    fn a_link_out_of_the_local_root(name: &str) -> (BidirectionalFixture, TempDir, PathBuf) {
+        let mut fixture = BidirectionalFixture::new();
+        fixture.converge(8);
+        let outside = TempDir::new().expect("a folder outside the root");
+        std::fs::create_dir_all(outside.path().join(name)).expect("a folder outside");
+        std::os::unix::fs::symlink(outside.path(), fixture.watch_root.join("away"))
+            .expect("a link");
+        let path = fixture.watch_root.join("away").join(name);
+        (fixture, outside, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_type_mismatch_answer_moves_nothing_that_a_link_takes_out_of_the_local_root() {
+        let (mut fixture, outside, path) = a_link_out_of_the_local_root("notes");
+        let kept = outside.path().join("notes/keep.txt");
+        std::fs::write(&kept, b"not synced").expect("a file outside");
+        let now = timestamp_ms(fixture.now_ms);
+        let state_db = fixture.runtime.state_db_mut();
+        let id = state_db
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&path),
+                &crate::type_mismatch::question(&path, true, None, true),
+                &crate::type_mismatch::options(true, true),
+                &serde_json::json!({}),
+                now,
+            )
+            .expect("ask");
+        // `keep-both` renames the local side to a copy next to it.
+        state_db
+            .resolve_decision(id, crate::type_mismatch::OPTION_KEEP_BOTH, now)
+            .expect("answer");
+
+        fixture
+            .runtime
+            .apply_resolved_decisions(now)
+            .expect("apply");
+
+        assert_eq!(std::fs::read(&kept).expect("stays"), b"not synced");
+        let names: Vec<_> = std::fs::read_dir(outside.path())
+            .expect("the folder outside")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, ["notes"]);
+        let decision = fixture
+            .runtime
+            .state_db()
+            .decision(id)
+            .expect("read")
+            .expect("the question");
+        assert!(decision.applied_at.is_none(), "the answer waits");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_answer_removes_no_folder_that_a_link_takes_out_of_the_local_root() {
+        let (mut fixture, outside, path) = a_link_out_of_the_local_root("plans");
+        let now = timestamp_ms(fixture.now_ms);
+        let state_db = fixture.runtime.state_db_mut();
+        let id = crate::cloud_only_files::create(
+            state_db,
+            &path,
+            &vapor_providers::RemotePath::new("away/plans").expect("path"),
+            &[],
+            now,
+        )
+        .expect("ask");
+        state_db
+            .resolve_decision(id, crate::cloud_only_files::OPTION_REMOVE, now)
+            .expect("answer");
+
+        for _ in 0..3 {
+            fixture
+                .runtime
+                .apply_resolved_decisions(now)
+                .expect("apply");
+        }
+
+        assert!(outside.path().join("plans").is_dir(), "the folder stays");
+        let decision = fixture
+            .runtime
+            .state_db()
+            .decision(id)
+            .expect("read")
+            .expect("the question");
+        assert!(decision.applied_at.is_none(), "the answer waits");
     }
 
     #[test]

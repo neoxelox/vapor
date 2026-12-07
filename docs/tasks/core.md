@@ -884,6 +884,15 @@ is not counted as open work (`README.md`).
       and starts from an empty index. A root that can never hold a
       marker needs an identity that needs no write. Found by the
       review of the empty identity of a root, 2026-12-07.
+- [ ] E-155 On Google Drive, a compared deletion whose answer was
+      lost opens no question for the files that do not sync; the next
+      removal asks. A poll ends the lost comparison and can put the
+      folder back with a Google Docs file or a shortcut in it, and a
+      poll has no way to ask the user. A warning says so, and the
+      folder and its files stay in the cloud. The idea: a channel from
+      the end of a deletion check to a question. Found by the review
+      of the pull request that keeps a removed folder in the cloud for
+      files that do not sync, 2026-12-07.
 - [ ] E-156 A move of a cloud folder names the folder by its path.
       Another folder that takes the path between the check and the
       move is the one that moves. A move by the id of the folder

@@ -2408,6 +2408,7 @@ fn unlisted(id: &str, name: &str, modified_at_ms: u64) -> crate::UnlistedObject 
         id: id.to_string(),
         name: name.to_string(),
         modified_at_ms,
+        size: None,
         folder: false,
     }
 }
@@ -2509,6 +2510,128 @@ fn only_a_named_object_as_it_was_named_goes_to_the_trash() {
     );
     assert_eq!(removal.gone, named[3..].to_vec());
     assert_eq!(trash_requests(&transport), vec![true, true, false]);
+}
+
+/// The Google Docs file `id` named `name` in the folder `parent`,
+/// last saved at `at`.
+fn doc(id: &str, name: &str, parent: &str, at: &str, trashed: bool) -> String {
+    format!(
+        r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.document","parents":["{parent}"],"trashed":{trashed},"explicitlyTrashed":{trashed},"modifiedTime":"{at}"}}"#
+    )
+}
+
+#[test]
+fn a_named_object_that_a_listing_shows_now_is_gone_and_stays() {
+    // Named as `a/b.txt`, a name that no listing shows. It has a name
+    // that syncs now, so normal sync owns it.
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(
+        200,
+        r#"{"id":"g2","name":"a-b.txt","mimeType":"text/plain","parents":["d1"],"trashed":false,"size":"4","modifiedTime":"2026-12-01T10:05:00.000Z"}"#,
+    );
+    let named = [unlisted("g2", "a/b.txt", 1_796_119_500_000)];
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .expect("removal");
+
+    assert_eq!(removal.gone, named.to_vec());
+    assert!(removal.removed.is_empty() && removal.changed.is_empty());
+    assert_eq!(trash_requests(&transport), Vec::<bool>::new());
+    assert!(started_records(&provider).is_empty());
+}
+
+#[test]
+fn an_object_that_the_account_may_not_remove_stays_and_the_others_go() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let at = "2026-12-01T10:00:00.000Z";
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(200, doc("g1", "Plan", "d1", at, false));
+    transport.push_response(
+        403,
+        r#"{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}]}}"#,
+    );
+    transport.push_response(200, doc("g2", "Notes", "d1", at, false));
+    transport.push_response(200, doc("g2", "Notes", "d1", at, true));
+    let named = [
+        unlisted("g1", "Plan", 1_796_119_200_000),
+        unlisted("g2", "Notes", 1_796_119_200_000),
+    ];
+
+    let removal = provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .expect("removal");
+
+    assert_eq!(removal.removed, vec![named[1].clone()]);
+    assert_eq!(removal.refused.len(), 1, "{removal:?}");
+    assert_eq!(removal.refused[0].0, named[0]);
+    assert_eq!(trash_requests(&transport), vec![true, true]);
+    assert!(started_records(&provider).is_empty(), "each check ended");
+}
+
+/// Sends `Plan` (`g1`) to the trash as the answer to a question, and
+/// loses the answer of the request. The answer is the record that the
+/// removal left.
+fn a_removal_whose_answer_is_lost(transport: &Arc<ScriptedHttpTransport>) -> String {
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, format!(r#"{{"files":[{FOLDER_OBJECT}]}}"#));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T10:00:00.000Z", false),
+    );
+    transport.push_response(500, "{}");
+    let named = [unlisted("g1", "Plan", 1_796_119_200_000)];
+    provider
+        .remove_unlisted(&RemotePath::new("Reports").expect("path"), &named)
+        .expect_err("the answer of the request is lost");
+    let mut records = started_records(&provider);
+    assert_eq!(records.len(), 1, "the removal leaves a record");
+    records.remove(0)
+}
+
+#[test]
+fn a_lost_removal_takes_back_an_object_that_is_not_the_named_one() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    // The request landed, on a version saved after the question.
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T11:00:00.000Z", true),
+    );
+    transport.push_response(200, r#"{"id":"g1"}"#);
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    assert_eq!(trash_requests(&transport), vec![true, false]);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
+}
+
+#[test]
+fn a_lost_removal_of_the_named_object_leaves_it_in_the_trash() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let record = a_removal_whose_answer_is_lost(&transport);
+    let provider = provider_after_a_stop(&transport, std::slice::from_ref(&record));
+    transport.push_response(
+        200,
+        doc("g1", "Plan", "d1", "2026-12-01T10:00:00.000Z", true),
+    );
+    transport.push_response(200, r#"{"changes":[],"newStartPageToken":"t2"}"#);
+
+    provider.poll_changes(Some("t1"), 100).expect("poll");
+
+    assert_eq!(trash_requests(&transport), vec![true]);
+    assert_eq!(
+        provider.take_follow_up_changes(),
+        vec![FollowUpChange::Finished(record)]
+    );
 }
 
 #[test]

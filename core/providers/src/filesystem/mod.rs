@@ -313,6 +313,15 @@ impl VolumeEdge {
         another_device || self.mount_at_or_above(path).is_some()
     }
 
+    /// Whether a disk is mounted at a folder inside `folder`, at any
+    /// depth, by the reading of this edge. `None` when the list of the
+    /// mounts could not be read.
+    pub(crate) fn mount_under(&self, folder: &Path) -> Option<bool> {
+        self.mounts
+            .read
+            .then(|| mounts::holds_a_mount(&self.mounts.inside, folder, self.mounts.names))
+    }
+
     /// Whether `path` is on another volume than the cloud root. A path
     /// that does not exist is judged by its nearest folder that is
     /// left, which is where an object at that path would be.
@@ -959,13 +968,14 @@ impl FilesystemProvider {
     /// `directory`) that no listing shows the engine: a name that
     /// cannot be a sync path, a link, a special file. Vapor's own files
     /// and a disk mounted in the folder are none. Each comes with its
-    /// place on the disk.
+    /// place on the disk, and says whether a disk is mounted inside
+    /// it, by the mounts of this moment.
     fn unlisted_in(
         &self,
         root: &Path,
         directory: &RemotePath,
         resolved: &Path,
-    ) -> Result<Vec<(PathBuf, crate::UnlistedObject)>, ProviderError> {
+    ) -> Result<Vec<FoundUnlisted>, ProviderError> {
         let edge = self.volume_edge(root);
         let reader = fs::read_dir(resolved).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -1003,15 +1013,14 @@ impl FilesystemProvider {
                 // A listing shows it, or leaves it out as on another disk.
                 continue;
             }
-            unlisted.push((
+            // A folder whose mounts cannot be read is taken to hold a
+            // disk: a wrong "no" would take the disk with the folder.
+            let holds_a_disk = metadata.is_dir() && edge.mount_under(&place).unwrap_or(true);
+            unlisted.push(FoundUnlisted {
+                object: unlisted_object(&name, &metadata),
                 place,
-                crate::UnlistedObject {
-                    id: hex_of(name.as_encoded_bytes()),
-                    name: name.to_string_lossy().into_owned(),
-                    modified_at_ms: modified_at_ms(&metadata),
-                    folder: metadata.is_dir(),
-                },
-            ));
+                holds_a_disk,
+            });
         }
         Ok(unlisted)
     }
@@ -1026,10 +1035,19 @@ impl FilesystemProvider {
         root: &Path,
         path: &RemotePath,
         resolved: &Path,
-        unlisted: &[(PathBuf, crate::UnlistedObject)],
+        unlisted: &[FoundUnlisted],
         keep: bool,
     ) -> Result<DeleteOutcome, ProviderError> {
-        for (place, _) in unlisted {
+        // The folder waits, whole, for a disk mounted in it to leave:
+        // the disk keeps its files out of sync, and no mirror removes
+        // them.
+        if let Some(found) = unlisted.iter().find(|found| found.holds_a_disk) {
+            return Err(ProviderError::transient(format!(
+                "cannot delete remote directory {path}: a disk is mounted in {}, and the folder waits for it to leave",
+                found.object.name
+            )));
+        }
+        for FoundUnlisted { place, .. } in unlisted {
             self.take_out_unlisted(root, place, keep).map_err(|error| {
                 ProviderError::transient(format!(
                     "cannot take {} out of the cloud folder: {error}",
@@ -1051,6 +1069,58 @@ impl FilesystemProvider {
         Ok(DeleteOutcome::Removed)
     }
 
+    /// Takes `named`, the object at `place` in the folder `folder`,
+    /// into the trash of the cloud folder, and removes it from there
+    /// when `keep` is unset. The look before the call can be out of
+    /// date by the time of the rename, so what left is compared with
+    /// `named` again, and an object that is not the one named goes
+    /// back to its name. A record stays until that comparison ends,
+    /// so a put-back that fails is made by a later poll.
+    fn take_named_out(
+        &self,
+        root: &Path,
+        folder: &RemotePath,
+        place: &Path,
+        named: &crate::UnlistedObject,
+        keep: bool,
+    ) -> io::Result<Taken> {
+        let mut check = self.open_unlisted_check(root, folder, named, keep)?;
+        let taken = match self.move_to_trash(root, place, SystemTime::now()) {
+            Ok(taken) => taken,
+            Err(error) => {
+                // The rename did not happen: nothing is in the trash.
+                check.done();
+                return if error.kind() == io::ErrorKind::NotFound {
+                    Ok(Taken::Gone)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        Self::note_the_place(&mut check, root, &taken);
+        let left = fs::symlink_metadata(&taken)?;
+        let now = unlisted_object(taken.file_name().unwrap_or_default(), &left);
+        if now != *named {
+            self.put_back(&taken, place, deletions::When::InTheDeletion)?;
+            if !keep {
+                remove_empty_trash_folders(root, &taken);
+            }
+            check.done();
+            return Ok(Taken::Changed(now));
+        }
+        if !keep {
+            // A disk mounted in the object since the look stays, with
+            // the folders on the way to it.
+            match fs_ops::remove_on_one_volume(&taken) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            remove_empty_trash_folders(root, &taken);
+        }
+        check.done();
+        Ok(Taken::Removed)
+    }
+
     /// Moves the object at `place` into the trash of the cloud folder,
     /// and removes it from there when `keep` is unset. Returns where it
     /// is in the trash, or `None` when it was removed.
@@ -1064,12 +1134,9 @@ impl FilesystemProvider {
         if keep {
             return Ok(Some(taken));
         }
-        let removed = match fs::symlink_metadata(&taken) {
-            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&taken),
-            Ok(_) => fs::remove_file(&taken),
-            Err(error) => Err(error),
-        };
-        match removed {
+        // A disk mounted in the object since the look stays, with the
+        // folders on the way to it.
+        match fs_ops::remove_on_one_volume(&taken) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
@@ -2016,7 +2083,7 @@ impl Provider for FilesystemProvider {
                         // that they go.
                         Ok(unlisted) if !unlisted.is_empty() && seen.is_some() => {
                             Ok(DeleteOutcome::KeptFor(
-                                unlisted.into_iter().map(|(_, object)| object).collect(),
+                                unlisted.into_iter().map(|found| found.object).collect(),
                             ))
                         }
                         // A mirror removes the folder with what it
@@ -2064,59 +2131,38 @@ impl Provider for FilesystemProvider {
             .is_some();
         for named in objects {
             // The key is the bytes of the name, so an object under
-            // another name is not found here. A listing shows it now,
-            // or it is gone: nothing here removes it.
-            let Some((place, now)) = present.iter().find(|(_, now)| now.id == named.id) else {
+            // another name is not found here, and neither is one that
+            // a listing shows now: it syncs, or it is gone, and nothing
+            // here removes it.
+            let Some(found) = present.iter().find(|found| found.object.id == named.id) else {
                 removal.gone.push(named.clone());
                 continue;
             };
-            if now != named {
-                removal.changed.push(now.clone());
+            if found.object != *named {
+                removal.changed.push(found.object.clone());
                 continue;
             }
-            let taken = self
-                .move_to_trash(&root, place, SystemTime::now())
-                .map_err(|error| {
-                    ProviderError::transient(format!(
-                        "cannot take {} out of the cloud folder: {error}",
-                        place.to_string_lossy()
-                    ))
-                })?;
-            // The look above can be out of date by the time of the
-            // rename: what left is compared again.
-            let left = fs::symlink_metadata(&taken).map(|metadata| modified_at_ms(&metadata));
-            if left.as_ref().ok() != Some(&named.modified_at_ms) {
-                self.put_back(&taken, place, deletions::When::InTheDeletion)
-                    .map_err(|error| {
-                        ProviderError::transient(format!(
-                            "cannot put {} back: {error}",
-                            place.to_string_lossy()
-                        ))
-                    })?;
-                removal.changed.push(crate::UnlistedObject {
-                    modified_at_ms: left.unwrap_or(0),
-                    ..named.clone()
-                });
+            if found.holds_a_disk {
+                removal.refused.push((
+                    named.clone(),
+                    "a disk is mounted in it, and it stays with the disk".to_string(),
+                ));
                 continue;
             }
-            if !keep {
-                let removed = match fs::symlink_metadata(&taken) {
-                    Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&taken),
-                    Ok(_) => fs::remove_file(&taken),
-                    Err(error) => Err(error),
-                };
-                match removed {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        return Err(ProviderError::transient(format!(
-                            "cannot remove {} from the trash of the cloud folder: {error}",
-                            place.to_string_lossy()
-                        )));
-                    }
-                    _ => {}
+            match self.take_named_out(&root, folder, &found.place, named, keep) {
+                Ok(Taken::Removed) => removal.removed.push(named.clone()),
+                Ok(Taken::Changed(now)) => removal.changed.push(now),
+                Ok(Taken::Gone) => removal.gone.push(named.clone()),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    removal.refused.push((named.clone(), error.to_string()));
                 }
-                remove_empty_trash_folders(&root, &taken);
+                Err(error) => {
+                    return Err(ProviderError::transient(format!(
+                        "cannot take {} out of the cloud folder: {error}",
+                        found.place.to_string_lossy()
+                    )));
+                }
             }
-            removal.removed.push(named.clone());
         }
         Ok(removal)
     }
@@ -2245,6 +2291,38 @@ fn no_place_in_trash(error: &io::Error) -> io::Error {
 
 /// `bytes` as lowercase hex: the key of an object that only its name
 /// names, whatever bytes the name has.
+/// An object of a cloud folder that no listing shows, as a look at
+/// the folder found it.
+struct FoundUnlisted {
+    place: PathBuf,
+    object: crate::UnlistedObject,
+    /// A disk is mounted in the object, which is a folder, or the
+    /// mounts could not be read.
+    holds_a_disk: bool,
+}
+
+/// What became of one object that a `remove` answer named.
+enum Taken {
+    /// In the trash of the cloud folder, or removed for good.
+    Removed,
+    /// Not the object named, back at its name, as it is now.
+    Changed(crate::UnlistedObject),
+    /// Gone from its name before the rename.
+    Gone,
+}
+
+/// The object `name` whose metadata is `metadata`, as a deletion names
+/// an object that no listing shows: the key is the bytes of the name.
+fn unlisted_object(name: &std::ffi::OsStr, metadata: &fs::Metadata) -> crate::UnlistedObject {
+    crate::UnlistedObject {
+        id: hex_of(name.as_encoded_bytes()),
+        name: name.to_string_lossy().into_owned(),
+        modified_at_ms: modified_at_ms(metadata),
+        size: metadata.is_file().then_some(metadata.len()),
+        folder: metadata.is_dir(),
+    }
+}
+
 fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -5129,6 +5207,7 @@ mod tests {
                 id: hex_of(b"back\\slash.txt"),
                 name: "back\\slash.txt".to_string(),
                 modified_at_ms: 1_700_000_000_000,
+                size: Some(12),
                 folder: false,
             }])
         );
@@ -5210,6 +5289,15 @@ mod tests {
         );
         assert!(cloud.join("docs/a\\2").exists(), "a changed object stays");
         assert!(cloud.join("docs/three").exists());
+        // Each comparison ended, and its record with it.
+        let mut held = Vec::new();
+        for change in provider.take_follow_up_changes() {
+            match change {
+                crate::FollowUpChange::Started(record) => held.push(record),
+                crate::FollowUpChange::Finished(record) => held.retain(|kept| kept != &record),
+            }
+        }
+        assert_eq!(held, Vec::<String>::new());
 
         // Asked again, nothing more goes: the removed one is gone.
         let again = provider.remove_unlisted(&path, &named[..1]).expect("again");
@@ -5220,6 +5308,127 @@ mod tests {
         fs::remove_dir_all(cloud.join("docs")).expect("folder gone");
         let none = provider.remove_unlisted(&path, &named).expect("no folder");
         assert_eq!(none.gone, named);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_of_another_size_is_changed_and_stays() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("docs").expect("path");
+        let odd = cloud.join("docs/a\\1");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        fs::write(&odd, b"short").expect("seed");
+        set_modified_ms(&odd, 1_000);
+        let seen = seen_at(&provider, &path);
+        let DeleteOutcome::KeptFor(named) =
+            provider.delete(&path, "op-1", Some(&seen)).expect("delete")
+        else {
+            panic!("the folder is kept for what no listing shows");
+        };
+
+        // Written again with the same modification time.
+        fs::write(&odd, b"a longer version").expect("another version");
+        set_modified_ms(&odd, 1_000);
+
+        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        assert!(removal.removed.is_empty(), "{removal:?}");
+        assert_eq!(removal.changed.len(), 1, "{removal:?}");
+        assert_eq!(removal.changed[0].size, Some(16));
+        assert_eq!(fs::read(&odd).expect("stays"), b"a longer version");
+        assert!(trashed_by_name_bytes(&cloud).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_object_that_a_listing_shows_now_is_gone_and_stays() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cloud = dir.path().join("cloud");
+        let provider = provider_at(&cloud);
+        provider.set_deleted_retention(Some(std::time::Duration::from_secs(30 * 86_400)));
+        let path = RemotePath::new("docs").expect("path");
+        fs::create_dir_all(cloud.join("docs")).expect("folder");
+        let target = cloud.join("docs/target.txt");
+        fs::write(&target, b"synced").expect("a file that syncs");
+        let link = cloud.join("docs/link");
+        std::os::unix::fs::symlink(&target, &link).expect("a link");
+        let named = vec![unlisted_object(
+            std::ffi::OsStr::new("link"),
+            &fs::symlink_metadata(&link).expect("link"),
+        )];
+
+        // A plain file with the same name, time, and size takes the
+        // place of the link. A listing shows it, and normal sync owns it.
+        let mtime = fs::symlink_metadata(&link)
+            .expect("link")
+            .modified()
+            .expect("time");
+        fs::remove_file(&link).expect("unlink");
+        let len = named[0].size.unwrap_or(0) as usize;
+        fs::write(&link, vec![b'x'; len]).expect("a file");
+        fs::File::options()
+            .write(true)
+            .open(&link)
+            .expect("open")
+            .set_modified(mtime)
+            .expect("time");
+
+        let removal = provider.remove_unlisted(&path, &named).expect("removal");
+        assert_eq!(removal.gone, named, "{removal:?}");
+        assert!(removal.removed.is_empty());
+        assert!(link.is_file(), "the file stays");
+        assert!(trashed_by_name_bytes(&cloud).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_object_that_holds_a_disk_is_named_and_never_taken() {
+        let (_dir, cloud, provider, mounts) = provider_with_mounts();
+        for keep in [Some(std::time::Duration::from_secs(30 * 86_400)), None] {
+            provider.set_deleted_retention(keep);
+            let path = remote("plans");
+            let odd = cloud.join("plans/back\\slash");
+            fs::create_dir_all(odd.join("disk")).expect("folders");
+            fs::write(odd.join("disk/on-the-disk.txt"), b"on another disk").expect("seed");
+            fs::write(odd.join("note.txt"), b"beside the disk").expect("seed");
+            mounts.mount(odd.join("disk"));
+            let seen = seen_at(&provider, &path);
+
+            let named = match provider.delete(&path, "op-1", Some(&seen)).expect("delete") {
+                DeleteOutcome::KeptFor(named) => named,
+                other => panic!("the folder stays: {other:?}"),
+            };
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].folder);
+            let removal = provider.remove_unlisted(&path, &named).expect("removal");
+            assert!(removal.removed.is_empty(), "{removal:?}");
+            assert_eq!(removal.refused.len(), 1, "{removal:?}");
+            assert_eq!(removal.refused[0].0, named[0]);
+
+            // A mirror waits for the disk to leave, and takes nothing.
+            let error = provider
+                .delete(&path, "op-2", None)
+                .expect_err("the mirror waits");
+            assert_eq!(
+                error.kind,
+                vapor_shared::ProviderErrorKind::Transient,
+                "{error}"
+            );
+            assert_eq!(
+                fs::read(odd.join("disk/on-the-disk.txt")).expect("stays"),
+                b"on another disk"
+            );
+            assert_eq!(
+                fs::read(odd.join("note.txt")).expect("stays"),
+                b"beside the disk"
+            );
+            assert!(trashed_by_name_bytes(&cloud).is_empty(), "{keep:?}");
+
+            mounts.unmount(&odd.join("disk"));
+            fs::remove_dir_all(cloud.join("plans")).expect("clean up");
+        }
     }
 
     /// A mirror removes a folder with an object of the name `name` in

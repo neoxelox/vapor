@@ -199,11 +199,18 @@ fn a_listing_shows(entry: &GdFile) -> bool {
 /// The object `entry`, which no listing shows the engine, as a
 /// deletion names it.
 fn unlisted_object(entry: &GdFile) -> crate::UnlistedObject {
+    let folder = entry.mime_type == FOLDER_MIME;
     crate::UnlistedObject {
         id: entry.id.clone(),
         name: entry.name.clone(),
         modified_at_ms: modified_at_ms(entry),
-        folder: entry.mime_type == FOLDER_MIME,
+        // A Google Doc and a shortcut have no size.
+        size: entry
+            .size
+            .as_deref()
+            .filter(|_| !folder)
+            .and_then(|size| size.parse().ok()),
+        folder,
     }
 }
 
@@ -219,15 +226,12 @@ fn modified_at_ms(entry: &GdFile) -> u64 {
 }
 
 /// Whether `now` is the object `named` that a question named in the
-/// folder `folder_id`: the same id, kind, name, folder, and
+/// folder `folder_id`: the same id, kind, name, folder, size, and
 /// modification time, and not in the trash.
 fn is_the_named_object(now: &GdFile, folder_id: &str, named: &crate::UnlistedObject) -> bool {
     !now.trashed
-        && now.id == named.id
-        && (now.mime_type == FOLDER_MIME) == named.folder
-        && now.name == named.name
         && now.parents.iter().any(|parent| parent == folder_id)
-        && modified_at_ms(now) == named.modified_at_ms
+        && unlisted_object(now) == *named
 }
 
 /// Whether `now` is the object that the caller saw as `seen`: the same
@@ -5031,7 +5035,13 @@ impl Provider for GoogleDriveProvider {
         };
         for named in objects {
             let now = match self.read_object(&named.id)? {
-                Some(now) if !now.trashed && now.parents.contains(&home.id) => now,
+                // A listing shows it now: it syncs, and nothing here
+                // removes it.
+                Some(now)
+                    if !now.trashed && now.parents.contains(&home.id) && !a_listing_shows(&now) =>
+                {
+                    now
+                }
                 // In the trash, gone, or in another folder now: it is
                 // not in this folder, and nothing here removes it.
                 _ => {
@@ -5043,13 +5053,33 @@ impl Provider for GoogleDriveProvider {
                 removal.changed.push(unlisted_object(&now));
                 continue;
             }
+            // A request whose answer does not come can still have
+            // landed: the record stays until the comparison ends, and a
+            // poll ends it.
+            let check = self.open_unlisted_check(folder, &home.id, named)?;
             // The answer is the object as it went: a look before the
             // request can be out of date when the request lands.
-            let gone: GdFile = self.api_json(
+            let trashed: Result<GdFile, ProviderError> = self.api_json(
                 "PATCH",
                 format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
                 Some(serde_json::json!({ "trashed": true })),
-            )?;
+            );
+            let gone = match trashed {
+                Ok(gone) => gone,
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                    check.done();
+                    removal.gone.push(named.clone());
+                    continue;
+                }
+                // Drive refuses this object, for good: the others go
+                // on.
+                Err(error) if error.kind == vapor_shared::ProviderErrorKind::Permanent => {
+                    check.done();
+                    removal.refused.push((named.clone(), error.message));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if is_the_named_object(
                 &GdFile {
                     trashed: false,
@@ -5058,24 +5088,43 @@ impl Provider for GoogleDriveProvider {
                 &home.id,
                 named,
             ) {
+                check.done();
                 removal.removed.push(named.clone());
                 continue;
             }
             // It changed between the look and the request: the user
             // named another version of it, so it comes back.
-            let back: GdFile = self.api_json(
+            let back: Result<GdFile, ProviderError> = self.api_json(
                 "PATCH",
                 format!("{API_BASE}/files/{}?fields={FILE_FIELDS}", named.id),
                 Some(serde_json::json!({ "trashed": false })),
-            )?;
-            logging::info(
-                "Took an object back out of the trash of Google Drive: it changed after the question that named it",
-                &[
-                    ("folder", folder.as_str().to_string()),
-                    ("name", back.name.clone()),
-                ],
             );
-            removal.changed.push(unlisted_object(&back));
+            match back {
+                Ok(back) => {
+                    check.done();
+                    logging::info(
+                        "Took an object back out of the trash of Google Drive: it changed after the question that named it",
+                        &[
+                            ("folder", folder.as_str().to_string()),
+                            ("name", back.name.clone()),
+                        ],
+                    );
+                    removal.changed.push(unlisted_object(&back));
+                }
+                // The record stays, and a poll takes the object back
+                // out of the trash.
+                Err(error) => {
+                    logging::info(
+                        "Could not take an object back out of the trash of Google Drive at once; a later poll takes it out",
+                        &[
+                            ("folder", folder.as_str().to_string()),
+                            ("name", gone.name.clone()),
+                            ("error", error.message),
+                        ],
+                    );
+                    removal.changed.push(unlisted_object(&gone));
+                }
+            }
         }
         Ok(removal)
     }

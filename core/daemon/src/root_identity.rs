@@ -501,7 +501,9 @@ pub fn forget_local_creation_of(
 /// scan merges the two sides. The rows describe the objects of the
 /// folder before, and read against this one each of them is a file
 /// that the cloud deleted. With no row, nothing is deleted on either
-/// side. A folder of another provider ends the acknowledgement of a
+/// side. Every question about a path goes in that write too, with an
+/// answer to one that was not applied yet: it is about the folder
+/// before, and an answer would act on this one. A folder of another provider ends the acknowledgement of a
 /// one-way mode in the same write: the acknowledgement names the two
 /// paths and not the provider, and another provider is another pair of
 /// roots. Returns whether the profile had another folder before.
@@ -525,11 +527,13 @@ pub fn adopt_cloud(
         if another_folder {
             let rows = state_db.forget_the_sync_index()?;
             state_db.set_state(constants::state::MERGE_WITHOUT_DELETIONS_KEY, "1", now)?;
+            let questions = state_db.withdraw_path_questions(now)?;
             crate::logging::info(
-                "The cloud root is another folder; dropped the sync index of the folder before",
+                "The cloud root is another folder; dropped the sync index and the questions about paths of the folder before",
                 &[
                     ("cloud_root", cloud_root.to_string()),
                     ("index_rows", rows.to_string()),
+                    ("questions", questions.to_string()),
                 ],
             );
         }
@@ -2211,11 +2215,32 @@ mod tests {
         let file = temp.path().join("local/a.txt");
 
         // The first adoption has nothing to drop and asks for no merge.
+        // A question about a path stays: it is about this folder.
         seed_index_and_queue(&mut state_db, &file);
+        let question = state_db
+            .create_decision(
+                crate::type_mismatch::DECISION_KIND,
+                crate::state_db::DecisionScope::Path,
+                Some(&file),
+                &crate::type_mismatch::question(&file, false, None, true),
+                &crate::type_mismatch::options(false, true),
+                &serde_json::json!({}),
+                at(0),
+            )
+            .expect("ask");
+        let is_open = |state_db: &DurableStateDb| {
+            state_db
+                .decision(question)
+                .expect("read")
+                .expect("the question")
+                .applied_at
+                .is_none()
+        };
         assert!(
             !adopt_cloud(&mut state_db, "filesystem", "/cloud/Vapor", "abc", at(1)).expect("adopt")
         );
         assert_eq!(state_db.sync_index_count().expect("count"), 1);
+        assert!(is_open(&state_db));
         assert!(
             state_db
                 .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)
@@ -2231,6 +2256,9 @@ mod tests {
         );
         assert_eq!(state_db.sync_index_count().expect("count"), 0);
         assert_eq!(state_db.queue_depth().expect("depth"), 1);
+        // The question was about a path of the folder before: an
+        // answer would act on a folder that it was not about.
+        assert!(!is_open(&state_db));
         assert!(
             state_db
                 .state(constants::state::MERGE_WITHOUT_DELETIONS_KEY)

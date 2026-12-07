@@ -13,10 +13,11 @@
 //! Design: `docs/architecture/data-flow.md` §Decisions.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use vapor_providers::{RemotePath, UnlistedObject};
 
-use crate::state_db::DecisionOption;
+use crate::state_db::{DecisionOption, DecisionScope, DurableStateDb, StateDbError};
 
 pub use vapor_shared::constants::decision::{
     KIND_CLOUD_ONLY_FILES as DECISION_KIND, OPTION_KEEP, OPTION_REMOVE,
@@ -25,13 +26,75 @@ pub use vapor_shared::constants::decision::{
 /// How many names the question spells out; it counts the rest.
 const NAMES_IN_THE_QUESTION: usize = 10;
 
-/// A cloud folder that a deletion from this device kept, with the
-/// objects in it that no listing shows.
+/// The question about a cloud folder that a deletion from this device
+/// kept, as the deletion wrote it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeptFolder {
+pub struct Asked {
     pub local_path: PathBuf,
-    pub remote_path: RemotePath,
-    pub objects: Vec<UnlistedObject>,
+    pub decision_id: i64,
+    /// The question is new; else the deletion added to an open one.
+    pub new: bool,
+    /// How many files and folders the question names now.
+    pub objects: usize,
+}
+
+/// Asks about the cloud folder `remote_path`, which a deletion of
+/// `local_path` kept for `objects`. A folder with an open question gets
+/// no second one: the question takes in what this deletion found. The
+/// deletion asks before it completes, so a stop between the two leaves
+/// the question.
+pub fn ask(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    remote_path: &RemotePath,
+    objects: &[UnlistedObject],
+    now: SystemTime,
+) -> Result<Asked, StateDbError> {
+    if let Some(open) = state_db.open_decision(DECISION_KIND, Some(local_path))? {
+        let known = from_evidence(&open.evidence)
+            .map(|(_, objects)| objects)
+            .unwrap_or_default();
+        let objects = merged(known, objects);
+        state_db.update_open_decision(
+            open.id,
+            &question(local_path, &objects),
+            &options(&objects),
+            &evidence(remote_path, &objects),
+        )?;
+        return Ok(Asked {
+            local_path: local_path.to_path_buf(),
+            decision_id: open.id,
+            new: false,
+            objects: objects.len(),
+        });
+    }
+    let decision_id = create(state_db, local_path, remote_path, objects, now)?;
+    Ok(Asked {
+        local_path: local_path.to_path_buf(),
+        decision_id,
+        new: true,
+        objects: objects.len(),
+    })
+}
+
+/// Writes a new question about `objects`, in the cloud folder
+/// `remote_path` of the folder `local_path`.
+pub fn create(
+    state_db: &mut DurableStateDb,
+    local_path: &Path,
+    remote_path: &RemotePath,
+    objects: &[UnlistedObject],
+    now: SystemTime,
+) -> Result<i64, StateDbError> {
+    state_db.create_decision(
+        DECISION_KIND,
+        DecisionScope::Path,
+        Some(local_path),
+        &question(local_path, objects),
+        &options(objects),
+        &evidence(remote_path, objects),
+        now,
+    )
 }
 
 /// The question names each object as a file or a folder: an answer
@@ -51,7 +114,7 @@ pub fn question(local_path: &Path, objects: &[UnlistedObject]) -> String {
         .join(", ");
     if objects.len() > NAMES_IN_THE_QUESTION {
         names.push_str(&format!(
-            " and {} more",
+            " and {} more (the evidence of this question in `vapor decisions list --json` names each one)",
             objects.len() - NAMES_IN_THE_QUESTION
         ));
     }
@@ -110,19 +173,26 @@ pub fn options(objects: &[UnlistedObject]) -> [DecisionOption; 2] {
 }
 
 /// What the question keeps for `remove`: the cloud folder, and for
-/// each object the key, the name, the kind, and the modification time
-/// that the compare reads before the object goes.
+/// each object the key, the name, the kind, the size of a file where
+/// the backend gives one, and the modification time that the compare
+/// reads before the object goes.
 pub fn evidence(folder: &RemotePath, objects: &[UnlistedObject]) -> serde_json::Value {
     serde_json::json!({
         "folder": folder.as_str(),
         "objects": objects
             .iter()
-            .map(|object| serde_json::json!({
-                "id": object.id,
-                "name": object.name,
-                "kind": if object.folder { "directory" } else { "file" },
-                "modifiedAtMs": object.modified_at_ms,
-            }))
+            .map(|object| {
+                let mut entry = serde_json::json!({
+                    "id": object.id,
+                    "name": object.name,
+                    "kind": if object.folder { "directory" } else { "file" },
+                    "modifiedAtMs": object.modified_at_ms,
+                });
+                if let Some(size) = object.size {
+                    entry["sizeBytes"] = size.into();
+                }
+                entry
+            })
             .collect::<Vec<_>>(),
     })
 }
@@ -139,6 +209,10 @@ pub fn from_evidence(evidence: &serde_json::Value) -> Option<(RemotePath, Vec<Un
                 id: object["id"].as_str()?.to_string(),
                 name: object["name"].as_str()?.to_string(),
                 modified_at_ms: object["modifiedAtMs"].as_u64()?,
+                size: match &object["sizeBytes"] {
+                    serde_json::Value::Null => None,
+                    size => Some(size.as_u64()?),
+                },
                 folder: match object["kind"].as_str()? {
                     "directory" => true,
                     "file" => false,
@@ -151,13 +225,14 @@ pub fn from_evidence(evidence: &serde_json::Value) -> Option<(RemotePath, Vec<Un
 }
 
 /// The objects of an open question with the ones that a later deletion
-/// of the folder found: one entry for each key, the later values win,
-/// and the new keys come last.
+/// of the folder found: one entry for each key, and the new keys come
+/// last. A known object keeps the version that the question named,
+/// which the user may have read: a later version of it fails the
+/// compare of `remove`, and gets a question of its own.
 pub fn merged(mut open: Vec<UnlistedObject>, found: &[UnlistedObject]) -> Vec<UnlistedObject> {
     for object in found {
-        match open.iter_mut().find(|known| known.id == object.id) {
-            Some(known) => *known = object.clone(),
-            None => open.push(object.clone()),
+        if !open.iter().any(|known| known.id == object.id) {
+            open.push(object.clone());
         }
     }
     open
@@ -172,6 +247,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             modified_at_ms,
+            size: Some(modified_at_ms / 100),
             folder: false,
         }
     }
@@ -179,6 +255,7 @@ mod tests {
     fn a_folder(id: &str, name: &str) -> UnlistedObject {
         UnlistedObject {
             folder: true,
+            size: None,
             ..object(id, name, 0)
         }
     }
@@ -189,6 +266,10 @@ mod tests {
         let objects = vec![
             object("id-1", "Budget", 1_000),
             object("6162", "a\\b", 2_000),
+            UnlistedObject {
+                size: None,
+                ..object("id-4", "Plan", 3_000)
+            },
             a_folder("id-3", "Old/New"),
         ];
         let (read_folder, read_objects) =
@@ -199,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_deletion_adds_new_objects_and_updates_known_ones() {
+    fn a_later_deletion_adds_new_objects_and_keeps_the_known_version_of_the_others() {
         let open = vec![
             object("id-1", "Budget", 1_000),
             object("id-2", "Notes", 1_000),
@@ -212,7 +293,7 @@ mod tests {
             merged(open, &found),
             vec![
                 object("id-1", "Budget", 1_000),
-                object("id-2", "Notes v2", 5_000),
+                object("id-2", "Notes", 1_000),
                 object("id-3", "Slides", 3_000),
             ]
         );
@@ -226,7 +307,10 @@ mod tests {
         let text = question(Path::new("/home/ana/Plans"), &many);
         assert!(text.contains("/home/ana/Plans"), "{text}");
         assert!(text.contains("12 files"), "{text}");
-        assert!(text.contains("\"Doc 9\" and 2 more"), "{text}");
+        assert!(
+            text.contains("\"Doc 9\" and 2 more (the evidence of this question in `vapor decisions list --json` names each one)"),
+            "{text}"
+        );
         assert!(!text.contains("Doc 10"), "{text}");
         let one = question(Path::new("/home/ana/Plans"), &many[..1]);
         assert!(one.contains("holds a file that"), "{one}");

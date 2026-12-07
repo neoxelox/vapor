@@ -135,7 +135,7 @@ pub struct StagedExecutorReport {
     /// Cloud folders that a deletion from this device kept, because
     /// they hold files that no listing shows. Each one is on this
     /// device again, empty; the runtime asks what becomes of the files.
-    pub kept_cloud_folders: Vec<crate::cloud_only_files::KeptFolder>,
+    pub kept_cloud_folders: Vec<crate::cloud_only_files::Asked>,
     /// The provider's message when the cloud had no room for an upload
     /// during this advance. The upload went back to the queue to be
     /// tried later; the runtime tells the user.
@@ -2737,13 +2737,17 @@ impl StagedExecutor {
                                     ("files", objects.len().to_string()),
                                 ],
                             );
-                            report
-                                .kept_cloud_folders
-                                .push(crate::cloud_only_files::KeptFolder {
-                                    local_path: plan.local_path.clone(),
-                                    remote_path: plan.remote_path.clone(),
-                                    objects,
-                                });
+                            // The question is written before the intent
+                            // completes: a stop between the two leaves
+                            // the question.
+                            let asked = crate::cloud_only_files::ask(
+                                state_db,
+                                &plan.local_path,
+                                &plan.remote_path,
+                                &objects,
+                                now,
+                            )?;
+                            report.kept_cloud_folders.push(asked);
                             self.complete(state_db, &intent, report)?;
                             Ok(None)
                         }
@@ -7906,7 +7910,7 @@ fn cloud_removal_wait(
 /// (a fixture). A profile that adopted no root has nothing to compare.
 /// Anything else that is not the recorded identity (another folder, no
 /// folder, no answer) vouches for nothing: the removal waits.
-fn cloud_root_is_adopted(
+pub(crate) fn cloud_root_is_adopted(
     state_db: &DurableStateDb,
     identity: Option<&crate::provider_jobs::CloudRootIdentity>,
 ) -> bool {
@@ -10030,6 +10034,7 @@ mod tests {
                 total.mirror_reverts += report.mirror_reverts;
                 total.cloud_root_suspect |= report.cloud_root_suspect;
                 total.local_root_suspect |= report.local_root_suspect;
+                total.kept_cloud_folders.extend(report.kept_cloud_folders);
                 let snapshot = self.executor.snapshot();
                 if snapshot.active_total == 0 && !snapshot.owed_transfer {
                     break;
@@ -11821,6 +11826,45 @@ mod tests {
         }
         assert!(!remote_dir.exists(), "the cloud-only folder is gone");
         assert_eq!(fixture.state_db.queue_depth().expect("depth"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_cloud_folder_has_its_question_when_its_deletion_completes() {
+        // The question is in the state database when the intent
+        // completes, so a stop right after keeps the removal of the
+        // user as a question.
+        let mut fixture = Fixture::new();
+        let dir = fixture.local_root.join("plans");
+        let remote_dir = fixture.cloud_root.join("plans");
+        std::fs::create_dir_all(&remote_dir).expect("cloud folder");
+        let odd = remote_dir.join("odd\\name");
+        std::fs::write(&odd, b"cloud only").expect("a file that does not sync");
+
+        let intent = fixture.enqueue_and_lease(&dir, PendingIntentKind::Delete);
+        assert_eq!(
+            fixture
+                .executor
+                .try_start(&mut fixture.app, intent, timestamp_ms(0)),
+            StartDecision::Started
+        );
+        let report = fixture.run_to_quiescence(8);
+        assert_eq!(report.completed, 1, "{report:?}");
+        assert_eq!(report.kept_cloud_folders.len(), 1);
+        assert!(report.kept_cloud_folders[0].new);
+
+        let open: Vec<_> = fixture
+            .state_db
+            .decisions(false)
+            .expect("decisions")
+            .into_iter()
+            .filter(|decision| decision.kind == crate::cloud_only_files::DECISION_KIND)
+            .collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].path.as_deref(), Some(dir.as_path()));
+        assert_eq!(open[0].evidence["objects"][0]["name"], "odd\\name");
+        assert_eq!(std::fs::read(&odd).expect("kept"), b"cloud only");
+        assert!(dir.is_dir(), "the folder is back here");
     }
 
     #[test]

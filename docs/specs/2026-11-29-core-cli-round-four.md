@@ -220,6 +220,37 @@ D24 is built as the coordinator approved it on 2026-12-07. Built
   The app shows the question as it shows the other kinds, so the app
   has no change.
 
+The review of the build gave these notes (coordinator, 2026-12-07):
+
+- An object that is a folder goes with all that it holds, to a trash,
+  on the answer of the user. Only the folder itself is compared: a
+  change deep inside it does not change its time. The question and its
+  option say "with all that it holds". With the trash of a cloud
+  folder on a disk turned off, the object is removed for good, as a
+  compared file is.
+- The question names ten objects, counts the rest, and says that the
+  evidence in `vapor decisions list --json` names each one.
+- The evidence and the match hold the size of a file where the backend
+  gives one. A Google Docs file and a folder have none.
+- An open question, and an answer that was not applied yet, are
+  withdrawn when the profile leaves `two-way`, to `pull-only` or to
+  `push-only`.
+- The deletion writes the question before its intent completes.
+- A second removal adds only the objects that the open question did
+  not name. The question keeps the version that it named of the
+  others, so `remove` never takes a version that the user did not see.
+- Each provider keeps a follow-up record of each removal until its
+  comparison ends, so a lost answer leaves no changed object in a
+  trash. An object that a listing shows by then is left to sync. An
+  object that the backend refuses stays, and the summary of the answer
+  names it. In a cloud folder on a disk, an object that holds a
+  mounted disk is named and never taken, and a mirror waits for the
+  disk to leave.
+- On Google Drive, a compared deletion whose answer was lost ends at a
+  poll, and a poll cannot ask the user. A warning says so, the folder
+  and its files stay in the cloud, and the next removal asks
+  (BACKLOG E-155 in `docs/tasks/core.md`).
+
 D23 is built as the coordinator approved it on 2026-12-05. An install
 or a bootstrap with no `VAPOR_SECRETS_COMMAND` keeps the command of the
 installed job, so the app at its start never moves the daemon to

@@ -6,7 +6,9 @@
 //! trash. A request whose answer does not come can still have landed,
 //! so the deletion leaves a record before it sends the request
 //! ([`crate::deletion_checks`]), and a changes poll reads the object
-//! of each record that is left by its id.
+//! of each record that is left by its id. An object that no listing
+//! shows, which the user said goes, leaves the same kind of record,
+//! compared with what the question named.
 
 use std::time::SystemTime;
 
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     API_BASE, FILE_FIELDS, FOLDER_MIME, GdFile, GoogleDriveProvider, a_listing_shows,
-    is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
+    is_the_named_object, is_the_object_seen, oauth, parse_rfc3339_millis, twins, unlisted_object,
 };
 use crate::deletion_checks::{self, DeletionRecord, OpenCheck};
 use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePath, logging};
@@ -25,6 +27,39 @@ use crate::{DeleteOutcome, ProviderError, RemoteEntry, RemoteEntryKind, RemotePa
 #[serde(rename_all = "camelCase")]
 pub(super) enum DriveDeletion {
     DeletionCheck(Trashed),
+    UnlistedCheck(TrashedUnlisted),
+}
+
+/// An object that no listing shows, which a `remove` answer sent to
+/// the trash, and what the question named of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TrashedUnlisted {
+    /// The cloud root the folder was in.
+    root_id: String,
+    /// The folder that held the object.
+    folder_id: String,
+    id: String,
+    name: String,
+    directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    modified_at_ms: u64,
+    noted_at_ms: u64,
+    /// The sync path of the folder and the name, for the log.
+    path: String,
+}
+
+impl TrashedUnlisted {
+    fn named(&self) -> crate::UnlistedObject {
+        crate::UnlistedObject {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            modified_at_ms: self.modified_at_ms,
+            size: self.size,
+            folder: self.directory,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,18 +80,24 @@ pub(super) struct Trashed {
 
 impl DeletionRecord for DriveDeletion {
     fn object(&self) -> Option<&str> {
-        let Self::DeletionCheck(trashed) = self;
-        Some(&trashed.id)
+        match self {
+            Self::DeletionCheck(trashed) => Some(&trashed.id),
+            Self::UnlistedCheck(trashed) => Some(&trashed.id),
+        }
     }
 
     fn path(&self) -> &str {
-        let Self::DeletionCheck(trashed) = self;
-        &trashed.path
+        match self {
+            Self::DeletionCheck(trashed) => &trashed.path,
+            Self::UnlistedCheck(trashed) => &trashed.path,
+        }
     }
 
     fn noted_at_ms(&self) -> u64 {
-        let Self::DeletionCheck(trashed) = self;
-        trashed.noted_at_ms
+        match self {
+            Self::DeletionCheck(trashed) => trashed.noted_at_ms,
+            Self::UnlistedCheck(trashed) => trashed.noted_at_ms,
+        }
     }
 }
 
@@ -116,6 +157,29 @@ impl GoogleDriveProvider {
             size: seen.size_bytes,
             md5: seen.content_hash.clone(),
             noted_at_ms: super::epoch_millis_now(),
+        });
+        OpenCheck::begin(&self.deletions, record)
+    }
+
+    /// Opens the check of the removal of `named`, an object that no
+    /// listing shows in the folder `folder_id` at `folder`, before its
+    /// request goes out.
+    pub(super) fn open_unlisted_check(
+        &self,
+        folder: &RemotePath,
+        folder_id: &str,
+        named: &crate::UnlistedObject,
+    ) -> Result<OpenCheck<DriveDeletion>, ProviderError> {
+        let record = DriveDeletion::UnlistedCheck(TrashedUnlisted {
+            root_id: self.require_root_id()?,
+            folder_id: folder_id.to_string(),
+            id: named.id.clone(),
+            name: named.name.clone(),
+            directory: named.folder,
+            size: named.size,
+            modified_at_ms: named.modified_at_ms,
+            noted_at_ms: super::epoch_millis_now(),
+            path: format!("{}/{}", folder.as_str(), named.name),
         });
         OpenCheck::begin(&self.deletions, record)
     }
@@ -318,7 +382,10 @@ impl GoogleDriveProvider {
     }
 
     fn end_a_lost_comparison(&self, record: &DriveDeletion) -> Result<(), ProviderError> {
-        let DriveDeletion::DeletionCheck(trashed) = record;
+        let trashed = match record {
+            DriveDeletion::DeletionCheck(trashed) => trashed,
+            DriveDeletion::UnlistedCheck(trashed) => return self.end_a_lost_removal(trashed),
+        };
         if trashed.root_id != self.require_root_id()? {
             // The object is outside the cloud folder that the profile
             // syncs now, and Vapor writes nothing there.
@@ -351,7 +418,68 @@ impl GoogleDriveProvider {
         // The path does not name an object in the trash, and the
         // way out of the trash looks it up.
         self.evict_path(path.as_str());
-        self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)
-            .map(|_| ())
+        let outcome =
+            self.end_the_comparison(&path, &trashed.seen(&path), &object, When::AfterALostEnd)?;
+        // A poll has no way to ask the user. The folder is back at its
+        // path with what no listing shows, and the next removal of it
+        // asks.
+        if let DeleteOutcome::KeptFor(objects) = outcome {
+            logging::warning(
+                "A cloud folder whose deletion lost its answer stays with files that do not sync, and no question is asked; remove the folder again to be asked about them",
+                &[
+                    ("path", path.as_str().to_string()),
+                    ("files", objects.len().to_string()),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    /// The end of a lost comparison for `trashed`, an object that no
+    /// listing shows: it stays in the trash when it is what the
+    /// question named, and else comes back out of it.
+    fn end_a_lost_removal(&self, trashed: &TrashedUnlisted) -> Result<(), ProviderError> {
+        if trashed.root_id != self.require_root_id()? {
+            deletion_checks::log_left_in_the_trash(
+                &trashed.path,
+                "the profile syncs another cloud folder now",
+            );
+            return Ok(());
+        }
+        let url = format!(
+            "{API_BASE}/files/{}?fields={FILE_FIELDS},explicitlyTrashed",
+            trashed.id
+        );
+        let object: GdFile = match self.api_json("GET", url, None) {
+            Err(error) if error.kind == vapor_shared::ProviderErrorKind::NotFound => {
+                deletion_checks::log_gone_for_good(&trashed.path);
+                return Ok(());
+            }
+            object => object?,
+        };
+        // Out of the trash: the request did not land, or a person took
+        // the object back out.
+        if !object.explicitly_trashed
+            || is_the_named_object(
+                &GdFile {
+                    trashed: false,
+                    ..object.clone()
+                },
+                &trashed.folder_id,
+                &trashed.named(),
+            )
+        {
+            return Ok(());
+        }
+        let _: GdFile = self.api_json(
+            "PATCH",
+            format!("{API_BASE}/files/{}?fields=id", trashed.id),
+            Some(serde_json::json!({ "trashed": false })),
+        )?;
+        logging::info(
+            "Took an object back out of the trash of Google Drive after a removal whose comparison did not end: it is not the object that the question named",
+            &[("path", trashed.path.clone())],
+        );
+        Ok(())
     }
 }

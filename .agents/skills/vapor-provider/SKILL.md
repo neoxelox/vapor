@@ -112,10 +112,14 @@ Full checklist with acceptance criteria:
   holds only objects that no listing shows (a Google Docs file, a name
   that cannot be a sync path) stays with them, and the answer is
   `DeleteOutcome::KeptFor` with each object, its key, name,
-  modification time, and whether it is a folder. `remove_unlisted(folder, objects)` removes them
+  modification time, size where the backend has one, and whether it
+  is a folder. `remove_unlisted(folder, objects)` removes them
   into the trash when the user said that they go, each one only while
-  it is still in that folder with that key, name, and time; it reports
-  the others as `changed` or `gone`. Know what the
+  it is still in that folder with that key, name, size, and time, and
+  with a follow-up record until its comparison ends; it reports the
+  others as `changed`, `gone` (also one that a listing shows now), or
+  `refused` (the backend will not remove it), and one refusal does not
+  stop the others. Know what the
   way back of a folder does before a backend uses it: Google Drive
   brings a folder back from its trash with every entry in it, also the
   ones that a deletion removed before, so the Drive provider moves a

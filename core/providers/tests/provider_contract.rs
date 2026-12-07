@@ -470,6 +470,7 @@ fn contract_a_folder_with_objects_that_no_listing_shows_goes_only_with_them_name
                         id: "x".to_string(),
                         name: "x".to_string(),
                         modified_at_ms: 0,
+                        size: None,
                         folder: false,
                     }],
                 )

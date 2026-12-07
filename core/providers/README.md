@@ -46,7 +46,9 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   no listing shows (a Google Docs file, a name with a backslash) stays
   with them (`DeleteOutcome::KeptFor`). They go only when the user
   names them in an answer (`remove_unlisted`), each one while it is
-  still what the answer named.
+  still what the answer named, with a follow-up record until the
+  comparison ends. An object that the backend refuses stays: Drive
+  denies the account, or a disk is mounted inside it.
 - A removal on one side never follows from an object that the cloud
   only hides. Before the engine removes a file on this device because
   its cloud object is gone, it asks `look_for_removal`. Google Drive
