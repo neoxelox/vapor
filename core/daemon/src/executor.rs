@@ -4892,6 +4892,7 @@ fn a_job_that_sent_requests_ended(outcome: &ProviderJobOutcome) -> bool {
         ProviderJobOutcome::Probe(_)
             | ProviderJobOutcome::RemoteDelete(_)
             | ProviderJobOutcome::Move(_)
+            | ProviderJobOutcome::MoveMadeEarlier { .. }
             | ProviderJobOutcome::MoveSourceMissing { .. }
             | ProviderJobOutcome::TransferCompleted { .. }
             | ProviderJobOutcome::LandingHeld { .. }
