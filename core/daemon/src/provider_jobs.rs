@@ -93,6 +93,62 @@ impl TransferGates {
     }
 }
 
+/// The compared deletions that the workers of one pool run. It reads
+/// nothing of the runtime that owns the pool, so it serves a runtime
+/// that failed.
+pub(crate) struct DeletionsInFlight(Arc<TransferGates>);
+
+impl DeletionsInFlight {
+    /// Lets no compared deletion start from now on.
+    pub fn stop(&self) {
+        self.0
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopped = true;
+    }
+
+    /// Waits until `deadline` at most. Returns how many still run at
+    /// the end of the wait.
+    pub fn wait(&self, deadline: Instant) -> usize {
+        let deletions = self
+            .0
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (deletions, _) = self
+            .0
+            .compared_deletion_ended
+            .wait_timeout_while(
+                deletions,
+                deadline.saturating_duration_since(Instant::now()),
+                |deletions| deletions.running > 0,
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deletions.running
+    }
+
+    /// Waits with no deadline until one of the deletions that run
+    /// ends. Returns how many still run. After [`Self::stop`] the count
+    /// only falls.
+    pub fn wait_for_an_end(&self) -> usize {
+        let deletions = self
+            .0
+            .compared_deletions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let running = deletions.running;
+        if running == 0 {
+            return 0;
+        }
+        self.0
+            .compared_deletion_ended
+            .wait_while(deletions, |deletions| deletions.running >= running)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+    }
+}
+
 struct ComparedDeletionRuns<'a>(&'a TransferGates);
 
 impl Drop for ComparedDeletionRuns<'_> {
@@ -562,6 +618,18 @@ impl<T: Send + 'static> ProviderCall<T> {
         true
     }
 
+    /// Waits until the call finished; its result stays for
+    /// [`Self::take`].
+    pub fn wait(&mut self) {
+        let ProviderCallState::Pending(rx) = &self.state else {
+            return;
+        };
+        let result = rx
+            .recv()
+            .unwrap_or_else(|_| Err("provider call thread exited without a result".to_string()));
+        self.state = ProviderCallState::Ready(Some(result));
+    }
+
     /// `Some` once the call has finished (`Err` carries a panic
     /// message). Returns the result exactly once.
     pub fn take(&mut self) -> Option<Result<T, String>> {
@@ -686,31 +754,19 @@ impl ProviderJobPool {
     /// after it while it runs, and the last save of the runtime must
     /// hold that ([`Self::wait_for_compared_deletions`]).
     pub fn stop_compared_deletions(&self) {
-        self.gates
-            .compared_deletions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stopped = true;
+        self.deletions_in_flight().stop();
     }
 
     /// Waits until `deadline` at most for the compared deletions that
     /// workers run. Returns how many still run at the end of the wait.
     pub fn wait_for_compared_deletions(&self, deadline: Instant) -> usize {
-        let deletions = self
-            .gates
-            .compared_deletions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (deletions, _) = self
-            .gates
-            .compared_deletion_ended
-            .wait_timeout_while(
-                deletions,
-                deadline.saturating_duration_since(Instant::now()),
-                |deletions| deletions.running > 0,
-            )
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        deletions.running
+        self.deletions_in_flight().wait(deadline)
+    }
+
+    /// The compared deletions of this pool, for a wait that outlasts
+    /// the runtime that owns the pool.
+    pub fn deletions_in_flight(&self) -> DeletionsInFlight {
+        DeletionsInFlight(self.gates.clone())
     }
 
     /// Jobs dispatched and not yet harvested.

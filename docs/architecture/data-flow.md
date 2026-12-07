@@ -1627,7 +1627,16 @@ The purge of the trash of a cloud folder (`trash.retentionDays`) keeps each day 
 
 The first save holds every record that a deletion reported before the stop. The second save holds the records that deletions reported during the wait, and the ends of the deletions that ended. A deletion that still runs at the end of the wait and had reported its record is in a save, and the next start ends its comparison.
 
-A profile that the engine suspended after a failure takes no part in the stop. Its deletions in flight at the suspension are not waited for, and a record that one of them reports after the suspension is not stored. The same holds when the profile ends, and when the engine composes it again. That version can stay in the trash of the cloud with no comparison. The fix is open work in `docs/tasks/core.md`.
+**A runtime that fails or ends while the daemon runs.** The engine suspends a profile after a panic of its tick, after five tick errors in a row, and after a tick that the state database did not save. A compared deletion or a move of files that do not sync can still act in the cloud at that moment, and its provider holds the record of what it does. The engine trusts no part of the failed runtime for that work:
+
+1. No new compared deletion starts, and the move of files that do not sync stops before its next object.
+2. The engine gives the workers that run, the records that the last tick took and did not save, the provider, and the path of the state database to a thread of their own, `vapor-profile-suspended`. A tick keeps what it took from the provider until its commit holds it, because the take is destructive.
+3. The thread waits for the workers until the deadline of a stop, 4 seconds, and stores what the provider reported, through a connection to the state database of its own.
+4. When a worker still runs, the thread writes an INFO line and waits for the workers with no deadline. It stores again after each worker that ends, so a worker that never ends holds back no record of another one.
+
+When no worker runs and no record waits, the engine starts no thread. A new runtime of the profile starts only after the thread ended. When the time of the next try comes first, the profile stays suspended, and the reason in its status ends with "it starts again once the work of its earlier run ends". A profile whose runtime ends while the daemon runs (removed, disabled, held, or with other folders, provider, or mode) waits for its workers in the same steps, on the thread on which its runtime ends, and a profile on one of its places is composed after that thread. A stop of the daemon waits for these threads until the same deadline as the compared deletions of the other profiles.
+
+A worker whose call never returns holds its profile. A request to a cloud API fails when no data comes for 120 seconds (`HTTP_SOCKET_TIMEOUT_SECONDS`). A call to a cloud folder on a disk whose volume does not answer has no such bound: the profile stays suspended, or the place of a profile that ended stays taken, until the call returns. The stop of the daemon does not wait for it past its deadline.
 
 The longest stop adds the tick under way, the two saves, the wait of 4 seconds, and the 5 seconds for which the process waits for its workers (`SHUTDOWN_JOIN_LIMIT_SECONDS`): about 9 seconds and a tick. Three bounds end a stop with SIGKILL:
 
@@ -1787,9 +1796,9 @@ say which reading is right. The rules:
   within the wait of the compared deletions. An answer that a hold
   stopped stays and waits behind the hold. The answer that a stop
   left is applied again at the next start. A profile that the engine
-  suspended after a failure is not waited for: a record that its
-  worker reports after the suspension is not stored, as for its
-  compared deletions (open work in `docs/tasks/core.md`). A `push-only`
+  suspended after a failure, or that ends, waits for the worker and
+  stores its record before a new runtime of it starts, as for its
+  compared deletions (§The end of a compared deletion). A `push-only`
   mirror asks nothing (`sync-modes.md`). `conflict` (path scope, the conflicted file) for a
   file with keep-both copies, with one option per version keyed by its
   file name; the versions not kept go to the trash. Nothing waits for

@@ -171,6 +171,12 @@ assessment of the open folder-move tasks (coordinator, 2026-12-07).
 | D32 | A folder that this device moved into another folder is one move of the cloud folder also when a file that is new, or changed, reaches the upload gate first: such a file pairs nothing by its content, and sent first it would make the folder in the cloud. At the gate it waits when a folder whose deletion is queued, and that is gone from this device, has its index rows held by a folder above the file that is new to the index, by the evidence of D29. The move is then owed, and the file goes up after it, or one by one when the move is given up. The gate reads the newest 4 096 queued deletions, one time in a tick, from a partial index that holds the deletions only, so with no deletion queued it reads nothing, and keeps the newest 256 folders among them. The window counts the deletions of files too, so it is wider than the folders kept (coordinator, 2026-12-07, after the review of the PR). An older folder deletion is not seen, and the files then go up one by one, as before. A pair of folders is compared one time while its answer stands, and the tick thread reads no file content (coordinator, 2026-12-07). |
 | D35 | While a walk runs, a file that is missing at its old place is not yet known to be removed: the walk can still find it at a new place. So the deletion of a file that has an index row also waits while a reconcile walk of the profile runs. It is the wait of D30, with its bound: it ends with the walk, or at the latest 5 minutes after the later of the queue time and the start of the sync, and past that the deletion goes as it did before. The wait counts no try, takes only the planner places that other due work leaves, and its reason names the scan of the folders. It closes a race of D32 after a stop of the daemon: the walk at the start queued the deletion of the old folder before it listed the new place, and the deletions of its files went to the cloud before the gate could pair the folder. A deletion that an answer of the user queued does not wait for a walk: the answer decides the path. The D30 wait for a transfer of the same size still holds it (coordinator, 2026-12-07). |
 
+The coordinator answered the plan of the fix for a suspended profile.
+
+| # | Decision |
+|---|---|
+| D36 | A new runtime of a profile starts only after the workers of its earlier runtime ended and their records are stored. A worker is a compared deletion or a move of files that do not sync. The rule holds for a profile that the engine suspended after a failure, and for a profile whose runtime ends while the daemon runs, such as a change of its folders or its mode in the file. A thread of its own waits for the workers and stores their records through a connection of its own to the state database, because the runtime that failed can be in any state. While the next try of a suspended profile waits for that thread, the reason in its status says so, with no new field. A store that fails writes a WARNING. The stop of the daemon keeps its one deadline of 4 seconds. No new timeout bounds the wait: a worker whose call never returns holds the profile (coordinator, 2026-12-07). |
+
 ## Design
 
 Each decision is built as one change with its own pull request.
@@ -302,7 +308,14 @@ The review of those notes gave these (coordinator, 2026-12-07):
   for its worker, and a record that the worker reports after the
   suspension is not stored. Its compared deletions have the same gap.
   The fix touches the end, the stop, and the new start of a suspended
-  profile, so it is TODO E-161 in `docs/tasks/core.md`.
+  profile, so it was TODO E-161 in `docs/tasks/core.md`. D36 closes
+  it (2026-12-07). The build found two more gaps of the same kind and
+  closes them too. A tick whose commit failed lost the records that
+  it took from the provider, and that failure is one of the causes of
+  a suspension: a tick now keeps them until a commit holds them. The
+  retry of a suspended profile dropped the old runtime on the tick
+  thread, and that drop waited for a deletion that still ran, so every
+  profile stopped: the retry now waits for the end of the workers.
 - A file that took the name of the folder here (a swap) stays, and no
   folder is made at its path. The question has a second text that
   says so. One question at a time: while the question is open, or

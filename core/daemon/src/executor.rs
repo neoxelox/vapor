@@ -1033,6 +1033,12 @@ impl StagedExecutor {
         self.jobs.wait_for_compared_deletions(deadline)
     }
 
+    /// The compared deletions of the workers, for a wait that outlasts
+    /// this executor.
+    pub(crate) fn deletions_in_flight(&self) -> crate::provider_jobs::DeletionsInFlight {
+        self.jobs.deletions_in_flight()
+    }
+
     /// Whether a held conflict rename moves a file from or to the path
     /// with this [`path_in_work_key`].
     fn a_held_rename_names(&self, path_key: &str) -> bool {

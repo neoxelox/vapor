@@ -679,6 +679,135 @@ struct RemovalWorker {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Forgets each stopped worker of a `remove` answer that ended. The
+/// worker logged what it moved; an error returns before that line, so
+/// it is logged here.
+fn forget_ended_removals(workers: &mut Vec<RemovalWorker>) {
+    workers.retain_mut(|worker| {
+        let Some(done) = worker.call.take() else {
+            return true;
+        };
+        match done {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => logging::info(
+                "A stopped move of files that do not sync ended with an error; each file that it moved has its record",
+                &[("error", error.message)],
+            ),
+            Err(panic) => logging::error(
+                "A stopped move of files that do not sync panicked; each file that it moved has its record",
+                &[("error", panic)],
+            ),
+        }
+        false
+    });
+}
+
+/// The workers of a runtime that ends, which act in the cloud, taken
+/// out of it ([`DaemonRuntime::hand_over_workers`]), with the provider
+/// that holds what they report. Nothing here reads the runtime, so the
+/// end of a runtime that failed can use it. A new runtime of the
+/// profile starts only after [`Self::end`].
+pub(crate) struct WorkersOfAnEnd {
+    deletions: crate::provider_jobs::DeletionsInFlight,
+    removals: Vec<RemovalWorker>,
+    provider: Arc<dyn vapor_providers::Provider>,
+    database: PathBuf,
+    clock: SharedClock,
+    deadline: Instant,
+    /// What the provider reported and no store took yet.
+    taken: Vec<vapor_providers::FollowUpChange>,
+}
+
+impl WorkersOfAnEnd {
+    /// How many compared deletions and moves of files that do not sync
+    /// still run after a wait until `deadline`.
+    pub(crate) fn wait(&mut self, deadline: Instant) -> (usize, usize) {
+        let deletions = self.deletions.wait(deadline);
+        for worker in &mut self.removals {
+            worker.call.wait_until(deadline);
+        }
+        forget_ended_removals(&mut self.removals);
+        (deletions, self.removals.len())
+    }
+
+    /// Whether a record waits for a store: one that a tick of the
+    /// runtime did not save, or one that the provider reported since.
+    /// It stays for [`Self::end`].
+    pub(crate) fn holds_records(&mut self) -> bool {
+        self.taken.extend(self.provider.take_follow_up_changes());
+        !self.taken.is_empty()
+    }
+
+    /// The records that wait for a store, taken.
+    pub(crate) fn take_records(&mut self) -> Vec<vapor_providers::FollowUpChange> {
+        self.taken.extend(self.provider.take_follow_up_changes());
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Waits for the workers until the deadline, and stores what the
+    /// provider reported. When a worker still runs, waits on until each
+    /// one ended, and stores after each end, so a worker that never
+    /// ends holds back no record of another one. A worker that stopped
+    /// acts on one object at most, and it reports its record before it
+    /// acts.
+    pub(crate) fn end(mut self, profile_id: &str) {
+        let (mut deletions, removals) = self.wait(self.deadline);
+        self.store(profile_id);
+        if deletions == 0 && removals == 0 {
+            return;
+        }
+        logging::info(
+            "A worker of a profile whose runtime ends still acts in the cloud at the end of the wait of a stop; the profile starts again after it",
+            &[
+                ("profile_id", profile_id.to_string()),
+                ("deletions", deletions.to_string()),
+                ("removals_of_files_that_do_not_sync", removals.to_string()),
+            ],
+        );
+        while deletions > 0 {
+            deletions = self.deletions.wait_for_an_end();
+            forget_ended_removals(&mut self.removals);
+            self.store(profile_id);
+        }
+        while let Some(worker) = self.removals.first_mut() {
+            worker.call.wait();
+            forget_ended_removals(&mut self.removals);
+            self.store(profile_id);
+        }
+    }
+
+    /// Stores what the provider reported, through a connection of its
+    /// own to the state database: the one of the runtime can be the
+    /// cause of its failure. This open never sets a database aside.
+    fn store(&mut self, profile_id: &str) {
+        let records = self.take_records();
+        if records.is_empty() {
+            return;
+        }
+        let count = records.len();
+        let now = self.clock.now_system();
+        let stored = DurableStateDb::open(&self.database)
+            .and_then(|mut state_db| crate::follow_ups::store(&mut state_db, records, now));
+        match stored {
+            Ok(()) => logging::info(
+                "Stored the work that the provider owes for the workers of a profile whose runtime ends",
+                &[
+                    ("profile_id", profile_id.to_string()),
+                    ("records", count.to_string()),
+                ],
+            ),
+            Err(error) => logging::warning(
+                "Could not store the work that the provider owes for the workers of a profile whose runtime ends; their comparison is lost",
+                &[
+                    ("profile_id", profile_id.to_string()),
+                    ("records", count.to_string()),
+                    ("error", format!("{error:?}")),
+                ],
+            ),
+        }
+    }
+}
+
 /// What the worker of a `remove` answer gives back: what became of
 /// each file, and, when every file was gone already, the identity of
 /// the cloud root. A cloud root that is another folder holds none of
@@ -1125,6 +1254,10 @@ pub struct DaemonRuntime {
     /// The workers of `remove` answers that were stopped and may still
     /// end the file in work. A stop of the runtime waits for them.
     stopped_removals: Vec<RemovalWorker>,
+    /// What the provider reported and a tick took, until a commit holds
+    /// it: the take is destructive, and a tick that is not saved leaves
+    /// it here for the end of the runtime.
+    unsaved_follow_ups: Vec<vapor_providers::FollowUpChange>,
     /// Tests run code in the worker of a `remove` answer before each
     /// file.
     #[cfg(test)]
@@ -1351,6 +1484,7 @@ impl DaemonRuntime {
         // its name is never empty while its index row is on disk.
         self.state_db.begin_batch()?;
         self.staged_executor.hold_until_saved();
+        let mut follow_ups_written = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let report = self.tick_in_batch(now, throttle_inputs);
             // After the last harvest of the tick and inside its batch:
@@ -1359,12 +1493,18 @@ impl DaemonRuntime {
             // index row of that transfer. Also after a tick that
             // failed: what it harvested before the failure stays
             // written.
-            let saved = crate::follow_ups::save(&mut self.state_db, self.app.provider(), now);
+            let changes = self.follow_ups_to_store();
+            self.unsaved_follow_ups.clone_from(&changes);
+            let saved = crate::follow_ups::store(&mut self.state_db, changes, now);
+            follow_ups_written = saved.is_ok();
             let report = report?;
             saved?;
             Ok(report)
         }));
         let committed = self.state_db.commit_batch();
+        if follow_ups_written && committed.is_ok() {
+            self.unsaved_follow_ups.clear();
+        }
         match outcome {
             Ok(report) => {
                 if let Err(error) = committed {
@@ -2944,6 +3084,7 @@ impl DaemonRuntime {
             decision_discards: std::collections::HashMap::new(),
             cloud_only_removals: std::collections::HashMap::new(),
             stopped_removals: Vec::new(),
+            unsaved_follow_ups: Vec::new(),
             #[cfg(test)]
             before_each_unlisted_object: None,
             reconcile_boost_until_inst: None,
@@ -6616,7 +6757,8 @@ impl DaemonRuntime {
         // A transfer that ended after the last tick has no outcome in
         // the database. The work its provider owes for it is stored
         // all the same, so the next start does it.
-        crate::follow_ups::save(&mut self.state_db, self.app.provider(), now)?;
+        let changes = self.follow_ups_to_store();
+        crate::follow_ups::store(&mut self.state_db, changes, now)?;
         if self.nothing_is_in_memory_only() {
             self.state_db
                 .set_state(constants::state::CLEAN_STOP_KEY, "1", now)?;
@@ -6632,14 +6774,8 @@ impl DaemonRuntime {
     /// record leaves that record stored, and the next start ends its
     /// comparison.
     pub fn end_compared_deletions(&mut self, deadline: Instant) -> Result<(), DaemonRuntimeError> {
-        let still_running = self.staged_executor.wait_for_compared_deletions(deadline);
-        self.stop_cloud_only_removals(|_| false);
-        for worker in &mut self.stopped_removals {
-            worker.call.wait_until(deadline);
-        }
-        // Forgets, and logs, each worker that ended.
-        self.stop_cloud_only_removals(|_| false);
-        let removals_running = self.stopped_removals.len();
+        let mut workers = self.hand_over_workers(deadline);
+        let (still_running, removals_running) = workers.wait(deadline);
         if still_running > 0 || removals_running > 0 {
             logging::info(
                 "A deletion in the cloud still ran at the end of the wait of the stop; a record that it reported is stored, and the next start ends its comparison",
@@ -6654,14 +6790,52 @@ impl DaemonRuntime {
             );
         }
         let now = self.clock.now_system();
-        crate::follow_ups::save(&mut self.state_db, self.app.provider(), now)?;
+        crate::follow_ups::store(&mut self.state_db, workers.take_records(), now)?;
         Ok(())
+    }
+
+    /// What a tick or a stop stores: what an earlier tick took and did
+    /// not save, then what the provider reported since.
+    fn follow_ups_to_store(&mut self) -> Vec<vapor_providers::FollowUpChange> {
+        let mut changes = std::mem::take(&mut self.unsaved_follow_ups);
+        changes.extend(self.app.provider().take_follow_up_changes());
+        changes
     }
 
     /// The end of the wait of a stop that starts now
     /// ([`Self::end_compared_deletions`]).
     pub fn deadline_of_the_stop(&self) -> Instant {
         Instant::now() + self.stop_waits_for_deletions
+    }
+
+    /// Stops the workers of this runtime that act in the cloud and
+    /// hands them over: no compared deletion starts from now on, and
+    /// each move of files that do not sync stops before its next file.
+    /// It moves the workers out and clones handles, and runs no other
+    /// part of the runtime, so it serves a runtime that failed.
+    /// `deadline` ends the first wait of [`WorkersOfAnEnd::end`].
+    pub(crate) fn hand_over_workers(&mut self, deadline: Instant) -> WorkersOfAnEnd {
+        let deletions = self.staged_executor.deletions_in_flight();
+        deletions.stop();
+        let mut removals = std::mem::take(&mut self.stopped_removals);
+        removals.extend(self.cloud_only_removals.drain().filter_map(
+            |(_, removal)| match removal {
+                CloudOnlyRemoval::Moving(worker) => Some(worker),
+                CloudOnlyRemoval::FolderNext { .. } => None,
+            },
+        ));
+        for worker in &removals {
+            worker.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        WorkersOfAnEnd {
+            deletions,
+            removals,
+            provider: self.app.provider_arc(),
+            database: self.state_db.path().to_path_buf(),
+            clock: self.clock.clone(),
+            deadline,
+            taken: std::mem::take(&mut self.unsaved_follow_ups),
+        }
     }
 
     /// How long a stop of this runtime waits for its compared
@@ -7171,25 +7345,7 @@ impl DaemonRuntime {
                 self.stopped_removals.push(worker);
             }
         }
-        self.stopped_removals.retain_mut(|worker| {
-            let Some(done) = worker.call.take() else {
-                return true;
-            };
-            // The worker logged what it moved. An error returns before
-            // that line, so it is logged here.
-            match done {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => logging::info(
-                    "A stopped move of files that do not sync ended with an error; each file that it moved has its record",
-                    &[("error", error.message)],
-                ),
-                Err(panic) => logging::error(
-                    "A stopped move of files that do not sync panicked; each file that it moved has its record",
-                    &[("error", panic)],
-                ),
-            }
-            false
-        });
+        forget_ended_removals(&mut self.stopped_removals);
     }
 
     /// Acts on decisions the user answered through the CLI since the
