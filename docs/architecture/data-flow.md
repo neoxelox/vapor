@@ -1880,9 +1880,12 @@ re-upload of everything. The mechanism (`core/daemon/src/root_identity.rs`,
   whose answer did not come, on a backend that gives the identity only
   in the adoption) counts for the short time of a new path; a try or a
   stop that comes later finds a folder that it does not know, and asks
-  `root-replaced` about it. A try that finds no folder at the place and
-  learns no identity of the one that it makes leaves such a record,
-  which counts from that try: the folder that the record knew is gone.
+  `root-replaced` about it. A try that finds no folder at the place,
+  whose create returns or gets no answer, and that learns no identity
+  of the folder leaves such a record, which counts from that try: the
+  folder that the record knew is gone. A create that the backend
+  refused made no folder, and a try at a place that holds a folder made
+  none: neither renews the record.
   A write of the record that fails (a full drive) loses what the try
   learned, and the outcome of the try stands. Nothing is deleted
   either way.

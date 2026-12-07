@@ -131,8 +131,10 @@ enum CloudRootOutcome {
     /// A try that makes the cloud folder, or takes the one that the
     /// profile made, failed: unreachable as [`Self::Unreachable`]. The
     /// tick records the identity of the folder that the try read as the
-    /// one of the folder that the profile makes. With none, the try
-    /// found no folder and may have made one that it could not read.
+    /// one of the folder that the profile makes. With none, the probe
+    /// saw no folder at the place, and the create of the try returned
+    /// or got no answer: it may have made a folder that it could not
+    /// read.
     TryFailed {
         message: String,
         made: Option<String>,
@@ -304,6 +306,16 @@ impl RootHolds {
     }
 }
 
+/// A try of [`probe_cloud_root`] to adopt a cloud folder that failed.
+struct FailedTry {
+    outcome: CloudRootOutcome,
+    /// The identity that the try read at the path.
+    read: Option<String>,
+    /// The create of the try may have made a folder: it returned, or
+    /// its answer did not come.
+    may_have_made: bool,
+}
+
 /// Checks the cloud root, on whichever thread calls it, and carries out
 /// an answer about it. With no adopted root the root is made (when the
 /// backend allows) and adopted: the first contact. With one, the
@@ -355,24 +367,33 @@ fn probe_cloud_root(
             "the cloud folder {cloud_root} changed while it was adopted"
         ))
     };
-    let adopt = |make: bool,
-                 expected: Option<&String>|
-     -> Result<String, (CloudRootOutcome, Option<String>)> {
-        if make {
-            provider
-                .ensure_cloud_root(cloud_root)
-                .map_err(|error| (unreachable(error), None))?;
-        }
+    let adopt = |make: bool, expected: Option<&String>| -> Result<String, FailedTry> {
+        let may_have_made = match make.then(|| provider.ensure_cloud_root(cloud_root)) {
+            None => false,
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                return Err(FailedTry {
+                    may_have_made: error.kind == vapor_shared::ProviderErrorKind::Transient,
+                    outcome: unreachable(error),
+                    read: None,
+                });
+            }
+        };
+        let failed = |outcome, read| FailedTry {
+            outcome,
+            read,
+            may_have_made,
+        };
         let identity = provider
             .adopt_root(cloud_root, device_id)
-            .map_err(|error| (unreachable(error), None))?
+            .map_err(|error| failed(unreachable(error), None))?
             .unwrap_or_default();
         if expected.is_some_and(|expected| *expected != identity) {
-            return Err((changed(), None));
+            return Err(failed(changed(), None));
         }
         let read = Some(identity.clone()).filter(|identity| !identity.is_empty());
         match take_the_root(provider.as_ref(), cloud_root, &identity)
-            .map_err(|error| (unreachable(error), read.clone()))?
+            .map_err(|error| failed(unreachable(error), read.clone()))?
         {
             Taken::Yes => {
                 logging::info(
@@ -391,32 +412,47 @@ fn probe_cloud_root(
                 );
                 Ok(identity)
             }
-            Taken::Gone | Taken::Another(_) => Err((changed(), read)),
+            Taken::Gone | Taken::Another(_) => Err(failed(changed(), read)),
         }
     };
     // A try that makes the folder, or takes the one that the profile
     // made, and fails gives the record the identity of the folder: the
     // one that the failure carries, or `found`, which the probe read
-    // before the try. With neither, the try found no folder and may
-    // have made one that it did not read.
-    let failed_try = |failed: (CloudRootOutcome, Option<String>), found: Option<&String>| {
-        let (outcome, read) = failed;
-        match outcome {
-            CloudRootOutcome::Unreachable(message) => CloudRootOutcome::TryFailed {
+    // before the try. With neither, the record counts again from this
+    // try only when the probe saw no folder at the place (`saw_none`)
+    // and the create may have made one. A refused create made nothing,
+    // and a folder that the probe saw is not one that the try made:
+    // such a try reads as one that did not reach the root.
+    let failed_try = |failed: FailedTry, found: Option<&String>, saw_none: bool| {
+        let FailedTry {
+            outcome,
+            read,
+            may_have_made,
+        } = failed;
+        match (outcome, read.or_else(|| found.cloned())) {
+            (CloudRootOutcome::Unreachable(message), Some(made)) => CloudRootOutcome::TryFailed {
                 message,
-                made: read.or_else(|| found.cloned()),
+                made: Some(made),
             },
-            outcome => outcome,
+            (CloudRootOutcome::Unreachable(message), None) if saw_none && may_have_made => {
+                CloudRootOutcome::TryFailed {
+                    message,
+                    made: None,
+                }
+            }
+            (outcome, _) => outcome,
         }
     };
-    let first_contact = |found: Option<&String>| match adopt(true, found) {
+    let first_contact = |found: Option<&String>, saw_none: bool| match adopt(true, found) {
         Ok(identity) => CloudRootOutcome::Ready {
             adopted: Some(identity),
         },
-        Err(failed) => failed_try(failed, found),
+        Err(failed) => failed_try(failed, found, saw_none),
     };
+    // With no adopted root, nothing was read: a record of this place
+    // reads as for a place with no folder.
     let Some(mut adopted) = adopted else {
-        return first_contact(None);
+        return first_contact(None, true);
     };
     if let Some(adopted_at) = adopted.adopted_at.as_deref().filter(|_| adopted.elsewhere) {
         match provider.same_cloud_place(adopted_at, cloud_root) {
@@ -462,12 +498,12 @@ fn probe_cloud_root(
         RootStatus::Missing if answer == Some(CloudAnswer::Recreate) && makes_a_new_folder => {
             match adopt(true, None) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(failed) => failed_try(failed, None),
+                Err(failed) => failed_try(failed, None, true),
             }
         }
         RootStatus::Missing if !makes_a_new_folder => CloudRootOutcome::Missing,
         RootStatus::Missing if adopted.elsewhere && adopted.creation.is_recorded() => {
-            first_contact(None)
+            first_contact(None, true)
         }
         RootStatus::Missing if adopted.elsewhere => CloudRootOutcome::NewPlaceIsFree,
         RootStatus::Missing => CloudRootOutcome::Missing,
@@ -480,7 +516,7 @@ fn probe_cloud_root(
                 && adopted.creation.made(found.as_deref())
                 && makes_a_new_folder =>
         {
-            first_contact(found.as_ref())
+            first_contact(found.as_ref(), false)
         }
         RootStatus::Replaced { ref found, .. }
             if answer == Some(CloudAnswer::Recreate)
@@ -489,13 +525,13 @@ fn probe_cloud_root(
         {
             match adopt(false, found.as_ref()) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err(failed) => failed_try(failed, found.as_ref()),
+                Err(failed) => failed_try(failed, found.as_ref(), false),
             }
         }
         RootStatus::Replaced { ref found, .. } if answer == Some(CloudAnswer::Reattach) => {
             match adopt(false, found.as_ref()) {
                 Ok(identity) => CloudRootOutcome::Answered { identity },
-                Err((outcome, _)) => outcome,
+                Err(failed) => failed.outcome,
             }
         }
         RootStatus::Replaced { found, .. } => CloudRootOutcome::Replaced { found },
@@ -11732,11 +11768,17 @@ mod tests {
 
     /// A cloud folder whose identity changes between two reads of its
     /// path: each read gives the next identity of `reads`, and the last
-    /// one stays. A take lands in `taken`, or in the folder at the path.
+    /// one stays. With no reads, the folder on the disk is read. A take
+    /// lands in `taken`, or in the folder at the path.
     struct ScriptedRoot {
         inner: vapor_providers::FilesystemProvider,
         reads: Mutex<std::collections::VecDeque<&'static str>>,
         taken: Option<&'static str>,
+        /// How a create of the folder fails. `Transient` is a create
+        /// whose answer did not come: the folder is made.
+        ensure_fails: Option<vapor_shared::ProviderErrorKind>,
+        /// Each adoption fails, the way a request with no answer does.
+        adopt_fails: bool,
     }
 
     impl ScriptedRoot {
@@ -11745,6 +11787,17 @@ mod tests {
                 inner: vapor_providers::FilesystemProvider::new(),
                 reads: Mutex::new(reads.iter().copied().collect()),
                 taken,
+                ensure_fails: None,
+                adopt_fails: false,
+            }
+        }
+
+        /// The folder on the disk, which no try adopts.
+        fn never_adopted(ensure_fails: Option<vapor_shared::ProviderErrorKind>) -> Self {
+            Self {
+                ensure_fails,
+                adopt_fails: true,
+                ..Self::new(&[], None)
             }
         }
 
@@ -11761,7 +11814,19 @@ mod tests {
             self.inner.capabilities()
         }
         fn ensure_cloud_root(&self, dir: &str) -> Result<(), vapor_providers::ProviderError> {
-            self.inner.ensure_cloud_root(dir)
+            match self.ensure_fails {
+                None => self.inner.ensure_cloud_root(dir),
+                Some(vapor_shared::ProviderErrorKind::Transient) => {
+                    self.inner.ensure_cloud_root(dir)?;
+                    Err(vapor_providers::ProviderError::transient(
+                        "the answer of the request did not come",
+                    ))
+                }
+                Some(kind) => Err(vapor_providers::ProviderError::new(
+                    kind,
+                    "the backend refused to make the folder",
+                )),
+            }
         }
         fn take_cloud_root(
             &self,
@@ -11776,15 +11841,30 @@ mod tests {
         }
         fn root_identity(
             &self,
-            _dir: &str,
+            dir: &str,
         ) -> Result<Option<String>, vapor_providers::ProviderError> {
             let mut reads = self.reads.lock().expect("reads");
+            if reads.is_empty() {
+                return self.inner.root_identity(dir);
+            }
             let read = if reads.len() > 1 {
                 reads.pop_front()
             } else {
                 reads.front().copied()
             };
             Ok(read.map(str::to_string))
+        }
+        fn adopt_root(
+            &self,
+            dir: &str,
+            _device_id: &str,
+        ) -> Result<Option<String>, vapor_providers::ProviderError> {
+            if self.adopt_fails {
+                return Err(vapor_providers::ProviderError::transient(
+                    "the request got no answer",
+                ));
+            }
+            self.root_identity(dir)
         }
         fn enumerate(
             &self,
@@ -11907,6 +11987,64 @@ mod tests {
             matches!(outcome, CloudRootOutcome::Unreachable(_)),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_try_counts_the_record_again_only_for_a_folder_that_it_may_have_made() {
+        use crate::root_identity::{AdoptedCloudRoot, CloudCreation};
+        use vapor_shared::ProviderErrorKind::{Permanent, RateLimited, Transient};
+        let temp = TempDir::new().expect("temp dir");
+        let root = temp.path().join("cloud");
+        // Each try fails to adopt the folder and reads no identity. The
+        // profile has a record with no identity, for the answer
+        // `recreate` and for a place that the user set.
+        let probe = |ensure_fails, elsewhere: bool| {
+            probe_cloud_root(
+                Arc::new(ScriptedRoot::never_adopted(ensure_fails)),
+                &root.to_string_lossy(),
+                Some(AdoptedCloudRoot {
+                    identity: "adopted".to_string(),
+                    elsewhere,
+                    adopted_at: None,
+                    creation: CloudCreation::Recent,
+                }),
+                true,
+                false,
+                (!elsewhere).then_some(CloudAnswer::Recreate),
+                "testdev",
+            )
+        };
+        for elsewhere in [false, true] {
+            // No folder at the place, and a create that returned or got
+            // no answer: the try may have made the folder.
+            for ensure_fails in [None, Some(Transient)] {
+                let outcome = probe(ensure_fails, elsewhere);
+                assert!(
+                    matches!(outcome, CloudRootOutcome::TryFailed { made: None, .. }),
+                    "{ensure_fails:?}, {elsewhere}: {outcome:?}"
+                );
+                assert!(root.is_dir());
+                std::fs::remove_dir(&root).expect("remove");
+            }
+            // A create that the backend refused made nothing.
+            for refused in [Permanent, RateLimited { retry_after: None }] {
+                let outcome = probe(Some(refused), elsewhere);
+                assert!(
+                    matches!(outcome, CloudRootOutcome::Unreachable(_)),
+                    "{refused:?}, {elsewhere}: {outcome:?}"
+                );
+                assert!(!root.exists());
+            }
+            // A folder with no identity is at the place: the try made
+            // no folder.
+            std::fs::create_dir(&root).expect("a folder of someone else");
+            let outcome = probe(None, elsewhere);
+            assert!(
+                matches!(outcome, CloudRootOutcome::Unreachable(_)),
+                "{elsewhere}: {outcome:?}"
+            );
+            std::fs::remove_dir(&root).expect("remove");
+        }
     }
 
     #[test]
@@ -23682,6 +23820,82 @@ mod tests {
             "the answer was not applied"
         );
         assert_the_cloud_answer_took_its_folder(&mut fixture);
+    }
+
+    #[test]
+    fn a_recreate_whose_adoption_keeps_failing_asks_when_the_record_of_its_first_try_ends() {
+        use crate::root_identity::{DECISION_KIND, RootSide};
+        // The first try finds no folder and makes one, or finds an empty
+        // folder that someone put at the place before the answer. Each
+        // adoption fails, and no try reads an identity. The tries after
+        // the first find the folder, so they made none: the record
+        // counts from the first try, and the profile then asks about
+        // the folder.
+        for folder_there in [false, true] {
+            let (mut fixture, calls, question) = a_cloud_root_that_went();
+            calls
+                .adopt_fails
+                .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+            if folder_there {
+                std::fs::create_dir(&fixture.cloud_root).expect("a folder of someone else");
+            }
+            answer_recreate(&mut fixture, question);
+            let failures = |fixture: &BidirectionalFixture| {
+                fixture
+                    .runtime
+                    .decision_retries
+                    .get(&question)
+                    .map_or(0, |retry| retry.failures)
+            };
+            let recorded_at = |fixture: &BidirectionalFixture| {
+                fixture
+                    .runtime
+                    .state_db()
+                    .state(constants::state::CLOUD_ROOT_PENDING_KEY)
+                    .expect("read")
+                    .map(|entry| entry.updated_at)
+            };
+            for _ in 0..100 {
+                if failures(&fixture) == 1 {
+                    break;
+                }
+                tick_on_the_wall_clock(&mut fixture, 1_000);
+            }
+            assert_eq!(failures(&fixture), 1, "{folder_there}");
+            assert!(fixture.cloud_root.is_dir());
+            let first_try = recorded_at(&fixture).expect("the record");
+            let mut asked_at = None;
+            for _ in 0..600 {
+                if fixture
+                    .open_root_question(DECISION_KIND, RootSide::Cloud)
+                    .is_some()
+                {
+                    asked_at = Some(crate::clock::Clock::now_system(fixture.clock.as_ref()));
+                    break;
+                }
+                if let Some(at) = recorded_at(&fixture) {
+                    assert_eq!(
+                        at, first_try,
+                        "{folder_there}: a later try renewed the record"
+                    );
+                }
+                tick_on_the_wall_clock(&mut fixture, 1_000);
+            }
+            let asked_after = asked_at
+                .expect("the profile asks about the folder")
+                .duration_since(first_try)
+                .expect("time")
+                .as_secs();
+            assert!(
+                failures(&fixture) >= 3,
+                "{folder_there}: the later tries ran"
+            );
+            let window = constants::engine::CLOUD_ROOT_CREATION_RECORD_SECONDS;
+            assert!(
+                (window..window + 30).contains(&asked_after),
+                "{folder_there}: asked {asked_after} s after the first try"
+            );
+        }
     }
 
     #[test]

@@ -363,12 +363,12 @@ pub fn record_cloud_creation(
 /// Puts into the record of [`record_cloud_creation`] for this place
 /// what a try learned about the folder that it made there. With the
 /// identity of the folder, the record knows the folder by it from then
-/// on, and not by the time of the try. With none, the try may have made
-/// a folder that it could not read (a create whose answer did not
-/// come): the record holds no identity, and counts from this try. An
-/// identity that it held is of a folder that is gone, since the try
-/// found no folder at the place. With no record for this place, nothing
-/// is written.
+/// on, and not by the time of the try. With none, the try found no
+/// folder at the place, and its create returned or got no answer: it
+/// may have made a folder that it could not read. The record then
+/// holds no identity, and counts from this try. An identity that it
+/// held is of a folder that is gone. With no record for this place,
+/// nothing is written.
 pub fn note_made_cloud_folder(
     state_db: &mut DurableStateDb,
     provider: &str,
@@ -606,6 +606,10 @@ thread_local! {
     /// the marker back: another writer at that moment.
     static AFTER_ADOPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs once right before a worker adopts a marker, after its look
+    /// at the folder: another writer at that moment.
+    static BEFORE_ADOPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Every read and write of the content of a local marker goes through
@@ -783,7 +787,13 @@ pub fn look_at_local_root(
     // cannot be written leaves the folder with no identity. A read after
     // it that does not find the same marker (another writer, another
     // folder at the path) adopts nothing: the tick holds or looks again.
+    // An answer that recorded the id of its marker (`root_id`) adopts
+    // that marker only. The folder had none when the answer looked, so
+    // another one is of a folder that took its place since: the answer
+    // asks about it.
     let adopt = || -> LocalRootLook {
+        #[cfg(test)]
+        BEFORE_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         let marker = match marker_content_io(|| match root_id {
             Some(root_id) => root_marker::adopt_with_id(root, root_id.to_string(), device_id, now),
             None => root_marker::adopt(root, device_id, now),
@@ -794,7 +804,12 @@ pub fn look_at_local_root(
         #[cfg(test)]
         AFTER_ADOPT.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         match read_marker_seen(root) {
-            Ok(Some(seen)) if seen.root_id == marker.root_id => LocalRootLook::Adopted(Ok(seen)),
+            Ok(Some(seen))
+                if seen.root_id == marker.root_id
+                    && root_id.is_none_or(|root_id| root_id == seen.root_id) =>
+            {
+                LocalRootLook::Adopted(Ok(seen))
+            }
             found => LocalRootLook::Present(found),
         }
     };
@@ -1509,6 +1524,48 @@ mod tests {
         ) {
             LocalRootLook::Adopted(adopted) => reattach_local(state_db, root, &adopted, now),
             look => panic!("nothing to reattach: {look:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_adopts_only_the_marker_that_it_recorded() {
+        // Another writer puts its marker into the folder between the
+        // look of a `recreate` answer and the adoption: in a folder that
+        // the answer makes, and in an empty one that it finds. The
+        // answer adopts nothing, and the folder reads as present with
+        // the other marker, so the profile asks about it.
+        for made in [true, false] {
+            let temp = TempDir::new().expect("temp");
+            let root = temp.path().join("Made");
+            if !made {
+                std::fs::create_dir_all(&root).expect("an empty folder");
+            }
+            let writer_root = root.clone();
+            BEFORE_ADOPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    root_marker::write_marker(&writer_root, "other", at(3))
+                        .expect("the other writer");
+                }))
+            });
+            let look = look_at_local_root(
+                &root,
+                LocalRootTask::Answer { recreate: true },
+                Some("recorded"),
+                "dev",
+                at(2),
+            );
+            assert!(
+                matches!(look, LocalRootLook::Present(Ok(Some(ref seen))) if seen.root_id != "recorded"),
+                "{look:?}"
+            );
+            assert_ne!(
+                root_marker::read_marker(&root)
+                    .expect("read")
+                    .expect("marker")
+                    .root_id,
+                "recorded",
+                "the marker of the other writer was replaced"
+            );
         }
     }
 
