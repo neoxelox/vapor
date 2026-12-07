@@ -662,7 +662,7 @@ expected to fail until the named work lands (`docs/tasks/core.md`).
 | S99 | with Google Drive, a new file, an edit of it, and its deletion on this device each reach the cloud folder |
 | S100 | with Google Drive, a new file, an edit of it, and its deletion in the cloud each reach this device through the changes feed, and the deleted file waits in the trash |
 | S101 | with Google Drive, a file that gets another name in the cloud is the same file under the new name on this device (same inode), with no download and nothing in the trash |
-| S102 | with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash |
+| S102 | with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash. Known gap: a folder that this device made, and that no scan saw on both sides yet, has no id to pair, so the rename goes file by file (`docs/tasks/core.md`) |
 | S103 | with Google Drive, a file that changed on this device and in the cloud while Vapor did not run keeps both versions on both sides, and the timeline names the file |
 | S104 | with Google Drive, a daemon that is killed while a large upload is on its way sends the file again after the restart: the cloud holds it one time, byte for byte |
 | S105 | a sign-in that Google refuses holds the profile with its queue intact and names the command; a new sign-in ends the hold with no restart, and the file that waited reaches the cloud (Google Drive mode) |

@@ -213,15 +213,21 @@ this device changed). What that change found and did not build:
       the index holds the id of a folder only after a scan saw the
       folder on both sides. A folder that came to this device after
       its last scan, made here or brought by the changes feed, goes
-      file by file until then, and ends as two folders when this
-      device moved it too. With no such rule, a
+      file by file until then: the folder on this device is a new one,
+      an old folder left with only the files that the OS wrote
+      (`.DS_Store`) goes to the local trash with them, and the folder
+      ends as two folders when this device moved it too. With no such rule, a
       folder that the cloud made again at the old path and renamed
       took the files of this device to the trash (a runtime test
       shows it). The look lists the cloud folder on a worker before an
       owed folder move, and compares the id of the folder, or, when
       the index has no id for the folder, the ids of its files with
       the index rows. Proof: S167 with its `vapor reconcile` step
-      removed fails before and passes after.
+      removed fails before and passes after, and S102 passes with no
+      known-gap marker. S102 is a known gap of this task until then:
+      the first change that makes it pass removes the marker, also a
+      change that puts the id of a folder into the index when an
+      upload makes the folder.
 
 ### Found by the heavy-user session in a Mac guest (2026-11-22)
 

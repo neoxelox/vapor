@@ -975,7 +975,10 @@ and the device works file by file. Nothing pairs either when the index
 holds no id there to compare: the index holds the id of a folder only
 after a scan saw the folder on both sides, so a folder that came to
 this device after its last scan (one that this device made, or one
-that the changes feed brought) is paired after the next scan. A folder
+that the changes feed brought) is paired after the next scan. Until
+then a cloud rename of it goes file by file: the folder here is a new
+one, and the old folder, when it holds only files that the OS wrote,
+goes to the trash with them (§Directory and symlink semantics). A folder
 that this device holds at the old path is the entry when one of the
 first 16 indexed files of that path at least is in it, at the same
 place, with any content, or when the index holds no file under that

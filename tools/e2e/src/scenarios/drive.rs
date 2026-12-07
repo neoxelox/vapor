@@ -97,7 +97,9 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "drive-folder-renamed-in-the-cloud",
             proves: "with Google Drive, a folder that gets another name in the cloud is one rename of the same folder on this device (same inode for the folder and its files), with its ignored file still in it and nothing in the trash",
             needs: NEEDS_UNIX,
-            expect: Expect::Pass,
+            expect: Expect::KnownGap(
+                "E-140: a folder that this device made, or that the changes feed brought, has no id in the index until a scan saw it on both sides, so a cloud rename of it goes file by file: the folder here is a new one, and the old folder, left with only files that the OS wrote, goes to the local trash with them",
+            ),
             run: |ctx| with_the_cloud_in_mind(folder_renamed_in_the_cloud(ctx)),
         },
         Scenario {
