@@ -802,11 +802,16 @@ impl DurableStateDb {
             .collect()
     }
 
+    /// Leases the next due intent. The wait of a deletion for a transfer
+    /// of its size counts from its queue time.
     pub fn lease_next_ready(
         &mut self,
         now: SystemTime,
     ) -> Result<Option<DurableIntentRecord>, StateDbError> {
-        Ok(self.lease_ready_batch(now, 1)?.into_iter().next())
+        Ok(self
+            .lease_ready_batch(now, 1, SystemTime::UNIX_EPOCH)?
+            .into_iter()
+            .next())
     }
 
     pub fn peek_next_ready_kind(
@@ -832,43 +837,81 @@ impl DurableStateDb {
             .transpose()
     }
 
+    /// Leases up to `limit` due intents in lease order: rank, then
+    /// readiness, then id. A deletion that waits for a transfer of its
+    /// size takes only the places that the other due intents leave,
+    /// until its wait ends. Each planning of it holds it again, and with
+    /// one planner place a few hundred of them would keep the transfers
+    /// that they wait for from their planning. The wait counts from the
+    /// later of the queue time and `syncing_since`, when this run
+    /// started to sync, as its planning counts it.
     pub fn lease_ready_batch(
         &mut self,
         now: SystemTime,
         limit: usize,
+        syncing_since: SystemTime,
     ) -> Result<Vec<DurableIntentRecord>, StateDbError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
 
         let now_ms = system_time_to_millis(now)?;
-        // One atomic UPDATE … RETURNING instead of a select + per-row
-        // update + per-row re-fetch: a single statement, a single
-        // implicit transaction. RETURNING row order is unspecified, so
-        // ready order is restored in memory below.
-        let mut statement = self.connection.prepare_cached(&format!(
-            "UPDATE queue_intents
-             SET state = ?, leased_at_ms = ?
-             WHERE id IN (
-                 SELECT id FROM queue_intents
-                 WHERE state = ? AND available_at_ms <= ?
-                 ORDER BY priority_rank ASC, available_at_ms ASC, id ASC
-                 LIMIT ?
-             )
-             RETURNING {INTENT_COLUMNS}"
-        ))?;
-        let mut leased_intents: Vec<DurableIntentRecord> = statement
-            .query_map(
-                params![STATE_LEASED, now_ms, STATE_PENDING, now_ms, limit as i64],
-                intent_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(raw_intent_to_record)
-            .collect::<Result<_, _>>()?;
-        drop(statement);
-
-        leased_intents.sort_by_key(|intent| (intent.priority_rank, intent.available_at, intent.id));
+        let wait_ms =
+            i64::try_from(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS.saturating_mul(1_000))
+                .unwrap_or(i64::MAX);
+        let transaction = Atomic::begin(&mut self.connection, self.batch_open)?;
+        // One walk of the due rows in lease order. It ends when the rows
+        // that do not wait fill the batch; a waiting deletion that it
+        // passes is kept for a place that they leave.
+        let mut ids = Vec::with_capacity(limit);
+        let mut waiting = Vec::new();
+        {
+            let mut statement = transaction.prepare_cached(
+                "SELECT id,
+                        kind IN (?3, ?4) AND last_error IS ?5
+                        AND MAX(enqueued_at_ms, ?6) > ?7
+                 FROM queue_intents
+                 WHERE state = ?1 AND available_at_ms <= ?2
+                 ORDER BY priority_rank ASC, available_at_ms ASC, id ASC",
+            )?;
+            let mut rows = statement.query(params![
+                STATE_PENDING,
+                now_ms,
+                intent_kind_label(PendingIntentKind::Delete),
+                intent_kind_label(PendingIntentKind::ApplyRemoteDelete),
+                sanitize_persisted_error(constants::engine::RENAME_HALF_WAIT_REASON),
+                system_time_to_millis(syncing_since)?,
+                now_ms.saturating_sub(wait_ms),
+            ])?;
+            while ids.len() < limit
+                && let Some(row) = rows.next()?
+            {
+                let id: i64 = row.get(0)?;
+                if row.get::<_, bool>(1)? {
+                    if waiting.len() < limit {
+                        waiting.push(id);
+                    }
+                } else {
+                    ids.push(id);
+                }
+            }
+        }
+        let left = limit - ids.len();
+        ids.extend(waiting.into_iter().take(left));
+        let mut leased_intents = Vec::with_capacity(ids.len());
+        {
+            let mut statement = transaction.prepare_cached(&format!(
+                "UPDATE queue_intents SET state = ?1, leased_at_ms = ?2
+                 WHERE id = ?3
+                 RETURNING {INTENT_COLUMNS}"
+            ))?;
+            for id in ids {
+                let row =
+                    statement.query_row(params![STATE_LEASED, now_ms, id], intent_from_row)?;
+                leased_intents.push(raw_intent_to_record(row)?);
+            }
+        }
+        transaction.commit()?;
         Ok(leased_intents)
     }
 
@@ -4945,12 +4988,91 @@ mod tests {
             .expect("enqueue newer intent");
 
         let leased = database
-            .lease_ready_batch(timestamp_ms(200), 2)
+            .lease_ready_batch(timestamp_ms(200), 2, timestamp_ms(0))
             .expect("lease ready batch");
 
         assert_eq!(leased.len(), 2);
         assert_eq!(leased[0].path, watch_root.join("older.txt"));
         assert_eq!(leased[1].path, watch_root.join("newer.txt"));
+    }
+
+    #[test]
+    fn a_deletion_that_waits_for_a_transfer_of_its_size_takes_the_places_that_other_rows_leave() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let database_path = temp_dir.path().join("state/vapor.sqlite");
+        let mut database = DurableStateDb::open(&database_path).expect("open durable state db");
+        let root = PathBuf::from("/tmp/vapor-root");
+        // Deletions of this device and of the cloud that wait for a
+        // transfer of their size, one that waits for something else,
+        // and the upload of a scan, all due.
+        for (name, kind) in [
+            ("waits.txt", PendingIntentKind::Delete),
+            ("cloud-waits.txt", PendingIntentKind::ApplyRemoteDelete),
+            ("other.txt", PendingIntentKind::Delete),
+        ] {
+            database
+                .enqueue_intent(&root.join(name), kind, timestamp_ms(10_000))
+                .expect("enqueue");
+        }
+        for deletion in database
+            .lease_ready_batch(timestamp_ms(10_000), 3, timestamp_ms(0))
+            .expect("lease")
+        {
+            let reason = if deletion.path.ends_with("other.txt") {
+                "waits for the cloud"
+            } else {
+                constants::engine::RENAME_HALF_WAIT_REASON
+            };
+            database
+                .requeue_leased(deletion.id, timestamp_ms(10_000), Some(reason))
+                .expect("hold");
+        }
+        database
+            .enqueue_intents_coalesced(
+                &[(
+                    root.join("scan.txt"),
+                    PendingIntentKind::Upload,
+                    timestamp_ms(10_000),
+                )],
+                crate::safeguards::IntentSource::ReconcileBacklog,
+            )
+            .expect("enqueue the upload");
+        // Leases, and hands the rows back as they were.
+        let lease = |database: &mut DurableStateDb, now_ms: u64, limit: usize, since_ms: u64| {
+            let leased = database
+                .lease_ready_batch(timestamp_ms(now_ms), limit, timestamp_ms(since_ms))
+                .expect("lease");
+            for intent in &leased {
+                database
+                    .requeue_leased(intent.id, intent.available_at, intent.last_error.as_deref())
+                    .expect("hand back");
+            }
+            leased
+                .iter()
+                .map(|intent| intent.path.file_name().expect("name").to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            lease(&mut database, 20_000, 2, 0),
+            ["other.txt", "scan.txt"],
+            "the rows that do not wait come first"
+        );
+        assert_eq!(
+            lease(&mut database, 20_000, 4, 0),
+            ["other.txt", "scan.txt", "waits.txt", "cloud-waits.txt"],
+            "the waiting deletions take the places left, in lease order"
+        );
+        assert_eq!(
+            lease(&mut database, 310_000, 2, 0),
+            ["waits.txt", "cloud-waits.txt"],
+            "a wait that ended leaves the row its usual place"
+        );
+        assert_eq!(
+            lease(&mut database, 310_000, 2, 100_000),
+            ["other.txt", "scan.txt"],
+            "the wait counts from the start of the sync when that is later"
+        );
     }
 
     #[test]
@@ -8193,7 +8315,7 @@ mod tests {
                 .expect("count"),
             2
         );
-        for leased in db.lease_ready_batch(now, 8).expect("lease") {
+        for leased in db.lease_ready_batch(now, 8, now).expect("lease") {
             assert!(db.complete_leased(leased.id).expect("complete"));
         }
         assert_eq!(

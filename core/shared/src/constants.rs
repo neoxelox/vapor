@@ -1473,13 +1473,14 @@ pub mod engine {
     pub const RENAME_HALF_WAIT_MAX_SECONDS: u64 = 300;
     /// The longest delay between two plannings of a deletion that waits
     /// for a transfer of its size. The delay is the age of the wait,
-    /// from `MOVE_SETTLE_DELAY_SECONDS` up to this. Each planning takes
-    /// a lease and a planner place ahead of the uploads of a scan:
-    /// planned each few seconds, a few dozen waiting deletions take
-    /// every place, and the transfers that end their wait never start.
+    /// from `MOVE_SETTLE_DELAY_SECONDS` up to this, so the deletion
+    /// goes at most this long after that transfer left the queue, and
+    /// its plannings stay few.
     pub const RENAME_HALF_WAIT_LONGEST_DELAY_SECONDS: u64 = 30;
     /// The stored reason of a deletion that waits for a transfer of
-    /// the same size. The wait has its own end.
+    /// the same size. The wait has its own end. The lease reads it:
+    /// until that end, such a deletion takes only the planner places
+    /// that other due work leaves.
     pub const RENAME_HALF_WAIT_REASON: &str =
         "waits for a transfer of the same size, which can be this file under a new name";
     /// How many cloud sizes of queued downloads the daemon keeps in

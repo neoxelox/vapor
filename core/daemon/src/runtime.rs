@@ -7752,7 +7752,7 @@ impl DaemonRuntime {
         // until the stale-lease sweep.
         let mut leased_batch = self
             .state_db
-            .lease_ready_batch(now, batch_limit)?
+            .lease_ready_batch(now, batch_limit, self.syncing_since.unwrap_or(now))?
             .into_iter();
         for intent in leased_batch.by_ref() {
             report.leased_intents += 1;
@@ -9100,20 +9100,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deletions_that_wait_for_an_upload_of_their_size_leave_it_a_planner_place() {
-        use crate::clock::Clock as _;
-        let temp_dir = TempDir::new().expect("temp dir");
-        let watch_root = temp_dir.path().join("watch");
-        std::fs::create_dir_all(&watch_root).expect("create watch root");
-        let watch_root =
-            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
-        let database_path = temp_dir.path().join("state/vapor.sqlite");
-        let mut state_db = DurableStateDb::open(&database_path).expect("open durable state db");
-        // Synced files that this device removed, with their deletions
-        // in the queue, ahead of the uploads of a scan.
+    /// A queue that holds the deletions of `count` synced files of one
+    /// size, which this device removed, and the upload of a new file of
+    /// that size that a scan found: each deletion waits while that
+    /// upload waits, as it can be the file renamed. With
+    /// `planned_once`, each deletion had the planning that stored its
+    /// wait, and is due again.
+    fn deletions_of_one_size(
+        watch_root: &Path,
+        database_path: &Path,
+        count: usize,
+        planned_once: bool,
+    ) -> (DurableStateDb, PathBuf) {
+        let mut state_db = DurableStateDb::open(database_path).expect("open durable state db");
         let body = b"footage";
-        for index in 0..200 {
+        for index in 0..count {
             let old = watch_root.join(format!("old-{index}.mov"));
             state_db
                 .set_sync_index(
@@ -9130,8 +9131,20 @@ mod tests {
                 .enqueue_intent(&old, PendingIntentKind::Delete, timestamp_ms(0))
                 .expect("enqueue the deletion");
         }
-        // A new file of their size that a scan found: each deletion
-        // waits while its upload waits, as it can be the file renamed.
+        if planned_once {
+            for deletion in state_db
+                .lease_ready_batch(timestamp_ms(0), count, timestamp_ms(0))
+                .expect("lease the deletions")
+            {
+                state_db
+                    .requeue_leased(
+                        deletion.id,
+                        timestamp_ms(0),
+                        Some(constants::engine::RENAME_HALF_WAIT_REASON),
+                    )
+                    .expect("store the wait");
+            }
+        }
         let new = watch_root.join("new.mov");
         std::fs::write(&new, body).expect("the new file");
         state_db
@@ -9140,13 +9153,21 @@ mod tests {
                 crate::safeguards::IntentSource::ReconcileBacklog,
             )
             .expect("enqueue the upload");
-        // The stub has no lane of small transfers, as Google Drive.
+        (state_db, new)
+    }
+
+    /// A runtime on `state_db` whose clock starts at the time of its
+    /// queue. The stub has no lane of small transfers, as Google Drive.
+    fn runtime_on_a_manual_clock(
+        watch_root: &Path,
+        state_db: DurableStateDb,
+    ) -> (DaemonRuntime, Arc<crate::clock::ManualClock>) {
         let clock = Arc::new(crate::clock::ManualClock::new(
             Instant::now(),
             timestamp_ms(0),
         ));
-        let mut runtime = DaemonRuntime::build(
-            test_sync_scope(&watch_root),
+        let runtime = DaemonRuntime::build(
+            test_sync_scope(watch_root),
             EventPathFilterOptions::default(),
             state_db,
             inert_stub_provider(),
@@ -9155,38 +9176,249 @@ mod tests {
             false,
         )
         .expect("runtime");
+        (runtime, clock)
+    }
 
-        let upload_waits = |runtime: &DaemonRuntime| {
-            runtime
-                .state_db()
-                .list_queue_intents(1_000)
-                .expect("queue")
-                .into_iter()
-                .any(|intent| {
-                    intent.path == new && intent.leased_at.is_none() && intent.tries() == 0
-                })
-        };
-        // Busy ticks at Idle, where the most planner places are.
+    /// One tick of the runtime, one debounce tick after the last one.
+    fn tick_after_a_tick(
+        runtime: &mut DaemonRuntime,
+        clock: &crate::clock::ManualClock,
+        inputs: ThrottleInputs,
+    ) -> SystemTime {
+        use crate::clock::Clock as _;
         let tick = Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS);
-        while upload_waits(&runtime) {
-            clock.advance(tick);
-            clock.advance_system(tick);
+        clock.advance(tick);
+        clock.advance_system(tick);
+        let now = clock.now_system();
+        runtime.tick_with_inputs(now, inputs).expect("runtime tick");
+        now
+    }
+
+    /// Inputs that hold the throttle at `Throttled`, with one planner
+    /// place.
+    fn foreign_load() -> ThrottleInputs {
+        ThrottleInputs {
+            system_cpu_load_percent: 70,
+            ..ThrottleInputs::default()
+        }
+    }
+
+    fn queued_of_kind(
+        runtime: &DaemonRuntime,
+        kind: PendingIntentKind,
+    ) -> Vec<DurableIntentRecord> {
+        runtime
+            .state_db()
+            .list_queue_intents(10_000)
+            .expect("queue")
+            .into_iter()
+            .filter(|intent| intent.kind == kind)
+            .collect()
+    }
+
+    fn upload_waits(runtime: &DaemonRuntime, path: &Path) -> bool {
+        queued_of_kind(runtime, PendingIntentKind::Upload)
+            .iter()
+            .any(|intent| intent.path == path && intent.leased_at.is_none() && intent.tries() == 0)
+    }
+
+    #[test]
+    fn deletions_that_wait_for_an_upload_of_their_size_leave_it_a_planner_place() {
+        use crate::clock::Clock as _;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
+        let (state_db, new) = deletions_of_one_size(
+            &watch_root,
+            &temp_dir.path().join("state/vapor.sqlite"),
+            200,
+            false,
+        );
+        let (mut runtime, clock) = runtime_on_a_manual_clock(&watch_root, state_db);
+        // Busy ticks at Idle, where the most planner places are.
+        while upload_waits(&runtime, &new) {
+            tick_after_a_tick(&mut runtime, &clock, ThrottleInputs::default());
             assert!(
                 clock.now_system() <= timestamp_ms(60_000),
                 "the upload waited a minute behind the deletions that wait for it"
             );
-            runtime
-                .tick_with_inputs(clock.now_system(), ThrottleInputs::default())
-                .expect("runtime tick");
         }
-        let deletions = runtime
-            .state_db()
-            .list_queue_intents(1_000)
-            .expect("queue")
+        assert_eq!(
+            queued_of_kind(&runtime, PendingIntentKind::Delete).len(),
+            200,
+            "no deletion went while the upload waited"
+        );
+    }
+
+    #[test]
+    fn with_one_planner_place_deletions_that_wait_leave_it_to_the_upload_of_their_size() {
+        use crate::clock::Clock as _;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
+        let (state_db, new) = deletions_of_one_size(
+            &watch_root,
+            &temp_dir.path().join("state/vapor.sqlite"),
+            200,
+            true,
+        );
+        let (mut runtime, clock) = runtime_on_a_manual_clock(&watch_root, state_db);
+        while upload_waits(&runtime, &new) {
+            tick_after_a_tick(&mut runtime, &clock, foreign_load());
+            assert_eq!(
+                runtime.app().snapshot().throttle_state,
+                vapor_shared::ThrottleState::Throttled
+            );
+            assert_eq!(runtime.app().workgate_snapshot().caps.planner_workers, 1);
+            assert!(
+                clock.now_system() <= timestamp_ms(3_000),
+                "the upload waited behind the deletions that wait for it"
+            );
+        }
+        let deletions = queued_of_kind(&runtime, PendingIntentKind::Delete);
+        assert_eq!(deletions.len(), 200, "no deletion went before the upload");
+        assert!(
+            deletions
+                .iter()
+                .all(|deletion| deletion.leased_at.is_none()),
+            "no deletion took the place"
+        );
+    }
+
+    #[test]
+    fn a_deletion_that_waits_with_no_place_left_is_planned_at_the_end_of_its_wait() {
+        use crate::clock::Clock as _;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
+        let (mut state_db, _new) = deletions_of_one_size(
+            &watch_root,
+            &temp_dir.path().join("state/vapor.sqlite"),
+            3,
+            true,
+        );
+        // Uploads of a scan whose files are gone: each takes the one
+        // planner place for a tick, for longer than the wait.
+        let gone: Vec<_> = (0..2_000)
+            .map(|index| {
+                (
+                    watch_root.join(format!("gone-{index}.bin")),
+                    PendingIntentKind::Upload,
+                    timestamp_ms(0),
+                )
+            })
+            .collect();
+        state_db
+            .enqueue_intents_coalesced(&gone, crate::safeguards::IntentSource::ReconcileBacklog)
+            .expect("enqueue the uploads");
+        let (mut runtime, clock) = runtime_on_a_manual_clock(&watch_root, state_db);
+        let still_waiting = |runtime: &DaemonRuntime| {
+            queued_of_kind(runtime, PendingIntentKind::Delete)
+                .iter()
+                .filter(|deletion| {
+                    deletion.leased_at.is_none()
+                        && deletion.available_at == timestamp_ms(0)
+                        && deletion.last_error.as_deref()
+                            == Some(constants::engine::RENAME_HALF_WAIT_REASON)
+                })
+                .count()
+        };
+
+        // The wait counts from the first tick, when the run started to
+        // sync.
+        let started = tick_after_a_tick(&mut runtime, &clock, foreign_load());
+        let end = started + Duration::from_secs(constants::engine::RENAME_HALF_WAIT_MAX_SECONDS);
+        let tick = Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS);
+        while clock.now_system() + tick < end {
+            assert_eq!(
+                still_waiting(&runtime),
+                3,
+                "a waiting deletion took the place of other due work"
+            );
+            tick_after_a_tick(&mut runtime, &clock, foreign_load());
+        }
+        // One tick reaches the end, and the one place plans one
+        // deletion in each tick after it.
+        for _ in 0..4 {
+            tick_after_a_tick(&mut runtime, &clock, foreign_load());
+        }
+        assert_eq!(
+            still_waiting(&runtime),
+            0,
+            "each deletion is planned at the end of its wait"
+        );
+        assert!(
+            !queued_of_kind(&runtime, PendingIntentKind::Upload).is_empty(),
+            "other work was due for the whole wait"
+        );
+    }
+
+    #[test]
+    fn a_deletion_that_waits_with_a_place_free_is_planned_when_it_is_due() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        std::fs::create_dir_all(&watch_root).expect("create watch root");
+        let watch_root =
+            vapor_shared::paths::canonicalize(&watch_root).expect("canonical watch root");
+        let (mut state_db, new) = deletions_of_one_size(
+            &watch_root,
+            &temp_dir.path().join("state/vapor.sqlite"),
+            1,
+            true,
+        );
+        // The upload of its size waits behind a wait of its own, so it
+        // takes no place, and nothing else is due.
+        let upload = state_db
+            .lease_ready_batch(timestamp_ms(0), 10, timestamp_ms(0))
+            .expect("lease")
             .into_iter()
-            .filter(|intent| intent.kind == PendingIntentKind::Delete)
-            .count();
-        assert_eq!(deletions, 200, "no deletion went while the upload waited");
+            .find(|intent| intent.path == new)
+            .expect("the upload");
+        state_db
+            .requeue_leased(upload.id, timestamp_ms(3_600_000), None)
+            .expect("the upload waits");
+        let (mut runtime, clock) = runtime_on_a_manual_clock(&watch_root, state_db);
+
+        let tick = Duration::from_millis(constants::engine::DEBOUNCE_TICK_MILLIS);
+        let deletion_due = |runtime: &DaemonRuntime| {
+            queued_of_kind(runtime, PendingIntentKind::Delete)
+                .pop()
+                .map(|deletion| deletion.available_at)
+        };
+        // It is due when the first tick comes, and that tick plans it.
+        tick_after_a_tick(&mut runtime, &clock, foreign_load());
+        let mut due = deletion_due(&runtime).expect("the deletion waits");
+        assert_ne!(due, timestamp_ms(0), "the first tick plans the deletion");
+        let mut plannings = 1;
+        loop {
+            let now = tick_after_a_tick(&mut runtime, &clock, foreign_load());
+            let Some(next) = deletion_due(&runtime) else {
+                break;
+            };
+            if next != due {
+                assert!(
+                    now.duration_since(due).expect("planned after it was due") < tick,
+                    "the deletion was planned a tick or more after it was due"
+                );
+                plannings += 1;
+                due = next;
+            }
+            assert!(
+                now <= timestamp_ms((constants::engine::RENAME_HALF_WAIT_MAX_SECONDS + 1) * 1_000),
+                "the deletion outlived its wait"
+            );
+        }
+        // The delays grow from 3 to 30 seconds over the wait.
+        assert!(
+            (10..=16).contains(&plannings),
+            "{plannings} plannings in the wait"
+        );
     }
 
     /// A timing guard-rail (`testing-strategy.md`): a flake here means a
@@ -20729,7 +20961,7 @@ mod tests {
                 crate::safeguards::IntentSource::ReconcileBacklog,
             )
             .expect("queue");
-        let leased = state_db.lease_ready_batch(now, 8).expect("lease");
+        let leased = state_db.lease_ready_batch(now, 8, now).expect("lease");
         assert_eq!(leased.len(), 1, "the scan is the one row that is due");
         state_db
             .schedule_retry(

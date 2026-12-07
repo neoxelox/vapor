@@ -12659,7 +12659,11 @@ mod tests {
             );
             let queued = fixture
                 .state_db
-                .lease_ready_batch(fixture_now() + Duration::from_secs(3_600), 10)
+                .lease_ready_batch(
+                    fixture_now() + Duration::from_secs(3_600),
+                    10,
+                    fixture_now(),
+                )
                 .expect("lease");
             let mut kinds: Vec<_> = queued.iter().map(|intent| intent.kind).collect();
             kinds.sort_by_key(|kind| format!("{kind:?}"));
