@@ -88,6 +88,7 @@ document that owns it.
     (`core/cli/README.md`).
 11. **The build fails when `vapor` or `vapord` is over 10 MiB**, and
     the lint says when the local Rust is older than the one CI uses.
+    The owner raised the limit to 25 MiB on 2026-12-07.
 12. **Every platform trait but `ServiceInstaller` has one contract
     body that its fake and its native implementation both run**, and
     the order of the durable queue and the names of conflict copies

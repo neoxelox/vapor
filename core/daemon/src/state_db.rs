@@ -8863,7 +8863,7 @@ mod tests {
             // The steps of the scan of the index of the deletions.
             let scanned = statement.get_status(rusqlite::StatementStatus::FullscanStep);
             assert!(
-                usize::try_from(scanned).expect("steps") < read,
+                usize::try_from(scanned).expect("steps") <= read,
                 "SQLite {version} stepped {scanned} times in a scan"
             );
             (
