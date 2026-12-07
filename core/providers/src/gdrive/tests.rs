@@ -1994,17 +1994,20 @@ fn the_look_for_a_removal_checks_the_folder_of_a_known_id_from_the_root() {
     );
 }
 
-/// Sets the time at which a request confirmed the folder at `path` to
-/// `ago` before now.
+/// Sets the time at which requests confirmed the folder that the cache
+/// binds at `path` to `ago` before now.
 fn confirmed_ago(provider: &GoogleDriveProvider, path: &str, ago: Duration) {
     let at = std::time::Instant::now()
         .checked_sub(ago)
         .expect("a clock that runs for longer than the window");
-    provider
-        .folder_confirmed_at
+    let id = provider
+        .id_by_path
         .lock()
         .expect("lock")
-        .insert(path.to_string(), at);
+        .get(path)
+        .cloned()
+        .expect("a folder that the cache binds");
+    provider.trust_folder(path, &id, at);
 }
 
 const FOLDER_A: &str =
@@ -2089,11 +2092,48 @@ fn a_folder_that_an_upload_finds_under_a_confirmed_one_stands_from_its_time() {
         "`p` in the confirmed `t`"
     );
     let confirmed = provider.folder_confirmed_at.lock().expect("lock").clone();
+    let time = |path: &str| confirmed.get(path).map(|(_, at)| *at);
     assert_eq!(
-        confirmed.get("t/p"),
-        confirmed.get("t"),
+        time("t/p"),
+        time("t"),
         "the place of `p` rests on the read of `t`"
     );
+}
+
+#[test]
+fn a_time_that_a_path_kept_from_a_folder_that_left_it_confirms_no_folder_bound_there_later() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    // A look finds the folder under another name, and the cache later
+    // binds `a` to another folder with no request that confirms it.
+    provider.cache_mapping("b", "id-a");
+    provider.cache_mapping("a", "id-a2");
+    assert_eq!(
+        provider.folder_id_confirmed_within("a", FOLDER_ID_TRUST),
+        None
+    );
+    let first = transport.recorded_requests().len();
+    transport.push_response(
+        200,
+        r#"{"files":[{"id":"id-a2","name":"a","mimeType":"application/vnd.google-apps.folder"}]}"#,
+    );
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/y.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    let asked = &transport.recorded_requests()[first].url;
+    assert!(asked.contains("root-folder"), "{asked}");
 }
 
 #[test]

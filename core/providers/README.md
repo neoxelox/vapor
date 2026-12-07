@@ -99,8 +99,9 @@ engine talks to the trait and to `ProviderCapabilities`; nothing in
   the name can stand for a folder that another device made first: it
   starts no deeper than that folder, and confirms no folder at or
   under the name. A path whose id the provider knows costs one read of
-  that id, and one read by id of each folder above it up to the first
-  one that still stands. The entry of the feed for
+  that id, and one read by id of each known folder above it up to the
+  first one that still stands. A folder above that it does not know,
+  or that left its place, costs a walk. The entry of the feed for
   a file that this device made costs no list while the check of its
   create is owed: that check reads the name and binds the path. A
   deletion in the cloud, the removal of what no listing shows, and the

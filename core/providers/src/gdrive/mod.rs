@@ -1943,9 +1943,11 @@ pub struct GoogleDriveProvider {
     /// folder and lost the choice, and one whose name cannot be a sync
     /// path. Each is reported one time.
     reported_duplicates: Mutex<std::collections::BTreeSet<String>>,
-    /// When each cached folder path was last confirmed by a request
-    /// ([`FOLDER_ID_TRUST`]).
-    folder_confirmed_at: Mutex<BTreeMap<String, std::time::Instant>>,
+    /// For each cached folder path, the id of the folder that requests
+    /// confirmed there, and the time of the oldest of them
+    /// ([`FOLDER_ID_TRUST`]). It stands only while the cache binds the
+    /// path to that id.
+    folder_confirmed_at: Mutex<BTreeMap<String, (String, std::time::Instant)>>,
     /// The names in the trash by a request of their own, each with the
     /// id of the folder that holds it ([`TrashNote`]).
     trashed_by_request: Mutex<BTreeMap<(String, String), TrashNote>>,
@@ -3454,13 +3456,13 @@ impl GoogleDriveProvider {
         Some(format!("{parent_path}/{}", file.name))
     }
 
-    /// Notes that requests confirmed `path` as a folder with the id the
-    /// cache holds for it, the oldest of them at `at`.
-    fn trust_folder(&self, path: &str, at: std::time::Instant) {
+    /// Notes that requests confirmed `path` as the folder `id`, the
+    /// oldest of them at `at`.
+    fn trust_folder(&self, path: &str, id: &str, at: std::time::Instant) {
         self.folder_confirmed_at
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.to_string(), at);
+            .insert(path.to_string(), (id.to_string(), at));
     }
 
     /// The cached id of the folder at `path`, when a request confirmed
@@ -3482,22 +3484,24 @@ impl GoogleDriveProvider {
         path: &str,
         trust: Duration,
     ) -> Option<(String, std::time::Instant)> {
-        let confirmed_at = self
+        let (id, confirmed_at) = self
             .folder_confirmed_at
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(path)
-            .copied()?;
+            .cloned()?;
         if confirmed_at.elapsed() > trust {
             return None;
         }
-        let id = self
+        // A time that the path kept from a folder that left it confirms
+        // no other folder that the cache binds there later.
+        let bound = self
             .id_by_path
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(path)
-            .cloned()?;
-        Some((id, confirmed_at))
+            .is_some_and(|bound| *bound == id);
+        bound.then_some((id, confirmed_at))
     }
 
     /// The id of the folder at `path`, with the time from which it
@@ -3523,7 +3527,7 @@ impl GoogleDriveProvider {
         match found.file {
             Some(file) if file.mime_type == FOLDER_MIME => {
                 self.cache_mapping(path.as_str(), &file.id);
-                self.trust_folder(path.as_str(), found.confirmed_at);
+                self.trust_folder(path.as_str(), &file.id, found.confirmed_at);
                 Ok(Some((file.id, found.confirmed_at)))
             }
             _ => Ok(None),
@@ -4053,7 +4057,7 @@ impl GoogleDriveProvider {
             if !joined {
                 self.cache_mapping(&walked, &file.id);
                 if confirms && index < segments.len() - 1 && file.mime_type == FOLDER_MIME {
-                    self.trust_folder(&walked, confirmed_at);
+                    self.trust_folder(&walked, &file.id, confirmed_at);
                 }
             }
             joining = self.own_folders_that_join(&file, &joining);
@@ -4198,7 +4202,7 @@ impl GoogleDriveProvider {
                 if made && on_the_way == OnTheWay::TheNamedObject {
                     self.note_the_engine_has(&walked, &parent_id);
                 }
-                self.trust_folder(&walked, confirmed_at);
+                self.trust_folder(&walked, &parent_id, confirmed_at);
             }
             folders.push((walked.clone(), parent_id.clone()));
         }
