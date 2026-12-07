@@ -364,9 +364,15 @@ pub struct ExecutionEnv<'a> {
     /// the feed is on its way). `None` when the feed says that the
     /// cloud stopped, and for a provider with no feed.
     pub cloud_removals_settle_in: Option<Duration>,
-    /// When this profile started. The longest wait of a deletion that
-    /// was in the queue before the start counts from here.
-    pub started_at: SystemTime,
+    /// When this run took each removal of the cloud from the changes
+    /// feed, by local path. The longest wait of the deletion counts
+    /// from here.
+    pub cloud_removals_taken: &'a std::collections::HashMap<PathBuf, SystemTime>,
+    /// When this profile last started to sync: its start, or the end of
+    /// a time when its changes feed was not read (a pause, a hold,
+    /// `Suspended`). The longest wait of a deletion that was in the
+    /// queue before counts from here.
+    pub syncing_since: SystemTime,
     /// The ignore rules of the scope. An intent that the executor
     /// queues by itself (the upload of a file that a removal kept)
     /// asks them first: an ignored name never syncs. `None` in a
@@ -7285,16 +7291,23 @@ fn removal_must_not_go_on(
 /// waits before it is looked at again, or `None` when it goes on now.
 /// It waits while the deletion is younger than the quiet, and while
 /// the changes feed says that the cloud may still be removing. The
-/// wait has an end: after `CLOUD_REMOVAL_SETTLE_MAX_SECONDS`, counted
-/// from the later of the time the deletion was queued and the start of
-/// the profile, the removal goes on with the look of that moment.
+/// wait has an end: after `CLOUD_REMOVAL_SETTLE_MAX_SECONDS`, the
+/// removal goes on with the look of that moment. The time counts from
+/// the latest of the time of the change, the time this run took it
+/// from the feed, and the time the profile last started to sync. The
+/// time of the change alone can be older than the wait when it arrives.
 fn cloud_removal_wait(
     env: &ExecutionEnv<'_>,
     intent: &DurableIntentRecord,
     now: SystemTime,
 ) -> Option<Duration> {
+    let taken = env
+        .cloud_removals_taken
+        .get(&intent.path)
+        .copied()
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let waited = now
-        .duration_since(intent.enqueued_at.max(env.started_at))
+        .duration_since(intent.enqueued_at.max(env.syncing_since).max(taken))
         .unwrap_or_default();
     if waited >= Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS) {
         return None;
@@ -9381,7 +9394,8 @@ mod tests {
                 device_room: None,
                 local_changes_pending: self.local_changes_pending,
                 cloud_removals_settle_in: self.cloud_removals_settle_in,
-                started_at: timestamp_ms(0),
+                cloud_removals_taken: &std::collections::HashMap::new(),
+                syncing_since: timestamp_ms(0),
                 path_filter: None,
                 volumes: self.volumes.as_ref(),
             };
@@ -9477,7 +9491,8 @@ mod tests {
                     device_room: None,
                     local_changes_pending: false,
                     cloud_removals_settle_in: self.cloud_removals_settle_in,
-                    started_at: timestamp_ms(0),
+                    cloud_removals_taken: &std::collections::HashMap::new(),
+                    syncing_since: timestamp_ms(0),
                     path_filter: None,
                     volumes: self.volumes.as_ref(),
                 };
@@ -13959,7 +13974,8 @@ mod tests {
             device_room: None,
             local_changes_pending: false,
             cloud_removals_settle_in: None,
-            started_at: timestamp_ms(0),
+            cloud_removals_taken: &std::collections::HashMap::new(),
+            syncing_since: timestamp_ms(0),
             path_filter: None,
             volumes: None,
         };

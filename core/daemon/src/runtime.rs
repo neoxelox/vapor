@@ -774,8 +774,10 @@ pub struct DaemonRuntime {
     /// the throttle reason so status can say what it waits for.
     reconcile_wait_reason: Option<String>,
     startup_reconstruction_barrier: bool,
-    /// The time of the first tick: when this profile started to work.
-    started_at: Option<SystemTime>,
+    /// When this profile last started to sync: its first tick, or the
+    /// last tick at which its changes feed was not read (a pause, a
+    /// hold, `Suspended`).
+    syncing_since: Option<SystemTime>,
     startup_barrier_expires_inst: Option<Instant>,
     /// The run before this one ended in order: what it held in memory
     /// only is in the durable queue. The scan of this start then finds
@@ -1377,10 +1379,20 @@ impl DaemonRuntime {
         // that the provider of this run holds too: this runtime polls
         // after it, and syncs the changes of the device meanwhile.
         self.earlier_polls.retain_mut(|poll| !poll.ended());
-        let feed_open = self.cloud_root_ready && !paused && self.earlier_polls.is_empty();
-        self.changes_feed_read = feed_open
+        let feed_may_be_read = self.cloud_root_ready
+            && !paused
             && self.app.snapshot().throttle_state != vapor_shared::ThrottleState::Suspended
             && self.app.remote_poll_allowed();
+        let feed_open = self.cloud_root_ready && !paused && self.earlier_polls.is_empty();
+        self.changes_feed_read = feed_may_be_read && self.earlier_polls.is_empty();
+        // A poll of an earlier runtime that is out is a read that has not
+        // answered yet, as a poll of this runtime is: the longest wait of
+        // a removal goes on counting, so a poll that never ends holds no
+        // removal for ever.
+        if !feed_may_be_read {
+            self.remote_poller.feed_not_read();
+            self.syncing_since = Some(now);
+        }
         if feed_open {
             report.remote_poll = self.remote_poller.poll_if_due(
                 &mut self.app,
@@ -1458,7 +1470,7 @@ impl DaemonRuntime {
             .supports_remote_changes_feed
             .then(|| self.remote_poller.removals_settle_in(self.clock.now()))
             .flatten();
-        let started_at = *self.started_at.get_or_insert(now);
+        let syncing_since = *self.syncing_since.get_or_insert(now);
         let staged_report = {
             let mut env = ExecutionEnv {
                 local_root: self.sync_scope.local_root.as_deref(),
@@ -1476,7 +1488,8 @@ impl DaemonRuntime {
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 cloud_removals_settle_in,
-                started_at,
+                cloud_removals_taken: self.remote_poller.removals_taken(),
+                syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
@@ -1821,7 +1834,8 @@ impl DaemonRuntime {
                 device_room: self.device_room.as_ref(),
                 local_changes_pending,
                 cloud_removals_settle_in,
-                started_at,
+                cloud_removals_taken: self.remote_poller.removals_taken(),
+                syncing_since,
                 path_filter: self.path_filter.as_deref(),
                 volumes: self.volumes.as_ref(),
             };
@@ -2669,7 +2683,7 @@ impl DaemonRuntime {
             running_reconcile_intent_id: None,
             reconcile_wait_reason: None,
             startup_reconstruction_barrier: false,
-            started_at: None,
+            syncing_since: None,
             startup_barrier_expires_inst: None,
             stopped_cleanly,
             tick_interval,
@@ -9848,6 +9862,9 @@ mod tests {
         /// In each deletion that compares what it takes out, after the
         /// deletion reported its record.
         delete_gate: Arc<CallGate>,
+        /// The most changes that a page of the feed holds, when a test
+        /// asks for small pages.
+        page_max: Arc<Mutex<Option<usize>>>,
     }
 
     /// A gate in a call of an [`OwingUploads`] provider: a test holds
@@ -10056,6 +10073,12 @@ mod tests {
             max: usize,
         ) -> Result<vapor_providers::ChangesPoll, vapor_providers::ProviderError> {
             self.owed.poll_gate.pass();
+            let max = self
+                .owed
+                .page_max
+                .lock()
+                .expect("lock")
+                .map_or(max, |cap| cap.min(max));
             self.inner.poll_changes(cursor, max)
         }
         fn take_follow_up_changes(&self) -> Vec<vapor_providers::FollowUpChange> {
@@ -11525,7 +11548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_out_on_its_thread_adds_no_wait_to_a_removal_that_the_cloud_made() {
+    fn a_removal_that_the_cloud_made_waits_for_one_read_after_the_quiet_and_spends_no_try() {
         // The gate of this provider holds a poll open on its thread.
         let (mut fixture, owed) = fixture_with_owing_uploads();
         let names = synced_files(&mut fixture, 1);
@@ -11534,29 +11557,242 @@ mod tests {
         tick_until_a_removal_is_queued(&mut fixture);
 
         // From here each poll is out on its thread, as in the daemon,
-        // and the gate keeps it there.
+        // and the gate keeps the one that is out when the quiet ends.
         fixture.runtime.enable_transfer_workers(None);
         owed.poll_gate.hold();
         let polls_before = owed.poll_gate.passes();
-        let no_wait_but_the_quiet = |fixture: &BidirectionalFixture| {
+        let no_try_spent = |fixture: &BidirectionalFixture| {
             if let Some(waiting) = queued_deletion(fixture, &names[0]) {
                 assert_eq!(waiting.tries(), 0, "{:?}", waiting.last_error);
             }
         };
         for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS + 1) * 4 {
             fixture.tick(250);
-            no_wait_but_the_quiet(&fixture);
+            no_try_spent(&fixture);
         }
-        assert!(owed.poll_gate.passes() > polls_before, "a poll is out");
+        crate::test_wait::until("a poll is out", || owed.poll_gate.passes() > polls_before);
+        // A poll that started before the end of the quiet can lack what
+        // the cloud did at its end.
+        assert!(
+            file.exists(),
+            "the removal waits for a read after the quiet"
+        );
 
-        // The quiet handed over all that the cloud did with the file:
-        // nothing in a later answer can be the other half of a rename.
+        // The clock stands still from here. The poll answers, one read
+        // follows it, and the removal goes on that read with no try
+        // spent: no wait for a rename, and not the longest wait.
+        owed.poll_gate.release();
         crate::test_wait::until("the removal here", || {
-            fixture.tick(250);
-            no_wait_but_the_quiet(&fixture);
+            fixture.tick(0);
+            no_try_spent(&fixture);
             !file.exists()
         });
+    }
+
+    #[test]
+    fn a_poll_of_the_last_runtime_that_never_ends_holds_a_removal_no_longer_than_the_longest_wait()
+    {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        let names = synced_files(&mut fixture, 1);
+        let file = fixture.watch_root.join(&names[0]);
+        remove_in_the_cloud(&fixture, &names[0]);
+        tick_until_a_removal_is_queued(&mut fixture);
+
+        // The runtime ends while its poll is out, and that poll never
+        // answers.
+        fixture.runtime.enable_transfer_workers(None);
+        owed.poll_gate.hold();
+        let mut poll = None;
+        for _ in 0..20 {
+            fixture.tick(250);
+            poll = fixture.runtime.take_polls_in_flight().pop();
+            if poll.is_some() {
+                break;
+            }
+        }
+        let poll = poll.expect("a poll is out");
+        assert!(file.exists(), "no read answered after the quiet");
+
+        let (_temp, mut runtime, next, mut now_ms) = start_again(fixture);
+        runtime.poll_after(vec![poll]);
+        let first_tick = now_ms + 250;
+        let longest = constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS * 1_000;
+        while file.exists() && now_ms < first_tick + longest + 10_000 {
+            now_ms += 250;
+            runtime
+                .tick_with_inputs(timestamp_ms(now_ms), ThrottleInputs::default())
+                .expect("tick");
+        }
+        assert!(
+            !file.exists(),
+            "the removal goes at the end of the longest wait"
+        );
+        assert!(
+            now_ms >= first_tick + longest,
+            "and not before it: no read of the feed answered"
+        );
+        assert_eq!(next.poll_gate.passes(), 0, "this runtime never polled");
         owed.poll_gate.release();
+    }
+
+    #[test]
+    fn a_new_name_in_the_poll_that_is_out_when_the_quiet_ends_makes_one_move() {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        let names = synced_files(&mut fixture, 1);
+        let old_here = fixture.watch_root.join(&names[0]);
+        let old = fixture.cloud_root.join(&names[0]);
+        let new = fixture.cloud_root.join("renamed.txt");
+        std::fs::rename(&old, &new).expect("renamed in the cloud");
+        fixture.feed.emit_removed(old, timestamp_ms(fixture.now_ms));
+        tick_until_a_removal_is_queued(&mut fixture);
+
+        // The next poll goes out on its thread, and the gate holds it
+        // past the end of the quiet. It hands the new name over: the
+        // cloud made it in the quiet, and the feed reports it late.
+        fixture.runtime.enable_transfer_workers(None);
+        owed.poll_gate.hold();
+        let polls_before = owed.poll_gate.passes();
+        fixture.feed.emit_created(new, timestamp_ms(fixture.now_ms));
+        let mut moves = 0;
+        for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS + 2) * 4 {
+            moves += fixture.tick(250).moves;
+        }
+        crate::test_wait::until("a poll is out", || owed.poll_gate.passes() > polls_before);
+        assert!(
+            old_here.exists(),
+            "the old name waits for the poll that is out"
+        );
+
+        // The clock stands still until the move: it comes from the
+        // answer of that poll, not from the end of a wait.
+        owed.poll_gate.release();
+        crate::test_wait::until("the move here", || {
+            moves += fixture.tick(0).moves;
+            moves > 0
+        });
+        crate::test_wait::until("the queue drains", || {
+            moves += fixture.tick(250).moves;
+            fixture.runtime.state_db().queue_depth().expect("depth") == 0
+        });
+
+        assert_eq!(moves, 1, "the file moved here, with no transfer");
+        assert!(!old_here.exists());
+        assert_eq!(
+            std::fs::read(fixture.watch_root.join("renamed.txt")).expect("the new name"),
+            names[0].as_bytes()
+        );
+        assert!(fixture.runtime.trash().expect("trash").list().is_empty());
+    }
+
+    /// Pauses the runtime of `fixture` for longer than the longest wait
+    /// of a deletion, and resumes it. `meanwhile` is what the cloud
+    /// does at the start of the pause: no poll reads the feed until the
+    /// end, and the watcher keeps the time of each change.
+    fn after_a_pause_longer_than_the_longest_wait(
+        fixture: &mut BidirectionalFixture,
+        meanwhile: impl FnOnce(&BidirectionalFixture),
+    ) {
+        let control = Arc::new(crate::runtime_control::RuntimeControl::new());
+        fixture.runtime.attach_control(control.clone());
+        control.request_pause();
+        fixture.tick(250);
+        meanwhile(fixture);
+        tick_for(
+            fixture,
+            constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS + 10,
+        );
+        control.request_resume();
+    }
+
+    #[test]
+    fn a_removal_that_the_feed_hands_over_after_a_long_pause_waits_for_the_quiet_and_the_read() {
+        let mut fixture = BidirectionalFixture::new();
+        let names = synced_files(&mut fixture, 1);
+        let file = fixture.watch_root.join(&names[0]);
+        after_a_pause_longer_than_the_longest_wait(&mut fixture, |fixture| {
+            remove_in_the_cloud(fixture, &names[0]);
+        });
+        tick_until_a_removal_is_queued(&mut fixture);
+
+        // By the time of the cloud, the removal is past the longest
+        // wait. By the time this run took it, it is new.
+        for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS - 1) * 4 {
+            fixture.tick(250);
+            assert!(file.exists(), "the removal waits for the quiet");
+        }
+        tick_for(&mut fixture, 2);
+        assert!(
+            !file.exists(),
+            "the removal goes after the quiet and the read"
+        );
+    }
+
+    #[test]
+    fn files_that_moved_to_another_folder_in_a_long_pause_come_as_moves_across_two_pages() {
+        let (mut fixture, owed) = fixture_with_owing_uploads();
+        fixture.runtime.attach_trash(crate::trash::LocalTrash::new(
+            "default",
+            fixture._temp.path().join("trash/default"),
+            crate::trash::TrashSettings::default(),
+            Arc::new(vapor_platform::InMemoryTrashBin::unsupported()),
+        ));
+        fixture.tick(6_000);
+        let names = ["a.txt", "bb.txt", "ccc.txt"];
+        std::fs::create_dir_all(fixture.watch_root.join("photos")).expect("folder");
+        for name in names {
+            fixture.write_local(&format!("photos/{name}"), name.as_bytes());
+        }
+        fixture.converge(24);
+        for name in names {
+            assert!(
+                fixture.cloud_root.join("photos").join(name).is_file(),
+                "{name} is synced"
+            );
+        }
+
+        // The watcher reports each file: the old names, then the new
+        // ones. A page holds as many changes as there are files, so the
+        // new names come in the page after the old ones.
+        *owed.page_max.lock().expect("lock") = Some(names.len());
+        after_a_pause_longer_than_the_longest_wait(&mut fixture, |fixture| {
+            let cloud = &fixture.cloud_root;
+            std::fs::rename(cloud.join("photos"), cloud.join("pictures")).expect("moved");
+            for name in names {
+                fixture.feed.emit_removed(
+                    cloud.join("photos").join(name),
+                    timestamp_ms(fixture.now_ms),
+                );
+            }
+            for name in names {
+                fixture.feed.emit_created(
+                    cloud.join("pictures").join(name),
+                    timestamp_ms(fixture.now_ms),
+                );
+            }
+        });
+        let mut moves = 0;
+        let settle = constants::engine::MOVE_SETTLE_DELAY_SECONDS
+            * u64::from(constants::engine::MOVE_SETTLE_MAX_DEFERRALS);
+        for _ in 0..(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS + settle + 4) * 4 {
+            moves += fixture.tick(250).moves;
+        }
+
+        assert_eq!(moves, names.len(), "each file moved here, with no transfer");
+        for name in names {
+            assert!(!fixture.watch_root.join("photos").join(name).exists());
+            assert_eq!(
+                std::fs::read(fixture.watch_root.join("pictures").join(name)).expect("moved"),
+                name.as_bytes()
+            );
+        }
+        assert!(fixture.runtime.trash().expect("trash").list().is_empty());
+        assert_eq!(fixture.runtime.state_db().queue_depth().expect("depth"), 0);
     }
 
     #[test]

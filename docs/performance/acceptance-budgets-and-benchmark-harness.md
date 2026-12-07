@@ -504,7 +504,9 @@ The third wait came after the second one had already given the cloud
 3 s. A deletion that the cloud made now waits for the other half of a
 rename only while a queued download could be the new name, so it no
 longer pays the third wait, and neither does the slow way of
-`rename-down`. The budgets of both figures still hold that wait: a
+`rename-down`. In its place it waits for one read of the feed that
+starts when the quiet is over, which in a cloud folder on a disk is a
+local read of a few milliseconds. The budgets of both figures still hold that wait: a
 budget is an upper limit, and it stays until a measuring run on the
 class adopts the figures again.
 

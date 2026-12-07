@@ -160,22 +160,27 @@ pub struct RemotePoller {
     /// The first page counts as one, so a removal that began before
     /// the start is given the same time to end. `None` while the feed
     /// has no place to report from: no page answered since the start,
-    /// or since the feed lost its place.
+    /// since the feed lost its place, or since a time when it was not
+    /// read (a pause, a hold, `Suspended`).
     last_removal_inst: Option<Instant>,
-    /// A feed that is a network call is asked less often than the
-    /// quiet is long, so it is read one more time when the quiet after
-    /// a removal is over, ahead of its cadence: a removal that still
-    /// goes on restarts the quiet. Set until that read answered. A
-    /// feed that a watcher feeds is read several times in each quiet,
-    /// and owes nothing.
+    /// The feed is read one more time when the quiet after a removal is
+    /// over, ahead of its cadence: a removal that still goes on
+    /// restarts the quiet. Set until that read answered. A read that
+    /// started before the end of the quiet can lack what the cloud did
+    /// at its end, also on a feed that a watcher feeds: that feed
+    /// reports a write after a quiet window of its own.
     settle_poll_owed: bool,
     /// The read that `settle_poll_owed` asks for failed. It stays
     /// owed, and it comes again at the cadence, not ahead of it.
     settle_poll_failed: bool,
     /// The poll in flight is the read that `settle_poll_owed` asks for.
     in_flight_settles: bool,
-    /// What the provider said about its feed at the last poll.
-    feed_is_watched: bool,
+    /// When this run took each removal of the cloud from the feed, by
+    /// local path. The longest wait of the deletion counts from here,
+    /// not from the time of the cloud's change: a feed that was not
+    /// read for a while hands over removals older than that wait.
+    /// An entry leaves at the first page after that wait.
+    removals_taken: std::collections::HashMap<PathBuf, SystemTime>,
 }
 
 impl RemotePoller {
@@ -206,7 +211,7 @@ impl RemotePoller {
             settle_poll_owed: false,
             settle_poll_failed: false,
             in_flight_settles: false,
-            feed_is_watched: false,
+            removals_taken: std::collections::HashMap::new(),
         }
     }
 
@@ -296,7 +301,7 @@ impl RemotePoller {
     /// before it is looked at again: the cloud may still be removing.
     /// `None` when the feed says that it stopped: the quiet after the
     /// last removal is over, no page is left to read, and the read that
-    /// a network feed owes after the quiet has answered.
+    /// the feed owes after the quiet has answered.
     pub fn removals_settle_in(&self, now_inst: Instant) -> Option<Duration> {
         let quiet = Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_SECONDS);
         let left = match self.last_removal_inst {
@@ -314,6 +319,22 @@ impl RemotePoller {
         // The next page is asked for at the coming tick, and its answer
         // wakes the loop: the deletion looks again at each tick.
         (self.more_pages || self.settle_poll_owed).then_some(Duration::ZERO)
+    }
+
+    /// When this run took each removal of the cloud from the feed, by
+    /// local path, for the removals younger than the longest wait.
+    pub fn removals_taken(&self) -> &std::collections::HashMap<PathBuf, SystemTime> {
+        &self.removals_taken
+    }
+
+    /// The feed is not read at this tick: the profile is paused or
+    /// held, or the throttle is `Suspended`. What the cloud does
+    /// meanwhile waits in the feed, so the first page after counts as a
+    /// removal, as after a start: a deletion of the cloud waits for the
+    /// quiet after that page, and the feed reports what it held in that
+    /// quiet.
+    pub fn feed_not_read(&mut self) {
+        self.last_removal_inst = None;
     }
 
     /// Collisions found since the last call, for the timeline.
@@ -431,7 +452,6 @@ impl RemotePoller {
         if !app.remote_poll_allowed() {
             return Ok(report);
         }
-        self.feed_is_watched = capabilities.changes_feed_is_watched;
         let settles = self.settle_poll_owed
             && self.last_removal_inst.is_some_and(|last| {
                 now_inst.saturating_duration_since(last)
@@ -492,7 +512,7 @@ impl RemotePoller {
     }
 
     /// Works the answer of a poll. `settles` says that the poll was
-    /// the read that a network feed owes after the quiet of a removal.
+    /// the read that the feed owes after the quiet of a removal.
     /// `landed` is when the answer landed, and the cadence that its
     /// poll kept.
     #[allow(clippy::too_many_arguments)]
@@ -903,6 +923,7 @@ impl RemotePoller {
                                 } else {
                                     event_time
                                 };
+                            self.removals_taken.insert(local_target.clone(), now);
                             batch.push((
                                 local_target,
                                 PendingIntentKind::ApplyRemoteDelete,
@@ -920,8 +941,24 @@ impl RemotePoller {
                 }
                 if cloud_removed {
                     self.last_removal_inst = Some(landed_at);
-                    self.settle_poll_owed = !self.feed_is_watched;
+                    self.settle_poll_owed = true;
                     self.settle_poll_failed = false;
+                }
+                // An entry past the longest wait holds no removal back,
+                // so it goes at the next page, removal or not. After a
+                // clock that went back, a take counts from now: it still
+                // holds its removal, and its wait still ends.
+                if !self.removals_taken.is_empty() {
+                    let longest =
+                        Duration::from_secs(constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS);
+                    self.removals_taken
+                        .retain(|_, taken| match now.duration_since(*taken) {
+                            Ok(waited) => waited < longest,
+                            Err(_) => {
+                                *taken = now;
+                                true
+                            }
+                        });
                 }
                 self.more_pages = more_pages;
                 if more_pages {
@@ -1667,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cloud_counts_as_removing_until_a_quiet_passed_after_the_first_page() {
+    fn the_cloud_counts_as_removing_until_a_read_after_the_quiet_of_the_first_page() {
         use crate::clock::Clock as _;
         let mut fixture = Fixture::new();
         // No page yet: what the cloud removes is not known.
@@ -1687,8 +1724,29 @@ mod tests {
             fixture.poller.removals_settle_in(fixture.clock.now()),
             Some(Duration::from_millis(1))
         );
-        // A feed that a watcher feeds was read in that time.
+        // A read that started before the end of the quiet can lack what
+        // the cloud did at its end, also on a feed that a watcher feeds.
         fixture.clock.advance(Duration::from_millis(1));
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(Duration::ZERO)
+        );
+        fixture.poll(ts(3));
+        assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
+
+        // A feed that was not read for a while knows nothing of that
+        // time: the first page after starts a quiet.
+        fixture.poller.feed_not_read();
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+        fixture.poll(ts(9));
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(quiet())
+        );
+        fixture.poll(ts(12));
         assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
 
         // A feed that lost its place knows nothing again.
@@ -1714,6 +1772,7 @@ mod tests {
         )));
         fixture.poll(ts(0));
         fixture.clock.advance(quiet());
+        fixture.poll(ts(3));
         assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
         let removed = |fixture: &Fixture, name: &str, at: u64| {
             fixture.feed.emit(
@@ -1738,6 +1797,11 @@ mod tests {
             Some(quiet())
         );
         fixture.clock.advance(quiet());
+        assert_eq!(
+            fixture.poller.removals_settle_in(fixture.clock.now()),
+            Some(Duration::ZERO)
+        );
+        fixture.poll(ts(40));
         assert_eq!(fixture.poller.removals_settle_in(fixture.clock.now()), None);
 
         // So does the removal of a name that does not sync: it leaves
@@ -1749,6 +1813,50 @@ mod tests {
             fixture.poller.removals_settle_in(fixture.clock.now()),
             Some(quiet())
         );
+    }
+
+    #[test]
+    fn the_time_a_removal_was_taken_goes_at_the_first_page_past_the_longest_wait() {
+        let mut fixture = Fixture::new();
+        fixture.poll(ts(0));
+        fixture.feed.emit(
+            fixture.cloud_root.join("gone.txt"),
+            WatchEventKind::Removed,
+            ts(10),
+        );
+        assert_eq!(fixture.poll(ts(20)).enqueued_intents, 1);
+        let taken = |fixture: &Fixture| {
+            fixture
+                .poller
+                .removals_taken()
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(taken(&fixture), vec![ts(20)]);
+
+        // Pages with no removal: the time stays while it can still
+        // hold the removal back, and goes after, so a burst of
+        // removals with none after it holds no memory for the run.
+        let longest = constants::engine::CLOUD_REMOVAL_SETTLE_MAX_SECONDS * 1_000;
+        fixture.poll(ts(20 + longest - 1));
+        assert_eq!(taken(&fixture), vec![ts(20)]);
+        fixture.poll(ts(20 + longest));
+        assert!(taken(&fixture).is_empty());
+
+        // A clock that goes back keeps a take and counts it from then.
+        fixture.feed.emit(
+            fixture.cloud_root.join("later.txt"),
+            WatchEventKind::Removed,
+            ts(100_000),
+        );
+        assert_eq!(fixture.poll(ts(100_000)).enqueued_intents, 1);
+        fixture.poll(ts(95_000));
+        assert_eq!(taken(&fixture), vec![ts(95_000)]);
+        fixture.poll(ts(95_000 + longest - 1));
+        assert_eq!(taken(&fixture), vec![ts(95_000)]);
+        fixture.poll(ts(95_000 + longest));
+        assert!(taken(&fixture).is_empty());
     }
 
     #[test]
