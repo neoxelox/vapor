@@ -24,9 +24,9 @@ pub const HALVING_GAP: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneWidth {
     pub width: usize,
-    /// The slots of the throttle state: the width with no lane.
+    /// The slots: the width with no lane.
     pub floor: usize,
-    /// The slots and the whole lane that the throttle state allows.
+    /// The slots and the whole lane that they allow.
     pub cap: usize,
 }
 
@@ -55,7 +55,8 @@ impl LanePace {
     /// one provider runs. `ended` is the jobs that sent requests and
     /// ended since the last observation, with no rate-limit answer
     /// among them when `answers` did not change. Gives the width after
-    /// a halving, for the log.
+    /// a halving that narrowed the lane, for the log: at the floor an
+    /// answer narrows nothing.
     pub fn observe(
         &mut self,
         now: Instant,
@@ -82,7 +83,7 @@ impl LanePace {
             let halved_lately = self
                 .last_halving
                 .is_some_and(|at| now.saturating_duration_since(at) < HALVING_GAP);
-            if halved_lately {
+            if halved_lately || self.extra == 0 {
                 return None;
             }
             self.last_halving = Some(now);
@@ -190,6 +191,12 @@ mod tests {
             .observe(at(start, 2_100), SLOTS, 9, 0)
             .expect("a second later");
         assert_eq!(floor.width, SLOTS, "never below the slots");
+        assert_eq!(
+            pace.observe(at(start, 3_200), SLOTS, 10, 0),
+            None,
+            "at the floor an answer narrows nothing"
+        );
+        assert_eq!(pace.width().width, SLOTS);
     }
 
     #[test]

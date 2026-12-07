@@ -393,7 +393,7 @@ impl TokenManager {
                 // signed this profile out.
                 Some(since) if since.elapsed() >= look.confirm => {
                     drop(look);
-                    self.invalidate();
+                    self.forget_the_sign_in();
                     Err(self.signed_out())
                 }
                 Some(since) => {
@@ -413,7 +413,7 @@ impl TokenManager {
                     // Another sign-in: the next read takes it.
                     Ok(stored) if stored.refresh_token != tokens.refresh_token => {
                         drop(look);
-                        self.invalidate();
+                        self.forget_the_sign_in();
                         Ok(None)
                     }
                     _ => Ok(Some(tokens)),
@@ -623,7 +623,7 @@ impl TokenManager {
                 if serde_json::from_str::<StoredTokens>(&raw)
                     .is_ok_and(|stored| stored.refresh_token.as_deref() != Some(refresh_token)) =>
             {
-                self.invalidate();
+                self.forget_the_sign_in();
                 return Err(ProviderError::transient(
                     "the sign-in of this profile changed during a token refresh",
                 ));
@@ -640,6 +640,13 @@ impl TokenManager {
             "sign in again with `vapor auth login --profile {}`",
             self.config.profile_id
         )
+    }
+
+    /// The sign-in that the tokens in memory are of has ended: the
+    /// user signed out, or signed in again, maybe to another account.
+    fn forget_the_sign_in(&self) {
+        self.invalidate();
+        self.account.leave();
     }
 
     fn invalidate(&self) {
@@ -2990,18 +2997,23 @@ impl GoogleDriveProvider {
         let old_is_taken = moved
             .as_ref()
             .is_some_and(|old| id_by_path.contains_key(old));
+        let before = id_by_path.insert(path.to_string(), id.to_string());
+        let another_object = before.as_ref().is_some_and(|before| before != id);
         // The object that the path stood for lost it for good: when
         // this one leaves the path too, the path is not its place again.
-        let lost = id_by_path
-            .insert(path.to_string(), id.to_string())
-            .filter(|before| {
-                before != id && path_by_id.get(before).is_some_and(|known| known == path)
-            });
+        let lost = before.filter(|before| {
+            before != id && path_by_id.get(before).is_some_and(|known| known == path)
+        });
         if let Some(before) = &lost {
             path_by_id.remove(before);
         }
         drop(id_by_path);
         drop(path_by_id);
+        // The folders that a request confirmed under the path are in
+        // the object that it stood for.
+        if another_object {
+            self.distrust_folders_at(path);
+        }
         let mut engine_has = self
             .engine_has
             .lock()

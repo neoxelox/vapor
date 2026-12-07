@@ -82,6 +82,21 @@ impl AccountAnswers {
         };
     }
 
+    /// Counts alone again, from what the provider reported: a new
+    /// sign-in can be of another account. The next check of the cloud
+    /// root reads the account again.
+    pub(super) fn leave(&self) {
+        let mut count = self.lock();
+        if !count.joined {
+            return;
+        }
+        let before = count.reported();
+        *count = Count {
+            before,
+            ..Count::default()
+        };
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Count> {
         self.count
             .lock()

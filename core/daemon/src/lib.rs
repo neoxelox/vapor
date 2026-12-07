@@ -160,19 +160,6 @@ fn paced_lane(class: WorkClass) -> Option<usize> {
     }
 }
 
-/// A job of this class sends requests to the cloud.
-fn sends_requests(class: WorkClass) -> bool {
-    matches!(
-        class,
-        WorkClass::Planner
-            | WorkClass::SmallProbe
-            | WorkClass::Upload
-            | WorkClass::SmallUpload
-            | WorkClass::Download
-            | WorkClass::SmallDownload
-    )
-}
-
 impl Default for DaemonApp {
     fn default() -> Self {
         Self::new(inert_stub_provider())
@@ -443,15 +430,23 @@ impl DaemonApp {
 
     pub fn release_work(&mut self, permit: WorkPermit) -> bool {
         let released = self.lock_workgate().release(permit);
-        if released && let Some(paced) = &mut self.paced_lanes {
-            if let Some(index) = paced_lane(permit.class) {
-                paced.held[index] = paced.held[index].saturating_sub(1);
-            }
-            if sends_requests(permit.class) {
-                paced.ended += 1;
-            }
+        if released
+            && let Some(paced) = &mut self.paced_lanes
+            && let Some(index) = paced_lane(permit.class)
+        {
+            paced.held[index] = paced.held[index].saturating_sub(1);
         }
         released
+    }
+
+    /// Notes that a job that sent requests to the cloud ended. The
+    /// paced lanes grow from these jobs only: a plan that sent no
+    /// request, and a place given back, are no sign that the account
+    /// takes more.
+    pub fn note_a_job_that_sent_requests(&mut self) {
+        if let Some(paced) = &mut self.paced_lanes {
+            paced.ended += 1;
+        }
     }
 
     /// The places of the lane of small probes that this profile may
@@ -468,10 +463,21 @@ impl DaemonApp {
         }
     }
 
-    /// The width of the lanes of small work in effect, where the
-    /// provider paces them.
+    /// The width of the lanes of small uploads in effect, where the
+    /// provider paces them: the upload slots of the caps of the moment
+    /// and the places of the lane beyond them. A retry slowdown or a
+    /// ceiling of the user on transfers closes the lane, and the width
+    /// is the slots then.
     pub fn small_lane_width(&self) -> Option<LaneWidth> {
-        self.paced_lanes.as_ref().map(|paced| paced.pace.width())
+        let paced = self.paced_lanes.as_ref()?;
+        let workgate = self.workgate_snapshot();
+        let slots = workgate.caps.upload_concurrency;
+        let lane = slots.saturating_mul(workgate.small_transfers_per_slot);
+        Some(LaneWidth {
+            width: slots + paced.pace.extra_places(slots).min(lane),
+            floor: slots,
+            cap: slots + lane,
+        })
     }
 
     /// The width after a halving of the lanes, once.

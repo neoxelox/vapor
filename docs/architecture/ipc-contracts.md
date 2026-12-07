@@ -278,9 +278,11 @@ The daemon as a whole, then one row per profile (`StatusResponse` and
 - `smallLanes` is the width of the lanes of small work of the profile,
   for a provider that paces them by the rate-limit answers of its
   account (`data-flow.md` §User resource budgets, Small transfers): the
-  `width` in effect, the `floor` (the slots of the throttle state),
-  and the `cap` that the state allows. The object is absent for a
-  provider that does not pace its lanes.
+  `width` in effect, the `floor` (the upload slots in effect), and the
+  `cap` that those slots allow. A retry slowdown and a
+  `concurrentTransfers` ceiling close the lanes, and all three are the
+  slots then. The object is absent for a provider that does not pace
+  its lanes.
 - The daemon-wide `provider` is the configured provider of the profile
   whose state is reported, and `throttle` comes from a profile that is
   running, never from a suspended one's stand-in.

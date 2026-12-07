@@ -1831,6 +1831,48 @@ fn a_walk_confirms_the_folders_it_lists_and_the_next_look_in_them_costs_one_list
 }
 
 #[test]
+fn a_folder_path_that_another_folder_takes_drops_the_trust_of_the_folders_under_it() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    let folder = |id: &str, name: &str| {
+        format!(
+            r#"{{"files":[{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder"}}]}}"#
+        )
+    };
+    transport.push_response(200, folder("id-a", "a"));
+    transport.push_response(200, folder("id-b", "b"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let first = RemotePath::new("a/b/first.txt").expect("path");
+    assert_eq!(provider.stat(&first).expect("stat"), None);
+    // The trust of `a` ends before the one of `a/b`. Another device
+    // gave `a` another name and made a new folder `a`.
+    let ended = std::time::Instant::now()
+        .checked_sub(FOLDER_ID_TRUST + Duration::from_secs(1))
+        .expect("a clock that runs for more than a minute");
+    provider
+        .folder_confirmed_at
+        .lock()
+        .expect("lock")
+        .insert("a".to_string(), ended);
+    transport.push_response(200, folder("id-a2", "a"));
+    transport.push_response(200, r#"{"files":[]}"#);
+    let other = RemotePath::new("a/c/x.txt").expect("path");
+    assert_eq!(provider.stat(&other).expect("stat"), None);
+
+    // A look under `a/b` starts in the new folder `a`, and not in the
+    // folder `b` of the old one.
+    transport.push_response(200, r#"{"files":[]}"#);
+    let sent = transport.recorded_requests().len();
+    let under = RemotePath::new("a/b/y.txt").expect("path");
+    assert_eq!(provider.stat(&under).expect("stat"), None);
+    let asked = &transport.recorded_requests()[sent].url;
+    assert!(
+        asked.contains("id-a2") && !asked.contains("id-b"),
+        "{asked}"
+    );
+}
+
+#[test]
 fn a_listing_of_a_folder_under_a_confirmed_one_finds_it_with_one_list() {
     let transport = Arc::new(ScriptedHttpTransport::new());
     let provider = provider_with_a_confirmed_folder(&transport);
@@ -6093,6 +6135,51 @@ fn a_provider_that_could_not_read_its_account_counts_alone_and_reads_it_at_the_n
     answer_with_a_rate_limit(&other_transport, &other);
     assert_eq!(late.rate_limit_answers(), 3);
     assert_eq!(already.rate_limit_answers(), 1);
+}
+
+#[test]
+fn a_new_sign_in_counts_alone_until_the_next_check_of_the_root_reads_its_account() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = provider_signed_in_until(transport.clone(), secrets.clone(), u64::MAX / 2);
+    transport.push_response(200, ROOT_LISTING);
+    provider.ensure_cloud_root("/Vapor").expect("signed in");
+    transport.push_response(200, ROOT_LISTING);
+    transport.push_response(
+        200,
+        r#"{"user":{"permissionId":"account-before-a-new-sign-in"}}"#,
+    );
+    provider
+        .root_identity("/Vapor")
+        .expect("the check of the root");
+    let (other_transport, other) = provider_of_account(Ok("account-before-a-new-sign-in"));
+    answer_with_a_rate_limit(&other_transport, &other);
+    assert_eq!(provider.rate_limit_answers(), 1);
+
+    // `vapor auth login` stores the sign-in of another account, and the
+    // next call takes it.
+    secrets
+        .set(
+            "auth.default.gdrive.token",
+            &format!(
+                r#"{{"accessToken":"ya29.other","refreshToken":"1//other","expiresAtMs":{}}}"#,
+                u64::MAX / 2
+            ),
+        )
+        .expect("store the new sign-in");
+    look_at_the_store_now(&provider, Duration::ZERO);
+    answer_with_a_rate_limit(&transport, &provider);
+    assert_eq!(
+        provider.rate_limit_answers(),
+        2,
+        "its own answer, after the ones that it reported"
+    );
+    answer_with_a_rate_limit(&other_transport, &other);
+    assert_eq!(
+        provider.rate_limit_answers(),
+        2,
+        "the old account is not its account any more"
+    );
 }
 
 #[test]
