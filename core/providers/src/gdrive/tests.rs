@@ -2007,7 +2007,7 @@ fn confirmed_ago(provider: &GoogleDriveProvider, path: &str, ago: Duration) {
         .get(path)
         .cloned()
         .expect("a folder that the cache binds");
-    provider.trust_folder(path, &id, at);
+    provider.trust_folder(provider.trust_changes_so_far(), path, &id, at);
 }
 
 const FOLDER_A: &str =
@@ -2134,6 +2134,134 @@ fn a_time_that_a_path_kept_from_a_folder_that_left_it_confirms_no_folder_bound_t
     );
     let asked = &transport.recorded_requests()[first].url;
     assert!(asked.contains("root-folder"), "{asked}");
+}
+
+/// Polls the feed while the `nth` request from now runs: its one entry
+/// gives the folder `id` the name `name` in the folder `parent`. Then
+/// scripts `next`, the answers that the caller of that request gets
+/// after it.
+fn the_feed_moves_a_folder_while_request_runs(
+    provider: &Arc<GoogleDriveProvider>,
+    transport: &Arc<ScriptedHttpTransport>,
+    nth: usize,
+    (id, name, parent): (&'static str, &'static str, &'static str),
+    next: Vec<&'static str>,
+) {
+    let feed = Arc::downgrade(provider);
+    let scripted = Arc::downgrade(transport);
+    transport.while_request_runs(nth, move || {
+        let provider = feed.upgrade().expect("the provider");
+        let transport = scripted.upgrade().expect("the transport");
+        let changes = poll_the_feed(&provider, &transport, &folder_entry(id, name, parent), &[]);
+        assert_eq!(changes.len(), 1, "the feed moves the folder: {changes:?}");
+        for answer in next {
+            transport.push_response(200, answer);
+        }
+    });
+}
+
+/// Whether the cache binds `path` to an object, or trusts a folder
+/// there with no request.
+fn kept_at(provider: &GoogleDriveProvider, path: &str) -> (Option<String>, Option<String>) {
+    let bound = provider.id_by_path.lock().expect("lock").get(path).cloned();
+    (bound, provider.trusted_folder_id(path))
+}
+
+#[test]
+fn a_walk_from_the_root_keeps_nothing_under_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    // The feed moves `a` to `a2` while the walk lists `b` in it.
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-a", "a2", "root-folder"),
+        vec![r#"{"files":[]}"#],
+    );
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    assert_eq!(
+        kept_at(&provider, "a/b"),
+        (None, None),
+        "`b` is at `a2/b` now, and nothing sends a write to `a/b` into it"
+    );
+}
+
+#[test]
+fn a_walk_from_a_confirmed_folder_keeps_nothing_under_it_when_the_feed_moved_it_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(provider_with_a_confirmed_folder(&transport));
+    transport.push_response(200, folder_listed("id-q", "q", "id-p"));
+    // The feed moves `t/p` to `t/p2` while the walk lists `q` in it.
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        1,
+        ("id-p", "p2", "id-t"),
+        vec![r#"{"files":[]}"#],
+    );
+    let before = transport.recorded_requests().len();
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("t/p/q/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    let walked_from = &transport.recorded_requests()[before].url;
+    assert!(walked_from.contains("id-p"), "{walked_from}");
+    assert_eq!(kept_at(&provider, "t/p/q"), (None, None));
+}
+
+#[test]
+fn an_upload_walk_keeps_nothing_under_a_folder_that_the_feed_moved_while_it_ran() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = Arc::new(ensured_provider(transport.clone()));
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    the_feed_moves_a_folder_while_request_runs(
+        &provider,
+        &transport,
+        2,
+        ("id-a", "a2", "root-folder"),
+        Vec::new(),
+    );
+    assert_eq!(
+        provider
+            .ensure_parent_id(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("walk"),
+        "id-b",
+        "the upload goes where the walk found the folder, as one sent just before the move"
+    );
+    assert_eq!(kept_at(&provider, "a/b"), (None, None));
+}
+
+#[test]
+fn a_walk_that_no_change_passed_keeps_what_it_found() {
+    let transport = Arc::new(ScriptedHttpTransport::new());
+    let provider = ensured_provider(transport.clone());
+    transport.push_response(200, FOLDER_A);
+    transport.push_response(200, FOLDER_B);
+    transport.push_response(200, r#"{"files":[]}"#);
+    assert_eq!(
+        provider
+            .stat(&RemotePath::new("a/b/x.txt").expect("path"))
+            .expect("stat"),
+        None
+    );
+    for (path, id) in [("a", "id-a"), ("a/b", "id-b")] {
+        assert_eq!(
+            kept_at(&provider, path),
+            (Some(id.to_string()), Some(id.to_string())),
+            "{path}"
+        );
+    }
 }
 
 #[test]

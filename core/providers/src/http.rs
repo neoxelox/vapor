@@ -872,12 +872,16 @@ mod scripted {
     /// The class of a failure that a test scripts.
     pub const SCRIPTED_FAILURE: &str = "Scripted Failure";
 
+    /// Work that runs when the request of its number has its answer.
+    type Hook = (usize, Box<dyn FnOnce() + Send>);
+
     /// Scripted transport for tests: responses are consumed in order, and
     /// every request is recorded for assertions.
     #[derive(Default)]
     pub struct ScriptedHttpTransport {
         responses: Mutex<VecDeque<Result<HttpResponse, String>>>,
         requests: Mutex<Vec<HttpRequest>>,
+        hook: Mutex<Option<Hook>>,
     }
 
     impl ScriptedHttpTransport {
@@ -918,20 +922,45 @@ mod scripted {
                 .expect("scripted transport mutex")
                 .clone()
         }
+
+        /// Runs `hook` when the `nth` request from now has its answer,
+        /// before the caller gets it: what another thread does while
+        /// that request runs. The hook may send requests of its own.
+        pub fn while_request_runs(&self, nth: usize, hook: impl FnOnce() + Send + 'static) {
+            let due = self
+                .requests
+                .lock()
+                .expect("scripted transport mutex")
+                .len()
+                + nth;
+            *self.hook.lock().expect("scripted transport mutex") = Some((due, Box::new(hook)));
+        }
     }
 
     impl HttpTransport for ScriptedHttpTransport {
         fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError> {
-            self.requests
-                .lock()
-                .expect("scripted transport mutex")
-                .push(request);
-            match self
+            let sent = {
+                let mut requests = self.requests.lock().expect("scripted transport mutex");
+                requests.push(request);
+                requests.len()
+            };
+            let answer = self
                 .responses
                 .lock()
                 .expect("scripted transport mutex")
-                .pop_front()
-            {
+                .pop_front();
+            let hook = {
+                let mut hook = self.hook.lock().expect("scripted transport mutex");
+                if hook.as_ref().is_some_and(|(due, _)| *due == sent) {
+                    hook.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+            match answer {
                 Some(Ok(response)) => Ok(response),
                 Some(Err(message)) => Err(HttpTransportError::new(SCRIPTED_FAILURE, message)),
                 None => Err(HttpTransportError::new(

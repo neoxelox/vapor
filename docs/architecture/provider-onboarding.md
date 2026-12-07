@@ -397,7 +397,9 @@ things do not map. Each one is skipped and reported, never forced:
   folder by its id up to the root, confirms a path at the time of its
   first request. An entry of the feed for a folder (another name,
   another place, the trash) ends the trust of that folder and of each
-  folder under it at once. While
+  folder under it at once. A walk that such an entry passed, while one
+  of its requests ran, keeps nothing that it found: the next look
+  walks again. While
   this device owes the check of a new folder, its name can stand for a
   folder that another device made first: a look lists that name in the
   folder above it, so it starts no deeper than that folder, and it
