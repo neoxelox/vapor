@@ -729,14 +729,23 @@ fn path_resolves_within_watch_root(watch_root: &Path, candidate: &Path) -> bool 
     };
 
     let mut resolved_path = watch_root.to_path_buf();
-    for component in relative_path.components() {
+    let mut components = relative_path.components().peekable();
+    while let Some(component) = components.next() {
         let Component::Normal(part) = component else {
             return false;
         };
 
-        let Some(next_path) = resolve_path_step(&resolved_path.join(part), watch_root) else {
+        let Some((next_path, holds_nothing)) =
+            resolve_path_step(&resolved_path.join(part), watch_root)
+        else {
             return false;
         };
+        // A path under a file names nothing: the event of the file
+        // carries the change. Unix says so with `NotADirectory` at the
+        // next step, while Windows calls such a path "not found".
+        if holds_nothing && components.peek().is_some() {
+            return false;
+        }
         resolved_path = next_path;
 
         if !resolved_path.starts_with(watch_root) {
@@ -747,7 +756,9 @@ fn path_resolves_within_watch_root(watch_root: &Path, candidate: &Path) -> bool 
     true
 }
 
-fn resolve_path_step(path: &Path, watch_root: &Path) -> Option<PathBuf> {
+/// The path that `path` resolves to, and whether it is something
+/// other than a folder.
+fn resolve_path_step(path: &Path, watch_root: &Path) -> Option<(PathBuf, bool)> {
     let mut resolved = path.to_path_buf();
     for _ in 0..32 {
         match fs::symlink_metadata(&resolved) {
@@ -763,8 +774,10 @@ fn resolve_path_step(path: &Path, watch_root: &Path) -> Option<PathBuf> {
                     return None;
                 }
             }
-            Ok(_) => return Some(resolved),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(resolved),
+            Ok(metadata) => return Some((resolved, !metadata.is_dir())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some((resolved, false));
+            }
             Err(_) => return None,
         }
     }
@@ -885,6 +898,48 @@ mod tests {
 
         let events = recorder.events.lock().expect("events mutex poisoned");
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn an_event_under_a_file_names_nothing_on_every_host() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let watch_root = temp_dir.path().join("watch");
+        fs::create_dir_all(watch_root.join("folder")).expect("create folder");
+        // A folder that the user replaced with a file.
+        fs::write(watch_root.join("Top"), b"a file now").expect("create file");
+        let at = |relative: &str| {
+            relative
+                .split('/')
+                .fold(watch_root.clone(), |path, name| path.join(name))
+        };
+        for inside in ["Top", "folder/new.txt", "gone/inner/c.txt"] {
+            assert!(
+                resolve_event_path_within_watch_root(&watch_root, &at(inside)),
+                "{inside}"
+            );
+        }
+        // Unix finds a folder that is not one on the way, and Windows
+        // finds no such path: the answer is the same.
+        for under_a_file in ["Top/c.txt", "Top/f0/a.txt"] {
+            assert!(
+                !resolve_event_path_within_watch_root(&watch_root, &at(under_a_file)),
+                "{under_a_file}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            symlink(watch_root.join("Top"), watch_root.join("to-a-file")).expect("link to a file");
+            symlink(watch_root.join("folder"), watch_root.join("to-a-folder"))
+                .expect("link to a folder");
+            assert!(!resolve_event_path_within_watch_root(
+                &watch_root,
+                &at("to-a-file/c.txt")
+            ));
+            assert!(resolve_event_path_within_watch_root(
+                &watch_root,
+                &at("to-a-folder/new.txt")
+            ));
+        }
     }
 
     #[cfg(unix)]

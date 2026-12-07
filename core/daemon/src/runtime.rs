@@ -1634,6 +1634,7 @@ impl DaemonRuntime {
                         self.mirror_revert_count += mirror_reverts as u64;
                         self.mirror_delete_count += mirror_deletes as u64;
                         let mismatches = walker.take_type_mismatches();
+                        let mismatches_gone = walker.take_type_mismatches_gone();
                         let unsyncable = walker.take_unsyncable_names();
                         let whole_scope = walker.is_whole_scope();
                         let collisions = walker.take_name_collisions();
@@ -1729,7 +1730,14 @@ impl DaemonRuntime {
                         }
                         self.queue_walks_of_cloud_dirs_set_aside(unlisted_dirs, now)?;
                         for path in mismatches {
-                            self.open_type_mismatch_decision(&path, now)?;
+                            self.open_type_mismatch_decision(&path, None, now)?;
+                        }
+                        for id in mismatches_gone {
+                            self.withdraw_decision(id, now)?;
+                            logging::info(
+                                "Closed a type-mismatch question: the name is no longer a file against a folder",
+                                &[("decision_id", id.to_string())],
+                            );
                         }
                         // Each slice of a walk asks about the names it
                         // met. Which questions to withdraw is known only
@@ -2018,6 +2026,9 @@ impl DaemonRuntime {
         self.end_device_full_wait_if_over(now)?;
         self.clear_cloud_full_if_over(now)?;
         self.reconcile_unsyncable_names(&executor_report.unsyncable_names, false, now)?;
+        for (path, unvouched) in &executor_report.files_against_folders {
+            self.open_type_mismatch_decision(path, Some(unvouched), now)?;
+        }
         if let Some(message) = &executor_report.authentication_required {
             self.mark_sign_in_required(message, now);
         }
@@ -6234,9 +6245,10 @@ impl DaemonRuntime {
                 continue;
             }
             if !crate::fs_events::resolve_event_path_within_watch_root(watch_root, &event.path) {
-                // A link that points out of the root, or a path through
-                // one. Links are outside the sync contract, so this is
-                // routine and nobody has to act on it.
+                // A link that points out of the root, a path through
+                // one, or a path under a file, whose own event carries
+                // the change. Links are outside the sync contract, so
+                // this is routine and nobody has to act on it.
                 logging::debug(
                     "Dropped stabilized event that resolves outside watch root",
                     &[
@@ -6919,40 +6931,51 @@ impl DaemonRuntime {
 
     /// A path that is a file on one side and a directory on the other
     /// gets a `type-mismatch` decision, once; both sides stay untouched
-    /// until it is answered.
+    /// until it is answered. `unvouched` names a file in the cloud
+    /// folder that the index cannot vouch for, when that is why it asks.
     fn open_type_mismatch_decision(
         &mut self,
         path: &Path,
+        unvouched: Option<&crate::type_mismatch::Unvouched>,
         now: SystemTime,
     ) -> Result<(), DaemonRuntimeError> {
         use crate::type_mismatch::{DECISION_KIND, options, question};
-        if self
-            .state_db
-            .open_decision(DECISION_KIND, Some(path))?
-            .is_some()
-        {
+        let local_is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+        let trash_enabled = self
+            .trash
+            .as_ref()
+            .is_some_and(|trash| trash.settings().enabled);
+        if let Some(open) = self.state_db.open_decision(DECISION_KIND, Some(path))? {
+            // A walk asks with no reason when the index has no row left
+            // under the folder. The first look that finds what the cloud
+            // folder holds puts it in the question.
+            if let Some(unvouched) = unvouched
+                && open.question == question(path, local_is_dir, None, trash_enabled)
+            {
+                self.state_db.set_open_decision_question(
+                    open.id,
+                    &question(path, local_is_dir, Some(unvouched), trash_enabled),
+                )?;
+            }
             return Ok(());
         }
         let grace = Duration::from_secs(constants::engine::DECISION_APPLY_GRACE_SECONDS);
         if self.state_db.decision_applied_since(
             DECISION_KIND,
             path,
-            now.checked_sub(grace).unwrap_or(SystemTime::UNIX_EPOCH),
+            now.checked_sub(grace)
+                .filter(|since| *since > SystemTime::UNIX_EPOCH)
+                .unwrap_or(SystemTime::UNIX_EPOCH),
         )? {
             // An answer is still landing (a delete in flight); asking
             // again would be noise.
             return Ok(());
         }
-        let local_is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-        let trash_enabled = self
-            .trash
-            .as_ref()
-            .is_some_and(|trash| trash.settings().enabled);
         let id = self.state_db.create_decision(
             DECISION_KIND,
             crate::state_db::DecisionScope::Path,
             Some(path),
-            &question(path, local_is_dir, trash_enabled),
+            &question(path, local_is_dir, unvouched, trash_enabled),
             &options(local_is_dir, trash_enabled),
             &serde_json::json!({
                 "local": if local_is_dir { "directory" } else { "file" },

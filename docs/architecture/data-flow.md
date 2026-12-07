@@ -4,7 +4,7 @@
 
 1. The platform fs-watch source emits path metadata (FSEvents on macOS, ReadDirectoryChangesW on Windows, inotify on Linux). inotify refuses a watch on a folder that the user may not read. The watcher leaves that folder out, watches the rest of the tree, and adds the watch when a change of permissions makes the folder readable. Until then the scans look at the folder, and they tell the user that they cannot read it. One limit stays: a tree that arrives later (a move, an archive that a tool unpacks) with such a folder in it gets no watch for the folders that come after that folder, and only the scans compare them.
 2. Daemon callback canonicalizes the watch root once at startup, then for each event performs only lexical path normalization, watch-root prefix check, and ignore-rule filtering before pushing the record onto a bounded incoming-events queue. Per-component symlink resolution is deliberately NOT done in the callback. Paired renames split into a delete for the source path and a create for the destination so both sides stay actionable. When the callback observes a change to an ignore file, it flags the shared path filter for a rebuild. The rebuild runs on a worker, the runtime swaps the new rules in between ticks, and a whole-scope reconcile follows, so a rule change applies without a daemon restart and to the files that already exist. A change to the rule keys of `vapor.json` takes the same path. Events dropped at the bounded-queue boundary are counted and repaired by a deferred whole-scope reconcile scheduled on the next drain.
-3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick, where it ALSO performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler.
+3. The runtime thread drains the incoming queue into the bounded in-memory event/intent maps on its next tick. When an event leaves its quiet window, the tick performs full per-component symlink resolution against the real filesystem; events whose paths resolve outside the watch root (symlink escape, traversal through symlink chains) are dropped with a diagnostic and never enter the scheduler. So are events whose path runs under a file: a folder that a file replaced, whose own event carries the change. The rule is the same on every OS, though Unix reads such a path as "not a directory" and Windows as "not found".
 4. Per-directory 2s storm thresholds (200 unique paths or 600 events) compact noisy subtrees strictly *below* the watch root into deferred `RECONCILE_SUBTREE` markers so storms stop per-path fan-out early; the watch root itself compacts only via the separate 5000-pending global trigger, so a busy-but-healthy tree cannot collapse the whole scope. A storm is compacted in the folder that holds it. A few changes next to a burst can take the folder above it over a threshold first; the compaction then goes down, one level at a time, to the folder whose window holds more than half of what tripped, until no folder under it does. The changes next to the burst stay events of their own. A compaction takes its burst with it: the detector forgets the windows of the folder right under the watch root that holds it and of every folder under that one, so one save in a folder next to it does not compact their common parent, and no window counts an event that the window above it lost. The reconcile of a compacted folder starts a fixed time after the storm in it ends: 1.5 seconds in `Idle` (`DEFERRED_RECONCILE_IDLE_QUIET_RELEASE_MILLIS`), 30 seconds in the other states. The storm is over when the folder takes in fewer than `STORM_ABSORBED_BUSY_EVENTS` events in a window, so ordinary work in it (a save a second) does not push the reconcile back. A storm that goes on is scanned all the same: 30 seconds after it was first seen in `Idle`, and `DEFERRED_RECONCILE_MAX_DELAY_MILLIS` after in the other states. The compaction ends when its reconcile is released, not when the walk is done: the walk lists the folder after that moment, so it sees every change the compaction took in, and a later change travels as its own event again. When the compacted folder is no longer a folder here and the index has rows under it, the walk also compares it by its name in the folder that holds it, as the walk of a folder that the cloud names does: the removal of the folder follows the index, and the cloud keeps no empty folder. While a folder waits for its scan, `vapor status` reports `reconcile.state: waiting` with the number of changes it holds and the folder. A change is one event of the watcher: each event of the paths the compaction took, and each one the folder took in after.
 5. A 250ms debounce/coalesce tick emits stabilized events after per-path quiet windows (shorter for key configs, longer for lockfiles). A file whose type has no class waits one second when its writes came in one go (a copy, a save): how a file was written says more about whether it is complete than its name does. Only a file whose writes are spread over more than a second, which is what a file that still grows looks like, waits the longer 4 seconds.
 6. A keyed latest-wins scheduler keeps one intent per path, supersedes stale actions, and requeues dirty paths after in-flight work finishes.
@@ -689,7 +689,17 @@ delete keeps the usual rule (refused, and the newer remote content
 downloaded, when the remote changed since the last sync). A directory
 delete that still finds children waits while any of them has queued
 work, and keeps the directory once the children that remain exist
-locally again, which is what stops an expansion loop. An empty remote
+locally again, which is what stops an expansion loop. A subfolder counts
+by the files that it holds: the index has no row for each folder that
+this device synced (a folder that a move made has none until a scan
+sees it), so an empty folder is no evidence of another device. That is
+a limit: an empty folder that another device put in a folder that the
+user removes here leaves the cloud with it. No file that a listing
+shows leaves that way. On Google Drive, an item that no listing shows
+(a Google Doc, Sheet, or Slide, a shortcut, a file with `/` in its
+name) goes to the trash of Drive with the folder, as it does with any
+cloud folder that a removal here takes (`docs/tasks/core.md`).
+An empty remote
 directory is removed, and the provider removes it only while a listing
 of that moment shows nothing in it: a file that another device put
 there after the planner listed the folder keeps the folder, and the
@@ -1637,7 +1647,10 @@ say which reading is right. The rules:
   as removals made on this device. Both sides stay untouched while
   it is open, the question is asked once, and an applied answer gets
   `DECISION_APPLY_GRACE_SECONDS` to land before the walk may ask about
-  the path again. `one-way-mode` (profile scope, option `enable`): the data-loss
+  the path again. It closes by itself at the next walk of its folder
+  that finds the name no longer a file against a folder (§A file where
+  the other side has a folder).
+  `one-way-mode` (profile scope, option `enable`): the data-loss
   warning of a `pull-only` or `push-only` profile, which holds the
   profile until it is answered (`sync-modes.md` §Safety).
   `unsyncable-name` (path scope, option `skip`) for a
@@ -1800,6 +1813,47 @@ or the question is open, seconds after the change. When the walk
 already queued the removal of what holds the name, the intent waits
 for that removal instead: a walk asked for again would queue the same
 work again, with no pause while the removal runs.
+
+A file here over a synced folder replaces the cloud folder with no
+question only while the index vouches for each file in the cloud
+folder. Vapor never deletes a cloud object that it did not compare,
+and a file against a folder asks, so any other file in the folder
+opens the `type-mismatch` decision. Its question names one such file,
+and says whether it never synced here or changed in the cloud since
+the last sync. The index does not vouch for a file with no row, a file
+whose row has the mark of an ignored name, or a file that fails the
+quick check of its row and the hash that its listing carries. A folder
+counts by the files that it holds, as in a removal: an empty folder
+that another device put in the cloud folder leaves with it, and no
+file leaves that way. The removal of the cloud folder reads its
+listing each time no other work waits under the folder, so a file that
+another device adds while the removal runs stops it too. What the
+removal took out before that was as synced and gone here: that
+deletion stands whatever the user answers. The removal of each entry
+still compares the object before it removes it. An entry that it keeps
+loses its row, and the question opens at once with that entry as the
+reason. A download into the cloud folder while the file is here
+brings nothing down. When neither the file nor the entry ever synced,
+it asks the same question with that entry as the reason; else it asks
+for the walk, so a folder that the cloud put over a synced file still
+comes down with no question. While the question is open, the walk
+decides nothing for the name and does not look into the folder. A
+question that the walk opened with no reason, because the index had no
+row left under the folder, gets one from the first such download or
+removal. A mirror asks nothing: `push-only` removes the cloud folder
+with what it holds and uploads the file, and `pull-only` sends the file
+to the trash, then walks the cloud folder and brings it down.
+
+A `type-mismatch` question closes with no answer at the next walk of
+its folder that finds the name no longer a file against a folder: one
+side is gone, or both sides are of one kind. A link here counts as a
+file, as it does when the question is asked. The walk of a folder
+higher up closes the question when the name above it is not a folder
+on both sides. What the user did there then syncs as it would with no
+question. A name that the walk leaves out (an ignored name, a disk, a
+name that the provider leaves out of its listing, a name outside the
+pass) keeps its question, and so does a question asked after the walk
+read the cloud listing of the folder.
 
 ## Root identity
 

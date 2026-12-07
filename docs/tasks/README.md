@@ -162,17 +162,6 @@ build, by what a user loses:
   downloads: `core.md` E-137 (the folder ends in two parts on both
   sides, and the file comes down two times).
 
-### Before the next wave: found by the removal of a large folder in one burst, 2026-12-07
-
-Status: open. A synced folder that is removed at once on this device
-is compared in the folder that holds it
-(`docs/architecture/data-flow.md`, step 4 of Local to remote). That
-change found this, by what a user loses:
-
-- A sync that does not come to rest and asks nothing: `core.md` E-150
-  (a file took the name of a synced folder, and the cloud folder holds
-  an entry that the index never saw).
-
 ### Wave 9: macOS app UX
 
 Status: pending and unblocked.
