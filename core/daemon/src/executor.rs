@@ -4882,7 +4882,9 @@ fn cloud_place_is_about_to_move(
 
 /// What the sync index holds for the cloud object that `respelling`
 /// moves: the id of the file or the folder, or, for a folder that has
-/// no id there, the ids of its first files at their cloud paths.
+/// no id there, the ids of its first files at their cloud paths. A file
+/// that this device holds under another name than its cloud name has
+/// no cloud path under its own name, so it is left out.
 fn what_the_index_holds_for(
     state_db: &DurableStateDb,
     env: &ExecutionEnv<'_>,
@@ -4896,16 +4898,25 @@ fn what_the_index_holds_for(
         return Ok(MoveSource::Id(id));
     }
     let cloud_at = respelling.owed_from.as_deref().unwrap_or(rows_at);
-    let files: Vec<(RemotePath, String)> = state_db
+    let mut files: Vec<(RemotePath, String)> = Vec::new();
+    for row in state_db
         .sync_index_first_rows_under(rows_at, constants::engine::SAME_FOLDER_EVIDENCE_ENTRIES)?
-        .into_iter()
-        .filter_map(|row| {
-            let id = row.remote_id?;
-            let under = row.path.strip_prefix(rows_at).ok()?;
-            let path = RemotePath::from_local(env.local_root?, &cloud_at.join(under))?;
-            Some((path, id))
-        })
-        .collect();
+    {
+        if state_db.alias_remote_for_local(&row.path)?.is_some() {
+            continue;
+        }
+        let Some(id) = row.remote_id else {
+            continue;
+        };
+        let path = row
+            .path
+            .strip_prefix(rows_at)
+            .ok()
+            .and_then(|under| RemotePath::from_local(env.local_root?, &cloud_at.join(under)));
+        if let Some(path) = path {
+            files.push((path, id));
+        }
+    }
     Ok(if files.is_empty() {
         MoveSource::NoId
     } else {
@@ -18676,6 +18687,64 @@ mod tests {
 
         assert!(held.moves().is_empty(), "{:?}", held.moves());
         assert!(fixture.state_db.name_carries().expect("read").is_empty());
+    }
+
+    #[test]
+    fn an_owed_folder_move_leaves_out_the_files_that_this_device_holds_under_another_name() {
+        // The cloud holds each file under a name in other capitals, so
+        // a look under the name of this device finds another object or
+        // none. The other files tell the folder; with none left, the
+        // index holds no id for the move, and only a cloud folder with
+        // no id moves.
+        for (aliased, folder_id, moves) in [
+            (vec![1], false, true),
+            (vec![0, 1], false, true),
+            (vec![0, 1], true, false),
+        ] {
+            let (mut fixture, held) = fixture_with_a_synced_folder_and_held_work(2);
+            held.release();
+            give_the_synced_files_ids(&mut fixture, &held, 2);
+            for number in &aliased {
+                let (local, cloud) = (
+                    format!("Photos/f{number:02}.txt"),
+                    format!("Photos/F{number:02}.txt"),
+                );
+                fixture
+                    .state_db
+                    .record_name_alias(
+                        &cloud,
+                        &fixture.local_root.join(&local),
+                        "hash",
+                        timestamp_ms(0),
+                    )
+                    .expect("record the alias");
+                let mut state = held.state.lock().expect("held");
+                let id = state.ids.remove(&local).expect("an id");
+                state.ids.insert(cloud, id);
+            }
+            if folder_id {
+                held.state
+                    .lock()
+                    .expect("held")
+                    .ids
+                    .insert("Photos".to_string(), "id-photos".to_string());
+            }
+            std::fs::rename(
+                fixture.local_root.join("Photos"),
+                fixture.local_root.join("Pics"),
+            )
+            .expect("local rename");
+
+            start_the_move_of_the_renamed_folder(&mut fixture);
+            fixture.run_on_worker_threads();
+
+            let expected = if moves {
+                vec![("Photos".to_string(), "Pics".to_string())]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(held.moves(), expected, "aliased {aliased:?}");
+        }
     }
 
     #[test]

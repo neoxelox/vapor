@@ -979,3 +979,9 @@ is not counted as open work (`README.md`).
       and starts from an empty index. A root that can never hold a
       marker needs an identity that needs no write. Found by the
       review of the empty identity of a root, 2026-12-07.
+- [ ] E-156 A move of a cloud folder names the folder by its path.
+      Another folder that takes the path between the check and the
+      move is the one that moves. A move by the id of the folder
+      closes this, and that is a change of the `Provider` trait. Found
+      by the review of the pull request that checks the id before an
+      owed cloud move, 2026-12-07.

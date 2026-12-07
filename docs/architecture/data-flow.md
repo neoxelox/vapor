@@ -1253,8 +1253,9 @@ evidence still holds, read one more time. Where the provider has ids,
 a worker then looks at the cloud folder under the old name before the
 request. It must have the id that the index holds for the folder, or,
 for a folder with no id in the index, hold each of its first 16
-indexed files that has an id, with that id. Another object, or nothing
-in the index to compare it with, means no move. The look and the move are two
+indexed files that has an id, with that id. A file that this device
+holds under another name than its cloud name is left out. Another
+object, or nothing in the index to compare it with, means no move. The look and the move are two
 requests, so the cloud can change the folder in the time between them.
 While the move is owed, no
 file takes the cloud object of an index row of the folder as its own:
