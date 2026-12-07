@@ -13,22 +13,22 @@ use crate::retry::{RetryDecision, RetryFailureKind, RetryPolicy};
 /// set aside by the daemon and rebuilt from a whole-scope reconcile.
 const CURRENT_SCHEMA_VERSION: i64 = 12;
 
-/// The newest queued deletions whose path has no sync index row: the
-/// deletions of folders. `kind = 'delete'` is spelled as in the
-/// predicate of `idx_queue_intents_deletions`, and nothing else filters
-/// the queue, so the read stays on that index: a filter on the state
-/// would take the index of the lease order and sort the whole queue.
+/// The newest queued deletions, each with its path when the path has no
+/// sync index row (the deletion of a folder) and with none when it has
+/// one. `kind = 'delete'` is spelled as in the predicate of
+/// `idx_queue_intents_deletions`, and nothing else filters the queue,
+/// so the read stays on that index and takes its order from it, with no
+/// sort on any version of SQLite: a filter on the state would take the
+/// index of the lease order and sort the whole queue, and an outer
+/// query over a bounded inner read made SQLite 3.46 sort that read.
 /// Every row of the table is pending or leased; an intent that ends
 /// leaves it.
-const QUEUED_FOLDER_DELETIONS_QUERY: &str = "SELECT path_text FROM (
-         SELECT id, path_text FROM queue_intents
-         WHERE kind = 'delete'
-         ORDER BY id DESC LIMIT ?1
-     ) AS deletion
-     WHERE NOT EXISTS (
-         SELECT 1 FROM sync_index WHERE sync_index.path_text = deletion.path_text
-     )
-     ORDER BY id DESC LIMIT ?2";
+const QUEUED_FOLDER_DELETIONS_QUERY: &str = "SELECT CASE WHEN EXISTS (
+             SELECT 1 FROM sync_index WHERE sync_index.path_text = queue_intents.path_text
+         ) THEN NULL ELSE path_text END
+     FROM queue_intents
+     WHERE kind = 'delete'
+     ORDER BY id DESC LIMIT ?1";
 /// How long a database that was set aside (corrupt, or of another
 /// schema version) stays on disk for inspection.
 const QUARANTINE_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -661,18 +661,7 @@ impl DurableStateDb {
         let mut statement = self
             .connection
             .prepare_cached(QUEUED_FOLDER_DELETIONS_QUERY)?;
-        let rows = statement.query_map(
-            params![
-                constants::engine::QUEUED_DELETIONS_READ as i64,
-                constants::engine::QUEUED_FOLDER_DELETIONS_KEPT as i64
-            ],
-            |row| row.get::<_, String>(0),
-        )?;
-        let mut paths = Vec::new();
-        for row in rows {
-            paths.push(path_from_text(row?));
-        }
-        Ok(paths)
+        read_folder_deletions(&mut statement)
     }
 
     /// Kinds of the queued intents (pending or leased) at exactly
@@ -4839,6 +4828,24 @@ fn after_every_path_under(prefix: &str) -> String {
     bound
 }
 
+/// Steps through the newest queued deletions in the order of their
+/// index and keeps the paths of folders, at most
+/// `QUEUED_FOLDER_DELETIONS_KEPT`: the read stops there.
+fn read_folder_deletions(
+    statement: &mut rusqlite::Statement<'_>,
+) -> Result<Vec<PathBuf>, StateDbError> {
+    let mut rows = statement.query(params![constants::engine::QUEUED_DELETIONS_READ as i64])?;
+    let mut paths = Vec::new();
+    while paths.len() < constants::engine::QUEUED_FOLDER_DELETIONS_KEPT
+        && let Some(row) = rows.next()?
+    {
+        if let Some(path) = row.get::<_, Option<String>>(0)? {
+            paths.push(path_from_text(path));
+        }
+    }
+    Ok(paths)
+}
+
 fn path_from_text(text: String) -> PathBuf {
     PathBuf::from(text)
 }
@@ -8768,10 +8775,7 @@ mod tests {
             .expect("plan");
         let plan: Vec<String> = statement
             .query_map(
-                params![
-                    constants::engine::QUEUED_DELETIONS_READ as i64,
-                    constants::engine::QUEUED_FOLDER_DELETIONS_KEPT as i64
-                ],
+                params![constants::engine::QUEUED_DELETIONS_READ as i64],
                 |row| row.get::<_, String>(3),
             )
             .expect("plan rows")
@@ -8780,9 +8784,13 @@ mod tests {
         drop(statement);
         let joined = plan.join("\n");
         assert!(
-            joined.contains("SCAN queue_intents USING INDEX idx_queue_intents_deletions")
+            plan.iter()
+                .filter(|step| step.contains("queue_intents"))
+                .all(|step| step == "SCAN queue_intents USING INDEX idx_queue_intents_deletions")
+                && joined.contains("SCAN queue_intents USING INDEX idx_queue_intents_deletions")
                 && !joined.contains("TEMP B-TREE"),
-            "the read must stay on the index of the deletions, not sort the queue: {joined}"
+            "the read must stay on the index of the deletions, with no sort, on SQLite {}: {joined}",
+            rusqlite::version()
         );
 
         // A deletion of a path with a row is the deletion of a file.
@@ -8797,6 +8805,114 @@ mod tests {
         assert_eq!(
             db.queued_folder_deletions().expect("read"),
             vec![root.join("Photos")]
+        );
+    }
+
+    #[test]
+    fn the_read_of_folder_deletions_stops_at_its_bounds_with_no_sort() {
+        // What the SQLite of the build counts while it runs the read, so
+        // the check holds on the version that each system links.
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut db =
+            DurableStateDb::open(temp_dir.path().join("state/vapor.sqlite")).expect("open");
+        let root = temp_dir.path().join("root");
+        let now = timestamp_ms(1_000);
+        let fresh = crate::safeguards::IntentSource::Fresh;
+        let read = constants::engine::QUEUED_DELETIONS_READ;
+        let kept = constants::engine::QUEUED_FOLDER_DELETIONS_KEPT;
+        let delete_files = |db: &mut DurableStateDb, numbers: std::ops::Range<usize>| {
+            let files: Vec<_> = numbers
+                .map(|i| root.join(format!("Album/{i}.jpg")))
+                .collect();
+            for file in &files {
+                db.set_sync_index(file, "hash", 1, None, None, "op", now)
+                    .expect("row");
+            }
+            let deletions: Vec<_> = files
+                .into_iter()
+                .map(|file| (file, PendingIntentKind::Delete, now))
+                .collect();
+            db.enqueue_intents_coalesced(&deletions, fresh)
+                .expect("queue");
+        };
+        let delete_folders = |db: &mut DurableStateDb, numbers: std::ops::Range<usize>| {
+            let deletions: Vec<_> = numbers
+                .map(|i| {
+                    (
+                        root.join(format!("Folder{i}")),
+                        PendingIntentKind::Delete,
+                        now,
+                    )
+                })
+                .collect();
+            db.enqueue_intents_coalesced(&deletions, fresh)
+                .expect("queue");
+        };
+        let run_the_read = |db: &DurableStateDb| {
+            let mut statement = db
+                .connection
+                .prepare(QUEUED_FOLDER_DELETIONS_QUERY)
+                .expect("prepare");
+            let folders = read_folder_deletions(&mut statement).expect("read");
+            let version = rusqlite::version();
+            assert_eq!(
+                statement.get_status(rusqlite::StatementStatus::Sort),
+                0,
+                "SQLite {version} sorted the read"
+            );
+            // The steps of the scan of the index of the deletions.
+            let scanned = statement.get_status(rusqlite::StatementStatus::FullscanStep);
+            assert!(
+                usize::try_from(scanned).expect("steps") < read,
+                "SQLite {version} stepped {scanned} times in a scan"
+            );
+            (
+                folders,
+                statement.get_status(rusqlite::StatementStatus::VmStep),
+            )
+        };
+
+        // The counter counts a sort on this version.
+        let mut sorting = db
+            .connection
+            .prepare("SELECT id FROM queue_intents ORDER BY random()")
+            .expect("prepare");
+        sorting
+            .query_map([], |row| row.get::<_, i64>(0))
+            .expect("rows")
+            .for_each(drop);
+        assert!(sorting.get_status(rusqlite::StatementStatus::Sort) > 0);
+        drop(sorting);
+
+        // Deletions of files: the read stops at the rows that it reads,
+        // however long the queue is.
+        delete_files(&mut db, 0..read + kept);
+        let (folders, steps_past_the_bound) = run_the_read(&db);
+        assert!(folders.is_empty());
+        delete_files(&mut db, read + kept..2 * read);
+        let (_, steps_at_twice_the_bound) = run_the_read(&db);
+        assert_eq!(
+            steps_past_the_bound,
+            steps_at_twice_the_bound,
+            "the read grew with the queue on SQLite {}",
+            rusqlite::version()
+        );
+
+        // Deletions of folders: the read stops at the folders that it
+        // keeps, the newest first.
+        delete_folders(&mut db, 0..2 * kept);
+        let (folders, steps_at_twice) = run_the_read(&db);
+        assert_eq!(folders.len(), kept);
+        delete_folders(&mut db, 2 * kept..3 * kept);
+        let (folders, steps_at_three_times) = run_the_read(&db);
+        assert_eq!(folders.len(), kept);
+        assert_eq!(folders[0], root.join(format!("Folder{}", 3 * kept - 1)));
+        assert_eq!(folders[kept - 1], root.join(format!("Folder{}", 2 * kept)));
+        assert_eq!(
+            steps_at_twice,
+            steps_at_three_times,
+            "the read grew with the queue on SQLite {}",
+            rusqlite::version()
         );
     }
 
