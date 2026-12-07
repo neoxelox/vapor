@@ -111,12 +111,14 @@ reads the changed files and prints one mode for the job:
 
 ## A push with the same code
 
-After a merge, the ruleset puts every other open pull request behind
-`main`. Each one needs a rebase and a push, and that push often changes
-no code of the pull request: a rebase over a `main` that moved in other
-files, the fix of a conflict in `CHANGELOG.md` or a task list, a
-change to a document. `test` and `build` then do not repeat a pass of
-the same code on the same system (owner, 2026-12-05).
+A pull request that conflicts with a `main` that moved needs a rebase
+and a push, and that push often changes no code of the pull request:
+the fix of a conflict in `CHANGELOG.md` or a task list, a rebase over a
+`main` that moved in other files, a change to a document. `test` and
+`build` then do not repeat a pass of the same code on the same system
+(owner, 2026-12-05). A pull request that is only behind `main` needs
+no push: it merges with the checks of its own head
+(`required-checks.md`).
 
 **The code of a pull request.** `scripts/scope.sh` hashes the lines of
 `git diff --raw --no-abbrev --no-renames` between the merge that the

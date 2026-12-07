@@ -10,9 +10,11 @@ One branch, one PR. At open: one commit on the latest `origin/main`,
 docs in step, and `format`, `lint`, `test`, and, for a change that
 needs it, `e2e` green one time on the tree that is pushed (step 3). A
 green run is not repeated when nothing changed. Ready to merge: no
-conflict, nine green checks, every long run that the change needs
-green, and every finding of the adversarial review fixed or declined
-with evidence. Run the steps in order and verify each one.
+conflict, nine green checks, a green local run on the newest `main`
+when `main` moved after those checks (step 7), every long run that
+the change needs green, and every finding of the adversarial review
+fixed or declined with evidence. Run the steps in order and verify
+each one.
 Start at the step the request names ("open a PR", "check CI", "rebase
 on main", "is it ready"), after confirming the earlier ones still hold.
 
@@ -274,11 +276,14 @@ is readable when the run has finished, and so is the rerun
 - Never call a failure flaky without reading the log
   (`AGENTS.md` §9.6).
 
-**Conflicts and base.** `mergeable: CONFLICTING`, or `up to date: 1`,
-means `main` moved. The ruleset wants a branch that holds the latest
-`main`. Repeat step 2, which says what runs again, and force-push with
-the command in step 3. CI compiles the rebased tree, and `main` tests
-it at the merge.
+**Conflicts and base.** `mergeable: CONFLICTING` means that `main`
+moved and conflicts with the branch. Repeat step 2, which says what
+runs again, and force-push with the command in step 3. CI compiles the
+rebased tree, and `main` tests it at the merge. `up to date: 1` with
+no conflict needs no rebase and no push: a pull request merges with
+its nine checks green on its own head, and it does not have to hold
+the newest `main` (owner, 2026-12-07). Step 7 says what you run
+before you call it ready.
 `mergeStateStatus: BLOCKED` is normal, at the end too. The ruleset
 asks for an approval a solo maintainer cannot give, and a merge goes
 through the admin bypass (`docs/ci/required-checks.md`).
@@ -423,15 +428,33 @@ comment in its thread, and leave the thread for the human to resolve.
 ## 7. Report
 
 Say "ready to merge" only when all of these hold at the end of the
-last round: no conflict, a branch up to date with `main`, nine green
-checks, every long run that the change needs green, every review
-finding fixed or declined, every human comment answered. In
-Simplified Technical English (`AGENTS.md` §8.11):
+last round: no conflict with `main`, nine green checks on the head,
+every long run that the change needs green, every review finding
+fixed or declined, every human comment answered.
+
+When `main` moved after those checks ran, first test the merge with
+the newest `main` on your machine (owner, 2026-12-07). A worker of a
+coordinator leaves this run to the coordinator (`vapor-coordinate`).
+
+1. Run `git fetch origin main`, and note the SHA of `origin/main`.
+2. Run `git switch --detach <head SHA>`, then `git merge --no-edit
+   origin/main`.
+3. Run `./scripts/lint.sh` and `./scripts/test.sh`. Both must be
+   green.
+4. Run `git switch <branch>`. The branch stays as it was pushed, and
+   nothing is pushed.
+
+A red run is a finding: on the branch, rebase as step 2 says, fix,
+and push.
+
+The report, in Simplified Technical English (`AGENTS.md` §8.11):
 
 - the PR URL and the head SHA;
 - the main commits integrated and how each conflict was resolved, or
   "no overlap";
 - each check and its result, and each long run and its result;
+- when `main` moved after the checks, the `main` SHA of the local run
+  and its result;
 - the reviewers, their model, and their areas, and each finding with
   its verdict (fixed, declined, out of scope) and where the fix or the
   evidence is;
