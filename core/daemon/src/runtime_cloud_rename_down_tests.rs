@@ -283,3 +283,140 @@ fn a_rename_report_that_was_the_echo_of_a_download_still_ends_the_record() {
     assert_eq!(suppressed, 2);
     assert!(!device.runtime().local_echoes.remembers_a_rename());
 }
+
+impl Device {
+    /// Ticks with no report of the watcher until `done` holds, with
+    /// transfers on worker threads: between two ticks it waits for a
+    /// worker to end.
+    fn ticks_with_workers_until(
+        &mut self,
+        waker: &TickWaker,
+        mut done: impl FnMut(&Device, &RuntimeTickReport) -> bool,
+    ) {
+        for _ in 0..300 {
+            let report = self.tick_unwatched(1_000);
+            if done(self, &report) {
+                return;
+            }
+            waker.wait_timeout(Duration::from_millis(100));
+        }
+        panic!("the device did not get there");
+    }
+}
+
+/// The cloud gives `notes.txt` another name, and this device renames
+/// it, with no report of the watcher. Then `takes_the_old_name` puts a
+/// file at the old name. Its upload or its move lands in the cloud and
+/// waits for its answer while the user removes the file.
+fn removed_at_the_old_name_while_its_work_lands(
+    files: &[(&str, &[u8])],
+    takes_the_old_name: impl FnOnce(&mut Device),
+) -> Device {
+    let mut device = Device::synced(SyncMode::TwoWay, files);
+    device.start();
+    device.converge();
+    device.renames_unwatched("notes.txt", "notes-old.txt");
+    let waker = Arc::new(TickWaker::default());
+    device
+        .running()
+        .runtime
+        .enable_transfer_workers(Some(waker.clone()));
+    let landed = device.cloud.book().landed.clone();
+    landed.hold();
+    let passes = landed.passes();
+
+    takes_the_old_name(&mut device);
+    device.ticks_with_workers_until(&waker, |_, _| landed.passes() > passes);
+    std::fs::remove_file(device.local("notes.txt")).expect("remove");
+    device.report(&[("notes.txt", FsEventKind::Removed)]);
+    for _ in 0..10 {
+        device.tick_unwatched(1_000);
+    }
+    landed.release();
+    // A poll is out on its thread after most ticks, so the queue and the
+    // work in progress say when the device is at rest.
+    let mut quiet_ticks = 0;
+    device.ticks_with_workers_until(&waker, |device, report| {
+        let quiet = report.staged_executor.active_total == 0
+            && device.runtime().state_db().queue_depth().expect("depth") == 0;
+        quiet_ticks = if quiet { quiet_ticks + 1 } else { 0 };
+        quiet_ticks >= 3
+    });
+    device
+}
+
+#[test]
+fn a_new_file_at_the_old_name_removed_while_its_upload_lands_leaves_the_cloud() {
+    let device =
+        removed_at_the_old_name_while_its_work_lands(&[("notes.txt", b"the notes")], |device| {
+            std::fs::write(device.local("notes.txt"), b"a new file at the old name").expect("file");
+            device.report(&[("notes.txt", FsEventKind::Created)]);
+        });
+
+    assert_eq!(files_under(&device.cloud.root), vec!["notes-old.txt"]);
+    assert_eq!(files_under(&device.watch_root), vec!["notes-old.txt"]);
+}
+
+#[test]
+fn a_file_moved_to_the_old_name_removed_while_its_cloud_move_lands_leaves_the_cloud() {
+    let device = removed_at_the_old_name_while_its_work_lands(
+        &[
+            ("notes.txt", b"the notes"),
+            ("draft.txt", b"a draft to move"),
+        ],
+        |device| {
+            std::fs::rename(device.local("draft.txt"), device.local("notes.txt")).expect("move");
+            device.report(&[
+                ("draft.txt", FsEventKind::Renamed),
+                ("notes.txt", FsEventKind::Renamed),
+            ]);
+        },
+    );
+
+    assert_eq!(
+        device.cloud.traffic().3,
+        vec![("draft.txt".to_string(), "notes.txt".to_string())]
+    );
+    assert_eq!(files_under(&device.cloud.root), vec!["notes-old.txt"]);
+    assert_eq!(files_under(&device.watch_root), vec!["notes-old.txt"]);
+}
+
+#[test]
+fn a_file_renamed_here_for_another_object_takes_the_id_of_the_object_at_its_name() {
+    let mut device = Device::synced(SyncMode::TwoWay, &[("a.txt", b"the same content")]);
+    device.start();
+    device.converge();
+    let before = device.cloud.traffic();
+
+    // Another program copies the file to a new name, as a new object
+    // with the same time, and removes the old one.
+    let (from, to) = (
+        device.cloud.root.join("a.txt"),
+        device.cloud.root.join("c.txt"),
+    );
+    std::fs::copy(&from, &to).expect("copy");
+    let modified_at = std::fs::metadata(&from)
+        .and_then(|metadata| metadata.modified())
+        .expect("time");
+    std::fs::File::options()
+        .write(true)
+        .open(&to)
+        .and_then(|file| file.set_modified(modified_at))
+        .expect("time");
+    device.cloud.announce_file("c.txt");
+    device.cloud.remove("a.txt");
+    device.converge();
+
+    // This device renamed its file, and the row has the id of the new
+    // object, not the id of the one that left.
+    assert_eq!(files_under(&device.watch_root), vec!["c.txt"]);
+    assert_eq!(device.cloud.traffic().1, before.1, "nothing came down");
+    let id_at_the_name = device.cloud.book().id_of("c.txt");
+    let row = device
+        .runtime()
+        .state_db()
+        .sync_index(&device.local("c.txt"))
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.remote_id, Some(id_at_the_name));
+}

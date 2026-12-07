@@ -7334,7 +7334,7 @@ fn continue_download_move_check(
         ],
     );
     if old_name_is_gone && same_content {
-        apply_local_move(env, state_db, plan, &candidate, remote.modified_at, now)
+        apply_local_move(env, state_db, plan, &candidate, remote, now)
     } else {
         PlanOutcome::Download(plan)
     }
@@ -7362,7 +7362,7 @@ fn apply_local_move(
     state_db: &mut DurableStateDb,
     plan: TransferPlan,
     source: &crate::state_db::SyncIndexEntry,
-    remote_modified_at: SystemTime,
+    remote: &vapor_providers::RemoteEntry,
     now: SystemTime,
 ) -> PlanOutcome {
     // The candidate was chosen before the cloud was asked for the
@@ -7432,12 +7432,18 @@ fn apply_local_move(
         &source.content_hash,
         source.size_bytes,
         local_modified_at,
-        Some(remote_modified_at),
+        Some(remote.modified_at),
         plan.remote_op_id.as_deref().unwrap_or(""),
         now,
     );
     forget_deleted_path(state_db, &source.path);
-    record_remote_id(state_db, &plan.local_path, source.remote_id.as_deref());
+    // The candidate can be another object with the same content: the
+    // row takes the id of the object at its name.
+    record_remote_id(
+        state_db,
+        &plan.local_path,
+        remote.id.as_deref().or(source.remote_id.as_deref()),
+    );
     ask_about_emptied_folder(env, state_db, &source.path, now);
     crate::logging::info(
         "Renamed the local file instead of downloading a moved cloud object",

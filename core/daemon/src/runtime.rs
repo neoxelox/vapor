@@ -9139,13 +9139,13 @@ enum OwnRenameEcho {
 /// file in it.
 ///
 /// - An event for a path that is gone, at or under the old path of the
-///   rename, is about an entry that synced there later when the index
-///   holds that path. Otherwise it is judged at the path that the
-///   rename gave it. It is the
-///   daemon's own when what is there is what the rename put there, or
-///   when nothing that synced was there. Otherwise it goes on for the
-///   new path: a file that the user removed or changed, or a folder
-///   that the user moved in, as the rename took them along.
+///   rename, is about an entry that came there later when the index
+///   holds that path or work is queued there. Otherwise it is judged at
+///   the path that the rename gave it. It is the daemon's own when what
+///   is there is what the rename put there, or when nothing that synced
+///   was there. Otherwise it goes on for the new path: a file that the
+///   user removed or changed, or a folder that the user moved in, as
+///   the rename took them along.
 /// - An event at or under the new path is the daemon's own when it
 ///   names the renamed folder, a synced folder in it, or a file that
 ///   still has the size and the time of its index row. A file that
@@ -9192,10 +9192,20 @@ fn own_rename_echo(
         let Some(new_path) = local_echoes.new_path_after_own_rename(&event.path, now) else {
             return OwnRenameEcho::No;
         };
-        // A rename takes the rows of what it renamed along. A row at or
-        // under the old path is of an entry that synced there after the
-        // rename, and the event is about that entry.
-        if index_holds(&event.path) {
+        // A rename takes the rows of what it renamed along, and it waits
+        // while work is queued there. A row or work at or under the old
+        // path is of an entry that came there after the rename, also
+        // one whose upload has not recorded its row yet, and the event
+        // is about that entry.
+        if index_holds(&event.path)
+            || !matches!(
+                state_db.intents_in_the_way_at_or_under(
+                    &event.path,
+                    PendingIntentKind::ApplyRemoteDelete
+                ),
+                Ok(0)
+            )
+        {
             return OwnRenameEcho::No;
         }
         let the_daemons_own = if std::fs::symlink_metadata(&new_path).is_err() {
@@ -11264,10 +11274,10 @@ mod tests {
         page_max: Arc<Mutex<Option<usize>>>,
     }
 
-    /// A gate in a call of an [`OwingUploads`] provider: a test holds
-    /// the call open on its thread, and lets it go.
+    /// A gate in a call of a test provider: a test holds the call open
+    /// on its thread, and lets it go.
     #[derive(Default)]
-    struct CallGate {
+    pub(super) struct CallGate {
         held: Mutex<bool>,
         opened: std::sync::Condvar,
         passes: Mutex<usize>,
@@ -11275,16 +11285,16 @@ mod tests {
     }
 
     impl CallGate {
-        fn hold(&self) {
+        pub(super) fn hold(&self) {
             *self.held.lock().expect("lock") = true;
         }
 
-        fn release(&self) {
+        pub(super) fn release(&self) {
             *self.held.lock().expect("lock") = false;
             self.opened.notify_all();
         }
 
-        fn pass(&self) {
+        pub(super) fn pass(&self) {
             *self.passes.lock().expect("lock") += 1;
             self.passed.notify_all();
             let mut held = self.held.lock().expect("lock");
@@ -11293,7 +11303,7 @@ mod tests {
             }
         }
 
-        fn passes(&self) -> usize {
+        pub(super) fn passes(&self) -> usize {
             *self.passes.lock().expect("lock")
         }
 
